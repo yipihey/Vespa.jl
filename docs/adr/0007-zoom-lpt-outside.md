@@ -239,6 +239,38 @@ All values are in units of rms over zone N.
 
 **Open:** a 1 h⁻¹Mpc, 512³ box would resolve 1e5 M☉ halos with ~100 particles, while missing ~20 % of σ²(R_L). It costs about 1.5 GPU-minutes and is deferred to T4.
 
+### T1 results (2026-11-10, WP-E, `reports/zoomlpt/T1a.md` addendum and `T1bc.md`): the oracle passes; the LPT outside FAILS T1b and T1c
+**Parent-coordinate mode** (now the default) removes the steps⁻² dependence, confirming the frame hypothesis.
+- **Oracle, w = 0.16 L:** passes T1a at every step count. Δg(start) 4.9e-5, Δx(end) 2.0e-5, Δg(end) 4.5e-5.
+- **Oracle, w = 0.12 L:** still fails Δg(start), at 1.12e-4, because the gap is too small.
+
+**T1b** (160 steps):
+
+| run | max Δx | rms Δx | max Δg | verdict |
+|---|---|---|---|---|
+| oracle, w = 0.16 L | 1.8e-5 | 3.5e-6 | 4.3e-5 | PASS |
+| LPT, unfiltered 3LPT, w = 0.16 L | 3.9e-2 | 8.2e-3 | 7.5e-2 | **FAIL** |
+| LPT, k_c = 0.25 k_Nyq | 2.5e-2 | – | – | FAIL |
+| LPT, k_c = 0.125 k_Nyq | 1.4e-2 | – | – | FAIL |
+
+**T1c** (two-wavelength pancake, both caustic planes tangent to the N sphere):
+- Oracle 2.0e-4: PASS.
+- LPT 2.0e-2: **FAIL**. The error is global, not concentrated at the edge.
+- In the original one-wavelength geometry, the collapsing outside matter enters zone N. That is outside the method's domain: zone N must contain everything that flows into it, a D-region requirement.
+
+**Diagnosis so far** (WP-E):
+- **Zone S is the main source.** With the same far field, parent zone-S positions give 2.7e-3 and LPT zone-S positions give 3.9e-2.
+- **Hypothesis:** the parent PM is not continuum dynamics. Its CIC window² weakens the force by ≈(kh)²/6, so modes near kh ~ 1 grow slower than in exact LPT. The k_c = 0.125 k_Nyq number fits this.
+- **The 2e-3 uniform Δg at the start:** possibly the analytic −∇Φ_far applied at particle positions, while the parent's force from the same mass passes through the finite-difference gradient and CIC interpolation. Trilinear interpolation is not an isotropic average.
+- **Periodic images of N∪S** (`ns_images`) are needed for parity with a *periodic* parent and are recomputed every step. They are a test artifact and are switched off in infinite-universe production runs.
+
+**Isolation runs (assigned):**
+- CIC window deconvolution in both parent and zoom, with the matched kernel built from the deconvolved spectral operator;
+- Φ_far evaluated on the zoom mesh nodes and passed through the same finite-difference gradient and CIC interpolation;
+- swap experiments (LPT zone S with the parent far field, and the reverse).
+
+**For T2a,** which runs without deconvolution: the parent's growth deficit near the filter scale (kh ≈ 0.48 at k_c = 0.245) enters the LPT-versus-parent difference. It is a property of the reference and is reported as such. The frozen criteria are unchanged.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
