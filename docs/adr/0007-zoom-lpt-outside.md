@@ -126,6 +126,45 @@ The error falls geometrically: err/g_self ≈ M_eff (L+2) ρ^(L−1) / (1 − ρ
 - **Target:** ρ ≤ 0.7, i.e. a zone-S width w ≳ 0.45 R_N plus the relative LPT displacement.
 - **Final:** l_max is fixed in T2a, with real LPT displacements and the taper.
 
+### D2 revised (2026-11-10, T0, WP-C): spectral nLPT on MUSIC2's PANPHASIA δ for periodic setups; MUSIC2 nested fields only for the infinite-universe case
+Findings, from `reports/zoomlpt/T0_music_fields.md`:
+- **Field reading:** MUSIC2 `generic` output gives δ (= rho/D₊), ψ₁ (= L·d/D₊) and ψ₂ (= L·(d_2LPT − d_1LPT)/D₊²), where D₊ is MUSIC's radiation-aware D at zstart, read from its log. ψ₁ agrees with DiscoDJNative to corr = slope = 1.000000.
+- **ψ₂ is unreliable:** MUSIC2 builds the unigrid 2LPT source by finite differences. Against spectral DiscoDJNative ψ₂, the rms error is 27 % unfiltered and 3 % filtered.
+- **The filtered-transfer route works:** with `transfer = camb_file`, T·W in columns 2, 3, 7, 11 and 12 and a recalibrated σ₈, the amplitude ratio equals W(k) to 3.6e-5 and the phases agree to 1 − C ≈ 1e-15.
+- **Phases across resolution:** between unigrid levels 6 and 7, 1 − C = 9e-7 at |k| ≤ 4 k_f and 2e-4 at 16 k_f, growing roughly as k⁴. These are PANPHASIA's finite-level basis effects.
+- **Nested patches are only approximately the unigrid field:** a fine patch matches the unigrid fine field to corr 0.9968 (7.9 % rms in δ). The coarse level is exact. A 3-level zoom is self-consistent.
+- **The zoom domain shift is not stored in the HDF5 file** and must be taken from the log. Unshifted, nested and unigrid fields correlate at only 0.004.
+- **Reliability:** about 1 in 20 in-process MUSIC/PANPHASIA runs deadlocked, so `run_music` uses a fresh process with a watchdog.
+
+**Decision:**
+- **Periodic parent setups (T1, T2, T4):** δ comes from a MUSIC2 PANPHASIA unigrid run. Every LPT field (zone-N initial conditions, zone S, zone F, any order, the filter applied spectrally) comes from DiscoDJNative on that δ. The zoom's zone-N particles are a subset of the parent's own particles. MUSIC nested patches are therefore not used in T2, since their 3–8 % mismatch would swamp the outside error being measured.
+- **The infinite-universe / nested case (T3, T5):** uses MUSIC2 nested fields. The mismatch between a nested and a unigrid field must be reported in T3, because it affects conventional MUSIC zooms too.
+
+### Solver matching and the oracle control (decided 2026-11-10, before any T1 result)
+- **Kernel matching:** the parent (periodic, spectral −1/k²) and the zoom (isolated) must have the same short-range force. The isolated kernel is therefore the real-space form of the same spectral Green's function: the inverse FFT of −1/k² on a periodic grid M ≥ 4N, with its background term r²/(6V_M) and constant removed. It is checked against −1/(4πr) at large r.
+- **Oracle zoom, the control for every gate:**
+  - the same zone-N particles and solver as the LPT zoom;
+  - zone S and zone F are taken at every step from the **parent N-body** particles instead of from LPT.
+  - It measures the floor set by the machinery: frame, multipoles, deposit, taper and isolated solve. The LPT zoom's excess over the oracle is the error of the LPT outside.
+
+### T1 pass criteria (frozen 2026-11-10, before any T1 run)
+Scales:
+- rms(Ψ_N) is the rms displacement of zone-N particles in the parent;
+- rms(g_N) is the rms acceleration of zone-N particles in the parent at the same time;
+- Δ is zoom minus parent, particle by particle.
+
+The criteria:
+- **T1a, machinery, linear random field, oracle zoom:**
+  - max |Δx| ≤ 1e-4 rms(Ψ_N) and max |Δg| ≤ 1e-4 rms(g_N), at a_start and at the end.
+  - The setup: σ_δ per cell ≤ 0.05 at the final time, no filter, l_max = 24.
+- **T1b, LPT outside, same field, unfiltered 3LPT outside, Chebyshev table:**
+  - max |Δx| ≤ 1e-3 rms(Ψ_N), rms |Δx| ≤ 1e-4 rms(Ψ_N);
+  - max |Δg| ≤ 1e-3 rms(g_N).
+- **T1c, a plane-wave pancake whose sheet crosses R_N:**
+  - evolved to 0.9 D_cross;
+  - oracle and LPT zooms both within max |Δx| ≤ 1e-3 of the pancake's maximum displacement;
+  - no particle within 2 cells of the N/S boundary worse than 3× the interior median.
+- **The edge-force profile** |Δg|(s) across zone N is reported for every run.
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
