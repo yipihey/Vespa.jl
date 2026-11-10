@@ -210,6 +210,35 @@ All values are in units of rms over zone N.
 - **Design change, decided here:** integrate in parent coordinates with no fictitious force. The isolated mesh follows x_c(D) in whole-cell jumps aligned with the parent mesh nodes. l = 1 stays in the far field, and the expansion centre is x_c(D).
 - The "Frame" convention above is superseded. The frame now enters only as the expansion centre and the mesh placement.
 
+### T4 scouting (2026-11-10, WP-F, `reports/zoomlpt/T4_scout.md`): the minihalo environment is as predicted; calibrate τ as a property of LPT, not of the box
+**The run:** a periodic box of 2 h⁻¹Mpc, 512³ particles, a 768³ PM mesh. MUSIC2 PANPHASIA initial conditions with CLASS, z = 200 → 20, about 10 GPU-minutes.
+- At z = 30 there are 15 FoF halos with ≥ 32 particles, of 2.6e5–9e5 M☉. A 1e5 M☉ halo would have only 13 particles here and is not resolved.
+
+**Median D·δ̄_lin(<r) at z = 30:**
+
+| r/R_L | 2 | 5 | 10 | 20 | 50 |
+|---|---|---|---|---|---|
+| measured | 1.30 | 0.94 | 0.58 | 0.35 | 0.095 |
+| report L | 1.41 | 1.01 | 0.75 | 0.54 | 0.32 |
+
+- **The box shortfall:** the measured values match the Gaussian conditional mean computed with the box's modes to 0–9 % (r ≤ 30 R_L). The full-P(k) conditional mean reproduces report L to ≤ 6 %.
+- **The box misses** 26 %, 36 % and 60 % of σ² at 10, 20 and 50 R_L.
+
+**Candidate radii r_τ/R_L at z = 30, medians:**
+
+| criterion | τ = 0.5 | τ = 0.6 | τ = 0.7 |
+|---|---|---|---|
+| D·δ̄ | 12.8 | 9.3 | 7.3 |
+| D(δ̄ + λ₁) | 23 | 19.5 | 15.5 |
+
+- Corrected for the missing power, the D·δ̄ crossings become about 20 / 14 / 10 R_L.
+- At z = 20 (~1e7 M☉) D·δ̄ gives 6.1 / 5.1 / 4.2 R_L.
+- λ₁/δ̄ ≈ 0.45–0.5 out to 5 R_L (an isotropic field would give 0.33).
+
+**Decision:** τ (and the tidal term) are calibrated in T4 as thresholds of LPT accuracy against the **local** linear field of the realization. They are not radii in R_L. Applied to a large PANPHASIA volume, the same τ then automatically includes the long modes a small calibration box lacks; in the full-P universe regions will be larger than in the box.
+
+**Open:** a 1 h⁻¹Mpc, 512³ box would resolve 1e5 M☉ halos with ~100 particles, while missing ~20 % of σ²(R_L). It costs about 1.5 GPU-minutes and is deferred to T4.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
