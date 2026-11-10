@@ -1,0 +1,16 @@
+[deps]
+CodeBridge = "1a2b3c4d-0010-4000-8000-000000000010"
+DiscoDJNative = "a63bbb6b-882d-410c-bee8-eee95503f980"
+FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
+HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MusicLib = "24953f1b-bc07-41df-b160-2069462b055e"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+ZoomLPT = "1a2b3c4d-0015-4000-8000-000000000015"
+
+[sources]
+CodeBridge = {path = "../../CodeBridge"}
+DiscoDJNative = {path = "../../../../DiscoDJ.jl/native/DiscoDJNative"}
+MusicLib = {path = "../../../../Music.jl/lib/MusicLib"}
+ZoomLPT = {path = ".."}
