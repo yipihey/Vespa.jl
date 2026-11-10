@@ -185,6 +185,31 @@ The criteria:
 - Momentum p = a³E D′ Σ n Dⁿ⁻¹ψₙ.
 - Second-order growth rate 2f, exact for EdS. That is an approximation in ΛCDM that the parent initial conditions share, so it cancels between parent and zoom.
 
+### T1a result (2026-11-10, WP-E, `reports/zoomlpt/T1a.md`): fails at w = 0.12 L, passes at w ≥ 0.16 L with ≥ 160 steps
+**Setup:** oracle zoom, N_p = 64, σ_δ = 0.04, t = 4h, l_max = 24, matched kernel. The criteria are as frozen, and none were loosened.
+
+| w / L | steps | max Δg(start) | max Δx(end) | max Δg(end) | verdict |
+|---|---|---|---|---|---|
+| 0.12 | 80 | 1.12e-4 | 1.4e-4 | 1.25e-4 | FAIL |
+| 0.12 | 160 | 1.12e-4 | 5.8e-5 | 9.9e-5 | FAIL (Δg start) |
+| 0.16 | 160 | 4.9e-5 | 4.2e-5 | 4.6e-5 | PASS |
+| 0.20 | 160 | 2.2e-5 | 3.4e-5 | 3.6e-5 | PASS |
+
+All values are in units of rms over zone N.
+
+**Components:**
+- An unmatched kernel is 100× worse (Δg 1.2e-2), so matching is required.
+- l_max ≥ 20 suffices.
+- A taper of 2h is too sharp; 4h and 6h are equal.
+- The floor sits in the outer ~2 cells of zone N and falls with w: 2e-3, 1.1e-4, 4.9e-5 and 2.2e-5 at w = 0.08, 0.12, 0.16 and 0.20 L.
+
+**D-edge evidence:** w/R_N ≥ 0.64 for 1e-4 parity in the linear regime.
+
+**Step-count dependence:** Δx falls roughly as steps⁻² down to the floor.
+- Hypothesis: the frame. The leapfrog-integrated fictitious force on the particles is combined with an analytic x_c, so their discretization errors do not cancel.
+- **Design change, decided here:** integrate in parent coordinates with no fictitious force. The isolated mesh follows x_c(D) in whole-cell jumps aligned with the parent mesh nodes. l = 1 stays in the far field, and the expansion centre is x_c(D).
+- The "Frame" convention above is superseded. The frame now enters only as the expansion centre and the mesh placement.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
