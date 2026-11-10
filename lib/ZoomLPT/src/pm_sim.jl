@@ -19,8 +19,9 @@ Forces: g = −∇Φ̂ from the 4th-order centred FD of the mesh potential, CIC-
 Hooks (all optional, set as fields):
 - `extra_source!(rho, a)`: add density (units of ρ̄, mesh array N³) before the solve;
 - `extra_accel!(acc, x, a)`: add reduced acceleration g (3×n) per particle;
-- `ball = (center = c | a->c, R = R)`: analytic uniform δ=−1 ball (not deposited), applied
-  as an acceleration  g = +r/3 (r<R), R³ r/(3|r|³) (r>R)  with r = x − c(a).
+- `ball = (center = c | a->c, R = R [, t = 0])`: analytic hole (not deposited), applied as an
+  acceleration: t = 0 the uniform δ=−1 ball (g = +r/3 inside, R³r/(3|r|³) outside); t > 0 the
+  smooth profile δ = −taper_weight(r; R, t) of `TaperProfile`; r = x − c(a).
 """
 mutable struct PMSim
     mode::Symbol
@@ -66,13 +67,19 @@ function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                  [zeros(dims) for _ in 1:nc], solver)
 end
 
-# --- analytic uniform-ball (δ = −1) acceleration:  Φ̂ = −r²/6 + R²/2 (r<R),  R³/(3r) (r>R)
-function ball_accel!(acc, x, c, R)
-    @inbounds for j in 1:size(x, 2)
-        dx = x[1, j] - c[1]; dy = x[2, j] - c[2]; dz = x[3, j] - c[3]
-        r2 = dx^2 + dy^2 + dz^2
-        s = r2 < R^2 ? 1 / 3 : R^3 / (3 * r2 * sqrt(r2))
-        acc[1, j] += s * dx; acc[2, j] += s * dy; acc[3, j] += s * dz
+# --- analytic ball / taper hook (ball.jl): t = 0 sharp δ=-1 ball, t > 0 smooth profile δ = −taper_weight
+function ball_hook_accel!(acc, x, c, R, t)
+    if t > 0
+        prof = TaperProfile(R, t)
+        @inbounds for j in 1:size(x, 2)
+            g = profile_accel(prof, view(x, :, j); c)
+            acc[1, j] += g[1]; acc[2, j] += g[2]; acc[3, j] += g[3]
+        end
+    else
+        @inbounds for j in 1:size(x, 2)
+            g = ball_accel(view(x, :, j), R; c)
+            acc[1, j] += g[1]; acc[2, j] += g[2]; acc[3, j] += g[3]
+        end
     end
     return acc
 end
@@ -116,7 +123,7 @@ function compute_accel!(sim::PMSim, a = sim.a)
     sum(bad) > 0 && error("PMSim: particle(s) outside the open grid during interpolation")
     if sim.ball !== nothing
         c = sim.ball.center isa Function ? sim.ball.center(a) : sim.ball.center
-        ball_accel!(sim.acc, sim.x, c, sim.ball.R)
+        ball_hook_accel!(sim.acc, sim.x, c, sim.ball.R, get(sim.ball, :t, 0.0))
     end
     sim.extra_accel! === nothing || sim.extra_accel!(sim.acc, sim.x, a)
     sim.acc_valid = true

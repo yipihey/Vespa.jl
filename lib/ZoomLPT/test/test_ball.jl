@@ -59,4 +59,48 @@ const ZL = ZoomLPT
         @test ZL.from_frame(ZL.to_frame(X, xc), xc) ≈ X atol = 1e-15
         @test ZL.to_frame(xc, xc) == zeros(3)
     end
+
+    @testset "taper profile" begin
+        R = 5.0; tt = 2.0
+        @test ZL.taper_weight(3.9; R, t = tt) == 1.0
+        @test ZL.taper_weight(6.1; R, t = tt) == 0.0
+        @test ZL.taper_weight(R; R, t = tt) ≈ 0.5
+        # C2 at both ends: one-sided second differences vanish
+        wf(s) = ZL.taper_weight(s; R, t = tt)
+        for (s0, sg) in ((R - tt / 2, 1), (R + tt / 2, -1))
+            h = 1e-2
+            @test abs(wf(s0 + sg * h) - wf(s0)) < 11 * (h / tt)^3     # cubic onset: w. = w.. = 0 there
+        end
+        p = ZL.TaperProfile(R, tt)
+        # radial Laplacian  Φ'' + 2Φ'/r = δ = −w
+        for r in (2.0, 3.9, 4.2, 4.8, 5.0, 5.5, 5.95, 6.5, 9.0)
+            h = 1e-3
+            lap = (ZL.profile_potential(p, r + h) - 2ZL.profile_potential(p, r) + ZL.profile_potential(p, r - h)) / h^2 +
+                  2 * (ZL.profile_potential(p, r + h) - ZL.profile_potential(p, r - h)) / (2h) / r
+            @test lap ≈ -wf(r) atol = 2e-5
+        end
+        # g = −∇Φ̂ consistent with the potential; continuity of the table across the taper
+        x = [5.3, 0.4, -0.2] .+ 0.0
+        g = ZL.profile_accel(p, x)
+        r0 = norm(x)
+        gr = -(ZL.profile_potential(p, r0 + 1e-5) - ZL.profile_potential(p, r0 - 1e-5)) / 2e-5
+        @test norm(collect(g)) ≈ gr rtol = 1e-8
+        @test ZL.profile_potential(p, 6.0 - 1e-9) ≈ ZL.profile_potential(p, 6.0 + 1e-9) rtol = 1e-8
+        # exterior: Q/r with Q from the total mass; interior −r/3
+        @test ZL.profile_potential(p, 8.0) ≈ p.Q / 8.0 rtol = 1e-14
+        @test collect(ZL.profile_accel(p, [1.0, 2.0, 2.0])) ≈ [1.0, 2.0, 2.0] ./ 3 rtol = 1e-14
+        # t → 0 reproduces the sharp ball
+        ps = ZL.TaperProfile(R, 1e-7)
+        for x in ([1.0, 2.0, 1.0], [4.0, 3.0, 2.0], [0.0, 7.0, 1.0])
+            @test collect(ZL.profile_accel(ps, x)) ≈ collect(ZL.ball_accel(x, R)) rtol = 1e-6
+            @test ZL.profile_potential(ps, x) ≈ ZL.ball_potential(x, R) rtol = 1e-6
+        end
+        @test collect(ZL.profile_accel(ZL.TaperProfile(R, 0.0), [4.0, 3.0, 2.0])) ≈ collect(ZL.ball_accel([4.0, 3.0, 2.0], R)) rtol = 1e-14
+        # quadrature accuracy: compare with a 4000-panel midpoint-refined Simpson of −Φ̂' (exact _dphi)
+        for r in (4.1, 5.0, 5.9)
+            n = 4000; hh = (p.ru - r) / n
+            sref = sum((-ZL._dphi(p, r + (i - 1) * hh) - 4ZL._dphi(p, r + (i - 0.5) * hh) - ZL._dphi(p, r + i * hh)) * hh / 6 for i in 1:n)
+            @test ZL.profile_potential(p, r) ≈ p.Φu + sref rtol = 1e-10
+        end
+    end
 end

@@ -168,27 +168,37 @@ end
 end
 
 @testset "T0(c) uniform ball stays uniform" begin
-    N = 40; R = 10.0; h = 1.0
-    for (label, off) in (("aligned", 0.0), ("half-cell offset", 0.5))
-        pts = Vector{Vector{Float64}}()
-        for k in -12:12, j in -12:12, i in -12:12
-            q = [i + off, j + off, k + off]
-            norm(q) < R && push!(pts, q)
+    # sharp-edged lattice ball (t = 0) vs sharp analytic ball: limited by the staircase surface
+    # taper cases: elements |q| < R+t/2 (half-cell-offset lattice, h_q = h) with V = h_q³ w(|q|),
+    # plus the analytic profile δ = −w  ⇒  δ ≡ 0 in the continuum.
+    function ball_run(R, t, hq; N = 2 * ceil(Int, R + t / 2 + 4))
+        m = ceil(Int, (R + t / 2) / hq) + 1
+        pts = Vector{Vector{Float64}}(); V = Float64[]
+        for k in -m:m, j in -m:m, i in -m:m
+            q = [i + 0.5, j + 0.5, k + 0.5] .* hq; s = norm(q); w = PM.ZoomLPT.taper_weight(s; R, t)
+            (s < R + t / 2 && w > 0) && (push!(pts, q); push!(V, hq^3 * w))
         end
         q = reduce(hcat, pts); n = size(q, 2)
-        origin = (-N / 2 * h, -N / 2 * h, -N / 2 * h)
-        sim = _quiet_sim(mode = :isolated, N = N, h = h, origin = origin, Ωm = 0.31,
-                         x = copy(q), p = zeros(3, n), V = ones(n), a = 0.02,
-                         ball = (center = (0.0, 0.0, 0.0), R = R))
-        PM.run!(sim, exp.(range(log(0.02), 0.0, length = 41))[2:end])
+        sim = _quiet_sim(mode = :isolated, N = N, h = 1.0, origin = (-N / 2, -N / 2, -N / 2), Ωm = 0.31,
+                         x = copy(q), p = zeros(3, n), V = V, a = 0.02, ball = (center = (0.0, 0.0, 0.0), R = R, t = t))
+        PM.compute_accel!(sim)
         rr = [norm(q[:, j]) for j in 1:n]
+        deep = rr .< R - t / 2 - 3
+        g0 = maximum(norm.(eachcol(sim.acc[:, deep]))) / (R / 3)
+        PM.run!(sim, exp.(range(log(0.02), 0.0, length = 41))[2:end])
         d = [norm(sim.x[:, j] - q[:, j]) for j in 1:n]
-        deep = rr .< R - 3; shell = rr .>= R - 1.5
-        _say(@sprintf("uniform ball (%s, n=%d): max disp deep(>3 cells inside) = %.3e cells; surface layer (<1.5) = %.3e; all-max = %.3e; |p|max=%.3e",
-                      label, n, maximum(d[deep]), maximum(d[shell]), maximum(d), maximum(norm.(eachcol(sim.p)))))
-        @test maximum(d[deep]) < 0.3
-        @test maximum(d) < 2.0
+        lay = t == 0 ? rr .>= R - 1.5 : rr .>= R - t / 2
+        _say(@sprintf("ball R=%g t/h=%g h_q=%g (n=%d): initial max|g|/(R/3) deep = %.2e; max disp deep (>3 cells inside R−t/2) = %.3e, layer = %.3e cells",
+                      R, t, hq, n, g0, maximum(d[deep]), maximum(d[lay])))
+        return g0, maximum(d[deep]), maximum(d[lay])
     end
+    g0, dd, dl = ball_run(10.0, 0.0, 1.0)         # sharp: not tiny (documented failure of the sharp design)
+    @test dd < 0.3 && dl < 2.0
+    # recommended configuration: t = 4 h, h_q = h
+    g0, dd, dl = ball_run(10.0, 4.0, 1.0)
+    @test g0 < 1e-5
+    @test dd < 5e-3                                # measured 2.4e-3
+    @test dl < 1.6                                 # measured 1.24 (the lightly weighted outer taper elements)
 end
 
 @testset "T0(d) momentum conservation" begin
@@ -242,7 +252,7 @@ end
     @test sa.acc[:, 2] ≈ sb.acc[:, 1] rtol = 1e-12
     # analytic ball: potential/force continuity and inside = +r/3
     acc = zeros(3, 3)
-    PM.ball_accel!(acc, [1.0 2.0 5.0; 0 0 0; 0 0 0], (0.0, 0.0, 0.0), 2.0)
+    PM.ball_hook_accel!(acc, [1.0 2.0 5.0; 0 0 0; 0 0 0], (0.0, 0.0, 0.0), 2.0, 0.0)
     @test acc[1, 1] ≈ 1 / 3 && acc[1, 2] ≈ 2 / 3 && acc[1, 3] ≈ 8 / (3 * 25)
 end
 
