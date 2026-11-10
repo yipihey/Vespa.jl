@@ -1,0 +1,156 @@
+# ADR-0007: Zooms with exact N-body inside and LPT outside
+
+- **Status:** Proposed. T0 in progress. The decisions marked *pending* get their evidence from the stage named.
+- **Date:** 2026-11-10
+- **Deciders:** T. Abel
+- **Builds on:**
+  - ADR-0006 (MultiCode, MusicLib/MUSIC2 with PANPHASIA);
+  - BlockAMR (`lib/BlockAMR`: multi-mass particles, `rho_ext`, a topgrid plus level gravity);
+  - DiscoDJNative nLPT.
+- **Evidence it starts from:**
+  - DiscoDJ.jl `studies/eft_shell_crossing/reports/L_zoom_lpt_outside.md`, the outside tide versus buffer on 120 clusters;
+  - reports I, K and F §4 (cut rule, sharp-cut LPT failure scale, smooth filters);
+  - report J (turnaround limits).
+
+## Context
+
+A conventional zoom (MUSIC, Hahn & Abel 2011) wraps the high-resolution Lagrangian region in nested levels of ever heavier particles. Those are evolved by N-body, contaminate the region, and cost time steps and memory.
+
+Report L shows that, with a Lagrangian buffer of about 10 h⁻¹Mpc around a cluster:
+- the outside mass exerts a tide of only 0.1–0.3 % of the target's self-gravity;
+- LPT of the cut initial field reproduces that tide to ≤ 0.07 % of the self-gravity.
+
+So the outside does not need N-body; its potential can be precomputed.
+
+PANPHASIA (Jenkins 2013) makes the phases a property of the universe rather than of the grid. The outside and the inside can then be generated independently, at different resolutions and with different transfer functions or filters, and still describe the same realization. That is what makes this design possible.
+
+## Decision: the shape of the method
+
+Three changes to the original sketch (§2 of the task prompt), each with its reason.
+
+### D1. Three zones, not two
+
+A pure interior multipole series for the whole outside fails at the region edge.
+
+- The series φ_ext = Σ a_lm r^l Y_lm converges only for r < d_min, the Eulerian distance from x_c to the nearest outside mass. Region particles sit at r ≈ R_reg ≈ d_min by construction.
+- So the series converges like (r/d_min)^l → 1 exactly where the outside tide is largest (report L: 4–8 % of the self-gravity within 10 h⁻¹Mpc).
+
+The zones are defined by Lagrangian distance s = |q − q_c|:
+
+| Zone | Lagrangian extent | Representation | Cost at run time |
+|---|---|---|---|
+| **N** (N-body) | s < R_N | fine particles, all modes, evolved | the simulation |
+| **S** (LPT shell) | R_N ≤ s < R_S | LPT mass elements x(D) = q + Σ Dⁿψₙ(q); **deposited** each step into the region's isolated Poisson source, not evolved | one deposit per step |
+| **F** (far field) | s ≥ R_S | interior multipole table a_lm(D), valid for r < R_S − max\|Ψ_rel\| | O((l_max+1)²) per mesh node |
+
+The multipole series is then needed only inside the N-zone. It converges geometrically, with ratio about R_N,Euler / (R_S − Ψ). The shell width w = R_S − R_N trades l_max against mesh volume (decision D-lmax).
+
+The S-zone is sCOLA's buffer (Tassev et al. 2015, not refereed; Leclercq et al. 2020) with the difference that it is not evolved: it is a deterministic LPT source.
+
+### D2. The outside comes from MUSIC2 itself
+
+PANPHASIA's resolution independence supplies the outside.
+
+- **Inside:** one MUSIC2 run with the true transfer function T(k) gives the zone-N fine particles. Unigrid for tests; a nested zoom for a real target.
+- **Outside:** a second MUSIC2 run with the same descriptor and T(k)·W(k), where W(k) = exp(−(k/k_c)^n) is the super-Gaussian filter supplied as a tabulated transfer function. Its nested levels are only as fine as k_c requires. It gives the LPT fields ψ₁ and ψ₂ of every level.
+- **Getting ψ₁ and ψ₂ separately:** MUSIC2 returns them combined, so run it once with 1LPT and once with 2LPT; the difference is ψ₂. This needs no C++ change.
+- **Why this route:**
+  - The phases are identical by construction, verified by correlating the overlapping modes (WP-C).
+  - MUSIC2 already solves the hard part, which is consistent multi-level convolution on nested non-periodic levels.
+  - The T3 comparison becomes controlled: a conventional zoom uses the same MUSIC2 hierarchy and differs only in evolving the coarse particles with N-body instead of moving them along LPT.
+- **The LPT order is therefore 2** in this route (decision D-order, *pending T2*).
+  - Higher orders (3–7) are available from DiscoDJNative on a **periodic** unigrid box, using MUSIC2's PANPHASIA δ_lin field as input.
+  - T2 measures the effect of the order with that path.
+  - If T2 shows that 2LPT is not enough for clusters at z = 0, a 3LPT term from MUSIC2's per-level δ is the upgrade. High-z minihalos are expected to need only 2LPT, since their outside is near-linear.
+
+### D3. A reference PM before BlockAMR
+
+The method is validated first in a small standalone reference integrator in `lib/ZoomLPT`:
+- CIC deposit;
+- an isolated Poisson solve by zero-padded FFT (Hockney's method) and a periodic one;
+- comoving KDK time stepping.
+
+T2a runs the parent box (periodic) and the zoom (isolated region + S deposit + F table) with the same solver and step sequence. Any difference between them is then the outside representation alone. BlockAMR integration comes after the method passes, so method errors and engineering errors stay separable.
+
+## Conventions (fixed now)
+
+- **Units:** comoving h⁻¹Mpc lengths and the growth factor D (D(a = 1) = 1, exact ΛCDM table) as the time variable of all tables.
+- **Potential:** the reduced potential Φ̂ with ∇²Φ̂ = δ. The physical comoving potential is φ = (3/2) Ω_m H₀² a⁻¹ Φ̂. Mass elements carry volume weights V_j, so ρ/ρ̄ = Σ V_j δ_D(x − x_j). This matches DiscoDJ's normalisation, ∇·ψ₁ = −δ.
+- **Background bookkeeping:** Φ̂ = Φ̂_iso[N ∪ S elements] + Φ̂_ball(R_S, x_c) + Φ̂_F.
+  - Φ̂_ball is the analytic potential of a uniform ball of density −1 (in units of ρ̄) and Lagrangian radius R_S centred on x_c. It is −r²/6 + const inside and V/(4πr) outside.
+  - Φ̂_F is the far field of (zone-F elements − uniform zone-F background). A uniform shell has only l = 0, so the background drops out of a_lm for l ≥ 1. Only the outer cutoff matters, and in a periodic parent it is handled by a periodic remainder solve (WP-A design).
+  - A uniform ball of particles therefore feels zero force (T0 gate).
+- **Frame:** x_c(D) is the LPT centre of mass of zone N.
+  - The equation of motion is integrated in x′ = x − x_c, with the fictitious uniform force −d(a²ẋ_c)/dt taken from the table.
+  - l = 1 is kept in the table rather than assumed to cancel. The residual uniform force (l = 1 minus the frame force) is then explicit, and the drift of the target relative to the parent universe is measured, not assumed away (T2).
+- **Multipole basis:** real solid harmonics with Racah normalisation (R_lm regular, I_lm irregular), with 1/|x − x′| = Σ R_lm(x) I_lm(x′) (× 2 for m ≠ 0 in the real form, as implemented and stated in `multipoles.jl`).
+
+## Decisions pending measurement (each becomes a dated subsection with its numbers)
+
+| Decision | Measured in | Criterion (fixed before the measurement) |
+|---|---|---|
+| D-lmax: l_max(w/R_N) | T0 (random and analytic) and T2a (real LPT) | reconstructed against direct sum of zone F at all points of zone N: max \|Δg\| ≤ 10⁻³ g_self(R_N) |
+| D-time: table spacing and interpolation in D | T0 and T2a | interpolation error ≤ 0.1 × the l_max error |
+| D-schema: HDF5 layout | T0 (draft below) | (l_max+1)² × N_t doubles for F; S elements stored |
+| D-filter: n, k_c | T2a | the S+F field error against parent N-body, minimised; smallest grids |
+| D-region: local criterion | T2 (clusters), T4 (minihalo) | edge where D·δ̄_lin(<r) + tidal margin < τ (start τ = 0.6) plus buffer; τ and the buffer calibrated |
+| D-order: 2LPT or more | T2a | 2LPT error ≤ 2 × 7LPT error for the zone-S+F field, else upgrade |
+| D-levels: one N level or two | T3/T4 | cost against accuracy |
+| D-edge: shell width w | T1/T2a | spurious edge force ≤ 10⁻³ g_self; w minimal |
+| D-frame: LPT centre of mass adequate | T2 | target drift relative to the parent ≤ 0.1 × the softening, or add a correction |
+
+## Draft storage schema (`zoomlpt-table/1`)
+
+```
+/                     attrs: schema="zoomlpt-table/1", created, checksum (SHA-256 over all datasets, canonical order)
+/units                attrs: length="comoving Mpc/h", potential="reduced: lap(Phi)=delta", time="D (D(a=1)=1)"
+/cosmology            attrs: Omega_m, Omega_b, Omega_L, H0, sigma_8|A_s, n_s, w_0, w_a, m_nu, ...
+/provenance           attrs: panphasia_descriptor, music2_build (MusicLib.build_info()),
+                             music2_config_inside (text), music2_config_outside (text), zoomlpt_git
+/region               attrs: q_c[3], R_N, R_S, criterion params; datasets: none
+/filter               attrs: kind="supergauss", n, k_c
+/lpt                  attrs: order, levels (offsets, sizes, dx per level)
+/time                 D[N_t], lna[N_t], interp="chebyshev|cubic", domain
+/frame                x_c[3,N_t], dx_c_dD[3,N_t], frame_accel[3,N_t]   (all at the D nodes)
+/far                  alm[(l_max+1)^2, N_t]  (real Racah basis, index l^2+l+m), l_max, R_valid[N_t]
+/shell                q[3,N_S], V[N_S], psi1[3,N_S], psi2[3,N_S] (, psi3...)    zone-S elements
+/inside_lpt (opt.)    the same for zone N (diagnostics, T1 reference)
+```
+
+The far-field block is tiny, e.g. 400 × 64 doubles. The shell dominates the file at about 10 floats per element.
+
+## Stages and gates
+
+The gates are those of the task prompt. **The pass criteria for T2–T5 are frozen in this ADR, in a dated commit, before any T2–T5 result is looked at.**
+
+- **T0** (CPU, seconds):
+  - multipoles against direct sum;
+  - table interpolation;
+  - frame transform;
+  - isolated Hockney solve against direct sum (a few hundred particles);
+  - a uniform ball stays uniform;
+  - periodic PM Zel'dovich growth;
+  - MUSIC2 PANPHASIA field extraction, with phase identity across transfer functions and levels.
+- **T1:** in the linear regime, the region follows LPT to 10⁻⁴; a pancake crosses the edge; no spurious edge forces.
+- **T2a:** the reference PM, parent box against the zoom, the main gate. T2b repeats it in BlockAMR.
+- **T3:** against a conventional MUSIC2 nested zoom in Vespa, with the same hierarchy.
+- **T4:** a minihalo at z ≈ 20–30; the local criterion is calibrated here.
+- **T5:** several zooms in one PANPHASIA universe.
+
+## Work packages (current)
+
+- **WP-A** `multipoles.jl timetable.jl ball.jl schema.jl` and their tests: the T0 mathematics and storage.
+- **WP-B** `pm.jl` and its tests: the reference PM (isolated Hockney and periodic, CIC, comoving KDK) and its T0 gates.
+- **WP-C** `musicfields.jl` and `scripts/`: MUSIC2/PANPHASIA extraction. It covers δ_lin, ψ₁ and ψ₂ separately, the filtered transfer function, nested-level geometry, and conventions checked against DiscoDJNative.
+
+## References
+
+Citations are to be verified on ADS before the final report. Those of report L are already verified.
+
+- Hahn & Abel 2011, MNRAS 415, 2101
+- Jenkins 2013, MNRAS 434, 2094
+- Tassev, Zaldarriaga & Eisenstein 2013, JCAP 06, 036
+- Tassev et al. 2015, arXiv:1502.07751
+- Leclercq et al. 2020, A&A 639, A91
+- Michaux et al. 2021, MNRAS 500, 663
+- Hockney & Eastwood 1988, *Computer Simulation Using Particles*

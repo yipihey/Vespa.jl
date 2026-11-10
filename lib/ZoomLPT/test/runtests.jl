@@ -1,0 +1,10 @@
+# ZoomLPT tests (T0 = CPU, seconds). Run:
+#   ~/.juliaup/bin/julia --project=lib/ZoomLPT/test lib/ZoomLPT/test/runtests.jl
+using Test, ZoomLPT
+
+@testset "ZoomLPT" begin
+    for f in ("test_multipoles.jl", "test_timetable.jl", "test_ball.jl", "test_schema.jl",
+              "test_pm.jl", "test_musicfields.jl")
+        isfile(joinpath(@__DIR__, f)) && include(f)
+    end
+end

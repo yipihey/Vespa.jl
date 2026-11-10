@@ -1,0 +1,33 @@
+"""
+    ZoomLPT
+
+"Exact inside, LPT outside" cosmological zooms (ADR-0007): the dark matter in one
+Lagrangian region is evolved with N-body; the near outside enters as an LPT-placed
+density on the region's isolated mesh, the far outside as a tabulated interior
+multipole expansion a_lm(D) of its potential.
+
+Potential convention everywhere in this package: the *reduced* comoving potential
+Φ̂ with ∇²Φ̂ = δ, lengths in comoving h⁻¹Mpc. The physical comoving potential is
+φ = (3/2) Ω_m H0² a⁻¹ Φ̂.
+
+Work packages (one file group each, see docs/adr/0007-zoom-lpt-outside.md):
+- multipoles.jl, timetable.jl, ball.jl, schema.jl — WP-A (T0 math + storage)
+- pm.jl                                            — WP-B (reference PM: isolated + periodic)
+- musicfields.jl                                   — WP-C (MUSIC2/PANPHASIA field extraction)
+"""
+module ZoomLPT
+
+using LinearAlgebra, Printf, Random, Statistics
+using FFTW, HDF5, SHA
+
+# WP-A
+include("multipoles.jl")
+include("timetable.jl")
+include("ball.jl")
+include("schema.jl")
+# WP-B
+include("pm.jl")
+# WP-C
+include("musicfields.jl")
+
+end # module
