@@ -298,4 +298,53 @@ end
     @test maximum(res[(:sampled, 4N)][2:7]) > 5e-3        # the unmatched kernel is off by percent at < 4 cells
 end
 
+@testset "PM-HA operator (PCS + spectral force)" begin
+    h = 1.0; N = 16; M = 8N
+    rng = MersenneTwister(11)
+    function pair(sep, Nbig)
+        u = randn(rng, 3); u ./= norm(u)
+        c = fill(N / 2, 3) .+ (rand(rng, 3) .- 0.5)
+        x1 = c .- 0.5sep .* u; x2 = c .+ 0.5sep .* u
+        X = hcat(x1, x2); P = zeros(3, 2); V = [1.0, 1.0]
+        iso = _quiet_sim(mode = :isolated, N = N, h = h, Ωm = 0.3, x = copy(X), p = P, V = V, a = 0.5, kernel = :spectral_matched, operator = :pcs_spectral)
+        gi = copy(PM.compute_accel!(iso, 0.5))[:, 1]
+        per = _quiet_sim(mode = :periodic, N = Nbig, h = h, Ωm = 0.3, x = X .+ (Nbig / 2 - N / 2), p = P, V = V, a = 0.5, operator = :pcs_spectral)
+        gp = copy(PM.compute_accel!(per, 0.5))[:, 1] .- V[2] .* (x1 .- x2) ./ (3 * Nbig^3)
+        return norm(gi - gp) * 4π * max(sep, 1.0)^2
+    end
+    e = [maximum(pair(s, M) for _ in 1:4) for s in (0.0, 0.5, 1.0, 3.0)]
+    _say("PM-HA iso(matched force kernels) vs periodic (same M), pair force err: ", e)
+    @test all(e .< 1e-9)
+    # momentum conservation (symmetric PCS pairing + odd spectral force)
+    for mode in (:periodic, :isolated)
+        n = 200; Nm = 24
+        x = mode === :periodic ? rand(rng, 3, n) .* Nm : 6 .+ rand(rng, 3, n) .* 12
+        sim = _quiet_sim(mode = mode, N = Nm, h = h, Ωm = 0.31, x = x, p = zeros(3, n), V = 0.5 .+ rand(rng, n), a = 0.1, operator = :pcs_spectral, kernel = :spectral_matched)
+        PM.compute_accel!(sim, 0.1)
+        drift = norm([sum(sim.V[j] * sim.acc[c, j] for j in 1:n) for c in 1:3]) / sum(sim.V[j] * norm(sim.acc[:, j]) for j in 1:n)
+        _say("PM-HA momentum drift ", mode, ": ", drift)
+        @test drift < 1e-12
+    end
+    # linear growth of a long-wavelength mode: HA ≈ exact, CIC+FD4 low by (kh)^2-ish
+    Nx = 32; a0 = 0.02; Ωm = 0.31; A = 5e-4
+    q = [(i - 0.5) for i in 1:Nx, j in 1:4, k in 1:4]
+    xs = Float64[]; ps = Float64[]
+    D0 = PM.growth_D(a0; Ωm); dD0 = PM.growth_dDda(a0; Ωm)
+    qx = Float64[]; qy = Float64[]; qz = Float64[]
+    for k in 1:4, j in 1:4, i in 1:Nx; push!(qx, i - 0.5); push!(qy, j - 0.5); push!(qz, k - 0.5); end
+    Q = vcat(qx', qy', qz')
+    kx = 2π * 3 / Nx                                         # mode 3, k h = 0.59
+    ψ = zeros(3, size(Q, 2)); ψ[1, :] .= -A / kx .* sin.(kx .* Q[1, :])
+    function growth_ratio(op)
+        sim = PM.PMSim(; mode = :periodic, N = (Nx, 4, 4), h = 1.0, Ωm, x = Q .+ D0 .* ψ, p = a0^3 * PM.pm_E(a0, Ωm) * dD0 .* ψ, V = ones(size(Q, 2)), a = a0, operator = op, fft_flags = FFTW.ESTIMATE)
+        PM.run!(sim, exp.(range(log(a0), 0.0; length = 321))[2:end])
+        d = sim.x[1, :] .- Q[1, :]
+        return sum(d .* ψ[1, :]) / sum(ψ[1, :] .^ 2)               # exact: D(1) = 1
+    end
+    rc = growth_ratio(:cic_fd4); rh = growth_ratio(:pcs_spectral)
+    _say(@sprintf("growth of a kh = 0.59 mode, ratio to exact: CIC+FD4 %.5f  PM-HA %.5f", rc, rh))
+    @test abs(rh - 1) < 1e-3
+    @test rc < 0.95
+end
+
 end # PM

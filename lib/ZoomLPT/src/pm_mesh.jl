@@ -248,3 +248,173 @@ function solve!(s::IsolatedPoisson, Φg, rho)
     end
     return Φg
 end
+
+# ================================================================================================
+# PM-HA operator (ADR-0007 "T1b'"): PCS assignment/interpolation, Green's function deconvolved by W_PCS², spectral force
+# ĝ_j(k) = i k_j W_PCS(k)^-2 ρ̂(k)/k²  (3 inverse FFTs, no finite difference).  W_PCS(k) = Π sinc⁴(k_i h/2);
+# deposit and interpolation each contribute W, hence W².  Aliasing: none (no Hockney-Eastwood alias sum); the odd derivative is zero at the
+# Nyquist planes.  Isolated mode: the three real-space force kernels are the inverse FFTs of the same ĝ_j/ρ̂ on a periodic M³ grid (M ≥ 8N) minus the
+# linear background term +x_j/(3 V_M), Hockney-convolved.
+# ================================================================================================
+@inline function _pcs_idx(u, N, periodic, margin)
+    i = floor(Int, u); f = u - i
+    if periodic
+        return mod(i - 1, N), f, true            # first node (0-based) of the 4-node stencil
+    else
+        ok = (i - 1 >= margin) && (i + 2 <= N - 1 - margin)
+        return i - 1, f, ok
+    end
+end
+@inline _pcs_w(f) = ((1 - f)^3 / 6, (4 - 6f^2 + 3f^3) / 6, (1 + 3f + 3f^2 - 3f^3) / 6, f^3 / 6)
+
+function _pcs_deposit!(buf, x, V, rng, o, invh, N, periodic, margin)
+    bad = 0; w3 = invh^3
+    @inbounds for j in rng
+        i1, f1, o1 = _pcs_idx((x[1, j] - o[1]) * invh, N[1], periodic, margin)
+        i2, f2, o2 = _pcs_idx((x[2, j] - o[2]) * invh, N[2], periodic, margin)
+        i3, f3, o3 = _pcs_idx((x[3, j] - o[3]) * invh, N[3], periodic, margin)
+        if !(o1 & o2 & o3); bad += 1; continue; end
+        wx = _pcs_w(f1); wy = _pcs_w(f2); wz = _pcs_w(f3); w = V[j] * w3
+        for c in 1:4
+            k = periodic ? mod(i3 + c - 1, N[3]) + 1 : i3 + c; wc = w * wz[c]
+            for b in 1:4
+                jj = periodic ? mod(i2 + b - 1, N[2]) + 1 : i2 + b; wb = wc * wy[b]
+                for a in 1:4
+                    ii = periodic ? mod(i1 + a - 1, N[1]) + 1 : i1 + a
+                    buf[ii, jj, k] += wb * wx[a]
+                end
+            end
+        end
+    end
+    return bad
+end
+
+function _pcs_interp!(acc, g1, g2, g3, x, rng, o, invh, N, periodic, margin)
+    bad = 0
+    @inbounds for j in rng
+        i1, f1, o1 = _pcs_idx((x[1, j] - o[1]) * invh, N[1], periodic, margin)
+        i2, f2, o2 = _pcs_idx((x[2, j] - o[2]) * invh, N[2], periodic, margin)
+        i3, f3, o3 = _pcs_idx((x[3, j] - o[3]) * invh, N[3], periodic, margin)
+        if !(o1 & o2 & o3); bad += 1; continue; end
+        wx = _pcs_w(f1); wy = _pcs_w(f2); wz = _pcs_w(f3)
+        s1 = 0.0; s2 = 0.0; s3 = 0.0
+        for c in 1:4
+            k = periodic ? mod(i3 + c - 1, N[3]) + 1 : i3 + c
+            for b in 1:4
+                jj = periodic ? mod(i2 + b - 1, N[2]) + 1 : i2 + b; wb = wy[b] * wz[c]
+                for a in 1:4
+                    ii = periodic ? mod(i1 + a - 1, N[1]) + 1 : i1 + a; w = wb * wx[a]
+                    s1 += w * g1[ii, jj, k]; s2 += w * g2[ii, jj, k]; s3 += w * g3[ii, jj, k]
+                end
+            end
+        end
+        acc[1, j] = s1; acc[2, j] = s2; acc[3, j] = s3
+    end
+    return bad
+end
+
+# W_PCS(k)² = Π sinc⁸(k_i h/2)
+_pcs_window2(kxh, kyh, kzh) = (_sinc(kxh / 2) * _sinc(kyh / 2) * _sinc(kzh / 2))^8
+
+struct PeriodicSpectral
+    N::NTuple{3,Int}
+    M::NTuple{3,Array{ComplexF64,3}}     # i k_j W⁻²/k² / N³
+    pf::Any
+    pb::Any
+    ĉ::Array{ComplexF64,3}
+    t::Array{ComplexF64,3}
+    r::Array{Float64,3}
+end
+function PeriodicSpectral(N, h, flags)
+    nx, ny, nz = N
+    Ms = ntuple(_ -> zeros(ComplexF64, nx ÷ 2 + 1, ny, nz), 3)
+    kk(n, m) = 2π / (m * h) * (n <= m ÷ 2 ? n : n - m)
+    for kz in 0:nz-1, ky in 0:ny-1, kx in 0:nx÷2
+        kv = (kk(kx, nx), kk(ky, ny), kk(kz, nz)); k2 = sum(abs2, kv)
+        k2 == 0 && continue
+        w = 1 / (k2 * _pcs_window2(kv[1] * h, kv[2] * h, kv[3] * h) * prod(N))
+        nyq = (kx == nx ÷ 2 && iseven(nx), ky == ny ÷ 2 && iseven(ny), kz == nz ÷ 2 && iseven(nz))
+        for j in 1:3
+            Ms[j][kx+1, ky+1, kz+1] = nyq[j] ? 0.0 : 1im * kv[j] * w
+        end
+    end
+    r = zeros(nx, ny, nz); ĉ = zeros(ComplexF64, nx ÷ 2 + 1, ny, nz)
+    return PeriodicSpectral(N, Ms, plan_rfft(r; flags), plan_brfft(ĉ, nx; flags), ĉ, similar(ĉ), r)
+end
+function solve_force!(s::PeriodicSpectral, gs, rho)
+    s.r .= rho
+    mul!(s.ĉ, s.pf, s.r)
+    for j in 1:3
+        s.t .= s.ĉ .* s.M[j]
+        mul!(gs[j], s.pb, s.t)
+    end
+    return gs
+end
+
+const _SPEC_FORCE_CACHE = Dict{Tuple{Float64,Int},NTuple{3,Array{Float64,3}}}()
+"First-octant arrays κ_j(|d|) (j = 1:3, index [|di|+1,|dj|+1,|dk|+1], the sign of d_j is applied by the caller) of the free-space matched force kernel (per unit mass)."
+function matched_force_octants(h::Real, M::Int)
+    key = (Float64(h), M)
+    lock(_MATCHED_LOCK) do
+        haskey(_SPEC_FORCE_CACHE, key) && return _SPEC_FORCE_CACHE[key]
+        kk(n) = 2π / (M * h) * (n <= M ÷ 2 ? n : n - M)
+        V = (M * h)^3; K = M ÷ 2
+        octs = ntuple(3) do j
+            Ĝ = zeros(ComplexF64, M ÷ 2 + 1, M, M)
+            for kz in 0:M-1, ky in 0:M-1, kx in 0:M÷2
+                kv = (kk(kx), kk(ky), kk(kz)); k2 = sum(abs2, kv)
+                k2 == 0 && continue
+                nyq = (kx == M ÷ 2, ky == M ÷ 2, kz == M ÷ 2)[j]
+                Ĝ[kx+1, ky+1, kz+1] = nyq ? 0.0 : 1im * kv[j] / (k2 * _pcs_window2(kv[1] * h, kv[2] * h, kv[3] * h))
+            end
+            g = irfft(Ĝ, M) ./ h^3
+            oct = zeros(K + 1, K + 1, K + 1)
+            for k in 0:K, jj in 0:K, i in 0:K
+                d = (i, jj, k)[j]
+                oct[i+1, jj+1, k+1] = g[i+1, jj+1, k+1] - d * h / (3V)
+            end
+            oct
+        end
+        _SPEC_FORCE_CACHE[key] = octs
+        return octs
+    end
+end
+
+struct IsolatedSpectral
+    N::Int; Np::Int; h::Float64; M::Int
+    Ĝ::NTuple{3,Array{ComplexF64,3}}
+    pf::Any
+    pb::Any
+    pad::Array{Float64,3}
+    ĉ::Array{ComplexF64,3}
+    t::Array{ComplexF64,3}
+end
+function IsolatedSpectral(N, h, flags; kernel_M::Int = 0)
+    Np = _good_size(2N + 4)
+    M = kernel_M > 0 ? kernel_M : _good_size(8N)
+    M >= 4N || error("kernel_M too small")
+    octs = matched_force_octants(h, M)
+    sd(m) = m <= Np ÷ 2 ? m : m - Np
+    pad = zeros(Np, Np, Np); ĉ = zeros(ComplexF64, Np ÷ 2 + 1, Np, Np)
+    pf = plan_rfft(pad; flags); pb = plan_brfft(ĉ, Np; flags)
+    Ĝs = ntuple(3) do j
+        ker = zeros(Np, Np, Np)
+        for k in 0:Np-1, jj in 0:Np-1, i in 0:Np-1
+            d = (sd(i), sd(jj), sd(k)); ad = abs.(d)
+            ker[i+1, jj+1, k+1] = sign(d[j]) * octs[j][ad[1]+1, ad[2]+1, ad[3]+1]
+        end
+        rfft(ker) .* (h^3 / Np^3)
+    end
+    return IsolatedSpectral(N, Np, h, M, Ĝs, pf, pb, pad, ĉ, similar(ĉ))
+end
+function solve_force!(s::IsolatedSpectral, gs, rho)
+    N = s.N
+    fill!(s.pad, 0); @inbounds s.pad[1:N, 1:N, 1:N] .= rho
+    mul!(s.ĉ, s.pf, s.pad)
+    for j in 1:3
+        s.t .= s.ĉ .* s.Ĝ[j]
+        mul!(s.pad, s.pb, s.t)
+        @inbounds gs[j] .= view(s.pad, 1:N, 1:N, 1:N)
+    end
+    return gs
+end

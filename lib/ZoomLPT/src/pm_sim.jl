@@ -17,6 +17,7 @@ CIC, FD and kicks/drifts are threaded by Julia tasks regardless.
 
 Forces: g = −∇Φ̂ from the 4th-order centred FD of the mesh potential, CIC-interpolated.
 Hooks (all optional, set as fields):
+- `operator = :cic_fd4 | :pcs_spectral`: the classic CIC + 4th-order FD, or PM-HA (PCS, W_PCS⁻²-deconvolved spectral force; isolated = matched force kernels, see pm_mesh.jl);
 - `pre!(sim, a)`: called first in every force evaluation (e.g. to move `sim.origin`); `post!(sim, a)`: after the Poisson solve, before the gradient (may modify the ghosted potential `sim.Φg`);
 - `kernel = :sampled | :spectral_matched` (isolated only, `kernel_M` = periodic grid M ≥ 4N of the
   matched Green's function): the matched kernel is the inverse FFT of the periodic mode's
@@ -50,28 +51,33 @@ mutable struct PMSim
     solver::Any
     pre!::Any
     post!::Any
+    operator::Symbol
 end
 
 function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector, a::Real,
                soft::Real = 0.0, deconvolve::Bool = false, margin::Int = 1, fft_flags = FFTW.MEASURE, fft_threads::Int = 1,
                kernel::Symbol = :sampled, kernel_M::Int = 0,
-               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing, post! = nothing)
+               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing, post! = nothing, operator::Symbol = :cic_fd4)
     mode in (:periodic, :isolated) || error("mode must be :periodic or :isolated")
     dims = N isa Integer ? (Int(N), Int(N), Int(N)) : Tuple{Int,Int,Int}(Tuple(N))
     mode === :isolated && !(dims[1] == dims[2] == dims[3]) && error("isolated mode needs a cubic grid")
     FFTW.set_num_threads(clamp(fft_threads, 1, 32))   # plans keep this thread count
     n = size(x, 2)
     size(x, 1) == 3 && size(p) == size(x) && length(V) == n || error("x,p must be 3×n, V length n")
-    solver = mode === :periodic ? PeriodicPoisson(dims, h, soft, fft_flags, deconvolve) :
-                                  IsolatedPoisson(dims[1], h, soft, fft_flags, deconvolve; kernel, kernel_M)
+    operator in (:cic_fd4, :pcs_spectral) || error("operator must be :cic_fd4 or :pcs_spectral")
+    solver = operator === :pcs_spectral ?
+             (mode === :periodic ? PeriodicSpectral(dims, h, fft_flags) :
+                                   IsolatedSpectral(dims[1], h, fft_flags; kernel_M)) :
+             (mode === :periodic ? PeriodicPoisson(dims, h, soft, fft_flags, deconvolve) :
+                                   IsolatedPoisson(dims[1], h, soft, fft_flags, deconvolve; kernel, kernel_M))
     nc = _nchunks(n)
     return PMSim(mode, dims, Float64(h), Float64.(Tuple(origin)), Float64(Ωm),
                  Matrix{Float64}(x), Matrix{Float64}(p), Vector{Float64}(V), Float64(a),
                  zeros(3, n), false, margin, extra_source!, extra_accel!, ball,
                  zeros(dims), zeros(dims .+ 4),
                  (zeros(dims), zeros(dims), zeros(dims)),
-                 [zeros(dims) for _ in 1:nc], solver, pre!, post!)
+                 [zeros(dims) for _ in 1:nc], solver, pre!, post!, operator)
 end
 
 # --- analytic ball / taper hook (ball.jl): t = 0 sharp δ=-1 ball, t > 0 smooth profile δ = −taper_weight
@@ -98,7 +104,7 @@ function deposit!(sim::PMSim, a)
     bad = zeros(Int, nc)
     tasks = [Threads.@spawn begin
                  fill!(sim.bufs[c], 0)
-                 bad[c] = _cic_deposit!(sim.bufs[c], sim.x, sim.V, rngs[c], sim.origin,
+                 bad[c] = (sim.operator === :pcs_spectral ? _pcs_deposit! : _cic_deposit!)(sim.bufs[c], sim.x, sim.V, rngs[c], sim.origin,
                                         1 / sim.h, N, per, sim.margin)
              end for c in 1:nc]
     foreach(wait, tasks)
@@ -120,13 +126,17 @@ end
 function compute_accel!(sim::PMSim, a = sim.a)
     sim.pre! === nothing || sim.pre!(sim, a)
     deposit!(sim, a)
-    solve!(sim.solver, sim.Φg, sim.rho)
-    sim.post! === nothing || sim.post!(sim, a)
-    _neg_grad!(sim.g[1], sim.g[2], sim.g[3], sim.Φg, sim.h, sim.N)
+    if sim.operator === :pcs_spectral
+        solve_force!(sim.solver, sim.g, sim.rho)
+    else
+        solve!(sim.solver, sim.Φg, sim.rho)
+        sim.post! === nothing || sim.post!(sim, a)
+        _neg_grad!(sim.g[1], sim.g[2], sim.g[3], sim.Φg, sim.h, sim.N)
+    end
     n = size(sim.x, 2); per = sim.mode === :periodic
     nc = _nchunks(n); rngs = _chunks(n, nc); bad = zeros(Int, nc)
     _pfor(1:nc) do c
-        bad[c] = _cic_interp!(sim.acc, sim.g[1], sim.g[2], sim.g[3], sim.x, rngs[c],
+        bad[c] = (sim.operator === :pcs_spectral ? _pcs_interp! : _cic_interp!)(sim.acc, sim.g[1], sim.g[2], sim.g[3], sim.x, rngs[c],
                               sim.origin, 1 / sim.h, sim.N, per, sim.margin)
     end
     sum(bad) > 0 && error("PMSim: particle(s) outside the open grid during interpolation")

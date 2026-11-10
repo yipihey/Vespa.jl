@@ -97,7 +97,7 @@ function zoom_errors(zr, rec, idxN, k)
 end
 
 "Cell-lattice linear density δ (Np³ array, rms σ0) from the same Gaussian P(k) as `gaussian_psi` (white noise seed `seed`)."
-function gaussian_delta(Np, h, σ0, seed; n = -2, kfrac = 0.5)
+function gaussian_delta(Np, h, σ0, seed; n = -2, kfrac = 0.5, kcut_h = Inf)
     rng = MersenneTwister(seed)
     ŵ = rfft(randn(rng, Np, Np, Np))
     kf = 2π / (Np * h); kc = kfrac * π / h
@@ -107,6 +107,7 @@ function gaussian_delta(Np, h, σ0, seed; n = -2, kfrac = 0.5)
         (kx == Np ÷ 2 || ky == Np ÷ 2 || kz == Np ÷ 2) && continue
         k2 = kv(kx)^2 + kv(ky)^2 + kv(kz)^2
         k2 == 0 && continue
+        sqrt(k2) * h > kcut_h && continue                 # band limit: P = 0 for k h > kcut_h
         δ̂[kx+1, ky+1, kz+1] = ŵ[kx+1, ky+1, kz+1] * sqrt(k2^(n / 2) * exp(-k2 / kc^2))
     end
     δ = irfft(δ̂, Np)
