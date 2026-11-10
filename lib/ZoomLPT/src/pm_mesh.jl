@@ -140,6 +140,46 @@ end
 # Optional Plummer softening ε: G = −1/(4π sqrt(r²+ε²)).
 const CUBE_MEAN_INV_R = 3log(2 + sqrt(3.0)) - π / 2
 
+# --- spectrally matched free-space Green's function (ADR-0007 "Solver matching") -------------
+# The periodic mode uses Ĝ(k) = −1/k² on the DFT grid.  The same function, inverse-FFT'ed on an
+# M³ periodic grid (spacing h), is  G_M(d) = −1/(4π r) − r²/(6 V_M) + C + (images, ringing),
+# V_M = (M h)³, C = ζ/(4π M h), ζ = 2.837297479 (cubic-lattice Madelung constant).  Removing the
+# background term and the constant gives the free-space kernel that has the *same* short-range
+# (sub-cell) behaviour as the periodic solver.  Note the lattice kernel inherits the zone-boundary
+# ringing of the spectral Laplacian: on the lattice axes it deviates from −1/(4π r) by ≈ +0.11/n
+# relative (n = distance in cells); off-axis it is < 1e-4 for n ≳ 4 (see test_pm.jl).
+const MADELUNG_CUBIC = 2.837297479
+const _MATCHED_LOCK = ReentrantLock()
+const _MATCHED_CACHE = Dict{Tuple{Float64,Int},Array{Float64,3}}()
+
+"""
+    matched_green_octant(h, M) -> Array{Float64,3}  (size (M÷2+1)³, index [|di|+1,|dj|+1,|dk|+1])
+
+Free-space spectrally matched kernel G(d) (per unit mass, i.e. Φ̂ = Σ_j G(x−x_j) V_j), cached.
+"""
+function matched_green_octant(h::Real, M::Int)
+    key = (Float64(h), M)
+    lock(_MATCHED_LOCK) do
+        haskey(_MATCHED_CACHE, key) && return _MATCHED_CACHE[key]
+        Ĝ = zeros(ComplexF64, M ÷ 2 + 1, M, M)
+        kk(n) = 2π / (M * h) * (n <= M ÷ 2 ? n : n - M)
+        for kz in 0:M-1, ky in 0:M-1, kx in 0:M÷2
+            k2 = kk(kx)^2 + kk(ky)^2 + kk(kz)^2
+            Ĝ[kx+1, ky+1, kz+1] = k2 == 0 ? 0.0 : -1 / k2
+        end
+        g = irfft(Ĝ, M) ./ h^3
+        V = (M * h)^3; C = MADELUNG_CUBIC / (4π * M * h)
+        K = M ÷ 2
+        oct = zeros(K + 1, K + 1, K + 1)
+        for k in 0:K, j in 0:K, i in 0:K
+            r2 = (i^2 + j^2 + k^2) * h^2
+            oct[i+1, j+1, k+1] = g[i+1, j+1, k+1] + r2 / (6V) - C
+        end
+        _MATCHED_CACHE[key] = oct
+        return oct
+    end
+end
+
 struct IsolatedPoisson
     N::Int; Np::Int; h::Float64
     Ĝ::Array{Float64,3}
@@ -147,19 +187,39 @@ struct IsolatedPoisson
     pb::Any
     pad::Array{Float64,3}
     ĉ::Array{ComplexF64,3}
+    kernel::Symbol
+    M::Int
 end
-function IsolatedPoisson(N, h, soft, flags, deconv = false)
+"""
+    IsolatedPoisson(N, h, soft, flags, deconv=false; kernel=:sampled|:spectral_matched, kernel_M=0)
+
+`kernel = :sampled` −1/(4π r) at node separations (cell-averaged r = 0).  `:spectral_matched` uses
+`matched_green_octant(h, M)` with `M = kernel_M` (default `_good_size(4N)`, always ≥ 4N).
+"""
+function IsolatedPoisson(N, h, soft, flags, deconv = false; kernel::Symbol = :sampled, kernel_M::Int = 0)
+    kernel in (:sampled, :spectral_matched) || error("kernel must be :sampled or :spectral_matched")
     Np = _good_size(2N + 4)
     ker = zeros(Np, Np, Np)
     md(m) = min(m, Np - m)
-    for k in 0:Np-1, j in 0:Np-1, i in 0:Np-1
-        d2 = md(i)^2 + md(j)^2 + md(k)^2
-        ker[i+1, j+1, k+1] = if soft > 0
-            -1 / (4π * sqrt(d2 * h^2 + soft^2))
-        elseif d2 == 0
-            -CUBE_MEAN_INV_R / (4π * h)
-        else
-            -1 / (4π * h * sqrt(d2))
+    M = 0
+    if kernel === :spectral_matched
+        soft > 0 && error("spectral_matched kernel does not support Plummer softening")
+        M = kernel_M > 0 ? kernel_M : _good_size(4N)
+        M >= 4N || error("kernel_M = $M must be ≥ 4N = $(4N)")
+        oct = matched_green_octant(h, M)
+        for k in 0:Np-1, j in 0:Np-1, i in 0:Np-1
+            ker[i+1, j+1, k+1] = oct[md(i)+1, md(j)+1, md(k)+1]
+        end
+    else
+        for k in 0:Np-1, j in 0:Np-1, i in 0:Np-1
+            d2 = md(i)^2 + md(j)^2 + md(k)^2
+            ker[i+1, j+1, k+1] = if soft > 0
+                -1 / (4π * sqrt(d2 * h^2 + soft^2))
+            elseif d2 == 0
+                -CUBE_MEAN_INV_R / (4π * h)
+            else
+                -1 / (4π * h * sqrt(d2))
+            end
         end
     end
     pad = zeros(Np, Np, Np)
@@ -173,7 +233,7 @@ function IsolatedPoisson(N, h, soft, flags, deconv = false)
             Ĝ[kx+1, ky+1, kz+1] /= _cic_window2(kk(kx), kk(ky), kk(kz))
         end
     end
-    return IsolatedPoisson(N, Np, h, Ĝ, pf, pb, pad, ĉ)
+    return IsolatedPoisson(N, Np, h, Ĝ, pf, pb, pad, ĉ, kernel, M)
 end
 
 function solve!(s::IsolatedPoisson, Φg, rho)

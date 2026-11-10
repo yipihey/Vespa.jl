@@ -17,6 +17,10 @@ CIC, FD and kicks/drifts are threaded by Julia tasks regardless.
 
 Forces: g = −∇Φ̂ from the 4th-order centred FD of the mesh potential, CIC-interpolated.
 Hooks (all optional, set as fields):
+- `pre!(sim, a)`: called first in every force evaluation (e.g. to move `sim.origin`);
+- `kernel = :sampled | :spectral_matched` (isolated only, `kernel_M` = periodic grid M ≥ 4N of the
+  matched Green's function): the matched kernel is the inverse FFT of the periodic mode's
+  −1/k² on an M³ grid with its −r²/(6V_M) background and constant removed, see `matched_green_octant`;
 - `extra_source!(rho, a)`: add density (units of ρ̄, mesh array N³) before the solve;
 - `extra_accel!(acc, x, a)`: add reduced acceleration g (3×n) per particle;
 - `ball = (center = c | a->c, R = R [, t = 0])`: analytic hole (not deposited), applied as an
@@ -44,12 +48,14 @@ mutable struct PMSim
     g::NTuple{3,Array{Float64,3}}
     bufs::Vector{Array{Float64,3}}
     solver::Any
+    pre!::Any
 end
 
 function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector, a::Real,
                soft::Real = 0.0, deconvolve::Bool = false, margin::Int = 1, fft_flags = FFTW.MEASURE, fft_threads::Int = 1,
-               extra_source! = nothing, extra_accel! = nothing, ball = nothing)
+               kernel::Symbol = :sampled, kernel_M::Int = 0,
+               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing)
     mode in (:periodic, :isolated) || error("mode must be :periodic or :isolated")
     dims = N isa Integer ? (Int(N), Int(N), Int(N)) : Tuple{Int,Int,Int}(Tuple(N))
     mode === :isolated && !(dims[1] == dims[2] == dims[3]) && error("isolated mode needs a cubic grid")
@@ -57,14 +63,14 @@ function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
     n = size(x, 2)
     size(x, 1) == 3 && size(p) == size(x) && length(V) == n || error("x,p must be 3×n, V length n")
     solver = mode === :periodic ? PeriodicPoisson(dims, h, soft, fft_flags, deconvolve) :
-                                  IsolatedPoisson(dims[1], h, soft, fft_flags, deconvolve)
+                                  IsolatedPoisson(dims[1], h, soft, fft_flags, deconvolve; kernel, kernel_M)
     nc = _nchunks(n)
     return PMSim(mode, dims, Float64(h), Float64.(Tuple(origin)), Float64(Ωm),
                  Matrix{Float64}(x), Matrix{Float64}(p), Vector{Float64}(V), Float64(a),
                  zeros(3, n), false, margin, extra_source!, extra_accel!, ball,
                  zeros(dims), zeros(dims .+ 4),
                  (zeros(dims), zeros(dims), zeros(dims)),
-                 [zeros(dims) for _ in 1:nc], solver)
+                 [zeros(dims) for _ in 1:nc], solver, pre!)
 end
 
 # --- analytic ball / taper hook (ball.jl): t = 0 sharp δ=-1 ball, t > 0 smooth profile δ = −taper_weight
@@ -111,6 +117,7 @@ end
 
 "Evaluate the reduced acceleration g = −∇Φ̂ (plus hooks) at all particles for scale factor `a`."
 function compute_accel!(sim::PMSim, a = sim.a)
+    sim.pre! === nothing || sim.pre!(sim, a)
     deposit!(sim, a)
     solve!(sim.solver, sim.Φg, sim.rho)
     _neg_grad!(sim.g[1], sim.g[2], sim.g[3], sim.Φg, sim.h, sim.N)

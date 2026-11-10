@@ -256,4 +256,46 @@ end
     @test acc[1, 1] ≈ 1 / 3 && acc[1, 2] ≈ 2 / 3 && acc[1, 3] ≈ 8 / (3 * 25)
 end
 
+@testset "kernel matching (spectral_matched isolated vs periodic)" begin
+    # (a) the matched kernel is −1/(4π r) at r ≫ h (off-axis; on the lattice axes the spectral
+    #     Laplacian rings, ≈ +0.11/n relative — a property of the periodic solver itself)
+    h = 1.0; N = 16
+    offerr(M, rlo, rhi) = maximum(abs(PM.matched_green_octant(h, M)[d1+1, d2+1, d3+1] * (-4π * sqrt(d1^2 + d2^2 + d3^2) * h) - 1)
+                                  for d1 in 3:N, d2 in 3:N, d3 in 3:N if rlo <= sqrt(d1^2 + d2^2 + d3^2) < rhi)
+    e4_half = offerr(4N, 4, N / 2); e4_full = offerr(4N, N / 2, N + 1)
+    e16 = offerr(16N, 4, N + 1)
+    onaxis = [abs(PM.matched_green_octant(h, 16N)[n+1, 1, 1] * (-4π * n * h) - 1) for n in (4, 8, 16)]
+    _say(@sprintf("(a) matched kernel vs −1/(4πr), off-axis (all |d_i| ≥ 3): M=4N: r∈[4,N/2) %.1e, r∈[N/2,N] %.1e (cubic image field); M=16N: r∈[4,N] %.1e; on-axis n=4,8,16 (M=16N): %s",
+                  e4_half, e4_full, e16, join((@sprintf("%.2e", e) for e in onaxis), ", ")))
+    @test e4_half < 1e-4          # M = 4N: image-limited beyond r ≈ N/2
+    @test e4_full < 5e-3
+    @test e16 < 1e-4              # r ≲ N h needs M ≳ 8N to be < 1e-4
+    @test all(onaxis .< 0.2 ./ (4, 8, 16))   # lattice-axis ringing ≈ +0.11/n (property of the periodic solver itself)
+    # (b) pair force: isolated :spectral_matched vs periodic, same h, same sub-cell phases
+    rng = MersenneTwister(7)
+    function pairg(sep, rng, kernel, Nbig)
+        u = randn(rng, 3); u ./= norm(u)
+        c = fill(N / 2, 3) .+ (rand(rng, 3) .- 0.5)
+        x1 = c .- 0.5sep .* u; x2 = c .+ 0.5sep .* u
+        X = hcat(x1, x2); P = zeros(3, 2); V = [1.0, 1.0]
+        iso = _quiet_sim(mode = :isolated, N = N, h = h, Ωm = 0.3, x = copy(X), p = P, V = V, a = 0.5, kernel = kernel)
+        gi = copy(PM.compute_accel!(iso, 0.5))[:, 1]
+        sh = fill(Nbig / 2 - N / 2, 3)
+        per = _quiet_sim(mode = :periodic, N = Nbig, h = h, Ωm = 0.3, x = X .+ sh, p = P, V = V, a = 0.5)
+        gp = copy(PM.compute_accel!(per, 0.5))[:, 1]
+        gp .-= V[2] .* (x1 .- x2) ./ (3 * Nbig^3)       # periodic background: G_per = G_iso − r²/(6V_box) + c
+        return norm(gi - gp) * 4π * max(sep, 1.0)^2, norm(gi) * 4π * max(sep, 1.0)^2
+    end
+    seps = (0.0, 0.1, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+    res = Dict{Tuple{Symbol,Int},Vector{Float64}}()
+    for (kernel, Nbig) in ((:spectral_matched, 4N), (:spectral_matched, 96), (:sampled, 4N))
+        res[(kernel, Nbig)] = [maximum(pairg(s, rng, kernel, Nbig)[1] for _ in 1:12) for s in seps]
+        _say(@sprintf("(b) pair-force error (units 1/(4π max(s,1)²)), iso %s vs periodic N=%d, max of 12: %s",
+                      kernel, Nbig, join((@sprintf("s=%.1f:%.1e", s, e) for (s, e) in zip(seps, res[(kernel, Nbig)])), "  ")))
+    end
+    @test all(res[(:spectral_matched, 4N)] .< 1e-9)       # same M ⇒ identical function
+    @test all(res[(:spectral_matched, 96)] .< 5e-4)       # different box ⇒ only the (r/L)^5 image terms
+    @test maximum(res[(:sampled, 4N)][2:7]) > 5e-3        # the unmatched kernel is off by percent at < 4 cells
+end
+
 end # PM
