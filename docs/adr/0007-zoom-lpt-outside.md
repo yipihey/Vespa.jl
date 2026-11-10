@@ -165,6 +165,26 @@ The criteria:
   - oracle and LPT zooms both within max |Δx| ≤ 1e-3 of the pancake's maximum displacement;
   - no particle within 2 cells of the N/S boundary worse than 3× the interior median.
 - **The edge-force profile** |Δg|(s) across zone N is reported for every run.
+### Far-field generator (2026-11-10, T0, WP-D, `reports/zoomlpt/T0_generator.md`)
+**How the far field is built:**
+- An exact direct interior sum for zone F with Lagrangian distance s < R_out = 0.4 L, with a second taper at R_out.
+- A periodic remainder: PCS mass assignment on a mesh twice the parent resolution, minus the analytic profile (1 − W_S)(1 − T_out) centred at x_c(D). It is solved periodically and projected on a sphere of fixed R_proj.
+- An image correction for the inner part, Φ_per,L − Φ_per,3L. This is required: without it the error is ~10 % of the far field.
+- **A bug the parameter sweep exposed:** the profile factor (1 − W_S) was missing. It shows only where the two tapers overlap. Fixed.
+
+**Accuracy** against an independent Ewald sum, at the T1 setup (Np = 64, L = 128, R_N = 0.25 L, 3LPT, l_max = 24):
+- max |Δg| over zone N is 7e-5 rms(g_N) at σ_δ = 0.05 and 1.6e-4 at σ_δ = 0.6.
+- The 1.6e-4 floor does not depend on the mesh or the assignment scheme. Its source is not identified; candidates are l_max truncation and the sphere projection. It must be isolated in T2a before the l_max decision.
+
+**Time table:** about 1e-7 off-node. The mesh parts are only C² in D; the direct-sum part reaches 5e-14.
+
+**Cost:** about 10 s per Np = 64 table on 16 threads. The table is 2.5 MB at Np = 64 and 11 MB at Np = 128, dominated by zone S; the a_lm block is 80 kB.
+
+**Conventions:**
+- Ψ = Σ Dⁿψₙ, with ψ₂ already carrying −3/7.
+- Momentum p = a³E D′ Σ n Dⁿ⁻¹ψₙ.
+- Second-order growth rate 2f, exact for EdS. That is an approximation in ΛCDM that the parent initial conditions share, so it cancels between parent and zoom.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
