@@ -1,1 +1,623 @@
-# generator.jl — placeholder (ADR-0007 work packages)
+# generator.jl — WP-D of ADR-0007: table generator for the periodic-parent setup.
+#
+# From a linear density field δ(x) at D = 1 on a periodic Np³ grid (box L) and a zoom target
+# (q_c, R_N, R_S, taper t) it produces
+#   (1) the zone split (N / S / F, Lagrangian distance s = |q − q_c|, minimum image),
+#   (2) LPT shape fields ψ_1..ψ_n from DiscoDJNative (package extension; optional spectral
+#       super-Gaussian filter W(k) = exp(−(k/k_c)^n) applied to δ BEFORE the nLPT),
+#   (3) the far-field table a_lm(D) at Chebyshev–Lobatto nodes in D,
+#   (4) the frame x_c(D) (and dx_c/dD, d²x_c/dD²),
+#   (5) a `ZoomTable` (schema.jl), plus the matching parent / zone-N initial conditions.
+#
+# ---------------------------------------------------------------------------
+# Conventions (all stated here; tests in test/test_generator.jl)
+# ---------------------------------------------------------------------------
+# * Lattice: element (i,j,k), i,j,k = 1..Np, sits at q = (idx − 1 + offset/2)·h, h = L/Np,
+#   offset = 1 (default) = half-cell (cell-centred) lattice; V = h³ per element.  The field
+#   value δ[i,j,k] is taken at that same point (a pure relabelling of the FFT origin).
+#   Linear element index  e = i + Np(j−1) + Np²(k−1)  (i fastest).
+# * nLPT (D-time): Ψ(q; D) = Σ_n Dⁿ ψ_n(q), D the exact growth factor (D(a=1) = 1), ψ_n the
+#   EdS-recursion shapes of DiscoDJNative's `compute_core`: ∇·ψ_1 = −δ and
+#   ∇·ψ_2 = −(3/14)[(tr ∇ψ_1)² − tr(∇ψ_1)²]  (i.e. standard 2LPT with D_2 = −(3/7)D², the
+#   factor −3/7 is inside ψ_2).  Momentum p = a³E dx/da (pm.jl) = a³E(a) D′(a) Σ_n n D^{n−1} ψ_n
+#   (D′ = dD/da of the exact ΛCDM growth): every order grows ∝ Dⁿ in D-time, so for n = 2 the
+#   second-order growth rate is d ln D_2/d ln a = 2 f (the EdS-exact value is also 2f).
+# * Zones: N: s < R_N (N-body, weight 1; the N/S boundary is SHARP in Lagrangian space);
+#   S: s ≥ R_N, weight W_S(s) = taper_weight(s; R=R_S, t);  F: weight 1 − W_S(s).  Requires
+#   R_N ≤ R_S − t/2.  Positions of the lattice are stored unwrapped about q_c (minimum image),
+#   so x_j(D) = q_j + Ψ_j(D) and x_c(D) live in one (non-wrapped) frame.
+# * Frame: x_c(D) = q_c + Σ_n Dⁿ m_n with m_n = V-weighted mean over zone N of the FILTERED ψ_n.
+# * Far field: Φ̂_F(x) = Σ_lm a_lm(D) R_lm(x − x_c(D)) for the (zone-F elements − their uniform
+#   profile) of the periodic parent; (i) direct for s < R_out, (ii) periodic mesh remainder
+#   (CIC on an M³ mesh, analytic profile 1 − T_out(|x − x_c|), FFT Poisson ∇²Φ̂ = source,
+#   6-point Lagrange interpolation on the sphere r = R_proj, `project_sphere`).
+# * Optional image correction (`image_correction=true`): the periodic images of the inner
+#   (direct) part — the only part of the parent field the plain (i)+(ii) split drops — by the
+#   difference of a periodic-L and a periodic-3L (zero-padded) coarse mesh solve of the inner
+#   source.
+# ---------------------------------------------------------------------------
+
+"""
+    nlpt_shapes(delta; L, order) -> Vector{Array{Float64,4}}
+
+Real-space nLPT shape fields ψ_1..ψ_order (each N×N×N×3, units of `L`) of the linear field
+`delta` (N³, at D = 1) in a periodic box of side `L`.  Methods are provided by the package
+extension `ZoomLPTDiscoDJExt` (load `DiscoDJNative`).
+"""
+function nlpt_shapes end
+
+# ---------------------------------------------------------------------------
+# linear fields
+# ---------------------------------------------------------------------------
+"""
+    LinearField(delta, L, offset)
+
+Linear density contrast δ at D = 1 on a periodic Np³ cell-centred lattice (see file header),
+box side `L` (h⁻¹Mpc).  Build with `linear_field(delta; L)` (e.g. from `music_delta`) or
+`linear_field_from_seed(Np, L, pk; seed)`.
+"""
+struct LinearField
+    delta::Array{Float64,3}
+    L::Float64
+    offset::Float64
+end
+linear_field(delta::AbstractArray{<:Real,3}; L::Real, offset::Real=1.0) =
+    (n = size(delta, 1); size(delta) == (n, n, n) || throw(ArgumentError("δ must be an N³ cube"));
+     LinearField(Array{Float64}(delta), Float64(L), Float64(offset)))
+npart(f::LinearField) = size(f.delta, 1)
+
+# |k| components for the standard (first-axis-half) rfft layout of an N³ real array
+function _kaxes(N::Int, L::Real)
+    kf = 2π / L .* [i <= N ÷ 2 ? i : i - N for i in 0:N-1]
+    kh = 2π / L .* collect(0:N÷2)
+    return kh, kf, kf          # (x: half axis, y, z)
+end
+function _kmag(N::Int, L::Real)
+    kx, ky, kz = _kaxes(N, L)
+    return [sqrt(kx[i]^2 + ky[j]^2 + kz[k]^2) for i in eachindex(kx), j in eachindex(ky), k in eachindex(kz)]
+end
+
+"""
+    linear_field_from_seed(Np, L, pk; seed=1, offset=1.0) -> LinearField
+
+Gaussian δ(x) at D = 1 with power spectrum `pk(k)` (volume units (h⁻¹Mpc)³, k in h/Mpc):
+δ̂(k) = ω̂(k) √(P(k)(Np/L)³) for unit-variance real white noise ω (MersenneTwister(seed)); no DC.
+"""
+function linear_field_from_seed(Np::Int, L::Real, pk; seed::Int=1, offset::Real=1.0)
+    w = randn(MersenneTwister(seed), Np, Np, Np)
+    km = _kmag(Np, L)
+    amp = [k == 0 ? 0.0 : sqrt(pk(k) * (Np / L)^3) for k in km]
+    δ = irfft(rfft(w) .* amp, Np)
+    return LinearField(δ, Float64(L), Float64(offset))
+end
+
+"""
+    supergauss_filter(delta; L, k_c, n=4) -> filtered δ
+
+Multiply δ̂(k) by W(k) = exp(−(k/k_c)^n) (`k_c = Inf` → returns `delta` unchanged).
+"""
+function supergauss_filter(delta::AbstractArray{Float64,3}; L::Real, k_c::Real, n::Real=4.0)
+    isinf(k_c) && return delta
+    N = size(delta, 1)
+    W = exp.(-(_kmag(N, L) ./ k_c) .^ n)
+    return irfft(rfft(delta) .* W, N)
+end
+
+# ---------------------------------------------------------------------------
+# LPT shapes
+# ---------------------------------------------------------------------------
+"""
+    LPTShapes(psi, L, order, k_c, n)
+
+ψ_1..ψ_order (each Np×Np×Np×3), computed from δ filtered with W(k)=exp(−(k/k_c)^n) (k_c=Inf: none).
+Displacement Ψ(D) = Σ_n Dⁿ psi[n].
+"""
+struct LPTShapes
+    psi::Vector{Array{Float64,4}}
+    L::Float64
+    order::Int
+    k_c::Float64
+    n::Float64
+end
+
+"""
+    lpt_shapes(f::LinearField; order=3, k_c=Inf, n=4.0) -> LPTShapes
+
+nLPT (DiscoDJNative extension) of the (optionally spectrally filtered) linear field.
+"""
+function lpt_shapes(f::LinearField; order::Int=3, k_c::Real=Inf, n::Real=4.0)
+    hasmethod(nlpt_shapes, Tuple{Array{Float64,3}}) ||
+        error("ZoomLPT.nlpt_shapes has no method: `using DiscoDJNative` to load the ZoomLPTDiscoDJExt extension")
+    δ = supergauss_filter(f.delta; L=f.L, k_c, n)
+    return LPTShapes(nlpt_shapes(δ; L=f.L, order), f.L, order, Float64(k_c), Float64(n))
+end
+
+# Σ_n Dⁿ ψ_n on a list of element indices -> 3×m
+function _displacement(P::Vector{<:AbstractMatrix}, idx::AbstractVector{Int}, D::Real)
+    out = zeros(3, length(idx))
+    Dn = 1.0
+    for ψ in P
+        Dn *= D
+        @inbounds for (a, e) in enumerate(idx), c in 1:3
+            out[c, a] += Dn * ψ[e, c]
+        end
+    end
+    return out
+end
+_flat(sh::LPTShapes) = [reshape(p, :, 3) for p in sh.psi]
+"Displacement Ψ(D) = Σ Dⁿψ_n of elements `idx` (3×m)."
+displacement(sh::LPTShapes, idx::AbstractVector{Int}, D::Real) = _displacement(_flat(sh), idx, D)
+
+# ---------------------------------------------------------------------------
+# lattice and zone split
+# ---------------------------------------------------------------------------
+"3×Np³ Lagrangian lattice q = (i−1+offset/2)h, linear index e = i + Np(j−1) + Np²(k−1), wrapped in [0,L)."
+function lattice(Np::Int, L::Real; offset::Real=1.0)
+    h = L / Np; q = zeros(3, Np^3); e = 0
+    for k in 0:Np-1, j in 0:Np-1, i in 0:Np-1
+        e += 1
+        q[1, e] = (i + offset / 2) * h; q[2, e] = (j + offset / 2) * h; q[3, e] = (k + offset / 2) * h
+    end
+    return q
+end
+
+"""
+    ZoneSplit
+
+Zone split of the Np³ lattice about `q_c` (fields: `q` = lattice unwrapped about q_c (3×Np³),
+`s` Lagrangian distances, `idxN/idxS/idxF` element indices, `wS`/`wF` the taper weights aligned with
+`idxS`/`idxF`, `V = h³`, `nshift` = integer box shifts (3×Np³) with q = q_lattice + L·nshift).
+"""
+struct ZoneSplit
+    Np::Int
+    L::Float64
+    h::Float64
+    V::Float64
+    q_c::Vector{Float64}
+    R_N::Float64
+    R_S::Float64
+    t::Float64
+    q::Matrix{Float64}
+    nshift::Matrix{Int}
+    s::Vector{Float64}
+    idxN::Vector{Int}
+    idxS::Vector{Int}
+    wS::Vector{Float64}
+    idxF::Vector{Int}
+    wF::Vector{Float64}
+end
+
+"""
+    zone_split(Np, L; q_c, R_N, R_S, t, offset=1.0) -> ZoneSplit
+
+N: s < R_N.  S: R_N ≤ s < R_S + t/2 with weight `taper_weight(s; R=R_S, t)`.  F: s > R_S − t/2 with
+weight `1 − taper_weight`.  Throws unless R_N ≤ R_S − t/2 and R_S + t/2 < L/2.
+"""
+function zone_split(Np::Int, L::Real; q_c, R_N::Real, R_S::Real, t::Real, offset::Real=1.0)
+    R_N <= R_S - t / 2 + 1e-12 || throw(ArgumentError("need R_N ≤ R_S − t/2 (sharp N/S edge inside the S/F taper)"))
+    h = L / Np
+    ql = lattice(Np, L; offset)
+    qc = Float64[q_c[1], q_c[2], q_c[3]]
+    nshift = zeros(Int, 3, Np^3); q = similar(ql); s = zeros(Np^3)
+    for e in 1:Np^3
+        r2 = 0.0
+        for c in 1:3
+            d = ql[c, e] - qc[c]
+            n = -round(Int, d / L)
+            nshift[c, e] = n
+            q[c, e] = ql[c, e] + n * L
+            r2 += (q[c, e] - qc[c])^2
+        end
+        s[e] = sqrt(r2)
+    end
+    idxN = findall(<(R_N), s)
+    idxS = findall(x -> x >= R_N && x < R_S + t / 2, s)
+    wS = [taper_weight(s[e]; R=R_S, t) for e in idxS]
+    idxF0 = findall(>(R_S - t / 2), s)
+    wF = [1 - taper_weight(s[e]; R=R_S, t) for e in idxF0]
+    keep = wF .> 0
+    return ZoneSplit(Np, Float64(L), h, h^3, qc, Float64(R_N), Float64(R_S), Float64(t), q, nshift, s,
+                     idxN, idxS, wS, idxF0[keep], wF[keep])
+end
+
+"Element indices of zone N (the N-body particles of the zoom): `zone_indices(zs)` = `zs.idxN`."
+zone_indices(zs::ZoneSplit) = zs.idxN
+zone_indices(Np::Int, L::Real; q_c, R_N::Real, offset::Real=1.0) =
+    zone_split(Np, L; q_c, R_N, R_S=R_N, t=0.0, offset).idxN
+
+# ---------------------------------------------------------------------------
+# initial conditions
+# ---------------------------------------------------------------------------
+"""
+    parent_ics(f::LinearField; a_start, Omega_m, order=2, shapes=nothing) -> (x, p, V)
+
+Parent-run initial conditions for all Np³ particles from the UNFILTERED linear field:
+`x = q + Σ_{n≤order} Dⁿψ_n` (3×Np³, NOT wrapped into the box), `p = a³E(a) D′(a) Σ n D^{n−1}ψ_n`
+(the `p` of pm.jl, `dx/da = p/(a³E)`), `V = h³` each; D = D(a_start) of the exact flat ΛCDM
+growth (`growth_D`), D′ = `growth_dDda`.  Particle order = lattice order (`e = i + Np(j−1) + Np²(k−1)`).
+2LPT: ψ_2 carries the −3/7 factor (standard 2LPT with D_2 = −(3/7)D²), time dependence Dⁿ (D-time).
+Pass `shapes` (an unfiltered `LPTShapes` of ≥ `order`) to reuse a computation.
+"""
+function parent_ics(f::LinearField; a_start::Real, Omega_m::Real, order::Int=2, shapes=nothing)
+    sh = shapes === nothing ? lpt_shapes(f; order, k_c=Inf) : shapes
+    isinf(sh.k_c) || throw(ArgumentError("parent ICs need the unfiltered shapes"))
+    sh.order >= order || throw(ArgumentError("shapes have order $(sh.order) < $order"))
+    Np = npart(f); Nel = Np^3
+    D = growth_D(a_start; Ωm=Omega_m); Dp = growth_dDda(a_start; Ωm=Omega_m)
+    q = lattice(Np, f.L; offset=f.offset)
+    x = copy(q); p = zeros(3, Nel)
+    pref = a_start^3 * pm_E(a_start, Omega_m) * Dp
+    for n in 1:order
+        P = reshape(sh.psi[n], :, 3)
+        for c in 1:3, e in 1:Nel
+            x[c, e] += D^n * P[e, c]
+            p[c, e] += pref * n * D^(n - 1) * P[e, c]
+        end
+    end
+    return x, p, fill((f.L / Np)^3, Nel)
+end
+
+"""
+    zone_subset(ics, zs::ZoneSplit) -> (x, p, V, idx)
+
+The zone-N particles of the parent ICs `ics = (x, p, V)` (same `x`, `p`), with `x` shifted by the
+integer box vectors that unwrap the lattice about q_c (`x_zoom = x_parent + L·nshift`, so the frame
+agrees with `zs.q`, the table's x_c and `ShellData`; n = 0 for most particles → bit-identical).
+"""
+function zone_subset(ics, zs::ZoneSplit)
+    x, p, V = ics
+    idx = zs.idxN
+    xs = x[:, idx] .+ zs.L .* zs.nshift[:, idx]
+    return xs, p[:, idx], V[idx], idx
+end
+
+# ---------------------------------------------------------------------------
+# setup
+# ---------------------------------------------------------------------------
+"""
+    ZoomSetup
+
+Everything needed to evaluate the far field at any D: zone split, FILTERED shapes (flattened), frame
+coefficients and far-field parameters.  Construct with `ZoomSetup(f::LinearField; q_c, R_N, w=…, …)`.
+"""
+struct ZoomSetup
+    L::Float64
+    Np::Int
+    h::Float64
+    zs::ZoneSplit
+    shapes::LPTShapes
+    P::Vector{Matrix{Float64}}        # flattened (Np³×3) shapes
+    mean_psi::Matrix{Float64}         # 3×order: V-mean of ψ_n over zone N (filtered)
+    l_max::Int
+    R_out::Float64
+    t_out::Float64
+    R_proj::Float64                   # 0 → chosen per D
+    mesh_factor::Int
+    deconv::Bool
+    image_correction::Bool
+    inner_idx::Vector{Int}            # indices into zs.idxF (positions of weight>0 inner elements)
+    inner_w::Vector{Float64}          # V-free weights (1−W_S)·T_out
+    rem_idx::Vector{Int}
+    rem_w::Vector{Float64}            # (1−W_S)(1−T_out)
+end
+
+"""
+    ZoomSetup(f::LinearField; q_c, R_N, w=nothing, R_S=nothing, t=4h, order=3, k_c=Inf, n=4.0,
+              l_max=24, R_out=0.4L, t_out=0.05L, R_proj=0.0, mesh_factor=1, deconv=false,
+              image_correction=false, shapes=nothing)
+
+`R_S = R_N + w` (give either).  `shapes` may supply precomputed FILTERED shapes (same `order`,
+`k_c`, `n`).  `R_proj = 0` selects the D-independent R_proj = ½(R_S + R_out − t_out/2 − max|Ψ_rel(D=1)| − √3 h), i.e.
+halfway between R_S and the radius inside which the remainder source vanishes (`info.R_zero`).
+"""
+function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=nothing, order::Int=3,
+                   k_c::Real=Inf, n::Real=4.0, l_max::Int=24, R_out=nothing, t_out=nothing,
+                   R_proj::Real=0.0, mesh_factor::Int=1, deconv::Bool=false,
+                   image_correction::Bool=false, shapes=nothing)
+    Np = npart(f); L = f.L; h = L / Np
+    RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
+    tt = t === nothing ? 4h : Float64(t)
+    Ro = R_out === nothing ? 0.4L : Float64(R_out)
+    to = t_out === nothing ? 0.05L : Float64(t_out)
+    RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2: the inner part is empty/thin" RS tt Ro to
+    Ro + to / 2 < L / 2 || throw(ArgumentError("R_out + t_out/2 must be < L/2 (profile ball must fit the box)"))
+    zs = zone_split(Np, L; q_c, R_N, R_S=RS, t=tt, offset=f.offset)
+    sh = shapes === nothing ? lpt_shapes(f; order, k_c, n) : shapes
+    P = _flat(sh)
+    mp = zeros(3, order)
+    for nn in 1:order, c in 1:3
+        mp[c, nn] = sum(@view P[nn][zs.idxN, c]) / length(zs.idxN)
+    end
+    sF = zs.s[zs.idxF]
+    Tout = [taper_weight(s; R=Ro, t=to) for s in sF]
+    win = zs.wF .* Tout; wrm = zs.wF .* (1 .- Tout)
+    ii = findall(>(0), win); ir = findall(>(0), wrm)
+    Rp = Float64(R_proj)
+    if Rp <= 0
+        # D-independent projection radius (keeps a_lm(D) smooth for the Chebyshev table):
+        # ½(R_S + R_out − t_out/2 − max displacement of remainder elements at D = 1 − √3 h_mesh)
+        Ψ1 = _displacement(P, zs.idxF[ir], 1.0)
+        dmax = maximum(sqrt.(sum(abs2, Ψ1 .- reshape(sum(mp; dims=2), 3, 1); dims=1)); init=0.0)
+        Rp = 0.5 * (zs.R_S + Ro - to / 2 - dmax - sqrt(3.0) * h / 1)
+    end
+    return ZoomSetup(L, Np, h, zs, sh, P, mp, l_max, Ro, to, Rp, mesh_factor, deconv,
+                     image_correction, ii, win[ii], ir, wrm[ir])
+end
+
+# ---------------------------------------------------------------------------
+# frame
+# ---------------------------------------------------------------------------
+"""
+    frame_center(S::ZoomSetup, D) -> (x_c, dx_c/dD, d²x_c/dD²)   (3-vectors)
+
+x_c(D) = q_c + Σ_n Dⁿ m_n, m_n the V-weighted zone-N mean of the filtered ψ_n (all elements of N have
+equal V, so the plain mean).
+"""
+function frame_center(S::ZoomSetup, D::Real)
+    xc = copy(S.zs.q_c); d1 = zeros(3); d2 = zeros(3)
+    for n in 1:size(S.mean_psi, 2), c in 1:3
+        m = S.mean_psi[c, n]
+        xc[c] += D^n * m
+        d1[c] += n * D^(n - 1) * m
+        d2[c] += n > 1 ? n * (n - 1) * D^(n - 2) * m : 0.0
+    end
+    return xc, d1, d2
+end
+
+# ---------------------------------------------------------------------------
+# mesh pieces
+# ---------------------------------------------------------------------------
+# CIC deposit of weights `w` at absolute positions X (3×m, periodic) on an M³ node mesh
+# (nodes at (i−1)·hm); returns density in units of the mean (weight V/hm³ per element).
+function _cic_periodic(X::AbstractMatrix, w::AbstractVector, L::Real, M::Int, V::Real)
+    hm = L / M; ihm = 1 / hm; rho = zeros(M, M, M); fac = V / hm^3
+    @inbounds for e in axes(X, 2)
+        u1 = X[1, e] * ihm; u2 = X[2, e] * ihm; u3 = X[3, e] * ihm
+        i1 = floor(Int, u1); i2 = floor(Int, u2); i3 = floor(Int, u3)
+        f1 = u1 - i1; f2 = u2 - i2; f3 = u3 - i3
+        a1 = mod(i1, M) + 1; a2 = mod(i2, M) + 1; a3 = mod(i3, M) + 1
+        b1 = a1 == M ? 1 : a1 + 1; b2 = a2 == M ? 1 : a2 + 1; b3 = a3 == M ? 1 : a3 + 1
+        ww = w[e] * fac
+        rho[a1, a2, a3] += ww * (1 - f1) * (1 - f2) * (1 - f3)
+        rho[b1, a2, a3] += ww * f1 * (1 - f2) * (1 - f3)
+        rho[a1, b2, a3] += ww * (1 - f1) * f2 * (1 - f3)
+        rho[b1, b2, a3] += ww * f1 * f2 * (1 - f3)
+        rho[a1, a2, b3] += ww * (1 - f1) * (1 - f2) * f3
+        rho[b1, a2, b3] += ww * f1 * (1 - f2) * f3
+        rho[a1, b2, b3] += ww * (1 - f1) * f2 * f3
+        rho[b1, b2, b3] += ww * f1 * f2 * f3
+    end
+    return rho
+end
+
+# radial profile (1 − T_out(r)) about xc on the node mesh (minimum image), k=0 irrelevant
+function _profile_mesh(M::Int, L::Real, xc, R_out::Real, t_out::Real)
+    hm = L / M
+    d1 = [(i - 1) * hm - xc[1] for i in 1:M]; d1 .-= L .* round.(d1 ./ L)
+    d2 = [(i - 1) * hm - xc[2] for i in 1:M]; d2 .-= L .* round.(d2 ./ L)
+    d3 = [(i - 1) * hm - xc[3] for i in 1:M]; d3 .-= L .* round.(d3 ./ L)
+    prof = zeros(M, M, M)
+    @inbounds for k in 1:M, j in 1:M, i in 1:M
+        r = sqrt(d1[i]^2 + d2[j]^2 + d3[k]^2)
+        prof[i, j, k] = 1 - taper_weight(r; R=R_out, t=t_out)
+    end
+    return prof
+end
+
+# periodic Poisson ∇²Φ = src (continuous −1/k², k=0 dropped); optional CIC deconvolution of
+# the part of the source flagged by `rho_hat_scale` (applied to ρ̂ only)
+function _poisson_periodic(rho::Array{Float64,3}, prof::Array{Float64,3}, L::Real; deconv::Bool)
+    M = size(rho, 1); hm = L / M
+    rh = rfft(rho)
+    kx, ky, kz = _kaxes(M, L)
+    ph = rfft(prof)
+    out = similar(rh)
+    @inbounds for k in eachindex(kz), j in eachindex(ky), i in eachindex(kx)
+        k2 = kx[i]^2 + ky[j]^2 + kz[k]^2
+        if k2 == 0
+            out[i, j, k] = 0
+        else
+            wc = 1.0
+            if deconv
+                sx = kx[i] * hm / 2; sy = ky[j] * hm / 2; sz = kz[k] * hm / 2
+                wc = (sx == 0 ? 1.0 : (sin(sx) / sx)^2) * (sy == 0 ? 1.0 : (sin(sy) / sy)^2) *
+                     (sz == 0 ? 1.0 : (sin(sz) / sz)^2)
+            end
+            out[i, j, k] = -(rh[i, j, k] / wc - ph[i, j, k]) / k2
+        end
+    end
+    return irfft(out, M)
+end
+
+# 6-point Lagrange weights for nodes −2..3 at fractional position t ∈ [0,1)
+@inline function _lag6(t)
+    xs = (-2.0, -1.0, 0.0, 1.0, 2.0, 3.0)
+    w = ntuple(6) do a
+        v = 1.0
+        for b in 1:6
+            b == a && continue
+            v *= (t - xs[b]) / (xs[a] - xs[b])
+        end
+        v
+    end
+    return w
+end
+
+# periodic 6-point Lagrange interpolation of the node-mesh field Φ at absolute positions X (3×m)
+function _interp6(Φ::Array{Float64,3}, X::AbstractMatrix, L::Real)
+    M = size(Φ, 1); ih = M / L; out = zeros(size(X, 2))
+    @inbounds for e in axes(X, 2)
+        u1 = X[1, e] * ih; u2 = X[2, e] * ih; u3 = X[3, e] * ih
+        i1 = floor(Int, u1); i2 = floor(Int, u2); i3 = floor(Int, u3)
+        w1 = _lag6(u1 - i1); w2 = _lag6(u2 - i2); w3 = _lag6(u3 - i3)
+        s = 0.0
+        for c in 1:6
+            k = mod(i3 + c - 3, M) + 1
+            for b in 1:6
+                j = mod(i2 + b - 3, M) + 1
+                t = 0.0
+                for a in 1:6
+                    t += w1[a] * Φ[mod(i1 + a - 3, M)+1, j, k]
+                end
+                s += w3[c] * w2[b] * t
+            end
+        end
+        out[e] = s
+    end
+    return out
+end
+
+# ---------------------------------------------------------------------------
+# far field
+# ---------------------------------------------------------------------------
+"""
+    far_field(S::ZoomSetup, D) -> (alm, R_valid, info)
+
+Interior coefficients a_lm(D) (length (l_max+1)², real Racah basis, expansion centre x_c(D)) of the
+potential of (zone-F elements − their uniform profile), plus R_valid(D) = min |x_j − x_c| over F
+elements with weight > 1e-3.  `info` (NamedTuple): `R_zero` (radius inside which the remainder source
+vanishes), `R_proj`, `a_direct`, `a_rem`, `a_img` (the three contributions).
+"""
+function far_field(S::ZoomSetup, D::Real)
+    zs = S.zs; L = S.L; V = zs.V
+    xc, _, _ = frame_center(S, D)
+    shift = xc .- zs.q_c                               # x_c − q_c
+    idxF = zs.idxF
+    Ψ = _displacement(S.P, idxF, D)
+    Xrel = zs.q[:, idxF] .- zs.q_c .+ Ψ .- shift       # x_j − x_c (unwrapped frame)
+    # R_valid
+    Rv = Inf
+    for e in axes(Xrel, 2)
+        zs.wF[e] > 1e-3 || continue
+        Rv = min(Rv, sqrt(Xrel[1, e]^2 + Xrel[2, e]^2 + Xrel[3, e]^2))
+    end
+    # (i) inner part: exact direct interior multipoles
+    a_dir = isempty(S.inner_idx) ? zeros(nlm(S.l_max)) :
+            interior_coeffs(Xrel[:, S.inner_idx], V .* S.inner_w; lmax=S.l_max)
+    # (ii) periodic remainder on the mesh
+    M = S.mesh_factor * S.Np; hm = L / M
+    Xr = Xrel[:, S.rem_idx]
+    rmin = Inf
+    for e in axes(Xr, 2)
+        rmin = min(rmin, sqrt(Xr[1, e]^2 + Xr[2, e]^2 + Xr[3, e]^2))
+    end
+    R_zero = min(S.R_out - S.t_out / 2, rmin) - sqrt(3.0) * hm
+    R_proj = S.R_proj
+    R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero")
+    nθ = 2S.l_max + 2; nφ = 4S.l_max + 4
+    Xs, _ = sphere_quadrature(R_proj, nθ, nφ)
+    Xabs = Xs .+ xc
+    Xabs .-= L .* floor.(Xabs ./ L)
+    rho = _cic_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, V)
+    prof = _profile_mesh(M, L, xc, S.R_out, S.t_out)
+    Φ = _poisson_periodic(rho, prof, L; deconv=S.deconv)
+    vals = _interp6(Φ, Xabs, L)
+    a_rem = project_sphere(reshape(vals, nθ, nφ), R_proj; lmax=S.l_max)
+    a_img = zeros(nlm(S.l_max))
+    if S.image_correction && !isempty(S.inner_idx)
+        a_img = _image_correction(S, Xrel, xc, Xs, R_proj, nθ, nφ)
+    end
+    alm = a_dir .+ a_rem .+ a_img
+    return alm, Rv, (; R_zero, R_proj, a_direct=a_dir, a_rem, a_img, rmin_rem=rmin)
+end
+
+function _image_correction(S::ZoomSetup, Xrel, xc, Xs, R_proj, nθ, nφ)
+    L = S.L; V = S.zs.V
+    M = min(S.Np, 48); hm = L / M; M3 = 3M
+    X3 = Xrel[:, S.inner_idx] .+ xc .+ L                 # absolute position + L, in the [0,3L) box
+    rho = _cic_periodic(X3, S.inner_w, 3L, M3, V)
+    c3 = xc .+ L
+    d(i, c) = (i - 1) * hm - c3[c]
+    prof = zeros(M3, M3, M3)
+    for k in 1:M3, j in 1:M3, i in 1:M3
+        r = sqrt(d(i, 1)^2 + d(j, 2)^2 + d(k, 3)^2)
+        prof[i, j, k] = (1 - taper_weight(r; R=S.zs.R_S, t=S.zs.t)) * taper_weight(r; R=S.R_out, t=S.t_out)
+    end
+    Φ3 = _poisson_periodic(rho, prof, 3L; deconv=false)
+    rhoL = zeros(M, M, M); profL = zeros(M, M, M)
+    for k in 1:M3, j in 1:M3, i in 1:M3
+        rhoL[mod1(i, M), mod1(j, M), mod1(k, M)] += rho[i, j, k]
+        profL[mod1(i, M), mod1(j, M), mod1(k, M)] += prof[i, j, k]
+    end
+    ΦL = _poisson_periodic(rhoL, profL, L; deconv=false)
+    Xa = Xs .+ xc
+    v3 = _interp6(Φ3, Xa .+ L, 3L)
+    vL = _interp6(ΦL, Xa .- L .* floor.(Xa ./ L), L)
+    return project_sphere(reshape(vL .- v3, nθ, nφ), R_proj; lmax=S.l_max)
+end
+
+# ---------------------------------------------------------------------------
+# table assembly
+# ---------------------------------------------------------------------------
+# ln a(D) for flat ΛCDM by bisection on the exact growth factor (monotone)
+function _lna_of_D(D::Real, Ωm::Real)
+    lo, hi = log(1e-4), 0.0
+    D >= 1 && return 0.0
+    for _ in 1:60
+        mid = (lo + hi) / 2
+        growth_D(exp(mid); Ωm) < D ? (lo = mid) : (hi = mid)
+    end
+    return (lo + hi) / 2
+end
+
+"""
+    generate_table(S::ZoomSetup; N_t=16, Drange=(0.02, 1.0), Omega_m=0.31, store_inside=false,
+                   cosmology=Dict(), provenance=Dict()) -> ZoomTable
+    generate_table(f::LinearField; q_c, R_N, w, ..., N_t, Drange, Omega_m, ...)
+
+Evaluate `far_field` and the frame at the `N_t` Chebyshev–Lobatto nodes of `Drange` (D-time, ADR D-time)
+and assemble the `ZoomTable`: `/shell` = zone-S elements (V·W_S, filtered ψ_1..ψ_order; ψ_2 = 0 for
+order 1), optional `/inside_lpt` = zone-N elements, frame arrays (`frame_accel` = d²x_c/dD²), etc.
+Extra `criterion` attributes record R_out, t_out, l_max, mesh/image settings.
+"""
+function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
+                        store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}())
+    zs = S.zs; Dn = table_nodes(Drange[1], Drange[2], N_t)
+    alm = zeros(nlm(S.l_max), N_t); Rv = zeros(N_t)
+    xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
+    for (k, D) in enumerate(Dn)
+        a, r, _ = far_field(S, D)
+        alm[:, k] = a; Rv[k] = r
+        xc[:, k], d1[:, k], d2[:, k] = frame_center(S, D)
+        lna[k] = _lna_of_D(D, Omega_m)
+    end
+    order = S.shapes.order
+    function shell(idx, V)
+        P = S.P
+        ShellData(zs.q[:, idx], V, collect(P[1][idx, :]'),
+                  order >= 2 ? collect(P[2][idx, :]') : zeros(3, length(idx)),
+                  [collect(P[n][idx, :]') for n in 3:order])
+    end
+    sh = shell(zs.idxS, zs.V .* zs.wS)
+    inside = store_inside ? shell(zs.idxN, fill(zs.V, length(zs.idxN))) : nothing
+    cosmo = Dict{String,Any}("Omega_m" => Float64(Omega_m), "boxsize" => S.L, "Np" => S.Np)
+    merge!(cosmo, Dict{String,Any}(string(k) => v for (k, v) in cosmology))
+    prov = Dict{String,Any}("generator" => "ZoomLPT.generate_table (WP-D)", "lpt" => "DiscoDJNative nLPT, D-time")
+    merge!(prov, Dict{String,Any}(string(k) => v for (k, v) in provenance))
+    crit = Dict{String,Any}("R_out" => S.R_out, "t_out" => S.t_out, "l_max" => S.l_max,
+                            "mesh_factor" => S.mesh_factor, "image_correction" => Int(S.image_correction),
+                            "deconv" => Int(S.deconv), "R_proj_fixed" => S.R_proj)
+    return ZoomTable(; cosmology=cosmo, provenance=prov, q_c=zs.q_c, R_N=zs.R_N, R_S=zs.R_S, criterion=crit,
+                     taper_t=zs.t, filter_kind="supergauss", filter_n=S.shapes.n, filter_kc=S.shapes.k_c,
+                     lpt_order=order, level_offsets=[0], level_sizes=[length(zs.idxS)], level_dx=[zs.h],
+                     D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
+                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=S.l_max, R_valid=Rv,
+                     shell=sh, inside_lpt=inside)
+end
+
+function generate_table(f::LinearField; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
+                        store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(), kw...)
+    generate_table(ZoomSetup(f; kw...); N_t, Drange, Omega_m, store_inside, cosmology, provenance)
+end
+
+"""
+    table_eval(t::ZoomTable, D) -> (alm, x_c, dx_c_dD, d2x_c_dD2)
+
+Chebyshev (in D) interpolation of the tabulated far field and frame at any D in `t.domain`.
+"""
+function table_eval(t::ZoomTable, D::Real)
+    Y = vcat(t.alm, t.x_c, t.dx_c_dD, t.frame_accel)
+    tb = ChebTable(Y, t.domain[1], t.domain[2])
+    v = tb(D); na = size(t.alm, 1)
+    return v[1:na], v[na+1:na+3], v[na+4:na+6], v[na+7:na+9]
+end

@@ -1,0 +1,225 @@
+# test_generator.jl — WP-D: table generator (ADR-0007).  N_p = 32, a few tens of seconds.
+using Test, Random, LinearAlgebra, Statistics, FFTW, SpecialFunctions, DiscoDJNative
+import ZoomLPT
+const ZL = ZoomLPT
+
+# Ewald reference (independent of the generator's multipole/mesh machinery): reduced potential gradient g=-∇Φ of neutral point charges Q at X (periodic box L)
+function ewald_accel(Xe::Matrix{Float64}, Q::Vector{Float64}, P::Matrix{Float64}, L::Float64; αL=5.0, nmax=8)
+    α = αL / L
+    # k-space
+    ks = Vector{NTuple{3,Float64}}(); 
+    for a in -nmax:nmax, b in -nmax:nmax, c in -nmax:nmax
+        (a,b,c)==(0,0,0) && continue
+        a*a+b*b+c*c > nmax^2 && continue
+        push!(ks,(2π*a/L,2π*b/L,2π*c/L))
+    end
+    nk=length(ks)
+    # structure factor S(k)=Σ Q e^{-ik x}
+    S = zeros(ComplexF64,nk)
+    Threads.@threads for ik in 1:nk
+        k=ks[ik]; s=0.0im
+        for e in axes(Xe,2)
+            s += Q[e]*cis(-(k[1]*Xe[1,e]+k[2]*Xe[2,e]+k[3]*Xe[3,e]))
+        end
+        S[ik]=s
+    end
+    g=zeros(3,size(P,2))
+    # Φ = -(1/4π) Σ Q [ Σ_n erfc(αr)/r + (4π/L³) Σ_k e^{-k²/4α²}/k² cos(k·r) ]
+    # g = -∇Φ = (1/4π) Σ Q ∇[...]
+    Threads.@threads for ip in axes(P,2)
+        gx=zeros(3)
+        # k-space: ∇ cos(k·r) summed -> Re[ i k * conj? ]: Σ_j Q_j cos(k·(x-xj)) = Re[e^{ik x} S(k)]
+        for ik in 1:nk
+            k=ks[ik]; k2=k[1]^2+k[2]^2+k[3]^2
+            w=exp(-k2/(4α^2))/k2*4π/L^3
+            ph=cis(k[1]*P[1,ip]+k[2]*P[2,ip]+k[3]*P[3,ip])*S[ik]
+            # ∇ Re[ph] = Re[i k ph] = -k Im[ph]
+            for c in 1:3; gx[c]+= -w*k[c]*imag(ph); end
+        end
+        # real space
+        for e in axes(Xe,2)
+            d=(P[1,ip]-Xe[1,e],P[2,ip]-Xe[2,e],P[3,ip]-Xe[3,e])
+            d=(d[1]-L*round(d[1]/L),d[2]-L*round(d[2]/L),d[3]-L*round(d[3]/L))
+            for n1 in -1:1, n2 in -1:1, n3 in -1:1
+                r1=d[1]+n1*L; r2=d[2]+n2*L; r3=d[3]+n3*L
+                r=sqrt(r1^2+r2^2+r3^2); r<1e-12 && continue
+                # d/dr [erfc(αr)/r] = -erfc(αr)/r² - 2α/√π e^{-α²r²}/r
+                dd = -erfc(α*r)/r^2 - 2α/sqrt(π)*exp(-α^2*r^2)/r
+                f=Q[e]*dd/r
+                gx[1]+=f*r1; gx[2]+=f*r2; gx[3]+=f*r3
+            end
+        end
+        g[:,ip]=gx./(4π)
+    end
+    return g
+end
+
+
+const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
+
+@testset "generator" begin
+    Np = 32; L = 64.0; h = L / Np
+    pk(k) = 40.0 * (k / 0.3)^(-1.5) * exp(-(k / 3.0)^2)
+    f0 = ZL.linear_field_from_seed(Np, L, pk; seed=3)
+    f = ZL.linear_field(f0.delta .* (0.6 / std(f0.delta)); L)
+    q_c = [32.0, 32.0, 32.0]
+
+    @testset "shapes: divergence, 2LPT convention, filter" begin
+        # brick-wall band-limited field (|k| < k_Nyq/3) so the spectral products are alias-free
+        fb = ZL.linear_field(ZL.supergauss_filter(f.delta; L, k_c=π * Np / L / 3, n=64); L)
+        sh = ZL.lpt_shapes(fb; order=2)
+        K = DiscoDJNative.nlpt_kernels(Np, L)
+        dd(a, c) = irfft((K.d_dx, K.d_dy, K.d_dz)[c] .* rfft(a, [3, 1, 2]), Np, [3, 1, 2])
+        div1 = sum(dd(sh.psi[1][:, :, :, c], c) for c in 1:3)
+        @test maximum(abs, div1 .+ fb.delta) < 1e-10 * std(fb.delta)
+        M = [dd(sh.psi[1][:, :, :, a], b) for a in 1:3, b in 1:3]
+        trM = sum(M[i, i] for i in 1:3); trM2 = sum(M[i, j] .* M[j, i] for i in 1:3, j in 1:3)
+        src = trM .^ 2 .- trM2
+        div2 = sum(dd(sh.psi[2][:, :, :, c], c) for c in 1:3)
+        # standard 2LPT: ∇·ψ2 = −(3/14)[(tr∇ψ1)² − tr(∇ψ1)²]   (D2 = −3/7 D²)
+        @test maximum(abs, div2 .+ (3 / 14) .* src) < 1e-8 * maximum(abs, src)
+        # filter: ψ1_f = W ψ1 in Fourier space
+        kc = 0.4 * π * Np / L
+        shf = ZL.lpt_shapes(f; order=1, k_c=kc, n=4.0)
+        shu = ZL.lpt_shapes(f; order=1)
+        W = exp.(-(ZL._kmag(Np, L) ./ kc) .^ 4)
+        a = rfft(shf.psi[1][:, :, :, 1]); b = rfft(shu.psi[1][:, :, :, 1]) .* W
+        @test maximum(abs, a .- b) < 1e-9 * maximum(abs, b)
+    end
+
+    S = ZL.ZoomSetup(f; q_c, R_N=6.0, w=8.0, order=3, l_max=16, image_correction=true)
+    zs = S.zs
+    @testset "zones and ICs" begin
+        @test length(zs.idxN) + length(zs.idxS) > 0
+        @test all(zs.s[zs.idxN] .< zs.R_N) && all(zs.s[zs.idxF] .> zs.R_S - zs.t / 2)
+        # partition of unity: N (1) + S (W_S) + F (1−W_S) = 1 at every element
+        w = zeros(Np^3); w[zs.idxN] .= 1; w[zs.idxS] .+= zs.wS; w[zs.idxF] .+= zs.wF
+        @test all(w .≈ 1)
+        Om = 0.31; a0 = 0.02
+        ics = ZL.parent_ics(f; a_start=a0, Omega_m=Om, order=2)
+        x, p, V = ics
+        # momentum = a³E dx/da (finite difference of the 2LPT positions in a)
+        xa(a) = ZL.parent_ics(f; a_start=a, Omega_m=Om, order=2)[1]
+        ε = 1e-5
+        dxda = (xa(a0 + ε) .- xa(a0 - ε)) ./ (2ε)
+        @test maximum(abs, p .- a0^3 * ZL.pm_E(a0, Om) .* dxda) < 1e-5 * maximum(abs, p)
+        xz, pz, Vz, idx = ZL.zone_subset(ics, zs)
+        @test pz == p[:, idx] && Vz == V[idx]
+        @test xz .- L .* zs.nshift[:, idx] == x[:, idx]
+        @test all(sum(abs2, xz .- zs.q_c; dims=1) .< (zs.R_N + 5)^2)   # in the unwrapped frame about q_c
+    end
+
+    @testset "frame" begin
+        for D in (0.123, 0.77)
+            xc, d1, d2 = ZL.frame_center(S, D)
+            Ψ = ZL.displacement(S.shapes, zs.idxN, D)
+            @test xc ≈ zs.q_c .+ vec(mean(Ψ; dims=2)) rtol = 1e-13
+            ε = 1e-3
+            xp = ZL.frame_center(S, D + ε)[1]; xm = ZL.frame_center(S, D - ε)[1]
+            @test d1 ≈ (xp .- xm) ./ 2ε rtol = 1e-7
+            @test d2 ≈ (xp .- 2xc .+ xm) ./ ε^2 rtol = 1e-4 atol = 1e-6
+        end
+    end
+
+    # --- far field against Ewald ---
+    rep = Dict{String,Any}()
+    @testset "far field vs Ewald" begin
+        rng = MersenneTwister(5); npts = 24
+        pts = zeros(3, npts)
+        for i in 1:npts
+            v = randn(rng, 3); v ./= norm(v); pts[:, i] = v .* (zs.R_N * rand(rng)^(1 / 3))
+        end
+        for D in (0.3, 1.0)
+            alm, Rv, info = ZL.far_field(S, D)
+            xc, _, _ = ZL.frame_center(S, D)
+            shiftv = xc .- zs.q_c
+            # F-only reference: displaced F elements minus the profile centred at x_c(D) (= lattice shifted by x_c − q_c)
+            Ψ = ZL.displacement(S.shapes, zs.idxF, D)
+            Xd = zs.q[:, zs.idxF] .+ Ψ; Xu = zs.q[:, zs.idxF] .+ shiftv
+            gref = ewald_accel(hcat(Xd, Xu), vcat(zs.V .* zs.wF, -zs.V .* zs.wF), pts .+ xc, L)
+            gtab = ZL.eval_accel(alm, pts)
+            # full LPT field of ALL elements at the same points (scale)
+            allidx = collect(1:Np^3); Ψa = ZL.displacement(S.shapes, allidx, D)
+            gfull = ewald_accel(hcat(zs.q .+ Ψa, zs.q .+ shiftv), vcat(fill(zs.V, Np^3), fill(-zs.V, Np^3)), pts .+ xc, L)
+            rms(g) = sqrt(mean(sum(abs2, g; dims=1)))
+            e_full = maximum(norm.(eachcol(gtab .- gref))) / rms(gfull)
+            e_far = maximum(norm.(eachcol(gtab .- gref))) / rms(gref)
+            rep["err_full_$D"] = e_full; rep["err_far_$D"] = e_far; rep["rms_far_over_full_$D"] = rms(gref) / rms(gfull)
+            rep["R_valid_$D"] = Rv; rep["R_zero_$D"] = info.R_zero; rep["R_proj_$D"] = info.R_proj
+            GEN_REPORT && println("D=$D  max|Δg|/rms(g_full)=$e_full  /rms(g_F)=$e_far  rms(gF)/rms(gfull)=$(rms(gref)/rms(gfull))  Rv=$Rv R_zero=$(info.R_zero) R_proj=$(info.R_proj)")
+            @test e_full < 2e-3
+            @test e_far < 2e-2
+            @test Rv > zs.R_N
+            # the remainder source vanishes inside R_zero
+            M = S.mesh_factor * Np
+            Xr = (zs.q[:, zs.idxF] .- zs.q_c .+ Ψ .- shiftv)[:, S.rem_idx]
+            rho = ZL._cic_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, zs.V)
+            prof = ZL._profile_mesh(M, L, xc, S.R_out, S.t_out)
+            hm = L / M; mx = 0.0
+            for k in 1:M, j in 1:M, i in 1:M
+                d = [(i - 1) * hm, (j - 1) * hm, (k - 1) * hm] .- xc; d .-= L .* round.(d ./ L)
+                norm(d) < info.R_zero && (mx = max(mx, abs(rho[i, j, k] - prof[i, j, k])))
+            end
+            @test mx == 0.0
+            # l = 2 (tide) vs l ≥ 3 at the region edge
+            edge = zeros(3, 60)
+            for i in 1:60; v = randn(rng, 3); edge[:, i] = zs.R_N .* v ./ norm(v); end
+            g1 = ZL.eval_accel(alm, edge; lmin=1, lmax=1); g2 = ZL.eval_accel(alm, edge; lmin=2, lmax=2)
+            g3 = ZL.eval_accel(alm, edge; lmin=3, lmax=S.l_max)
+            gs = rms(ZL.ball_accel(edge, zs.R_N))
+            rep["edge_l1_$D"] = rms(g1); rep["edge_l2_$D"] = rms(g2); rep["edge_l3p_$D"] = rms(g3)
+            GEN_REPORT && println("   edge |g| rms: l=1 $(rms(g1))  l=2 $(rms(g2))  l>=3 $(rms(g3))  (uniform-ball self-gravity scale R_N/3 = $(zs.R_N/3))")
+            @test rms(g3) < rms(g2)
+        end
+    end
+
+    @testset "time table, round trip" begin
+        tab = ZL.generate_table(S; N_t=16, Drange=(0.05, 1.0), Omega_m=0.31, store_inside=true,
+                                provenance=Dict("test" => "generator"))
+        @test tab.taper_t == zs.t && tab.l_max == 16 && size(tab.alm) == (289, 16)
+        @test all(tab.R_valid .> zs.R_N)
+        rng = MersenneTwister(2)
+        pts = zeros(3, 30)
+        for i in 1:30; v = randn(rng, 3); pts[:, i] = zs.R_N .* v ./ norm(v); end
+        for D in (0.137, 0.52, 0.93)
+            a_t, xc_t, d1_t, d2_t = ZL.table_eval(tab, D)
+            a_d, _, _ = ZL.far_field(S, D)
+            xc, d1, d2 = ZL.frame_center(S, D)
+            g_d = ZL.eval_accel(a_d, pts); g_t = ZL.eval_accel(a_t, pts)
+            e = maximum(norm.(eachcol(g_t .- g_d))) / sqrt(mean(sum(abs2, g_d; dims=1)))
+            rep["cheb_err_$D"] = e
+            GEN_REPORT && println("Chebyshev off-node D=$D rel acc err $e; frame err $(norm(xc_t - xc))")
+            @test e < 1e-4     # limited by the CIC kinks of the mesh parts (see direct-part test below)
+            @test norm(xc_t .- xc) < 1e-10 && norm(d1_t .- d1) < 1e-9 && norm(d2_t .- d2) < 1e-8
+        end
+        # the exact direct-sum part (analytic in D) interpolates at the WP-A level
+        Dn = tab.D
+        Yd = hcat([ZL.far_field(S, D)[3].a_direct for D in Dn]...)
+        tbd = ZL.ChebTable(Yd, tab.domain[1], tab.domain[2])
+        ex = ZL.far_field(S, 0.52)[3].a_direct
+        gd = ZL.eval_accel(ex, pts); gtd = ZL.eval_accel(tbd(0.52), pts)
+        ed = maximum(norm.(eachcol(gd .- gtd))) / sqrt(mean(sum(abs2, gd; dims=1)))
+        rep["cheb_err_direct_part"] = ed
+        GEN_REPORT && println("Chebyshev, direct part only: $ed")
+        @test ed < 1e-10
+        path = joinpath(mktempdir(), "gen.h5")
+        ZL.write_table(path, tab)
+        t2 = ZL.read_table(path)          # verifies the SHA-256 checksum
+        for fld in fieldnames(ZL.ZoomTable)
+            a = getfield(tab, fld); b = getfield(t2, fld)
+            if a isa ZL.ShellData
+                @test a.q == b.q && a.V == b.V && a.psi1 == b.psi1 && a.psi2 == b.psi2 && a.psi_higher == b.psi_higher
+            elseif a === nothing || b === nothing
+                @test a === b
+            elseif fld in (:cosmology, :provenance, :criterion)
+                @test Dict(a) == Dict(b)
+            else
+                @test a == b
+            end
+        end
+        GEN_REPORT && println("table file bytes: ", filesize(path), "  shell elements: ", length(tab.shell.V))
+    end
+    GEN_REPORT && (open(get(ENV, "ZOOMLPT_GEN_REPORT_FILE", "/tmp/gen_report.txt"), "w") do io
+        for k in sort(collect(keys(rep))); println(io, k, " = ", rep[k]); end
+    end)
+end

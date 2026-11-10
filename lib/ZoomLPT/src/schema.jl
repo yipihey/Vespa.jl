@@ -5,7 +5,7 @@
 #   /units       attrs: length, potential, time   (fixed strings, see `UNITS`)
 #   /cosmology   attrs: free-form scalar/string/vector attributes (Omega_m, ...)
 #   /provenance  attrs: panphasia_descriptor, music2_build, music2_config_inside/outside, zoomlpt_git, ...
-#   /region      attrs: q_c[3], R_N, R_S, + criterion attrs (free-form)
+#   /region      attrs: q_c[3], R_N, R_S, taper_t (S/F taper width), + criterion attrs (free-form)
 #   /filter      attrs: kind, n, k_c
 #   /lpt         attrs: order, level_offsets[], level_sizes[], level_dx[]
 #   /time        datasets D[N_t], lna[N_t]; attrs interp, domain[2], var
@@ -39,6 +39,11 @@ ShellData(q, V, psi1, psi2) = ShellData(q, V, psi1, psi2, Matrix{Float64}[])
 
 All content of a `zoomlpt-table/1` file. `cosmology`, `provenance`, `criterion` and `region_extra`-style
 dictionaries hold HDF5 attributes (values: Integer, Float64, String, or Vectors thereof).
+
+Slot semantics (WP-D generator): `x_c` = frame centre x_c(D); `dx_c_dD` = dx_c/dD; **`frame_accel`
+holds d²x_c/dD²** (derivative wrt the growth factor, NOT a physical acceleration; the zoom driver
+converts it with the D(a) chain rule). `taper_t` = width t of the C² S/F Lagrangian taper
+(`taper_weight(s; R=R_S, t)`), 0 for a sharp interface.
 """
 Base.@kwdef struct ZoomTable
     cosmology::Dict{String,Any}
@@ -48,6 +53,7 @@ Base.@kwdef struct ZoomTable
     R_N::Float64
     R_S::Float64
     criterion::Dict{String,Any} = Dict{String,Any}()
+    taper_t::Float64 = 0.0     # S/F interface taper width t (Lagrangian; 0 = sharp), /region attr `taper_t`
     # filter
     filter_kind::String = "supergauss"
     filter_n::Float64
@@ -207,6 +213,7 @@ function write_table(path::AbstractString, t::ZoomTable)
         _setattrs!(HDF5.create_group(f, "provenance"), t.provenance)
         g = HDF5.create_group(f, "region")
         HDF5.attributes(g)["q_c"] = t.q_c; HDF5.attributes(g)["R_N"] = t.R_N; HDF5.attributes(g)["R_S"] = t.R_S
+        HDF5.attributes(g)["taper_t"] = t.taper_t
         for k in sort!(collect(keys(t.criterion)))
             HDF5.attributes(g)["criterion_" * k] = t.criterion[k]
         end
@@ -271,6 +278,7 @@ function read_table(path::AbstractString; verify::Bool=true)
         return ZoomTable(;
             cosmology=rd(f["cosmology"]), provenance=rd(f["provenance"]),
             q_c=read(reg["q_c"]), R_N=read(reg["R_N"]), R_S=read(reg["R_S"]), criterion=crit,
+            taper_t=haskey(reg, "taper_t") ? Float64(read(reg["taper_t"])) : 0.0,
             filter_kind=read(flt["kind"]), filter_n=read(flt["n"]), filter_kc=read(flt["k_c"]),
             lpt_order=read(lpt["order"]), level_offsets=Int.(read(lpt["level_offsets"])),
             level_sizes=Int.(read(lpt["level_sizes"])), level_dx=read(lpt["level_dx"]),
