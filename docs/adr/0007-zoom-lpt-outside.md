@@ -307,6 +307,34 @@ The power-weighted deficit is 9.7 % plain and 4.1 % deconvolved.
   - T1c′ as T1c.
 - **T2a:** keeps its frozen setup (plain PM). Its zoom runs are held until T1b′/T1c′ are resolved, per the staged protocol. The T2a parent infrastructure (WP-G) continues.
 
+### T1b′ precondition result (2026-11-10, WP-E, `T1bc.md` second addendum): FAILED at the frozen amplitude; T1b′ and T1c′ not run
+**F-only decomposition at a_start:** the acceleration on zone-N points from zone-F mass alone, in units of rms(g_N). The zone-F force itself is 0.32 rms(g_N).
+
+| pair | max Δ | rms Δ |
+|---|---|---|
+| parent PM operator − exact Ewald | 2.4e-3 | 5.1e-4 |
+| table − exact Ewald | 4.2e-3 | 1.4e-3 |
+| parent PM − table | 2.5e-3 | 1.1e-3 |
+
+- **The PM error is grid-scale anisotropy.** It sits in cubic harmonics, with l = 8 as large as l = 4: grid-scale anisotropy of the spectral Green's function from sources at w ≈ 10 cells.
+- **My (h/w)⁴ argument above was wrong:** it treated the kernel as a compact smoothing and ignored the spectral cutoff's ringing.
+- **Consequence:** a mesh parent cannot match an exact far field better than ~1e-3 at this w.
+- **The table error is a real method error.** Its l = 4 component, 3.7e-3, shows that WP-D's 7e-5 did not cover the edge points. Fix assigned: an analytic periodic lattice sum for the image term.
+
+**PM-HA** (PCS with W² deconvolution, spectral force, matched isolated kernels):
+- One kh = 0.59 mode reaches 1.00054 of exact growth, against 0.887 for CIC + 4th-order FD.
+- Momentum is conserved to round-off.
+- The pair force at 3 cells is 1.58× Newton (ringing), so PM-HA is for smooth fields only.
+
+**The precondition fails at σ_δ = 0.04:** the band-limited shells are off from 3LPT by +2.0e-3.
+- The excess scales as ≈ 0.043 σ_δ.
+- It is independent of the step count and present in EdS too.
+- It passes at σ_δ ≤ 0.002.
+- Its origin is not identified: candidates are the 2LPT initial conditions, lattice-scale nonlinearity of the PCS deposit, and the reference.
+- Mode-coupling shells with power fraction ≤ 2e-6 are off by 3e-3 to 2e-2, so "every populated shell" needs a power threshold to be well posed.
+
+**Status:** T1b, T1c, T1b′ and T1c′ are not passed. The oracle passes T1a, T1b and T1c, so the coupling machinery is verified. Zoom-to-parent parity of an exact LPT outside at 1e-3 to 1e-4 is limited by the mesh reference: the growth deficit, the PM-HA second-order mismatch, and far-force anisotropy of ~2e-3 at w ≈ 10 cells. **How to treat the gate is put to T. Abel.**
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
