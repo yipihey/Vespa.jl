@@ -341,6 +341,19 @@ The power-weighted deficit is 9.7 % plain and 4.1 % deconvolved.
 - T2a proceeds with its frozen criteria once the table's l = 4 image-term fix lands.
 - The parent's own growth deficit and far-force anisotropy are reported separately in T2a.
 
+### Table far-field fix (2026-11-10, WP-D, `T0_generator.md` addendum 2)
+**Before:** at all 1500 zone-N points, at a_start, the table error was max 2.9e-3 rms(g_N), rising toward the edge, in l = 4–8. Two causes:
+1. **The exact reference lacked a term.** The zone-(N+S) element lattice and the analytic W_S profile differ in mass by dQ_F (0.097 volume units here). In a periodic box that mismatch adds a non-harmonic linear field dQ_F·x/(3L³). The generator now stores dQ_F as `criterion_dQ_F`.
+2. **An even mesh_factor** put every cell-centred element on a mesh node, and the assignment comb aliased into l = 4–8. Now mesh_factor = 3 is the default, with a warning for even values.
+
+The profile is also smoothed with the same B-spline as the elements.
+
+**After:** max ≤ 6.9e-5 rms(g_N), flat at ~2e-5 across radius at σ = 0.6. The Chebyshev table is accurate to ≤ 1e-8 off-node. A table costs 17–22 s at Np = 64.
+
+**Decision for production (infinite universe):** normalise the analytic profile to the discrete weight sum Σ V·W_S over zones N and S. The isolated source is then exactly mass-neutral, and the dQ mismatch cannot appear as a spurious monopole. In periodic-parent tests the dQ term is a parity term, as are the N∪S images.
+
+**Tables:** WP-G's T2a tables are regenerated with these defaults before the zoom runs.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
