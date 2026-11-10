@@ -245,7 +245,10 @@ mutable struct ZoomRun
     per::Any; iso::Any; pad::Int; Np::Int
     proj_pad::Float64; R_out::Float64; t_out::Float64
     kernel::Symbol
-    frozen_frame::Bool
+    parent::Bool                    # integrate in parent coordinates (no fictitious force)
+    gen::Any                        # generator-style far-field parameters (far_method = :generator)
+    gen_img::Any                    # (L, V, l_max, image_mesh, assign_order) for the N∪S image correction
+    ns_images::Bool                 # add the periodic images of N∪S (generator-style) to the :generator far field
     diag::Dict{Symbol,Any}
 end
 
@@ -262,7 +265,7 @@ end
 `particles = (x, p, V, a)`: the zone-N particles in the PARENT frame (3×n positions, canonical momenta
 p = a²dx/dt of `PMSim`, weights V, scale factor `a`).  `mesh = (N = nodes per side, h = spacing)`; h must be the parent's.
 `mode = :lpt`: zone S from `table.shell` (x_S(D) = q + Σ Dⁿψₙ, weights V·W_S with W_S = `taper_weight(|q−q_c|; R_S, taper_t)`
-unless `shell_weighted = true`) and the far field from the Chebyshev table `table.alm` (l ≥ `lmin_far`).
+unless `shell_weighted = true`; default true for tables from `generate_table`, whose shell V already contains W_S) and the far field from the Chebyshev table `table.alm` (l ≥ `lmin_far`).
 `mode = :oracle`: zone S and the far field from the parent run `oracle_source::ParentRecord` at each step (`far_method`
 `:mesh` = parent periodic potential minus the isolated potential of N∪S on the same mesh, projected on a sphere —
 exact on the mesh; `:direct` = inner direct sum + periodic remainder, `far_coeffs_periodic`).
@@ -273,15 +276,19 @@ Keywords: `mesh_phase = :aligned|:frame`, `lmax_far` (default table.l_max / 24 i
 function ZoomRun(table::ZoomTable, particles; mesh, Ωm::Real, mode::Symbol = :lpt, oracle_source = nothing,
                  lmin_far::Int = 1, kernel::Symbol = :spectral_matched, box = nothing,
                  mesh_phase::Symbol = :aligned, far_method::Symbol = :mesh, lmax_far = nothing,
-                 taper_t = nothing, kernel_Mfac::Int = 8, shell_weighted::Bool = false,
+                 frame_mode::Symbol = :parent, ns_images = nothing, image_mesh::Int = 48, mesh_factor::Int = 2, image_correction::Bool = true,
+                 taper_t = nothing, kernel_Mfac::Int = 8, shell_weighted = nothing,
                  proj_pad::Real = 1.0, R_out = nothing, t_out = nothing, pad::Int = 4,
                  fft_flags = FFTW.ESTIMATE)
     mode in (:lpt, :oracle) || error("mode must be :lpt or :oracle")
     mesh_phase in (:aligned, :frame) || error("mesh_phase")
-    far_method in (:mesh, :direct) || error("far_method")
+    far_method in (:mesh, :direct, :generator) || error("far_method")
+    frame_mode in (:parent, :frame) || error("frame_mode must be :parent or :frame")
+    parent = frame_mode === :parent
     N = Int(mesh.N); h = Float64(mesh.h)
     tt = taper_t !== nothing ? Float64(taper_t) : (hasproperty(table, :taper_t) ? Float64(getproperty(table, :taper_t)) : 4h)
     box === nothing && haskey(table.cosmology, "box_size") && (box = Float64(table.cosmology["box_size"]))
+    box === nothing && haskey(table.cosmology, "boxsize") && (box = Float64(table.cosmology["boxsize"]))
     L = box === nothing ? nothing : Float64(box)
     gm = GrowthMemo(Ωm)
     ftab = ChebTable(vcat(table.x_c, table.dx_c_dD, table.frame_accel), table.D[1], table.D[end]; var = :D)
@@ -296,12 +303,12 @@ function ZoomRun(table::ZoomTable, particles; mesh, Ωm::Real, mode::Symbol = :l
     D0, dD0 = growth_at(gm, a0)
     y0 = zeros(9); eval!(y0, ftab, D0)
     xc0 = y0[1:3]; dxc0 = y0[4:6]
-    pf0 = frame_momentum(a0, Ωm, dxc0, dD0)
+    pf0 = parent ? zeros(3) : frame_momentum(a0, Ωm, dxc0, dD0)
     xp = similar(x); pp = similar(p)
     for j in axes(x, 2), c in 1:3
         d = x[c, j] - xc0[c]
         L !== nothing && (d = _zl_minimg(d, L))
-        xp[c, j] = d; pp[c, j] = p[c, j] - pf0[c]
+        xp[c, j] = parent ? xc0[c] + d : d; pp[c, j] = p[c, j] - pf0[c]
     end
     R_S = table.R_S; R_N = table.R_N; q_c = copy(table.q_c)
     # mesh kernel size
@@ -321,12 +328,27 @@ function ZoomRun(table::ZoomTable, particles; mesh, Ωm::Real, mode::Symbol = :l
         idxS = [j for j in eachindex(s) if s[j] >= R_N && W_all[j] > 0]
         Nfar = Np + 2pad
     end
+    gen = nothing
+    if mode === :oracle && far_method === :generator
+        Ro = R_out === nothing ? 0.4L : Float64(R_out); to = t_out === nothing ? 0.05L : Float64(t_out)
+        zs = zone_split(Np, L; q_c, R_N, R_S, t = tt, offset = 1.0)
+        length(zs.idxN) == length(idxN) || error("zone_split and driver disagree on zone N")
+        sF = zs.s[zs.idxF]
+        Tout = [taper_weight(sj; R = Ro, t = to) for sj in sF]
+        win = zs.wF .* Tout; wrm = zs.wF .* (1 .- Tout)
+        ii = findall(>(0), win); ir = findall(>(0), wrm)
+        gen = (zs = zs, L = L, Np = Np, h = h, l_max = lmf, R_out = Ro, t_out = to, R_proj = 0.0, mesh_factor = mesh_factor,
+               deconv = false, assign_order = 4, image_correction = image_correction, image_mesh = image_mesh,
+               inner_idx = ii, inner_w = win[ii], rem_idx = ir, rem_w = wrm[ir])
+    end
+    ns_img = ns_images === nothing ? (mode === :lpt) : Bool(ns_images)
+    gen_img = (L = L === nothing ? 0.0 : L, V = h^3, l_max = lmf, image_mesh = image_mesh, assign_order = 4)
     Mk = kernel === :spectral_matched ? _good_size(kernel_Mfac * max(N, Nfar)) : 0
     if mode === :oracle && far_method === :mesh
         per = PeriodicPoisson((Np, Np, Np), h, 0.0, fft_flags, false)
         iso = IsolatedPoisson(Nfar, h, 0.0, fft_flags, false; kernel, kernel_M = Mk)
     end
-    org0 = mesh_phase === :aligned ? ntuple(c -> round(Int, xc0[c] / h - (N - 1) / 2) * h - xc0[c], 3) :
+    org0 = parent ? ntuple(c -> round(Int, xc0[c] / h - (N - 1) / 2) * h, 3) : mesh_phase === :aligned ? ntuple(c -> round(Int, xc0[c] / h - (N - 1) / 2) * h - xc0[c], 3) :
                                      ntuple(_ -> -(N - 1) / 2 * h, 3)
     zr = ZoomRun(table, mode, Float64(Ωm), PMSim(; mode = :isolated, N, h, origin = org0, Ωm, x = xp, p = pp, V, a = a0,
                     kernel, kernel_M = Mk, fft_flags),
@@ -335,10 +357,11 @@ function ZoomRun(table::ZoomTable, particles; mesh, Ωm::Real, mode::Symbol = :l
                  table.shell.q, table.shell.V, Float64[], vcat([table.shell.psi1, table.shell.psi2], table.shell.psi_higher),
                  oracle, idxN, idxS, W_all, per, iso, pad, Np, Float64(proj_pad),
                  R_out === nothing ? 0.5 * (L === nothing ? 0.0 : L) : Float64(R_out),
-                 t_out === nothing ? 4h : Float64(t_out), kernel, false, Dict{Symbol,Any}())
+                 t_out === nothing ? 4h : Float64(t_out), kernel, parent, gen, gen_img, ns_img, Dict{Symbol,Any}())
     if mode === :lpt
         n = length(table.shell.V)
-        zr.shell_W = shell_weighted ? ones(n) :
+        sw = shell_weighted === nothing ? haskey(table.provenance, "generator") : Bool(shell_weighted)  # generate_table stores V·W_S
+        zr.shell_W = sw ? ones(n) :
             [taper_weight(sqrt(sum(c -> (L === nothing ? table.shell.q[c, j] - q_c[c] : _zl_minimg(table.shell.q[c, j] - q_c[c], L))^2, 1:3));
                           R = R_S, t = tt) for j in 1:n]
     end
@@ -346,7 +369,7 @@ function ZoomRun(table::ZoomTable, particles; mesh, Ωm::Real, mode::Symbol = :l
     sim.pre! = (s_, a) -> _prepare!(zr, a)
     sim.extra_source! = (rho, a) -> _extra_source!(zr, rho, a)
     sim.extra_accel! = (acc, xx, a) -> _extra_accel!(zr, acc, xx, a)
-    sim.ball = (center = (0.0, 0.0, 0.0), R = R_S, t = tt)
+    sim.ball = parent ? (center = (a -> zr.xc), R = R_S, t = tt) : (center = (0.0, 0.0, 0.0), R = R_S, t = tt)
     return zr
 end
 
@@ -355,8 +378,9 @@ function _prepare!(zr::ZoomRun, a)
     sim = zr.sim; h = sim.h; N = sim.N[1]
     D, dDda, xc, dxc, ddxc = _g_frame_state(zr, a)
     zr.a_cur = a; zr.xc = xc
-    zr.pf = frame_momentum(a, zr.Ωm, dxc, dDda)
-    zr.gff = frame_force(a, zr.Ωm, D, dDda, dxc, ddxc)
+    zr.pf = zr.parent ? zeros(3) : frame_momentum(a, zr.Ωm, dxc, dDda)
+    zr.gff = zr.parent ? zeros(3) : frame_force(a, zr.Ωm, D, dDda, dxc, ddxc)
+    zr.parent ? (sim.origin = ntuple(c -> round(Int, xc[c] / h - (N - 1) / 2) * h, 3)) :
     sim.origin = zr.mesh_phase === :aligned ?
         ntuple(c -> round(Int, xc[c] / h - (N - 1) / 2) * h - xc[c], 3) : ntuple(_ -> -(N - 1) / 2 * h, 3)
     L = zr.box
@@ -371,27 +395,37 @@ function _prepare!(zr::ZoomRun, a)
             end
             d = v - xc[c]
             L !== nothing && (d = _zl_minimg(d, L))
-            xS[c, j] = d
+            xS[c, j] = zr.parent ? xc[c] + d : d
         end
         zr.xS = xS; zr.VS = zr.shell_V .* zr.shell_W
         a_vec = zeros(size(zr.table.alm, 1)); eval!(a_vec, zr.atab, D)
         zr.alm = a_vec[1:(zr.lmax_far+1)^2]
+        if zr.ns_images
+            xN = zr.parent ? sim.x .- xc : sim.x
+            rN = maximum(sqrt(xN[1, j]^2 + xN[2, j]^2 + xN[3, j]^2) for j in 1:size(xN, 2))
+            relS = zr.parent ? zr.xS .- xc : zr.xS
+            rel = hcat(xN, relS); wts = vcat(ones(size(xN, 2)), zr.VS ./ sim.h^3)
+            a_ns = _ns_images(zr, rel, wts, xc, rN + sim.h)
+            zr.diag[:a_ns] = a_ns; zr.alm = zr.alm .+ a_ns
+        end
     else
         Xp = zr.rec(a)
         idx = zr.idxS
         xS = Matrix{Float64}(undef, 3, length(idx))
         for (k, j) in enumerate(idx), c in 1:3
-            xS[c, k] = _zl_minimg(Xp[c, j] - xc[c], L)
+            xS[c, k] = zr.parent ? xc[c] + _zl_minimg(Xp[c, j] - xc[c], L) : _zl_minimg(Xp[c, j] - xc[c], L)
         end
         zr.xS = xS; zr.VS = zr.rec.V[idx] .* zr.W_all[idx]
         # projection sphere
         rmax = 0.0
         for j in 1:size(sim.x, 2)
-            rmax = max(rmax, sqrt(sim.x[1, j]^2 + sim.x[2, j]^2 + sim.x[3, j]^2))
+            o1 = zr.parent ? xc[1] : 0.0; o2 = zr.parent ? xc[2] : 0.0; o3 = zr.parent ? xc[3] : 0.0
+            rmax = max(rmax, sqrt((sim.x[1, j] - o1)^2 + (sim.x[2, j] - o2)^2 + (sim.x[3, j] - o3)^2))
         end
         Rp = rmax + zr.proj_pad * h
         zr.diag[:Rp] = Rp
-        zr.alm = zr.far_method === :mesh ? _oracle_far_mesh(zr, Xp, a, xc, Rp) : _oracle_far_direct(zr, Xp, a, xc, Rp)
+        zr.alm = zr.far_method === :mesh ? _oracle_far_mesh(zr, Xp, a, xc, Rp) :
+                 zr.far_method === :generator ? _oracle_far_generator(zr, Xp, xc) : _oracle_far_direct(zr, Xp, a, xc, Rp)
     end
     return nothing
 end
@@ -413,7 +447,7 @@ end
 function _extra_accel!(zr::ZoomRun, acc, x, a)
     lm = min(zr.lmax_far, lmax_of(zr.alm))
     if lm >= zr.lmin_far
-        g = eval_accel(zr.alm, x; lmin = zr.lmin_far, lmax = lm)
+        g = eval_accel(zr.alm, zr.parent ? x .- zr.xc : x; lmin = zr.lmin_far, lmax = lm)
         acc .+= g
     end
     @inbounds for j in axes(acc, 2), c in 1:3
@@ -468,7 +502,64 @@ function _oracle_far_mesh(zr::ZoomRun, Xp, a, xc, Rp)
 end
 Nfar_(zr::ZoomRun) = zr.iso.N
 
-# --- oracle far field, brief-literal: direct inner sum + periodic remainder of F = V(1−W) elements
+# --- oracle far field via the production generator (generator.jl): same function as the table, on PARENT positions
+function _oracle_far_generator(zr::ZoomRun, Xp, xc)
+    S = zr.gen; zs = S.zs; L = S.L; hm = L / (S.mesh_factor * S.Np)
+    n = length(zs.idxF); Xrel = Matrix{Float64}(undef, 3, n)
+    for (e, j) in enumerate(zs.idxF), c in 1:3
+        Xrel[c, e] = _zl_minimg(Xp[c, j] - xc[c], L)
+    end
+    rmin = S.R_out - S.t_out / 2
+    for e in S.rem_idx
+        rmin = min(rmin, sqrt(Xrel[1, e]^2 + Xrel[2, e]^2 + Xrel[3, e]^2))
+    end
+    Rz = rmin - sqrt(3.0) * (S.assign_order / 2) * hm
+    Rp = min(0.5 * (zs.R_S + Rz), Rz - 0.25 * (Rz - zs.R_N))
+    S2 = merge(S, (R_proj = Rp,))
+    alm, Rv, info = far_field_core(S2, Xrel, xc)
+    zr.diag[:Rp] = Rp; zr.diag[:Rvalid] = Rv; zr.diag[:a_gen] = copy(alm)
+    if zr.ns_images
+        sel = findall(>(0), zr.W_all)
+        rel = Matrix{Float64}(undef, 3, length(sel))
+        for (k, j) in enumerate(sel), c in 1:3
+            rel[c, k] = _zl_minimg(Xp[c, j] - xc[c], zr.gen.L)
+        end
+        a_ns = _ns_images(zr, rel, zr.W_all[sel], xc, Rp)
+        zr.diag[:a_ns] = a_ns
+        alm = alm .+ a_ns
+    end
+    return alm
+end
+
+# periodic images of the compact neutral set N∪S (weights V·W_j, minus the analytic profile W_S(r)): Φ_per,L − Φ_per,3L,
+# exactly the generator's inner-set image construction (`_image_correction`) applied to b1 = N∪S.
+function _ns_images(zr::ZoomRun, rel::AbstractMatrix, wts::AbstractVector, xc, Rp)
+    S = zr.gen_img; L = S.L; V = S.V; lmax = S.l_max
+    Xa = rel .+ (xc .+ L)
+    M = S.image_mesh; hm = L / M; M3 = 3M
+    rho = _assign_periodic(Xa, wts, 3L, M3, V, S.assign_order)
+    c3 = xc .+ L
+    prof = zeros(M3, M3, M3)
+    for k in 1:M3, j in 1:M3, i in 1:M3
+        r = sqrt(((i - 1) * hm - c3[1])^2 + ((j - 1) * hm - c3[2])^2 + ((k - 1) * hm - c3[3])^2)
+        prof[i, j, k] = taper_weight(r; R = zr.R_S, t = zr.taper_t)
+    end
+    Φ3 = _poisson_periodic(rho, prof, 3L; deconv = false)
+    rhoL = zeros(M, M, M); profL = zeros(M, M, M)
+    for k in 1:M3, j in 1:M3, i in 1:M3
+        rhoL[mod1(i, M), mod1(j, M), mod1(k, M)] += rho[i, j, k]
+        profL[mod1(i, M), mod1(j, M), mod1(k, M)] += prof[i, j, k]
+    end
+    ΦL = _poisson_periodic(rhoL, profL, L; deconv = false)
+    nθ = 2lmax + 2; nφ = 4lmax + 4
+    Xs, _ = sphere_quadrature(Rp, nθ, nφ)
+    Xq = Xs .+ xc
+    v3 = _interp6(Φ3, Xq .+ L, 3L)
+    vL = _interp6(ΦL, Xq .- L .* floor.(Xq ./ L), L)
+    return project_sphere(reshape(vL .- v3, nθ, nφ), Rp; lmax)
+end
+
+# --- oracle far field, brief-literal (CROSS-CHECK ONLY: omits the periodic images of the inner set): direct inner sum + periodic remainder of F = V(1−W) elements
 function _oracle_far_direct(zr::ZoomRun, Xp, a, xc, Rp)
     rec = zr.rec; W = zr.W_all
     sel = findall(<(1), W)
@@ -492,7 +583,7 @@ end
 
 "Zone-N positions in the parent frame (x = x′ + x_c(a)), wrapped into [0,L) when `box` is known and `wrap`."
 function positions(zr::ZoomRun; wrap::Bool = true)
-    x = zr.sim.x .+ zr.xc
+    x = zr.parent ? copy(zr.sim.x) : zr.sim.x .+ zr.xc
     if wrap && zr.box !== nothing
         x .= mod.(x, zr.box)
     end

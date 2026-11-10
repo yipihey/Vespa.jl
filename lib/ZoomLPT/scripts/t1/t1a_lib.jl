@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "t1common.jl"))
 const PARENT_CACHE = Dict{Any,Any}()
 function t1a(; Np = 32, nsteps = 40, σ0 = 0.04, Ωm = 0.31, lmax = 24, kernel = :spectral_matched, mesh_phase = :aligned,
              far_method = :mesh, a0 = 0.02, Nz = 0, seed = 11, verbose = true, proj_pad = 1.0, lmin_far = 1, taper_mult = 4.0,
-             steps_zoom = nothing, kernel_Mfac = 8, do_run = true, w_frac = 0.12, RN_frac = 0.25, R_out = nothing)
+             steps_zoom = nothing, kernel_Mfac = 8, do_run = true, w_frac = 0.12, RN_frac = 0.25, R_out = nothing, zkw = (;))
     h = 1.0; L = Np * h
     a_list = exp.(range(log(a0), 0.0; length = nsteps + 1))
     key = (Np, nsteps, σ0, seed, Ωm, a0)
@@ -21,7 +21,7 @@ function t1a(; Np = 32, nsteps = 40, σ0 = 0.04, Ωm = 0.31, lmax = 24, kernel =
     gm = ZL.GrowthMemo(Ωm); D0, dD0 = ZL.growth_at(gm, a0)
     pz = a0^3 * ZL.pm_E(a0, Ωm) * dD0 .* ψ[:, idxN]
     zr = ZL.ZoomRun(table, (x = x0, p = pz, V = sim.V[idxN], a = a0); mesh = (N = Nz, h = h), Ωm, mode = :oracle,
-                    oracle_source = rec, lmax_far = lmax, kernel, mesh_phase, far_method, taper_t = tt, proj_pad, lmin_far, kernel_Mfac, R_out)
+                    oracle_source = rec, lmax_far = lmax, kernel, mesh_phase, far_method, taper_t = tt, proj_pad, lmin_far, kernel_Mfac, R_out, zkw...)
     ZL.compute_accel!(zr.sim, a0)
     out = []
     e0 = zoom_errors(zr, rec, idxN, 1); push!(out, (a0, e0))

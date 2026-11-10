@@ -76,6 +76,13 @@ end
     # output in the parent frame is wrapped and mesh-sizing errors are explicit
     xo = ZL.positions(r.zr)
     @test all(0 .<= xo .< L)
+    # parent-coordinate integration (default) vs the fictitious-frame mode: both reproduce the parent; Δx of the parent mode
+    # does not depend on the number of steps (no analytic-frame vs leapfrog mismatch)
+    rf = t1a(; kwcfg..., zkw = (frame_mode = :frame,))
+    ef = rf.out[end][2]
+    _zsay(@sprintf("frame mode: end Δx %.2e Δg %.2e ; parent mode: end Δx %.2e Δg %.2e", ef.dx, ef.g, e1.dx, e1.g))
+    @test ef.dx < 3e-3 && ef.g < 2e-3
+    @test e1.dx <= ef.dx
     @test_throws ErrorException begin
         z = t1a(; kwcfg..., Nz = 24, nsteps = 2, do_run = true)
     end

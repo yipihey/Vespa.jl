@@ -503,12 +503,25 @@ elements with weight > 1e-3.  `info` (NamedTuple): `R_zero` (radius inside which
 vanishes), `R_proj`, `a_direct`, `a_rem`, `a_img` (the three contributions).
 """
 function far_field(S::ZoomSetup, D::Real)
-    zs = S.zs; L = S.L; V = zs.V
+    zs = S.zs
     xc, _, _ = frame_center(S, D)
     shift = xc .- zs.q_c                               # x_c − q_c
-    idxF = zs.idxF
-    Ψ = _displacement(S.P, idxF, D)
-    Xrel = zs.q[:, idxF] .- zs.q_c .+ Ψ .- shift       # x_j − x_c (unwrapped frame)
+    Ψ = _displacement(S.P, zs.idxF, D)
+    Xrel = zs.q[:, zs.idxF] .- zs.q_c .+ Ψ .- shift    # x_j − x_c (unwrapped frame)
+    return far_field_core(S, Xrel, xc)
+end
+
+"""
+    far_field_core(S, Xrel, xc) -> (alm, R_valid, info)
+
+The far-field evaluation for GIVEN positions of the zone-F elements `Xrel[:, e]` = x_e − x_c (unwrapped about
+the centre, e indexing `S.zs.idxF`) and expansion centre `xc`.  `S` is a `ZoomSetup` or any object with the
+properties `zs, L, l_max, R_out, t_out, R_proj, mesh_factor, deconv, assign_order, image_correction, image_mesh,
+inner_idx, inner_w, rem_idx, rem_w, Np`.  Used by `far_field` (LPT positions) and by the oracle zoom (parent
+N-body positions).
+"""
+function far_field_core(S, Xrel::AbstractMatrix, xc::AbstractVector)
+    zs = S.zs; L = S.L; V = zs.V
     # R_valid
     Rv = Inf
     for e in axes(Xrel, 2)
@@ -545,7 +558,7 @@ function far_field(S::ZoomSetup, D::Real)
     return alm, Rv, (; R_zero, R_proj, a_direct=a_dir, a_rem, a_img, rmin_rem=rmin)
 end
 
-function _image_correction(S::ZoomSetup, Xrel, xc, Xs, R_proj, nθ, nφ)
+function _image_correction(S, Xrel, xc, Xs, R_proj, nθ, nφ)
     L = S.L; V = S.zs.V
     M = S.image_mesh; hm = L / M; M3 = 3M
     X3 = Xrel[:, S.inner_idx] .+ xc .+ L                 # absolute position + L, in the [0,3L) box
