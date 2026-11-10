@@ -239,6 +239,41 @@ All values are in units of rms over zone N.
 
 **Open:** a 1 h⁻¹Mpc, 512³ box would resolve 1e5 M☉ halos with ~100 particles, while missing ~20 % of σ²(R_L). It costs about 1.5 GPU-minutes and is deferred to T4.
 
+### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
+**Setup:**
+- **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
+  - Cosmology: Planck 2018 (EE+BAO+SN).
+  - δ: a MUSIC2 PANPHASIA unigrid run with a fresh descriptor.
+  - Initial conditions: 2LPT at z = 49 (`parent_ics`); 200 steps in ln a, with outputs at z = 1, 0.5 and 0.
+- **Targets:**
+  - the 10 most massive FoF halos at z = 0 (b = 0.2), separated by > 30 h⁻¹Mpc;
+  - 5 random Lagrangian points with R_L = 4.
+  - R_L is the 90th-percentile Lagrangian radius of the halo's particles.
+- **Zoom:**
+  - R_N = R_L + B, with B ∈ {5, 10, 15} h⁻¹Mpc; w = 0.64 R_N (from T1a); t = 4h; l_max = 24.
+  - Outside: 3LPT filtered with a super-Gaussian, n = 6, k_c = Λ(z_end = 0) = 0.245 h/Mpc (the report-I rule), from `generate_table`.
+  - Same mesh spacing, matched kernel, parent-coordinate mode, same step list as the parent.
+- **Controls, run for every target:**
+  1. the oracle zoom (outside from the parent N-body), which measures the machinery;
+  2. a chaos floor: the parent rerun with initial positions perturbed by 1e-6 h_mesh (random);
+  3. order and filter variants of the LPT outside (2LPT, 7LPT, unfiltered; post hoc, for D-order and D-filter).
+- **Matching:** halos are matched between runs by particle IDs.
+
+**Pass criteria** at the primary B = 10. Each is the median over the 10 cluster targets, and every one must hold.
+
+| | Quantity | z = 1 and 0.5 | z = 0 |
+|---|---|---|---|
+| C1 | target centre (shrinking-sphere centre of its z = 0 FoF particles), zoom − parent | ≤ 0.1 h_mesh | ≤ 0.25 h_mesh |
+| C2 | target FoF mass, \|ΔM/M\| | ≤ 1 % | ≤ 3 % |
+| C3 | spherical density profile, radial bins ≥ 2 cells inside R_200: rms Δln ρ | ≤ 0.02 | ≤ 0.05 |
+| C4 | median particle displacement difference of the target's particles | ≤ 0.1 h_mesh | ≤ 0.5 h_mesh |
+| C5 | drift: Δ of the zone-N centre of mass (N-body), all output z | ≤ 0.1 h_mesh | ≤ 0.1 h_mesh |
+| C6 | Eulerian sphere of radius R_N/2 about the parent target centre: max \|ΔCDF\| of the CIC density PDF | ≤ 0.02 | ≤ 0.02 |
+
+**Reported for every quantity:** the oracle and chaos-floor values, B = 5 and 15, and the random points. If the oracle itself fails a criterion, the failure is attributed to the machinery and reported as such.
+
+**Not frozen:** the order and filter variants are diagnostics, chosen post hoc, and are reported as such.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
