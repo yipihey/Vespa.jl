@@ -14,6 +14,8 @@ Work packages (one file group each, see docs/adr/0007-zoom-lpt-outside.md):
 - multipoles.jl, timetable.jl, ball.jl, schema.jl — WP-A (T0 math + storage)
 - pm.jl                                            — WP-B (reference PM: isolated + periodic)
 - musicfields.jl                                   — WP-C (MUSIC2/PANPHASIA field extraction)
+- generator.jl                                     — WP-D (zone split, LPT elements, a_lm(D) table)
+- zoom.jl                                          — WP-E (zoom driver, oracle control)
 """
 module ZoomLPT
 
@@ -29,5 +31,9 @@ include("schema.jl")
 include("pm.jl")
 # WP-C
 include("musicfields.jl")
+# WP-D (table generator; nLPT via the DiscoDJNative package extension)
+include("generator.jl")
+# WP-E (zoom driver, oracle control, T1)
+include("zoom.jl")
 
 end # module
