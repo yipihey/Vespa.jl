@@ -335,6 +335,12 @@ The power-weighted deficit is 9.7 % plain and 4.1 % deconvolved.
 
 **Status:** T1b, T1c, T1b′ and T1c′ are not passed. The oracle passes T1a, T1b and T1c, so the coupling machinery is verified. Zoom-to-parent parity of an exact LPT outside at 1e-3 to 1e-4 is limited by the mesh reference: the growth deficit, the PM-HA second-order mismatch, and far-force anisotropy of ~2e-3 at w ≈ 10 cells. **How to treat the gate is put to T. Abel.**
 
+**T1 closed by T. Abel's decision (2026-11-10).**
+- T1b, T1c and T1b′ are recorded as **failed for reference-limited reasons**.
+- The oracle passes of T1a, T1b and T1c are accepted as the machinery gate.
+- T2a proceeds with its frozen criteria once the table's l = 4 image-term fix lands.
+- The parent's own growth deficit and far-force anisotropy are reported separately in T2a.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
