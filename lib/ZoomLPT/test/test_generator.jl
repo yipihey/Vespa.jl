@@ -87,8 +87,8 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
         @test maximum(abs, a .- b) < 1e-9 * maximum(abs, b)
     end
 
-    S = ZL.ZoomSetup(f; q_c, R_N=6.0, w=8.0, order=3, l_max=16)   # defaults: PCS, mesh_factor 2, image correction on
-    @test S.image_correction && S.assign_order == 4 && S.mesh_factor == 2
+    S = ZL.ZoomSetup(f; q_c, R_N=6.0, w=8.0, order=3, l_max=16)   # defaults: PCS, mesh_factor 3, image correction on
+    @test S.image_correction && S.assign_order == 4 && S.mesh_factor == 3
     zs = S.zs
     @testset "zones and ICs" begin
         @test length(zs.idxN) + length(zs.idxS) > 0
@@ -136,52 +136,54 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
 
     # --- far field against Ewald ---
     rep = Dict{String,Any}()
-    @testset "far field vs Ewald" begin
-        rng = MersenneTwister(5); npts = 24
-        pts = zeros(3, npts)
-        for i in 1:npts
-            v = randn(rng, 3); v ./= norm(v); pts[:, i] = v .* (zs.R_N * rand(rng)^(1 / 3))
-        end
-        for D in (0.3, 1.0)
+    @testset "far field vs Ewald (zone-N particle positions incl. the edge)" begin
+        rng = MersenneTwister(5)
+        # targets: the outermost zone-N elements (r → R_N) plus a random subset of the rest
+        order_s = sortperm(zs.s[zs.idxN]; rev=true)
+        pick = unique(vcat(order_s[1:40], randperm(rng, length(zs.idxN))[1:40]))
+        Qb = 4π * ZL.TaperProfile(zs.R_S, zs.t).Q
+        dQF = sum(zs.V .* zs.wF) - (L^3 - Qb)       # lattice-vs-analytic mass; see header
+        for D in (0.04, 1.0)
             alm, Rv, info = ZL.far_field(S, D)
             xc, _, _ = ZL.frame_center(S, D)
-            shiftv = xc .- zs.q_c
-            # F-only reference: displaced F elements minus the profile centred at x_c(D) (= lattice shifted by x_c − q_c)
+            Ψn = ZL.displacement(S.shapes, zs.idxN, D)
+            pts = (zs.q[:, zs.idxN] .+ Ψn)[:, pick] .- xc
+            rr = vec(sqrt.(sum(abs2, pts; dims=1)))
             Ψ = ZL.displacement(S.shapes, zs.idxF, D)
-            Xd = zs.q[:, zs.idxF] .+ Ψ; Xu = zs.q[:, zs.idxF] .+ shiftv
-            gref = ewald_accel(hcat(Xd, Xu), vcat(zs.V .* zs.wF, -zs.V .* zs.wF), pts .+ xc, L)
+            # exact F-only field: Ewald of the displaced F elements (k = 0 dropped) + periodic analytic W_S ball
+            # (iso ball + Q_b (Ewald point charge - isolated point charge)); the linear dQ_F background is removed
+            gF = ewald_accel(zs.q[:, zs.idxF] .+ Ψ, zs.V .* zs.wF, pts .+ xc, L)
+            gpt = ewald_accel(reshape(xc, 3, 1), [Qb], pts .+ xc, L)
+            giso = -Qb .* pts ./ (4π .* reshape(rr, 1, :) .^ 3)
+            gref = gF .- pts ./ 3 .+ (gpt .- giso) .- dQF .* pts ./ (3L^3)
             gtab = ZL.eval_accel(alm, pts)
-            # full LPT field of ALL elements at the same points (scale)
-            allidx = collect(1:Np^3); Ψa = ZL.displacement(S.shapes, allidx, D)
-            gfull = ewald_accel(hcat(zs.q .+ Ψa, zs.q .+ shiftv), vcat(fill(zs.V, Np^3), fill(-zs.V, Np^3)), pts .+ xc, L)
             rms(g) = sqrt(mean(sum(abs2, g; dims=1)))
-            e_full = maximum(norm.(eachcol(gtab .- gref))) / rms(gfull)
+            gN = D * sqrt(mean(sum(abs2, S.P[1][zs.idxN, :]; dims=2)))     # linear-theory force on zone N
+            e_N = maximum(norm.(eachcol(gtab .- gref))) / gN
             e_far = maximum(norm.(eachcol(gtab .- gref))) / rms(gref)
-            rep["err_full_$D"] = e_full; rep["err_far_$D"] = e_far; rep["rms_far_over_full_$D"] = rms(gref) / rms(gfull)
+            rep["err_N_$D"] = e_N; rep["err_far_$D"] = e_far; rep["rms_gF_over_gN_$D"] = rms(gref) / gN
             rep["R_valid_$D"] = Rv; rep["R_zero_$D"] = info.R_zero; rep["R_proj_$D"] = info.R_proj
-            GEN_REPORT && println("D=$D  max|Δg|/rms(g_full)=$e_full  /rms(g_F)=$e_far  rms(gF)/rms(gfull)=$(rms(gref)/rms(gfull))  Rv=$Rv R_zero=$(info.R_zero) R_proj=$(info.R_proj)")
-            @test e_full < 1e-3
-            @test e_far < 1e-2
+            GEN_REPORT && println("D=$D  max|Δg|/(D rms ψ1)=$e_N  /rms(g_F)=$e_far  rms(gF)/gN=$(rms(gref)/gN)  Rv=$Rv R_zero=$(info.R_zero) R_proj=$(info.R_proj)")
+            @test e_far < 5e-3
             @test Rv > zs.R_N
             # the remainder source vanishes inside R_zero
             M = S.mesh_factor * Np
-            Xr = (zs.q[:, zs.idxF] .- zs.q_c .+ Ψ .- shiftv)[:, S.rem_idx]
+            Xr = (zs.q[:, zs.idxF] .- zs.q_c .+ Ψ .- (xc .- zs.q_c))[:, S.rem_idx]
             rho = ZL._assign_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, zs.V, S.assign_order)
-            prof = ZL._profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t)
+            prof = ZL._profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t, order=S.assign_order)
             hm = L / M; mx = 0.0
             for k in 1:M, j in 1:M, i in 1:M
                 d = [(i - 1) * hm, (j - 1) * hm, (k - 1) * hm] .- xc; d .-= L .* round.(d ./ L)
                 norm(d) < info.R_zero && (mx = max(mx, abs(rho[i, j, k] - prof[i, j, k])))
             end
-            @test mx == 0.0
+            @test mx < 1e-12
             # l = 2 (tide) vs l ≥ 3 at the region edge
             edge = zeros(3, 60)
             for i in 1:60; v = randn(rng, 3); edge[:, i] = zs.R_N .* v ./ norm(v); end
             g1 = ZL.eval_accel(alm, edge; lmin=1, lmax=1); g2 = ZL.eval_accel(alm, edge; lmin=2, lmax=2)
             g3 = ZL.eval_accel(alm, edge; lmin=3, lmax=S.l_max)
-            gs = rms(ZL.ball_accel(edge, zs.R_N))
             rep["edge_l1_$D"] = rms(g1); rep["edge_l2_$D"] = rms(g2); rep["edge_l3p_$D"] = rms(g3)
-            GEN_REPORT && println("   edge |g| rms: l=1 $(rms(g1))  l=2 $(rms(g2))  l>=3 $(rms(g3))  (uniform-ball self-gravity scale R_N/3 = $(zs.R_N/3))")
+            GEN_REPORT && println("   edge |g| rms: l=1 $(rms(g1))  l=2 $(rms(g2))  l>=3 $(rms(g3))")
             @test rms(g3) < rms(g2)
         end
     end

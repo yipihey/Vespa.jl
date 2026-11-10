@@ -305,7 +305,7 @@ end
 
 """
     ZoomSetup(f::LinearField; q_c, R_N, w=nothing, R_S=nothing, t=4h, order=3, k_c=Inf, n=4.0,
-              l_max=24, R_out=0.4L, t_out=0.05L, R_proj=0.0, mesh_factor=2, deconv=false,
+              l_max=24, R_out=0.4L, t_out=0.05L, R_proj=0.0, mesh_factor=3, deconv=false,
               image_correction=true, shapes=nothing)
 
 `R_S = R_N + w` (give either).  `shapes` may supply precomputed FILTERED shapes (same `order`,
@@ -314,7 +314,7 @@ remainder source vanishes (`info.R_zero`, estimated at D = 0.5 and 1).
 """
 function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=nothing, order::Int=3,
                    k_c::Real=Inf, n::Real=4.0, l_max::Int=24, R_out=nothing, t_out=nothing,
-                   R_proj::Real=0.0, mesh_factor::Int=2, deconv::Bool=false,
+                   R_proj::Real=0.0, mesh_factor::Int=3, deconv::Bool=false,
                    assign::Symbol=:pcs, image_correction::Bool=true, image_mesh::Int=48, shapes=nothing)
     Np = npart(f); L = f.L; h = L / Np
     RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
@@ -323,6 +323,8 @@ function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=not
     to = t_out === nothing ? 0.05L : Float64(t_out)
     RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2: the inner part is empty/thin" RS tt Ro to
     Ro + to / 2 < L / 2 || throw(ArgumentError("R_out + t_out/2 must be < L/2 (profile ball must fit the box)"))
+    (f.offset == 1.0 && iseven(mesh_factor)) &&
+        @warn "mesh_factor is even with the cell-centred lattice: the elements sit exactly on mesh nodes and the assignment comb gives l = 4, 6, 8 errors (~1e-3 of rms g_N); use an odd mesh_factor (default 3)" mesh_factor
     zs = zone_split(Np, L; q_c, R_N, R_S=RS, t=tt, offset=f.offset)
     sh = shapes === nothing ? lpt_shapes(f; order, k_c, n) : shapes
     P = _flat(sh)
@@ -414,18 +416,70 @@ _cic_periodic(X, w, L, M, V) = _assign_periodic(X, w, L, M, V, 2)
 _assign_order(sym::Symbol) = sym === :cic ? 2 : sym === :tsc ? 3 : sym === :pcs ? 4 :
     throw(ArgumentError("assign must be :cic, :tsc or :pcs"))
 
-# radial remainder profile (1 − W_S(r))(1 − T_out(r)) about xc on the node mesh (minimum image), k=0 irrelevant
-function _profile_mesh(M::Int, L::Real, xc, R_out::Real, t_out::Real; R_S::Real=0.0, t::Real=0.0)
-    hm = L / M
-    d1 = [(i - 1) * hm - xc[1] for i in 1:M]; d1 .-= L .* round.(d1 ./ L)
-    d2 = [(i - 1) * hm - xc[2] for i in 1:M]; d2 .-= L .* round.(d2 ./ L)
-    d3 = [(i - 1) * hm - xc[3] for i in 1:M]; d3 .-= L .* round.(d3 ./ L)
+# B-spline assignment kernels K_P(u) (unit mesh spacing; ∫K = 1), P = 2, 3, 4
+@inline function _bspline(u, ::Val{P}) where {P}
+    a = abs(u)
+    P == 2 && return a < 1 ? 1 - a : 0.0
+    P == 3 && return a < 0.5 ? 0.75 - a * a : a < 1.5 ? 0.5 * (1.5 - a)^2 : 0.0
+    return a < 1 ? (4 - 6a * a + 3a^3) / 6 : a < 2 ? (2 - a)^3 / 6 : 0.0
+end
+
+"""
+    _profile_smooth(M, Lbox, c, pf, tapers, order; sub=2) -> M³ array
+
+K_P * pf sampled on the nodes (i−1)·Lbox/M of an M³ mesh, where `pf(r)` is the radial profile about `c`
+(minimum image in the box) and K_P is the SAME separable B-spline used to assign the elements.  Subtracting this
+instead of the point-sampled profile makes the (cubic-anisotropic) assignment smoothing cancel between elements and
+profile; with the point-sampled profile the D → 0 residual was an l = 4, 8 floor.  Only nodes within
+`tapers`' layers (list of (R, t)) are convolved (midpoint rule, `sub` samples per mesh cell and axis); the rest is
+`pf` itself (locally constant).
+"""
+function _profile_smooth(M::Int, Lbox::Real, c, pf, tapers, order::Int; sub::Int=2)
+    hm = Lbox / M; P = order; hw = P / 2
+    ns = P * sub
+    u = [-hw + (m - 0.5) / sub for m in 1:ns]
+    wk = [_bspline(x, Val(P)) / sub for x in u]
+    wk3(a, b, d) = wk[a] * wk[b] * wk[d]
     prof = zeros(M, M, M)
-    @inbounds for k in 1:M, j in 1:M, i in 1:M
-        r = sqrt(d1[i]^2 + d2[j]^2 + d3[k]^2)
-        prof[i, j, k] = (1 - taper_weight(r; R=R_out, t=t_out)) * (R_S > 0 ? 1 - taper_weight(r; R=R_S, t=t) : 1.0)
+    pad = sqrt(3.0) * hw * hm
+    Threads.@threads for k in 1:M
+        z = (k - 1) * hm
+        for j in 1:M, i in 1:M
+            x = (i - 1) * hm; y = (j - 1) * hm
+            d1 = x - c[1]; d1 -= Lbox * round(d1 / Lbox)
+            d2 = y - c[2]; d2 -= Lbox * round(d2 / Lbox)
+            d3 = z - c[3]; d3 -= Lbox * round(d3 / Lbox)
+            r = sqrt(d1^2 + d2^2 + d3^2)
+            near = false
+            for (R, t) in tapers
+                abs(r - R) < t / 2 + pad && (near = true; break)
+            end
+            if !near
+                prof[i, j, k] = pf(r)
+            else
+                acc = 0.0
+                for c3 in 1:ns
+                    e3 = d3 + u[c3] * hm
+                    for c2 in 1:ns
+                        e2 = d2 + u[c2] * hm; w23 = wk[c2] * wk[c3]
+                        for c1 in 1:ns
+                            e1 = d1 + u[c1] * hm
+                            acc += w23 * wk[c1] * pf(sqrt(e1 * e1 + e2 * e2 + e3 * e3))
+                        end
+                    end
+                end
+                prof[i, j, k] = acc
+            end
+        end
     end
     return prof
+end
+
+# radial remainder profile (1 − W_S(r))(1 − T_out(r)) about xc (assignment-smoothed)
+_rem_profile(r, R_out, t_out, R_S, t) = (1 - taper_weight(r; R=R_out, t=t_out)) * (1 - taper_weight(r; R=R_S, t))
+_inner_profile(r, R_out, t_out, R_S, t) = taper_weight(r; R=R_out, t=t_out) * (1 - taper_weight(r; R=R_S, t))
+function _profile_mesh(M::Int, L::Real, xc, R_out::Real, t_out::Real; R_S::Real, t::Real, order::Int=4)
+    return _profile_smooth(M, L, xc, r -> _rem_profile(r, R_out, t_out, R_S, t), ((R_out, t_out), (R_S, t)), order)
 end
 
 # periodic Poisson ∇²Φ = src (continuous −1/k², k=0 dropped); optional CIC deconvolution of
@@ -447,7 +501,7 @@ function _poisson_periodic(rho::Array{Float64,3}, prof::Array{Float64,3}, L::Rea
                 wc = (sx == 0 ? 1.0 : (sin(sx) / sx)^order) * (sy == 0 ? 1.0 : (sin(sy) / sy)^order) *
                      (sz == 0 ? 1.0 : (sin(sz) / sz)^order)
             end
-            out[i, j, k] = -(rh[i, j, k] / wc - ph[i, j, k]) / k2
+            out[i, j, k] = -(rh[i, j, k] - ph[i, j, k]) / (wc * k2)
         end
     end
     return irfft(out, M)
@@ -546,7 +600,7 @@ function far_field_core(S, Xrel::AbstractMatrix, xc::AbstractVector)
     Xabs = Xs .+ xc
     Xabs .-= L .* floor.(Xabs ./ L)
     rho = _assign_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, V, S.assign_order)
-    prof = _profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t)
+    prof = _profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t, order=S.assign_order)
     Φ = _poisson_periodic(rho, prof, L; deconv=S.deconv, order=S.assign_order)
     vals = _interp6(Φ, Xabs, L)
     a_rem = project_sphere(reshape(vals, nθ, nφ), R_proj; lmax=S.l_max)
@@ -564,19 +618,15 @@ function _image_correction(S, Xrel, xc, Xs, R_proj, nθ, nφ)
     X3 = Xrel[:, S.inner_idx] .+ xc .+ L                 # absolute position + L, in the [0,3L) box
     rho = _assign_periodic(X3, S.inner_w, 3L, M3, V, S.assign_order)
     c3 = xc .+ L
-    d(i, c) = (i - 1) * hm - c3[c]
-    prof = zeros(M3, M3, M3)
-    for k in 1:M3, j in 1:M3, i in 1:M3
-        r = sqrt(d(i, 1)^2 + d(j, 2)^2 + d(k, 3)^2)
-        prof[i, j, k] = (1 - taper_weight(r; R=S.zs.R_S, t=S.zs.t)) * taper_weight(r; R=S.R_out, t=S.t_out)
-    end
-    Φ3 = _poisson_periodic(rho, prof, 3L; deconv=false)
+    prof = _profile_smooth(M3, 3L, c3, r -> _inner_profile(r, S.R_out, S.t_out, S.zs.R_S, S.zs.t),
+                           ((S.R_out, S.t_out), (S.zs.R_S, S.zs.t)), S.assign_order)
+    Φ3 = _poisson_periodic(rho, prof, 3L; deconv=false, order=S.assign_order)
     rhoL = zeros(M, M, M); profL = zeros(M, M, M)
     for k in 1:M3, j in 1:M3, i in 1:M3
         rhoL[mod1(i, M), mod1(j, M), mod1(k, M)] += rho[i, j, k]
         profL[mod1(i, M), mod1(j, M), mod1(k, M)] += prof[i, j, k]
     end
-    ΦL = _poisson_periodic(rhoL, profL, L; deconv=false)
+    ΦL = _poisson_periodic(rhoL, profL, L; deconv=false, order=S.assign_order)
     Xa = Xs .+ xc
     v3 = _interp6(Φ3, Xa .+ L, 3L)
     vL = _interp6(ΦL, Xa .- L .* floor.(Xa ./ L), L)
@@ -605,7 +655,9 @@ end
 Evaluate `far_field` and the frame at the `N_t` Chebyshev–Lobatto nodes of `Drange` (D-time, ADR D-time)
 and assemble the `ZoomTable`: `/shell` = zone-S elements (V·W_S, filtered ψ_1..ψ_order; ψ_2 = 0 for
 order 1), optional `/inside_lpt` = zone-N elements, frame arrays (`frame_accel` = d²x_c/dD²), etc.
-Extra `criterion` attributes record R_out, t_out, l_max, mesh/image settings.
+Extra `criterion` attributes record R_out, t_out, l_max, mesh/image settings and `dQ_F` = Σ_F V w_F − (L³ − Q_b),
+the lattice-vs-analytic mass mismatch whose uniform-background field (dQ_F x/(3L³), linear, non-harmonic) is
+deliberately NOT in the table (it cancels against the equal and opposite N∪S term, which the isolated zoom solve also omits).
 """
 function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
                         store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}())
@@ -631,7 +683,8 @@ function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::
     merge!(cosmo, Dict{String,Any}(string(k) => v for (k, v) in cosmology))
     prov = Dict{String,Any}("generator" => "ZoomLPT.generate_table (WP-D)", "lpt" => "DiscoDJNative nLPT, D-time")
     merge!(prov, Dict{String,Any}(string(k) => v for (k, v) in provenance))
-    crit = Dict{String,Any}("R_out" => S.R_out, "t_out" => S.t_out, "l_max" => S.l_max,
+    Qb = 4π * TaperProfile(zs.R_S, zs.t).Q
+    crit = Dict{String,Any}("dQ_F" => sum(zs.V .* zs.wF) - (S.L^3 - Qb), "R_out" => S.R_out, "t_out" => S.t_out, "l_max" => S.l_max,
                             "mesh_factor" => S.mesh_factor, "image_correction" => Int(S.image_correction),
                             "deconv" => Int(S.deconv), "assign_order" => S.assign_order, "R_proj_fixed" => S.R_proj)
     return ZoomTable(; cosmology=cosmo, provenance=prov, q_c=zs.q_c, R_N=zs.R_N, R_S=zs.R_S, criterion=crit,

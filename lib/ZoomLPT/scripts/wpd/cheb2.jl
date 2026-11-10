@@ -1,7 +1,7 @@
 using ZoomLPT, DiscoDJNative, Statistics, LinearAlgebra, Random, FFTW, Printf
 const ZL=ZoomLPT
 pk(k)= 40.0*(k/0.3)^(-1.5)*exp(-(k/3.0)^2)
-for (nm,Np,L,sig,RN,w,mf,as,Nt) in (("T1 s0.6 pcs mf2 Nt24",64,128.0,0.6,0.25*128,0.12*128,2,:pcs,24),("T1 s0.6 pcs mf2 Nt32",64,128.0,0.6,0.25*128,0.12*128,2,:pcs,32))
+for (nm,Np,L,sig,RN,w,mf,as,Nt) in (("T1(L=128) s0.6 pcs mf3",64,128.0,0.6,0.25*128,0.12*128,3,:pcs,16),("T1(L=128) s0.05 pcs mf3",64,128.0,0.05,0.25*128,0.12*128,3,:pcs,16),("WP-E geom (L=64) s0.05 pcs mf3",64,64.0,0.05,16.0,10.24,3,:pcs,16))
   f0=ZL.linear_field_from_seed(Np,L,pk; seed=3); f=ZL.linear_field(f0.delta.*(sig/std(f0.delta));L)
   S=ZL.ZoomSetup(f;q_c=[L/2,L/2,L/2],R_N=RN,w=w,order=3,l_max=24,R_out=0.4L,mesh_factor=mf,assign=as)
   t0=time(); tab=ZL.generate_table(S;N_t=Nt,Drange=(0.05,1.0)); tt=time()-t0
