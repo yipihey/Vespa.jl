@@ -87,7 +87,8 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
         @test maximum(abs, a .- b) < 1e-9 * maximum(abs, b)
     end
 
-    S = ZL.ZoomSetup(f; q_c, R_N=6.0, w=8.0, order=3, l_max=16, image_correction=true)
+    S = ZL.ZoomSetup(f; q_c, R_N=6.0, w=8.0, order=3, l_max=16)   # defaults: PCS, mesh_factor 2, image correction on
+    @test S.image_correction && S.assign_order == 4 && S.mesh_factor == 2
     zs = S.zs
     @testset "zones and ICs" begin
         @test length(zs.idxN) + length(zs.idxS) > 0
@@ -107,6 +108,18 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
         @test pz == p[:, idx] && Vz == V[idx]
         @test xz .- L .* zs.nshift[:, idx] == x[:, idx]
         @test all(sum(abs2, xz .- zs.q_c; dims=1) .< (zs.R_N + 5)^2)   # in the unwrapped frame about q_c
+    end
+
+    @testset "mass assignment" begin
+        rng = MersenneTwister(9); X = 64 .* rand(rng, 3, 500); w = rand(rng, 500)
+        for ord in (2, 3, 4)
+            ρ = ZL._assign_periodic(X, w, 64.0, 16, 8.0, ord)
+            @test sum(ρ) * (64.0 / 16)^3 ≈ 8.0 * sum(w) rtol = 1e-12
+            # first moment conserved (exact for B-splines of order ≥ 2): centre of mass of one particle
+            ρ1 = ZL._assign_periodic(reshape([10.3, 20.7, 31.1], 3, 1), [1.0], 64.0, 16, 64.0 / 16 * 0 + (64.0 / 16)^3, ord)
+            xs = [(i - 1) * 4.0 for i in 1:16]
+            @test sum(ρ1[i, j, k] * xs[i] for i in 1:16, j in 1:16, k in 1:16) ≈ 10.3 rtol = 1e-12
+        end
     end
 
     @testset "frame" begin
@@ -147,14 +160,14 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
             rep["err_full_$D"] = e_full; rep["err_far_$D"] = e_far; rep["rms_far_over_full_$D"] = rms(gref) / rms(gfull)
             rep["R_valid_$D"] = Rv; rep["R_zero_$D"] = info.R_zero; rep["R_proj_$D"] = info.R_proj
             GEN_REPORT && println("D=$D  max|Δg|/rms(g_full)=$e_full  /rms(g_F)=$e_far  rms(gF)/rms(gfull)=$(rms(gref)/rms(gfull))  Rv=$Rv R_zero=$(info.R_zero) R_proj=$(info.R_proj)")
-            @test e_full < 2e-3
-            @test e_far < 2e-2
+            @test e_full < 1e-3
+            @test e_far < 1e-2
             @test Rv > zs.R_N
             # the remainder source vanishes inside R_zero
             M = S.mesh_factor * Np
             Xr = (zs.q[:, zs.idxF] .- zs.q_c .+ Ψ .- shiftv)[:, S.rem_idx]
-            rho = ZL._cic_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, zs.V)
-            prof = ZL._profile_mesh(M, L, xc, S.R_out, S.t_out)
+            rho = ZL._assign_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, zs.V, S.assign_order)
+            prof = ZL._profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t)
             hm = L / M; mx = 0.0
             for k in 1:M, j in 1:M, i in 1:M
                 d = [(i - 1) * hm, (j - 1) * hm, (k - 1) * hm] .- xc; d .-= L .* round.(d ./ L)
@@ -189,7 +202,7 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
             e = maximum(norm.(eachcol(g_t .- g_d))) / sqrt(mean(sum(abs2, g_d; dims=1)))
             rep["cheb_err_$D"] = e
             GEN_REPORT && println("Chebyshev off-node D=$D rel acc err $e; frame err $(norm(xc_t - xc))")
-            @test e < 1e-4     # limited by the CIC kinks of the mesh parts (see direct-part test below)
+            @test e < 1e-6     # mesh parts are C² (PCS) in D; the direct part is analytic (below)
             @test norm(xc_t .- xc) < 1e-10 && norm(d1_t .- d1) < 1e-9 && norm(d2_t .- d2) < 1e-8
         end
         # the exact direct-sum part (analytic in D) interpolates at the WP-A level

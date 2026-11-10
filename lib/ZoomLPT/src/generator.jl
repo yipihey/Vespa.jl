@@ -294,7 +294,9 @@ struct ZoomSetup
     R_proj::Float64                   # 0 → chosen per D
     mesh_factor::Int
     deconv::Bool
+    assign_order::Int                 # 2 CIC, 3 TSC, 4 PCS
     image_correction::Bool
+    image_mesh::Int                   # coarse mesh size of the image correction
     inner_idx::Vector{Int}            # indices into zs.idxF (positions of weight>0 inner elements)
     inner_w::Vector{Float64}          # V-free weights (1−W_S)·T_out
     rem_idx::Vector{Int}
@@ -303,17 +305,17 @@ end
 
 """
     ZoomSetup(f::LinearField; q_c, R_N, w=nothing, R_S=nothing, t=4h, order=3, k_c=Inf, n=4.0,
-              l_max=24, R_out=0.4L, t_out=0.05L, R_proj=0.0, mesh_factor=1, deconv=false,
-              image_correction=false, shapes=nothing)
+              l_max=24, R_out=0.4L, t_out=0.05L, R_proj=0.0, mesh_factor=2, deconv=false,
+              image_correction=true, shapes=nothing)
 
 `R_S = R_N + w` (give either).  `shapes` may supply precomputed FILTERED shapes (same `order`,
-`k_c`, `n`).  `R_proj = 0` selects the D-independent R_proj = ½(R_S + R_out − t_out/2 − max|Ψ_rel(D=1)| − √3 h), i.e.
-halfway between R_S and the radius inside which the remainder source vanishes (`info.R_zero`).
+`k_c`, `n`).  `R_proj = 0` selects a D-independent R_proj = min(½(R_S+R_zero), R_zero − ¼(R_zero−R_N)), i.e. inside the radius inside which the
+remainder source vanishes (`info.R_zero`, estimated at D = 0.5 and 1).
 """
 function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=nothing, order::Int=3,
                    k_c::Real=Inf, n::Real=4.0, l_max::Int=24, R_out=nothing, t_out=nothing,
-                   R_proj::Real=0.0, mesh_factor::Int=1, deconv::Bool=false,
-                   image_correction::Bool=false, shapes=nothing)
+                   R_proj::Real=0.0, mesh_factor::Int=2, deconv::Bool=false,
+                   assign::Symbol=:pcs, image_correction::Bool=true, image_mesh::Int=48, shapes=nothing)
     Np = npart(f); L = f.L; h = L / Np
     RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
     tt = t === nothing ? 4h : Float64(t)
@@ -335,13 +337,19 @@ function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=not
     Rp = Float64(R_proj)
     if Rp <= 0
         # D-independent projection radius (keeps a_lm(D) smooth for the Chebyshev table):
-        # ½(R_S + R_out − t_out/2 − max displacement of remainder elements at D = 1 − √3 h_mesh)
-        Ψ1 = _displacement(P, zs.idxF[ir], 1.0)
-        dmax = maximum(sqrt.(sum(abs2, Ψ1 .- reshape(sum(mp; dims=2), 3, 1); dims=1)); init=0.0)
-        Rp = 0.5 * (zs.R_S + Ro - to / 2 - dmax - sqrt(3.0) * h / 1)
+        # ½(R_S + R_zero), R_zero = min(R_out − t_out/2, min remainder |x_j − x_c| over D ∈ {0.5, 1}) − √3 (order/2) h_mesh
+        rmin = Ro - to / 2
+        for Dt in (0.5, 1.0)
+            Ψt = _displacement(P, zs.idxF[ir], Dt)
+            shiftt = sum(mp[:, n] .* Dt^n for n in 1:size(mp, 2))
+            Xt = zs.q[:, zs.idxF[ir]] .- zs.q_c .+ Ψt .- shiftt
+            rmin = min(rmin, minimum(sqrt.(sum(abs2, Xt; dims=1)); init=Inf))
+        end
+        Rz = rmin - sqrt(3.0) * (_assign_order(assign) / 2) * h / mesh_factor
+        Rp = min(0.5 * (zs.R_S + Rz), Rz - 0.25 * (Rz - zs.R_N))
     end
     return ZoomSetup(L, Np, h, zs, sh, P, mp, l_max, Ro, to, Rp, mesh_factor, deconv,
-                     image_correction, ii, win[ii], ir, wrm[ir])
+                     _assign_order(assign), image_correction, image_mesh, ii, win[ii], ir, wrm[ir])
 end
 
 # ---------------------------------------------------------------------------
@@ -367,31 +375,47 @@ end
 # ---------------------------------------------------------------------------
 # mesh pieces
 # ---------------------------------------------------------------------------
-# CIC deposit of weights `w` at absolute positions X (3×m, periodic) on an M³ node mesh
-# (nodes at (i−1)·hm); returns density in units of the mean (weight V/hm³ per element).
-function _cic_periodic(X::AbstractMatrix, w::AbstractVector, L::Real, M::Int, V::Real)
+# Mass assignment onto an M³ node mesh (nodes at (i−1)·hm), periodic.  `order` = 2 (CIC, C⁰),
+# 3 (TSC, C¹), 4 (PCS = cubic B-spline, C²).  Returns the density in units of the mean
+# (weight V/hm³ per element).  Stencils: first node index and the weights.
+@inline _stencil(::Val{2}, u) = (i = floor(Int, u); f = u - i; (i, (1 - f, f)))
+@inline function _stencil(::Val{3}, u)
+    j = round(Int, u); d = u - j
+    return (j - 1, (0.5 * (0.5 - d)^2, 0.75 - d^2, 0.5 * (0.5 + d)^2))
+end
+@inline function _stencil(::Val{4}, u)
+    i = floor(Int, u); f = u - i
+    return (i - 1, ((1 - f)^3 / 6, (4 - 6f^2 + 3f^3) / 6, (1 + 3f + 3f^2 - 3f^3) / 6, f^3 / 6))
+end
+function _assign_periodic(X::AbstractMatrix, w::AbstractVector, L::Real, M::Int, V::Real, order::Int=2)
+    order in (2, 3, 4) || throw(ArgumentError("assignment order must be 2 (CIC), 3 (TSC) or 4 (PCS)"))
+    return _assign_val(X, w, L, M, V, Val(order))
+end
+function _assign_val(X, w, L, M, V, ::Val{P}) where {P}
     hm = L / M; ihm = 1 / hm; rho = zeros(M, M, M); fac = V / hm^3
     @inbounds for e in axes(X, 2)
-        u1 = X[1, e] * ihm; u2 = X[2, e] * ihm; u3 = X[3, e] * ihm
-        i1 = floor(Int, u1); i2 = floor(Int, u2); i3 = floor(Int, u3)
-        f1 = u1 - i1; f2 = u2 - i2; f3 = u3 - i3
-        a1 = mod(i1, M) + 1; a2 = mod(i2, M) + 1; a3 = mod(i3, M) + 1
-        b1 = a1 == M ? 1 : a1 + 1; b2 = a2 == M ? 1 : a2 + 1; b3 = a3 == M ? 1 : a3 + 1
+        i1, w1 = _stencil(Val(P), X[1, e] * ihm)
+        i2, w2 = _stencil(Val(P), X[2, e] * ihm)
+        i3, w3 = _stencil(Val(P), X[3, e] * ihm)
         ww = w[e] * fac
-        rho[a1, a2, a3] += ww * (1 - f1) * (1 - f2) * (1 - f3)
-        rho[b1, a2, a3] += ww * f1 * (1 - f2) * (1 - f3)
-        rho[a1, b2, a3] += ww * (1 - f1) * f2 * (1 - f3)
-        rho[b1, b2, a3] += ww * f1 * f2 * (1 - f3)
-        rho[a1, a2, b3] += ww * (1 - f1) * (1 - f2) * f3
-        rho[b1, a2, b3] += ww * f1 * (1 - f2) * f3
-        rho[a1, b2, b3] += ww * (1 - f1) * f2 * f3
-        rho[b1, b2, b3] += ww * f1 * f2 * f3
+        for c in 1:P
+            k = mod(i3 + c - 1, M) + 1; wc = ww * w3[c]
+            for b in 1:P
+                j = mod(i2 + b - 1, M) + 1; wb = wc * w2[b]
+                for a in 1:P
+                    rho[mod(i1 + a - 1, M)+1, j, k] += wb * w1[a]
+                end
+            end
+        end
     end
     return rho
 end
+_cic_periodic(X, w, L, M, V) = _assign_periodic(X, w, L, M, V, 2)
+_assign_order(sym::Symbol) = sym === :cic ? 2 : sym === :tsc ? 3 : sym === :pcs ? 4 :
+    throw(ArgumentError("assign must be :cic, :tsc or :pcs"))
 
-# radial profile (1 − T_out(r)) about xc on the node mesh (minimum image), k=0 irrelevant
-function _profile_mesh(M::Int, L::Real, xc, R_out::Real, t_out::Real)
+# radial remainder profile (1 − W_S(r))(1 − T_out(r)) about xc on the node mesh (minimum image), k=0 irrelevant
+function _profile_mesh(M::Int, L::Real, xc, R_out::Real, t_out::Real; R_S::Real=0.0, t::Real=0.0)
     hm = L / M
     d1 = [(i - 1) * hm - xc[1] for i in 1:M]; d1 .-= L .* round.(d1 ./ L)
     d2 = [(i - 1) * hm - xc[2] for i in 1:M]; d2 .-= L .* round.(d2 ./ L)
@@ -399,14 +423,14 @@ function _profile_mesh(M::Int, L::Real, xc, R_out::Real, t_out::Real)
     prof = zeros(M, M, M)
     @inbounds for k in 1:M, j in 1:M, i in 1:M
         r = sqrt(d1[i]^2 + d2[j]^2 + d3[k]^2)
-        prof[i, j, k] = 1 - taper_weight(r; R=R_out, t=t_out)
+        prof[i, j, k] = (1 - taper_weight(r; R=R_out, t=t_out)) * (R_S > 0 ? 1 - taper_weight(r; R=R_S, t=t) : 1.0)
     end
     return prof
 end
 
 # periodic Poisson ∇²Φ = src (continuous −1/k², k=0 dropped); optional CIC deconvolution of
 # the part of the source flagged by `rho_hat_scale` (applied to ρ̂ only)
-function _poisson_periodic(rho::Array{Float64,3}, prof::Array{Float64,3}, L::Real; deconv::Bool)
+function _poisson_periodic(rho::Array{Float64,3}, prof::Array{Float64,3}, L::Real; deconv::Bool, order::Int=2)
     M = size(rho, 1); hm = L / M
     rh = rfft(rho)
     kx, ky, kz = _kaxes(M, L)
@@ -420,8 +444,8 @@ function _poisson_periodic(rho::Array{Float64,3}, prof::Array{Float64,3}, L::Rea
             wc = 1.0
             if deconv
                 sx = kx[i] * hm / 2; sy = ky[j] * hm / 2; sz = kz[k] * hm / 2
-                wc = (sx == 0 ? 1.0 : (sin(sx) / sx)^2) * (sy == 0 ? 1.0 : (sin(sy) / sy)^2) *
-                     (sz == 0 ? 1.0 : (sin(sz) / sz)^2)
+                wc = (sx == 0 ? 1.0 : (sin(sx) / sx)^order) * (sy == 0 ? 1.0 : (sin(sy) / sy)^order) *
+                     (sz == 0 ? 1.0 : (sin(sz) / sz)^order)
             end
             out[i, j, k] = -(rh[i, j, k] / wc - ph[i, j, k]) / k2
         end
@@ -501,16 +525,16 @@ function far_field(S::ZoomSetup, D::Real)
     for e in axes(Xr, 2)
         rmin = min(rmin, sqrt(Xr[1, e]^2 + Xr[2, e]^2 + Xr[3, e]^2))
     end
-    R_zero = min(S.R_out - S.t_out / 2, rmin) - sqrt(3.0) * hm
+    R_zero = min(S.R_out - S.t_out / 2, rmin) - sqrt(3.0) * (S.assign_order / 2) * hm
     R_proj = S.R_proj
     R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero")
     nθ = 2S.l_max + 2; nφ = 4S.l_max + 4
     Xs, _ = sphere_quadrature(R_proj, nθ, nφ)
     Xabs = Xs .+ xc
     Xabs .-= L .* floor.(Xabs ./ L)
-    rho = _cic_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, V)
-    prof = _profile_mesh(M, L, xc, S.R_out, S.t_out)
-    Φ = _poisson_periodic(rho, prof, L; deconv=S.deconv)
+    rho = _assign_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, V, S.assign_order)
+    prof = _profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t)
+    Φ = _poisson_periodic(rho, prof, L; deconv=S.deconv, order=S.assign_order)
     vals = _interp6(Φ, Xabs, L)
     a_rem = project_sphere(reshape(vals, nθ, nφ), R_proj; lmax=S.l_max)
     a_img = zeros(nlm(S.l_max))
@@ -523,9 +547,9 @@ end
 
 function _image_correction(S::ZoomSetup, Xrel, xc, Xs, R_proj, nθ, nφ)
     L = S.L; V = S.zs.V
-    M = min(S.Np, 48); hm = L / M; M3 = 3M
+    M = S.image_mesh; hm = L / M; M3 = 3M
     X3 = Xrel[:, S.inner_idx] .+ xc .+ L                 # absolute position + L, in the [0,3L) box
-    rho = _cic_periodic(X3, S.inner_w, 3L, M3, V)
+    rho = _assign_periodic(X3, S.inner_w, 3L, M3, V, S.assign_order)
     c3 = xc .+ L
     d(i, c) = (i - 1) * hm - c3[c]
     prof = zeros(M3, M3, M3)
@@ -596,7 +620,7 @@ function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::
     merge!(prov, Dict{String,Any}(string(k) => v for (k, v) in provenance))
     crit = Dict{String,Any}("R_out" => S.R_out, "t_out" => S.t_out, "l_max" => S.l_max,
                             "mesh_factor" => S.mesh_factor, "image_correction" => Int(S.image_correction),
-                            "deconv" => Int(S.deconv), "R_proj_fixed" => S.R_proj)
+                            "deconv" => Int(S.deconv), "assign_order" => S.assign_order, "R_proj_fixed" => S.R_proj)
     return ZoomTable(; cosmology=cosmo, provenance=prov, q_c=zs.q_c, R_N=zs.R_N, R_S=zs.R_S, criterion=crit,
                      taper_t=zs.t, filter_kind="supergauss", filter_n=S.shapes.n, filter_kc=S.shapes.k_c,
                      lpt_order=order, level_offsets=[0], level_sizes=[length(zs.idxS)], level_dx=[zs.h],
