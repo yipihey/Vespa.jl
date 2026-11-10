@@ -109,7 +109,11 @@ A sharp lattice sphere combined with a sharp analytic ball does not cancel on a 
 
 **Second benefit:** the far-zone elements fade in smoothly. WP-A found that single discrete elements at the far zone's inner edge set the multipole error (finite-element "shell noise" of 2–5 % of g_self at ρ ≤ 0.8), so this also lowers l_max.
 
-t/h is measured in the WP-B follow-up.
+**Measured in the WP-B follow-up (isolated PM, lattice plus analytic profile, a = 0.02 → 1).**
+- **Initial interior force:** falls from 3.9e-3 g_self (sharp edge) to 7.7e-5, 2.6e-6 and 1.5e-7 at t/h = 2, 4 and 8.
+- **Deep displacement:** falls from 0.145 to 1.2e-2, 2.4e-3 and 3.7e-4 cells.
+- **Decision: t = 4 h_mesh,** with the zone-S element spacing equal to h_mesh and offset by half a cell. A finer element spacing gains nothing at t/h ≥ 4, where the mesh limits the error.
+- **Outer taper layer:** its lightly weighted elements are displaced by ~1 cell in this test. In the zoom these are zone-S LPT elements on prescribed trajectories, so this does not apply.
 
 ### D-lmax, provisional (T0, WP-A): l_max is set by ρ = R_N,Euler / d_min,F
 The error falls geometrically: err/g_self ≈ M_eff (L+2) ρ^(L−1) / (1 − ρ).
