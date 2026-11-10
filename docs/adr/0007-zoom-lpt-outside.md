@@ -85,12 +85,54 @@ T2a runs the parent box (periodic) and the zoom (isolated region + S deposit + F
   - l = 1 is kept in the table rather than assumed to cancel. The residual uniform force (l = 1 minus the frame force) is then explicit, and the drift of the target relative to the parent universe is measured, not assumed away (T2).
 - **Multipole basis:** real solid harmonics with Racah normalisation (R_lm regular, I_lm irregular), with 1/|x − x′| = Σ R_lm(x) I_lm(x′) (× 2 for m ≠ 0 in the real form, as implemented and stated in `multipoles.jl`).
 
+## Decisions taken (with evidence)
+
+### D-time (2026-11-10, T0, WP-A): Chebyshev table in D, N_t = 16 Gauss–Lobatto nodes
+Test problem: a_lm(D), l ≤ 20, of 2e4 elements on an LPT-moving shell (2LPT, |Dψ₁| up to 0.3 R_S), D ∈ [0.01, 1].
+
+| N_t | Cheb in D | Cheb in ln D | cubic in D | Cheb-D, g at 0.8 R_S |
+|---|---|---|---|---|
+| 12 | 2.2e-7 | 3.5e-3 | 6.9e-4 | 1.7e-8 |
+| 16 | 2.1e-10 | 2.9e-4 | 2.3e-4 | 9.3e-12 |
+| 20 | 1.6e-13 | 2.0e-5 | 9.5e-5 | 8.0e-15 |
+
+Positions are polynomial in D, so a_lm(D) is analytic in D. ln D and cubic splines are much worse.
+- **Storage:** about 215 kB at l_max = 40.
+- **Re-check:** if a table ever contains non-smooth D dependence, for example shell-crossing elements in zone F.
+
+### D-edge, first half (2026-11-10, T0, WP-A and WP-B): no sharp edges anywhere; a smooth Lagrangian taper at the S/F interface
+A sharp lattice sphere combined with a sharp analytic ball does not cancel on a mesh.
+- **WP-B, the PM gate:** at the start the residual force is ~3 % of g_self at the surface; interior particles move 0.17 cells (R = 10 cells) by a = 1.
+- **WP-A, direct sum:** 0.7 % of g_self at a depth of 3 lattice spacings.
+
+**Design:** zone-S elements carry weight W(s), a C² step from 1 to 0 across R_S ± t/2. Zone-F elements carry 1 − W(s). The subtracted background is the analytic potential of the radial profile −W(|x − x_c|). The background part beyond it, uniform × (1 − W), has only an l = 0 term about x_c and drops out of a_lm.
+
+**Second benefit:** the far-zone elements fade in smoothly. WP-A found that single discrete elements at the far zone's inner edge set the multipole error (finite-element "shell noise" of 2–5 % of g_self at ρ ≤ 0.8), so this also lowers l_max.
+
+t/h is measured in the WP-B follow-up.
+
+### D-lmax, provisional (T0, WP-A): l_max is set by ρ = R_N,Euler / d_min,F
+The error falls geometrically: err/g_self ≈ M_eff (L+2) ρ^(L−1) / (1 − ρ).
+
+| ρ | 0.3 | 0.5 | 0.7 | 0.8 | 0.9 |
+|---|---|---|---|---|---|
+| l_max for 1e-3 g_self, point mass at d_min | 9 | 17 | 34 | 58 | > 80 |
+| l_max, clumpy or shell of discrete elements | 5 | 7–8 | 14–17 | 25–28 | 61–66 |
+
+- **Target:** ρ ≤ 0.7, i.e. a zone-S width w ≳ 0.45 R_N plus the relative LPT displacement.
+- **Final:** l_max is fixed in T2a, with real LPT displacements and the taper.
+
+### PM reference solver facts that bound later gates (T0, WP-B)
+- **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
+- **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
+- **Consequence for T1 and T2a:** zoom and parent must use the same solver and the same step sequence. Their difference is the quantity gated, not either one against analytic LPT.
+- **FFTW:** threaded FFTW.jl crashed at 16 threads here, so the PM uses fft_threads = 1 by default.
+
 ## Decisions pending measurement (each becomes a dated subsection with its numbers)
 
 | Decision | Measured in | Criterion (fixed before the measurement) |
 |---|---|---|
 | D-lmax: l_max(w/R_N) | T0 (random and analytic) and T2a (real LPT) | reconstructed against direct sum of zone F at all points of zone N: max \|Δg\| ≤ 10⁻³ g_self(R_N) |
-| D-time: table spacing and interpolation in D | T0 and T2a | interpolation error ≤ 0.1 × the l_max error |
 | D-schema: HDF5 layout | T0 (draft below) | (l_max+1)² × N_t doubles for F; S elements stored |
 | D-filter: n, k_c | T2a | the S+F field error against parent N-body, minimised; smallest grids |
 | D-region: local criterion | T2 (clusters), T4 (minihalo) | edge where D·δ̄_lin(<r) + tidal margin < τ (start τ = 0.6) plus buffer; τ and the buffer calibrated |
