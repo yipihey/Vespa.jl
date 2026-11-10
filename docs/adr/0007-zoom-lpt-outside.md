@@ -271,6 +271,42 @@ All values are in units of rms over zone N.
 
 **For T2a,** which runs without deconvolution: the parent's growth deficit near the filter scale (kh ≈ 0.48 at k_c = 0.245) enters the LPT-versus-parent difference. It is a property of the reference and is reported as such. The frozen criteria are unchanged.
 
+### T1 isolation results and the new reference (2026-11-10, WP-E, `T1bc.md` addendum)
+**Swap experiments** (end values, w = 0.16 L):
+
+| zone S | far field | max Δx | max Δg | start Δg |
+|---|---|---|---|---|
+| parent | parent | 1.8e-5 | 4.3e-5 | 4.6e-5 |
+| parent | LPT table | 3.5e-3 | 5.0e-3 | 5.5e-3 |
+| LPT | parent | 4.0e-2 | 7.7e-2 | 4.6e-5 |
+| LPT | LPT table | 3.9e-2 | 7.5e-2 | 5.5e-3 |
+
+**H1 confirmed: the parent PM is not continuum.** In linear theory, PM displacement over exact 3LPT per |k| shell:
+- plain CIC + 4th-order FD: 0.9946 at kh = 0.1, 0.867 at 0.59, 0.678 at 0.98;
+- deconvolved: 0.9996, 0.972, 0.912.
+
+The power-weighted deficit is 9.7 % plain and 4.1 % deconvolved.
+
+**H2 refuted:** Φ_far on the mesh nodes changes nothing.
+
+**Unresolved:** the 5.5e-3 start Δg between the table and the parent far field, at nearly identical positions. WP-D measured the table against exact Ewald at 7e-5. For far-zone mass ≥ w away, Newton's theorem with a cubic CIC kernel predicts parent PM = Newton to O((h/w)⁴). Assigned: the force from zone-F mass only at a_start, by the parent operator, the table and Ewald.
+
+**Conclusion:** the T1b/T1c bounds (1e-3, 1e-4) are below the reference PM's own departure from continuum linear dynamics. As run, the gates test the PM, not the outside representation. **T1b and T1c stand as FAILED as frozen.**
+
+**T1b′ / T1c′ (FROZEN 2026-11-10, before any run):** the same gates against a reference able to resolve them.
+- **The reference, PM-HA:**
+  - PCS assignment with deconvolution by W_PCS²;
+  - spectral forces (−ik/k² per component, no finite difference);
+  - in isolated mode, the matched real-space kernels of that same spectral force operator.
+  - Both parent and zoom use it.
+- **Field:** band-limited, P(k) = 0 for k h > 0.3. T1c′ uses the same two-wavelength pancake.
+- **Precondition, reference validity:** the PM-HA parent alone follows exact 3LPT with per-shell displacement ratio within 1 ± 1e-4 for every populated shell, over a = 0.02 → end. If the precondition fails, T1b′ is not run, and that is the result.
+- **Criteria, identical numbers to T1b/T1c:**
+  - LPT zoom against the PM-HA parent: max |Δx| ≤ 1e-3 rms(Ψ_N), rms |Δx| ≤ 1e-4 rms(Ψ_N), max |Δg| ≤ 1e-3 rms(g_N);
+  - the oracle, reported alongside;
+  - T1c′ as T1c.
+- **T2a:** keeps its frozen setup (plain PM). Its zoom runs are held until T1b′/T1c′ are resolved, per the staged protocol. The T2a parent infrastructure (WP-G) continues.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
