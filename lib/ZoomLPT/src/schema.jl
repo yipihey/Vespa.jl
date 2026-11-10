@@ -1,1 +1,286 @@
-# schema.jl — placeholder (see ADR-0007 work packages)
+# schema.jl — HDF5 storage `zoomlpt-table/1` (ADR-0007 draft layout). WP-A.
+#
+# Layout (exactly the ADR draft):
+#   /            attrs: schema="zoomlpt-table/1", created, checksum
+#   /units       attrs: length, potential, time   (fixed strings, see `UNITS`)
+#   /cosmology   attrs: free-form scalar/string/vector attributes (Omega_m, ...)
+#   /provenance  attrs: panphasia_descriptor, music2_build, music2_config_inside/outside, zoomlpt_git, ...
+#   /region      attrs: q_c[3], R_N, R_S, + criterion attrs (free-form)
+#   /filter      attrs: kind, n, k_c
+#   /lpt         attrs: order, level_offsets[], level_sizes[], level_dx[]
+#   /time        datasets D[N_t], lna[N_t]; attrs interp, domain[2], var
+#   /frame       datasets x_c[3,N_t], dx_c_dD[3,N_t], frame_accel[3,N_t]
+#   /far         dataset alm[(l_max+1)^2, N_t], R_valid[N_t]; attr l_max
+#   /shell       datasets q[3,N_S], V[N_S], psi1[3,N_S], psi2[3,N_S] (+ psi3, psi4, ... optional)
+#   /inside_lpt  (optional) same datasets as /shell
+#
+# Checksum: SHA-256 over every dataset in the file in sorted-path order; each contributes
+# its path, element type, dims and raw little-endian bytes.  CONSERVATIVE EXTENSION (deviation
+# from "datasets only"): every attribute of every group/dataset except the root `checksum` is
+# also hashed (path@name, type, dims, bytes), so tampering with provenance/cosmology/region
+# attributes is detected as well.  The hash is computed from the file contents (not from the
+# in-memory struct), identically on write and read.
+
+const SCHEMA = "zoomlpt-table/1"
+const UNITS = (length="comoving Mpc/h", potential="reduced: lap(Phi)=delta", time="D (D(a=1)=1)")
+
+"Zone-S (or optional zone-N) LPT mass elements: Lagrangian q, volume weights V, ψ1, ψ2, optional higher orders."
+struct ShellData
+    q::Matrix{Float64}
+    V::Vector{Float64}
+    psi1::Matrix{Float64}
+    psi2::Matrix{Float64}
+    psi_higher::Vector{Matrix{Float64}}   # psi3, psi4, ...
+end
+ShellData(q, V, psi1, psi2) = ShellData(q, V, psi1, psi2, Matrix{Float64}[])
+
+"""
+    ZoomTable
+
+All content of a `zoomlpt-table/1` file. `cosmology`, `provenance`, `criterion` and `region_extra`-style
+dictionaries hold HDF5 attributes (values: Integer, Float64, String, or Vectors thereof).
+"""
+Base.@kwdef struct ZoomTable
+    cosmology::Dict{String,Any}
+    provenance::Dict{String,Any}
+    # region
+    q_c::Vector{Float64}
+    R_N::Float64
+    R_S::Float64
+    criterion::Dict{String,Any} = Dict{String,Any}()
+    # filter
+    filter_kind::String = "supergauss"
+    filter_n::Float64
+    filter_kc::Float64
+    # lpt
+    lpt_order::Int
+    level_offsets::Vector{Int} = Int[]
+    level_sizes::Vector{Int} = Int[]
+    level_dx::Vector{Float64} = Float64[]
+    # time
+    D::Vector{Float64}
+    lna::Vector{Float64}
+    interp::String = "chebyshev"
+    time_var::String = "D"
+    domain::Vector{Float64} = Float64[]
+    # frame
+    x_c::Matrix{Float64}
+    dx_c_dD::Matrix{Float64}
+    frame_accel::Matrix{Float64}
+    # far
+    alm::Matrix{Float64}
+    l_max::Int
+    R_valid::Vector{Float64}
+    # shell
+    shell::ShellData
+    inside_lpt::Union{Nothing,ShellData} = nothing
+    created::String = string(Dates_now_string())
+end
+
+Dates_now_string() = Libc.strftime("%Y-%m-%dT%H:%M:%SZ", time())   # UTC wall clock, no Dates dependency
+
+function _validate(t::ZoomTable)
+    Nt = length(t.D)
+    Nt >= 2 || error("ZoomTable: need at least 2 time nodes")
+    length(t.lna) == Nt || error("ZoomTable: lna length ≠ N_t")
+    length(t.q_c) == 3 || error("ZoomTable: q_c must have 3 components")
+    for (nm, A) in (("x_c", t.x_c), ("dx_c_dD", t.dx_c_dD), ("frame_accel", t.frame_accel))
+        size(A) == (3, Nt) || error("ZoomTable: $nm must be 3×N_t = (3,$Nt), got $(size(A))")
+    end
+    size(t.alm) == ((t.l_max + 1)^2, Nt) ||
+        error("ZoomTable: alm must be ((l_max+1)^2, N_t) = ($((t.l_max+1)^2),$Nt), got $(size(t.alm))")
+    length(t.R_valid) == Nt || error("ZoomTable: R_valid length ≠ N_t")
+    for (nm, s) in (("shell", t.shell), ("inside_lpt", t.inside_lpt))
+        s === nothing && continue
+        n = length(s.V)
+        for (f, A) in (("q", s.q), ("psi1", s.psi1), ("psi2", s.psi2), ("psi_higher", s.psi_higher...))
+            size(A) == (3, n) || error("ZoomTable: /$nm/$f must be 3×$n, got $(size(A))")
+        end
+    end
+    length(t.level_offsets) == length(t.level_sizes) == length(t.level_dx) ||
+        error("ZoomTable: lpt level arrays must have equal length")
+    return t
+end
+
+# ---------------------------------------------------------------------------
+# checksum
+# ---------------------------------------------------------------------------
+_le_bytes(A::AbstractArray{T}) where {T<:Union{Integer,AbstractFloat}} =
+    Base.ENDIAN_BOM == 0x04030201 ? copy(reinterpret(UInt8, vec(collect(A)))) :
+    copy(reinterpret(UInt8, htol.(vec(collect(A)))))
+_le_bytes(x::Union{Integer,AbstractFloat}) = _le_bytes([x])
+_le_bytes(s::AbstractString) = Vector{UInt8}(codeunits(String(s)))
+_le_bytes(v::AbstractArray{<:AbstractString}) =
+    reduce(vcat, [vcat(_le_bytes(length(codeunits(String(s)))), _le_bytes(s)) for s in v]; init=UInt8[])
+_eltype_name(x::AbstractString) = "String"
+_eltype_name(x::AbstractArray{<:AbstractString}) = "String"
+_eltype_name(x::AbstractArray) = string(eltype(x))
+_eltype_name(x::Number) = string(typeof(x))
+_dims_of(x::AbstractArray) = collect(size(x))
+_dims_of(x) = Int[]
+
+function _hash_item!(ctx, path::String, x)
+    SHA.update!(ctx, Vector{UInt8}(codeunits(path)))
+    SHA.update!(ctx, UInt8[0])
+    SHA.update!(ctx, Vector{UInt8}(codeunits(_eltype_name(x))))
+    SHA.update!(ctx, UInt8[0])
+    SHA.update!(ctx, _le_bytes(Int64.(_dims_of(x))))
+    b = _le_bytes(x)
+    SHA.update!(ctx, _le_bytes(Int64(length(b))))
+    SHA.update!(ctx, b)
+end
+
+function _walk!(items::Vector{Tuple{String,Any}}, obj, path::String)
+    for an in sort!(collect(keys(HDF5.attributes(obj))))
+        path == "/" && an == "checksum" && continue
+        push!(items, (path * "@" * an, read(HDF5.attributes(obj)[an])))
+    end
+    if obj isa HDF5.Group || obj isa HDF5.File
+        for k in sort!(collect(keys(obj)))
+            child = obj[k]
+            cp = path == "/" ? "/" * k : path * "/" * k
+            if child isa HDF5.Dataset
+                push!(items, (cp, read(child)))
+                for an in sort!(collect(keys(HDF5.attributes(child))))
+                    push!(items, (cp * "@" * an, read(HDF5.attributes(child)[an])))
+                end
+            else
+                _walk!(items, child, cp)
+            end
+        end
+    end
+end
+
+"SHA-256 (hex) over all datasets and attributes of an open HDF5 file, canonical sorted-path order."
+function table_checksum(f)
+    items = Tuple{String,Any}[]
+    _walk!(items, f, "/")
+    sort!(items; by=first)
+    ctx = SHA.SHA2_256_CTX()
+    for (p, x) in items
+        _hash_item!(ctx, p, x)
+    end
+    return bytes2hex(SHA.digest!(ctx))
+end
+
+# ---------------------------------------------------------------------------
+# write / read
+# ---------------------------------------------------------------------------
+function _setattrs!(g, d::AbstractDict)
+    for k in sort!(collect(keys(d)))
+        v = d[k]
+        v isa Bool && (v = Int(v))
+        HDF5.attributes(g)[String(k)] = v
+    end
+end
+
+function _write_shell!(f, name, s::ShellData)
+    g = HDF5.create_group(f, name)
+    g["q"] = s.q; g["V"] = s.V; g["psi1"] = s.psi1; g["psi2"] = s.psi2
+    for (i, P) in enumerate(s.psi_higher)
+        g["psi$(i + 2)"] = P
+    end
+    HDF5.attributes(g)["n_higher"] = length(s.psi_higher)
+end
+
+function _read_shell(g)
+    nh = Int(read(HDF5.attributes(g)["n_higher"]))
+    ShellData(read(g["q"]), read(g["V"]), read(g["psi1"]), read(g["psi2"]),
+              [read(g["psi$(i + 2)"]) for i in 1:nh])
+end
+
+"""
+    write_table(path, t::ZoomTable)
+
+Write `t` as `zoomlpt-table/1`, then compute and store the root `checksum` attribute.
+"""
+function write_table(path::AbstractString, t::ZoomTable)
+    _validate(t)
+    HDF5.h5open(path, "w") do f
+        a = HDF5.attributes(f)
+        a["schema"] = SCHEMA; a["created"] = t.created
+        g = HDF5.create_group(f, "units")
+        for k in keys(UNITS)
+            HDF5.attributes(g)[String(k)] = getfield(UNITS, k)
+        end
+        _setattrs!(HDF5.create_group(f, "cosmology"), t.cosmology)
+        _setattrs!(HDF5.create_group(f, "provenance"), t.provenance)
+        g = HDF5.create_group(f, "region")
+        HDF5.attributes(g)["q_c"] = t.q_c; HDF5.attributes(g)["R_N"] = t.R_N; HDF5.attributes(g)["R_S"] = t.R_S
+        for k in sort!(collect(keys(t.criterion)))
+            HDF5.attributes(g)["criterion_" * k] = t.criterion[k]
+        end
+        g = HDF5.create_group(f, "filter")
+        HDF5.attributes(g)["kind"] = t.filter_kind; HDF5.attributes(g)["n"] = t.filter_n
+        HDF5.attributes(g)["k_c"] = t.filter_kc
+        g = HDF5.create_group(f, "lpt")
+        HDF5.attributes(g)["order"] = t.lpt_order
+        HDF5.attributes(g)["level_offsets"] = t.level_offsets
+        HDF5.attributes(g)["level_sizes"] = t.level_sizes
+        HDF5.attributes(g)["level_dx"] = t.level_dx
+        g = HDF5.create_group(f, "time")
+        g["D"] = t.D; g["lna"] = t.lna
+        HDF5.attributes(g)["interp"] = t.interp; HDF5.attributes(g)["var"] = t.time_var
+        HDF5.attributes(g)["domain"] = isempty(t.domain) ? [minimum(t.D), maximum(t.D)] : t.domain
+        g = HDF5.create_group(f, "frame")
+        g["x_c"] = t.x_c; g["dx_c_dD"] = t.dx_c_dD; g["frame_accel"] = t.frame_accel
+        g = HDF5.create_group(f, "far")
+        g["alm"] = t.alm; g["R_valid"] = t.R_valid; HDF5.attributes(g)["l_max"] = t.l_max
+        _write_shell!(f, "shell", t.shell)
+        t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt)
+    end
+    # checksum from the file contents
+    HDF5.h5open(path, "r+") do f
+        HDF5.attributes(f)["checksum"] = table_checksum(f)
+    end
+    return path
+end
+
+"""
+    read_table(path; verify=true) -> ZoomTable
+
+Read a `zoomlpt-table/1` file. Errors if the schema attribute differs, and (with `verify`) if the
+stored SHA-256 checksum does not match the recomputed one.
+"""
+function read_table(path::AbstractString; verify::Bool=true)
+    HDF5.h5open(path, "r") do f
+        a = HDF5.attributes(f)
+        haskey(a, "schema") || error("read_table($path): no `schema` attribute — not a zoomlpt table")
+        sch = read(a["schema"])
+        sch == SCHEMA || error("read_table($path): schema version mismatch: file has \"$sch\", " *
+                               "this ZoomLPT reads \"$SCHEMA\"")
+        if verify
+            haskey(a, "checksum") || error("read_table($path): no checksum attribute")
+            stored = read(a["checksum"]); calc = table_checksum(f)
+            stored == calc || error("read_table($path): checksum mismatch (stored $stored, computed $calc) — " *
+                                    "file was modified or corrupted")
+        end
+        gu = HDF5.attributes(f["units"])
+        for k in keys(UNITS)
+            read(gu[String(k)]) == getfield(UNITS, k) ||
+                error("read_table($path): units/$k = \"$(read(gu[String(k)]))\", expected \"$(getfield(UNITS, k))\"")
+        end
+        rd(g) = Dict{String,Any}(k => read(HDF5.attributes(g)[k]) for k in keys(HDF5.attributes(g)))
+        reg = HDF5.attributes(f["region"])
+        crit = Dict{String,Any}()
+        for k in keys(reg)
+            startswith(k, "criterion_") && (crit[k[11:end]] = read(reg[k]))
+        end
+        flt = HDF5.attributes(f["filter"]); lpt = HDF5.attributes(f["lpt"])
+        gt = f["time"]; at = HDF5.attributes(gt); gfar = f["far"]
+        return ZoomTable(;
+            cosmology=rd(f["cosmology"]), provenance=rd(f["provenance"]),
+            q_c=read(reg["q_c"]), R_N=read(reg["R_N"]), R_S=read(reg["R_S"]), criterion=crit,
+            filter_kind=read(flt["kind"]), filter_n=read(flt["n"]), filter_kc=read(flt["k_c"]),
+            lpt_order=read(lpt["order"]), level_offsets=Int.(read(lpt["level_offsets"])),
+            level_sizes=Int.(read(lpt["level_sizes"])), level_dx=read(lpt["level_dx"]),
+            D=read(gt["D"]), lna=read(gt["lna"]), interp=read(at["interp"]), time_var=read(at["var"]),
+            domain=read(at["domain"]),
+            x_c=read(f["frame"]["x_c"]), dx_c_dD=read(f["frame"]["dx_c_dD"]),
+            frame_accel=read(f["frame"]["frame_accel"]),
+            alm=read(gfar["alm"]), l_max=Int(read(HDF5.attributes(gfar)["l_max"])), R_valid=read(gfar["R_valid"]),
+            shell=_read_shell(f["shell"]),
+            inside_lpt=haskey(f, "inside_lpt") ? _read_shell(f["inside_lpt"]) : nothing,
+            created=read(a["created"]))
+    end
+end
