@@ -109,6 +109,16 @@ end
     @test zl.xS ≈ zr_o.xS rtol = 1e-12 atol = 1e-12
     @test zl.VS ≈ zr_o.VS
     @test zl.sim.origin == zr_o.sim.origin
+    # swap options: LPT S + oracle far field has the oracle's coefficients; far_on_mesh leaves the force unchanged to ~1e-3
+    zs2 = ZL.ZoomRun(tab, (x = x0, p = p0, V = rec.V[idxN], a = a0); mesh = (N = zr_o.sim.N[1], h = h), Ωm, mode = :lpt, box = L,
+                     taper_t = tt, oracle_source = rec, far_source = :oracle, far_method = :mesh, lmax_far = 8)
+    ZL.compute_accel!(zs2.sim, a0); ZL.compute_accel!(zr_o.sim, a0)
+    @test zs2.alm ≈ zr_o.alm rtol = 1e-10 atol = 1e-14
+    zm = ZL.ZoomRun(ro.zr.table, (x = x0, p = p0, V = rec.V[idxN], a = a0); mesh = (N = zr_o.sim.N[1], h = h), Ωm, mode = :oracle,
+                    oracle_source = rec, taper_t = tt, box = L, lmax_far = 8, far_on_mesh = true)
+    ZL.compute_accel!(zm.sim, a0)
+    gm_ = ZL.accel_physical(zm); go_ = ZL.accel_physical(zr_o)
+    @test norm(gm_ .- go_) < 2e-3 * norm(go_)
     # with a zero far table the LPT zoom differs from the oracle only by the far field: finite, same order as g
     ZL.compute_accel!(zr_o.sim, a0)
     gl = ZL.accel_physical(zl); go = ZL.accel_physical(zr_o)

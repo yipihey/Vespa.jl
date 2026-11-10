@@ -150,22 +150,22 @@ const CUBE_MEAN_INV_R = 3log(2 + sqrt(3.0)) - π / 2
 # relative (n = distance in cells); off-axis it is < 1e-4 for n ≳ 4 (see test_pm.jl).
 const MADELUNG_CUBIC = 2.837297479
 const _MATCHED_LOCK = ReentrantLock()
-const _MATCHED_CACHE = Dict{Tuple{Float64,Int},Array{Float64,3}}()
+const _MATCHED_CACHE = Dict{Tuple{Float64,Int,Bool},Array{Float64,3}}()
 
 """
     matched_green_octant(h, M) -> Array{Float64,3}  (size (M÷2+1)³, index [|di|+1,|dj|+1,|dk|+1])
 
 Free-space spectrally matched kernel G(d) (per unit mass, i.e. Φ̂ = Σ_j G(x−x_j) V_j), cached.
 """
-function matched_green_octant(h::Real, M::Int)
-    key = (Float64(h), M)
+function matched_green_octant(h::Real, M::Int; deconv::Bool = false)
+    key = (Float64(h), M, deconv)
     lock(_MATCHED_LOCK) do
         haskey(_MATCHED_CACHE, key) && return _MATCHED_CACHE[key]
         Ĝ = zeros(ComplexF64, M ÷ 2 + 1, M, M)
         kk(n) = 2π / (M * h) * (n <= M ÷ 2 ? n : n - M)
         for kz in 0:M-1, ky in 0:M-1, kx in 0:M÷2
             k2 = kk(kx)^2 + kk(ky)^2 + kk(kz)^2
-            Ĝ[kx+1, ky+1, kz+1] = k2 == 0 ? 0.0 : -1 / k2
+            Ĝ[kx+1, ky+1, kz+1] = k2 == 0 ? 0.0 : -1 / k2 / (deconv ? _cic_window2(kk(kx) * h, kk(ky) * h, kk(kz) * h) : 1.0)
         end
         g = irfft(Ĝ, M) ./ h^3
         V = (M * h)^3; C = MADELUNG_CUBIC / (4π * M * h)
@@ -206,7 +206,7 @@ function IsolatedPoisson(N, h, soft, flags, deconv = false; kernel::Symbol = :sa
         soft > 0 && error("spectral_matched kernel does not support Plummer softening")
         M = kernel_M > 0 ? kernel_M : _good_size(4N)
         M >= 4N || error("kernel_M = $M must be ≥ 4N = $(4N)")
-        oct = matched_green_octant(h, M)
+        oct = matched_green_octant(h, M; deconv)
         for k in 0:Np-1, j in 0:Np-1, i in 0:Np-1
             ker[i+1, j+1, k+1] = oct[md(i)+1, md(j)+1, md(k)+1]
         end
@@ -227,7 +227,7 @@ function IsolatedPoisson(N, h, soft, flags, deconv = false; kernel::Symbol = :sa
     pf = plan_rfft(pad; flags)
     pb = plan_brfft(ĉ, Np; flags)
     Ĝ = real.(rfft(ker)) .* (h^3 / Np^3)     # includes M = ρh³ and brfft normalisation
-    if deconv
+    if deconv && kernel !== :spectral_matched      # matched kernel is already built from the deconvolved operator
         kk(n) = 2π / Np * (n <= Np ÷ 2 ? n : n - Np)    # k·h
         for kz in 0:Np-1, ky in 0:Np-1, kx in 0:Np÷2
             Ĝ[kx+1, ky+1, kz+1] /= _cic_window2(kk(kx), kk(ky), kk(kz))

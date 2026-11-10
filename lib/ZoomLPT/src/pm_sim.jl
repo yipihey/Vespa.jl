@@ -17,7 +17,7 @@ CIC, FD and kicks/drifts are threaded by Julia tasks regardless.
 
 Forces: g = −∇Φ̂ from the 4th-order centred FD of the mesh potential, CIC-interpolated.
 Hooks (all optional, set as fields):
-- `pre!(sim, a)`: called first in every force evaluation (e.g. to move `sim.origin`);
+- `pre!(sim, a)`: called first in every force evaluation (e.g. to move `sim.origin`); `post!(sim, a)`: after the Poisson solve, before the gradient (may modify the ghosted potential `sim.Φg`);
 - `kernel = :sampled | :spectral_matched` (isolated only, `kernel_M` = periodic grid M ≥ 4N of the
   matched Green's function): the matched kernel is the inverse FFT of the periodic mode's
   −1/k² on an M³ grid with its −r²/(6V_M) background and constant removed, see `matched_green_octant`;
@@ -49,13 +49,14 @@ mutable struct PMSim
     bufs::Vector{Array{Float64,3}}
     solver::Any
     pre!::Any
+    post!::Any
 end
 
 function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector, a::Real,
                soft::Real = 0.0, deconvolve::Bool = false, margin::Int = 1, fft_flags = FFTW.MEASURE, fft_threads::Int = 1,
                kernel::Symbol = :sampled, kernel_M::Int = 0,
-               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing)
+               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing, post! = nothing)
     mode in (:periodic, :isolated) || error("mode must be :periodic or :isolated")
     dims = N isa Integer ? (Int(N), Int(N), Int(N)) : Tuple{Int,Int,Int}(Tuple(N))
     mode === :isolated && !(dims[1] == dims[2] == dims[3]) && error("isolated mode needs a cubic grid")
@@ -70,7 +71,7 @@ function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                  zeros(3, n), false, margin, extra_source!, extra_accel!, ball,
                  zeros(dims), zeros(dims .+ 4),
                  (zeros(dims), zeros(dims), zeros(dims)),
-                 [zeros(dims) for _ in 1:nc], solver, pre!)
+                 [zeros(dims) for _ in 1:nc], solver, pre!, post!)
 end
 
 # --- analytic ball / taper hook (ball.jl): t = 0 sharp δ=-1 ball, t > 0 smooth profile δ = −taper_weight
@@ -120,6 +121,7 @@ function compute_accel!(sim::PMSim, a = sim.a)
     sim.pre! === nothing || sim.pre!(sim, a)
     deposit!(sim, a)
     solve!(sim.solver, sim.Φg, sim.rho)
+    sim.post! === nothing || sim.post!(sim, a)
     _neg_grad!(sim.g[1], sim.g[2], sim.g[3], sim.Φg, sim.h, sim.N)
     n = size(sim.x, 2); per = sim.mode === :periodic
     nc = _nchunks(n); rngs = _chunks(n, nc); bad = zeros(Int, nc)
