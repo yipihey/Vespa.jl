@@ -29,8 +29,8 @@ D = read(h["D"])[end]
 xcS = ZL.frame_center(S, D)[1]
 Xrel = Matrix{Float64}(undef, 3, length(S.zs.idxF))
 for (e, jj) in enumerate(S.zs.idxF), c in 1:3; Xrel[c, e] = minimg(snap[c, jj] - xcS[c], L_BOX); end
-hm = L_BOX / (S.mesh_factor * S.Np); rmin = S.R_out - S.t_out / 2
-for e in S.rem_idx; rmin = min(rmin, norm(Xrel[:, e])); end
+hm = L_BOX / (S.mesh_factor * S.Np)
+rmin = min(S.R_out - S.t_out / 2, minimum(norm(view(Xrel, :, e)) for e in S.rem_idx))
 Rz = rmin - sqrt(3.0) * (S.assign_order / 2) * hm; Rp = min(0.5 * (S.zs.R_S + Rz), Rz - 0.25 * (Rz - S.zs.R_N))
 S2 = (; zs = S.zs, L = S.L, Np = S.Np, l_max = S.l_max, R_out = S.R_out, t_out = S.t_out, R_proj = Rp, mesh_factor = S.mesh_factor, deconv = S.deconv,
       assign_order = S.assign_order, image_correction = S.image_correction, image_mesh = S.image_mesh, inner_idx = S.inner_idx, inner_w = S.inner_w, rem_idx = S.rem_idx, rem_w = S.rem_w)

@@ -35,6 +35,7 @@ ws = [Threads.@spawn begin
           while (i = Threads.atomic_add!(nxt, 1)) <= length(jobs)
               j = jobs[i]; RN = j.R_L + j.B
               path = joinpath(TDIR, @sprintf("%s_B%02d%s.h5", j.name, j.B, j.v.tag))
+              isfile(path) && (say("exists, skipped: " * basename(path)); continue)
               t0 = time()
               S = ZL.ZoomSetup(f; q_c = j.q_c, R_N = RN, w = 0.64 * RN, t = 4 * H_MESH, order = j.v.order, k_c = j.v.k_c, n = NFILT,
                                l_max = LMAX, shapes = shapes[(j.v.order, j.v.k_c)])
@@ -45,6 +46,14 @@ ws = [Threads.@spawn begin
               tab = ZL.generate_table(S; N_t = NT, Drange = (D0, 1.0), Omega_m = OMEGA_M,
                                       cosmology = Dict("sigma_8" => 0.8102, "n_s" => 0.96822, "H0" => 67.742, "Omega_b" => 0.048891054, "transfer" => "CLASS"),
                                       provenance = prov)
+              if j.v.order == 2
+                  # ZoomTable's _validate (src/schema.jl:102) errors for an EMPTY psi_higher (order-2 table; reported to WP-A).
+                  # Workaround without touching src: store a zero psi_3 so the file is valid; the table's lpt_order stays 2.
+                  sh0 = tab.shell
+                  sh2 = ZL.ShellData(sh0.q, sh0.V, sh0.psi1, sh0.psi2, [zeros(3, length(sh0.V))])
+                  tab = ZL.ZoomTable(; (n => (n == :shell ? sh2 : getfield(tab, n)) for n in fieldnames(ZL.ZoomTable))...)
+                  tab.provenance["note_order2"] = "psi_3 stored as zeros (ZoomTable validation requires non-empty psi_higher); lpt_order = 2"
+              end
               ZL.write_table(path, tab)
               t = ZL.read_table(path)          # verifies the checksum (throws on mismatch)
               ok = size(t.alm) == size(tab.alm) && t.alm == tab.alm && t.x_c == tab.x_c
