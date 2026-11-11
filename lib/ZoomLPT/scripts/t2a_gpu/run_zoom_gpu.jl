@@ -7,6 +7,7 @@ include(joinpath(@__DIR__, "common_i.jl"))
 const ZL = ZoomLPT
 const ONLY = filter(!isempty, split(get(ENV, "T2A_ONLY", ""), ','))
 const JOBSEL = split(get(ENV, "T2A_SETS", "frozen:lpt,frozen:oracle,auto:lpt"), ',')
+const BSEL = parse.(Float64, split(get(ENV, "T2A_BS", "10"), ','))
 const KMFAC = parse(Int, get(ENV, "T2A_KMFAC", "4"))
 const LIMIT = parse(Int, get(ENV, "T2A_NSTEPS", string(NSTEPS)))
 const al = step_list()[1:LIMIT+1]; const nst = length(al)
@@ -118,12 +119,11 @@ function run_one(set, model, name, B)
 end
 
 say("T2a-lite GPU: targets=$(join(ONLY, ",")) jobs=$(join(JOBSEL, ",")) KMFAC=$KMFAC steps=$LIMIT")
-for n in TARGETS
-    (isempty(ONLY) || n in ONLY) || continue
+for n in (isempty(ONLY) ? TARGETS : ONLY), B in BSEL
     for js in JOBSEL
         set, model = split(js, ':')
         try
-            run_one(set, model, n, 10.0)
+            run_one(set, model, n, B)
         catch err
             say("FAILED $n $js: " * sprint(showerror, err, catch_backtrace()))
         end

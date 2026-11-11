@@ -4,7 +4,7 @@
 using HDF5, Printf, Statistics, Dates, ZoomLPT
 include(joinpath(@__DIR__, "common_i.jl")); include(joinpath(@__DIR__, "..", "t2a", "metrics.jl"))
 const SETS = isempty(ARGS) ? ["frozen", "auto"] : ARGS
-const NAMES = TARGETS
+const NAMES = vcat([@sprintf("halo%02d", i) for i in 1:10], ["rand01"]); const BSET = [10.0, 15.0]
 const TAGS = Dict("frozen" => [""], "auto" => [""], "variants" => ["_o2", "_o7", "_unf"])
 const MODELS = Dict("frozen" => ["lpt", "oracle"], "auto" => ["lpt"], "variants" => ["lpt"])
 
@@ -105,7 +105,7 @@ function oracle_parent(set, n, B)     # N_com (parent) from the frozen WG oracle
     return ncom, rv
 end
 
-jobs = [(; set, model, tag, n, B) for set in SETS for model in MODELS[set] for tag in TAGS[set] for n in NAMES for B in [10.0]
+jobs = [(; set, model, tag, n, B) for set in SETS for model in MODELS[set] for tag in TAGS[set] for n in NAMES for B in BSET
         if isfile(runfile(set, model, n, B, tag))]
 say("$(length(jobs)) runs to analyse")
 # build references first (serial, they are cached)
@@ -152,7 +152,7 @@ foreach(wait, ws)
 say("run metrics done")
 
 # ---- LPT - oracle decomposition (direct zone-N comparison, oracle run as the reference)
-for set in SETS, n in NAMES, B in [10.0], tag in TAGS[set]
+for set in SETS, n in NAMES, B in BSET, tag in TAGS[set]
     fl = runfile(set, "lpt", n, B, tag); fo = runfile(set == "variants" ? "frozen" : set, "oracle", n, B, "")
     (isfile(fl) && isfile(fo)) || continue
     pl = h5open(f -> read(f["pos_out"]), fl, "r"); po = h5open(f -> read(f["pos_out"]), fo, "r")
