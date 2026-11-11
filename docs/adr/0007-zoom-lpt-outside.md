@@ -678,6 +678,59 @@ Per zoom, at z = 1, 0.5 and 0:
 
 **T5 passes** if the medians over the 10 zooms pass E1–E3 at all z, and no single zoom exceeds 3× a threshold. Per-zoom values are reported.
 
+### T6 result (2026-11-11, WP-N, `reports/zoomlpt/T6.md`): PASS at R_T = 2 R_N; the hybrid matches the conventional nested zoom with 8× fewer particles
+**Setup:** halo01–03, with a fine region at B = 10. Coarse 2³/4³ merged levels extend to R_T, and the LPT table lies beyond.
+- Blocks are assigned by their centre. Straddling blocks stay fine, so the particle set tiles s < R_T exactly.
+- Mass, momentum and displacement moment are conserved to 2e-14.
+
+Medians over 3 halos:
+
+| R_T | C1 at z = 0 (h) | C2 (z = 1 / 0.5 / 0) | C4 at z = 0 (h) | C5 at z = 0 (h) | C6 at z = 0 | T6 |
+|---|---|---|---|---|---|---|
+| 1.5 R_N | 0.037 | **0.0116** / 0.0068 / **0.0312** | 0.026 | 0.026 | 0.0212 | FAIL (C2) |
+| 2 R_N | 0.047 | 0.0051 / 0.015 / 0.010 | 0.044 | 0.039 | 0.0222 | **PASS** |
+| 3 R_N | 0.045 | 0 / 0.0058 / 0.0144 | 0.044 | 0.031 | 0.0217 | PASS |
+| conv-merge, full box | 0.054 | 0.0068 / 0.024 / 0.0097 | 0.052 | 0.040 | 0.0222 | – |
+
+- **The T2a verdict at this fine-region size (B = 10) fails for conv-merge itself** (C6 = 0.022 at z = 0; C2 at z = 0.5). The binding limit is the size of the fine region, not how the outside is represented.
+- **Particles:** 29–34k at R_T = 2 against 280–284k for conv-merge, i.e. 8.4× fewer. The isolated mesh is 138³ against 256³.
+- **Wall clock:** per step the hybrid is slower in this 500 h⁻¹Mpc box, 17–20 ms against 3.6 ms. That is the Hockney padding plus the N∪S image solves, which are a periodic-parity cost absent in production.
+- **Contamination:** 0 coarse particles within 2 R_200 in all runs. The fine sphere holds 22–43 % coarse mass at z = 0 in both hybrid and conv-merge.
+- **Caveats:**
+  - The 1.5 vs 2 boundary rests on C2, i.e. single-halo FoF flips; halo01 flips in every run.
+  - The sharp edge at R_T forces a skin of ~15–22k fine particles at the surface.
+
+**Decision (D-levels):**
+- **Production design:** fine N-body region; coarse N-body levels with mass ratios 8 and 64 out to R_T = 2 R_N; LPT-table isolated boundary conditions beyond.
+- At this size it is as accurate as a full periodic nested zoom.
+- The gain is in particle count and in freedom from the box. It is not wall clock at this box size.
+
+### T5 result (2026-11-11, WP-N, `reports/zoomlpt/T5.md`): FAILS as frozen through E2 (tide) at z = 0, a criterion-design error; the far-field tide itself passes
+10 zooms at B = 15, after the fix:
+
+| z | E1 bulk flow, median / max | E2 tide, median / max | E3 = C1 (h), median / max |
+|---|---|---|---|
+| 1 | 0.015 / 0.029 | 1.5e-4 / 0.018 | 0.019 / 0.030 |
+| 0.5 | 0.017 / 0.031 | 6.5e-4 / 0.24 | 0.026 / 0.050 |
+| 0 | **0.022** / 0.090 | **0.48** / 10 | 0.033 / 0.061 |
+
+Thresholds: E1 0.02, E2 1e-3, E3 0.1 / 0.1 / 0.25 h.
+
+**FAIL as frozen:**
+- the E1 median at z = 0 (by 9 %);
+- the E2 median at z = 0;
+- the 3× cap, through E2 at every z (halo07) and E1 at z = 0 (halo05, 0.09).
+
+**E2 is ill-posed as frozen:** "all mass with s > R_L" includes the halo's own outer members, which by z = 0 sit within 1 cell of the target centre. The unsoftened 1/r³ sum is then dominated by near-field N-body noise.
+- **The far-field part passes:** the table's l = 2 tide reproduces the parent's far-zone tide to ≤ 2.1e-4.
+- **Post-hoc variants** (excluding r < R_200, or Plummer ε = h) still miss at z = 0: 3.8e-3 and 2.1e-3.
+- **E2 was also referenced** to a minimum-image parent sum, not Ewald. The periodic difference was not quantified.
+
+**Reading:**
+- The zooms keep their bulk flow to ~2 % and their positions (E3) well within thresholds.
+- The table's tide is accurate.
+- The near-field tidal tensor at a collapsed halo's centre is not a meaningful consistency metric at PM resolution.
+
 ### T2a-fix / T3-fix result (2026-11-11, WP-M, `reports/zoomlpt/T2a_T3_fix.md`): no verdict changes
 **Reruns:** 20 tables regenerated with the fixed GPU generator (3.3 s each) and 20 LPT zooms rerun. The oracle values stay pre-fix and are flagged.
 
