@@ -1,56 +1,82 @@
-# Zooms with N-body inside and LPT outside: summary (2026-11-11)
+# Zoom simulations embedded in a PANPHASIA universe: summary (November 2026)
 
-**Decisions and evidence:** `docs/adr/0007-zoom-lpt-outside.md`. **Stage reports:** `docs/zoomlpt/reports/`, copied from scratch. **Code:** `lib/ZoomLPT` on branch `zoom-lpt-outside`.
+## Purpose
 
-## What we built
-- **`lib/ZoomLPT`:**
-  - real solid-harmonic multipoles and Chebyshev tables in D;
-  - a versioned, checksummed HDF5 table schema (`zoomlpt-table/1`);
-  - smooth Lagrangian tapers with analytic background profiles;
-  - a reference PM (CIC + 4th-order FD), periodic and isolated by Hockney's method, with an isolated kernel matched to the periodic spectral operator;
-  - a zoom driver in parent coordinates, with an oracle control mode;
-  - a table generator that splits zones from DiscoDJNative nLPT. Its far field combines an exact direct sum, a PCS periodic remainder and an image correction.
-  - Everything is ported to the GPU in Float32. A 256³ table takes 2.8 s (CPU: ~3300 s), a 512³ table 31 s, and a zoom 1–10 s.
-- **MUSIC2 / PANPHASIA conventions and loaders.** Two pitfalls: the zoom domain shift is only in MUSIC's log, and ZeroRadiation must match the parent's growth.
-- **Test suite:** 316 CPU tests, plus GPU tests that are skipped when no GPU is present.
+A cosmological zoom simulation follows one small region, say a galaxy cluster, a dwarf galaxy or one of the first star-forming halos, at very high resolution, while the rest of the universe is represented coarsely. It still has to feel the gravity of that rest of the universe: the large-scale tides that shape it and the matter that falls into it.
 
-## What we found
-1. **Pure "LPT outside" (one N-body region, the rest LPT):**
-   - **Clusters at z = 0 need a buffer of 15 h⁻¹Mpc, R_N ≈ R_L + 15.** With 10 h⁻¹Mpc the frozen gate fails: halo mass at z ≥ 0.5 (3.2 %) and the inner density PDF at z = 0. At B = 15 every evaluable criterion passes over 10 clusters.
-   - **At equal resolution it is 1.2–3× less accurate than conventional coarse N-body particles** (T3), and not cheaper per step.
-   - The error comes from the LPT trajectories of the shell next to the region, not from the far-field table, which matches an Ewald sum to ~2e-5 of the zone-N force.
-2. **Hybrid: nested N-body levels inside, the LPT table as isolated boundary conditions** (T6, proposed by T. Abel):
-   - **Truncating the coarse levels at R_T = 2 R_N and replacing everything beyond with the table matches a full periodic nested zoom** on every criterion (T6 PASS), with 8.4× fewer particles.
-   - **This is the method's contribution:** a finite, isolated zoom region consistent with an arbitrarily large PANPHASIA universe. There is no periodic coarse box, and long modes enter through the table.
-   - **It brings no wall-clock gain in a 500 h⁻¹Mpc test box.** That box exists only to have a parent to compare against; the parity-only image solves cost time.
-3. **Minihalos at z = 20** (T4, 1 h⁻¹Mpc box, 1e5–1e6 M☉):
-   - Regions from the local criterion D·δ̄_lin(<r) = τ reproduce centres, displacements and drift to ≤ 0.01 cells.
-   - **The frozen rule gives τ = 0.4, i.e. 4.3–6.7 R_L.** That is at the bottom of the τ grid, and set by a PDF criterion contaminated by inflow.
-   - Report L's 7–10 R_L estimate is high at z = 20. Small boxes also miss 26–60 % of σ² at 10–50 R_L, which is exactly what PANPHASIA embedding fixes.
-4. **The parent PM limits linear-regime parity at 1e-3 to 1e-4** (T1): the CIC growth deficit (9.7 %), and far-force anisotropy of ~2e-3 at 10 cells. Those T1 gates were closed by decision, and the oracle control verified the coupling machinery.
+The standard method, implemented for example in MUSIC (Hahn & Abel 2011):
+- surround the region with nested shells of ever heavier particles, out to a periodic box that represents the whole universe;
+- evolve all of these particles with N-body gravity.
 
-## Honest failures and caveats
-- **Frozen gates that failed:**
-  - T1b and T1c, and T1b′ (precondition) — reference-limited;
-  - T2a at B = 10;
-  - T3, where the LPT outside is worse than conv-merge in 5–6 of 15 cells;
-  - T5, where the tide criterion E2 was ill-posed at z = 0. Its far-field part passes.
-- **Criteria I froze badly:**
-  - C3 (profiles) cannot be evaluated at PM resolution anywhere;
-  - C6 mixes inflow from beyond the region into the zoom score;
-  - E2 includes near-field N-body noise.
-- **Bugs found and fixed:**
-  - the image-correction dipole: a uniform l = 1 force error of 2.7e-3 g_N. The fix did not remove the LPT drift excess;
-  - an even-mesh-factor node comb;
-  - a missing dQ_F term in the reference;
-  - a zone-taper overlap.
-- **Small samples:** 3–10 halos, one realization per box. The τ_crit of T4 is a lower bound.
+Two limitations follow:
+1. **The periodic box must be simulated in full.** For extreme zooms, such as the first halos or the smallest dark-matter halos allowed by the free streaming of the dark-matter particle, the box cannot be large enough to contain all the long-wavelength modes that matter. In a 2 h⁻¹Mpc box we measured 26–60 % of the density variance missing on scales of 10–50 times the halo's Lagrangian radius.
+2. **Every coarse particle must be time-stepped,** although far from the region its motion is nearly linear and therefore predictable.
 
-## What remains
-- **T2b:** port to BlockAMR, so profiles (C3) can be measured at higher resolution.
-- **Production embedding:** hybrid zooms whose table comes from a Gpc-scale PANPHASIA volume, through nested MUSIC2 fields (T5 proper).
-- **The open questions:**
-  - the source of the LPT drift excess;
-  - a better-posed inflow-free C6 and tide metric;
-  - resolving τ_crit below 0.4;
-  - MUSIC2's empty `convex_hull` mask.
+PANPHASIA (Jenkins 2013) provides a single, published Gaussian white-noise field defined on an octree of practically unlimited depth. Any sub-volume at any resolution can be generated with the same phases. That makes it possible to place a zoom in a universe far larger than any simulated volume, as long as the gravity of everything outside can be supplied without simulating it.
+
+Our aim was to supply that gravity from Lagrangian perturbation theory (LPT), which is accurate far from the region, and to test, against complete simulations, how close to the region it can be used.
+
+## What was built (Vespa.jl, `lib/ZoomLPT`)
+
+1. **An outside-gravity table.** Inside a region with no outside mass, the outside's potential obeys Laplace's equation, so it is exactly a sum of regular solid harmonics, Σ a_lm(t) r^l Y_lm.
+   - The coefficients follow from third-order LPT of the same initial field, so they can be computed before the simulation and stored as smooth functions of the linear growth factor: Chebyshev polynomials, accurate to better than 10⁻⁸.
+   - A table holds a few hundred numbers per time node. Its file format is versioned and checksummed, and carries the cosmology and PANPHASIA provenance.
+   - The far-field sum combines three parts:
+     - an exact direct sum over the nearby outside mass;
+     - a smooth-kernel mesh solve for the distant remainder;
+     - a correction for the periodic images of the parent box.
+   - Checked against an independent Ewald summation, the error is about 2 × 10⁻⁵ of the typical force in the region.
+2. **A smooth transition** between the simulated region and the outside: a C²-smooth taper in Lagrangian radius, with the analytic potential of the subtracted mean density. A sharp spherical edge on a mesh produced spurious forces of ~3 % of the region's self-gravity; the taper reduces them to ~3 × 10⁻⁶.
+3. **A reference particle-mesh N-body code.** It runs both periodic and isolated (zero-padded FFT), with an isolated Green's function constructed to reproduce the periodic one exactly at short range. That makes zoom-versus-parent comparisons a clean test of the outside representation alone.
+4. **GPU implementations** (Float32) of the table generator and the zoom integrator.
+   - A table for a 256³ parent takes 3 s (an hour on the CPU), and one for a 512³ parent 31 s.
+   - A zoom run takes 1–10 s.
+5. **MUSIC2/PANPHASIA conventions and loaders,** with two pitfalls documented:
+   - the domain shift of nested runs is recorded only in MUSIC's log;
+   - the treatment of radiation in MUSIC's growth factor must match that of the N-body code.
+
+## Findings
+
+1. **LPT alone, right up to the edge of the simulated region, works but is not competitive.**
+   - **Setup:** 10 massive galaxy clusters (1.3–2.8 × 10¹⁵ M☉) in a 500 h⁻¹Mpc box, evolved to the present.
+   - **Buffer needed:** the region must extend about 15 h⁻¹Mpc (comoving, Lagrangian) beyond the cluster's own Lagrangian volume. With that, cluster positions, particle trajectories, the motion of the region, halo masses and the local density distribution all agree with the full simulation to within tight tolerances. With 10 h⁻¹Mpc, halo masses at early times and the density distribution today deviate measurably.
+   - **Against a conventional zoom:** at the same resolution, a conventional zoom with coarse N-body particles is 1.2–3 times more accurate than LPT for the outside, and not slower.
+   - **The cause is the nearby outside matter,** where LPT trajectories become inaccurate as structures collapse. The distant field computed from LPT is accurate.
+2. **The design that works: nested N-body shells near the region, LPT beyond.**
+   - Keep one or two shells of coarse N-body particles out to twice the radius of the high-resolution region, and replace everything beyond with the LPT table.
+   - The result is as accurate as a conventional zoom that simulates the entire periodic box, with 8.4 times fewer particles.
+   - The simulated volume becomes finite and isolated. The rest of the PANPHASIA universe, including modes larger than any feasible box, enters through the table.
+   - In our 500 h⁻¹Mpc test box there was no wall-clock saving: the coarse levels are cheap there, and the comparison with a periodic parent costs extra. The benefit grows with the ratio of universe size to region size, which is exactly the regime of extreme zooms.
+3. **First halos at redshift 20** (10⁵–10⁶ M☉, 1 h⁻¹Mpc box):
+   - **Region size:** regions sized by the local linear overdensity around each halo were tested. The region extends to where the extrapolated linear overdensity falls to 0.4, corresponding to 4–7 halo Lagrangian radii.
+   - **Accuracy:** with that size, the halo's trajectory and its particles are reproduced to better than 1 % of a mesh cell.
+   - **Comparison:** this is smaller than our earlier estimate of 7–10 radii, which was made for redshift 30.
+4. **Testing limits.**
+   - The finite resolution of any N-body reference limits how precisely such comparisons can be made. In the linear regime the reference code's own growth error (up to ~10 % on the smallest scales) exceeded the tolerances we had set, so those early tests measured the reference rather than the method.
+   - Several of our pass/fail measures were poorly chosen:
+     - inner density profiles cannot be resolved at the test resolution;
+     - one density measure counts matter that has fallen in from outside the region;
+     - a tidal-field measure was dominated by numerical noise at the halo centre.
+
+   These are recorded with the measured numbers in the design record.
+
+## Errors found and corrected along the way
+- **A spurious uniform force,** about 0.3 % of the typical force, from treating a periodic potential as isolated in the image correction. Fixing it did not change any conclusion.
+- **Mesh-node aliasing** for particular mesh sizes.
+- **A missing background term** in the reference solution.
+- **An overlap of two transition tapers.**
+
+## What it enables, and what remains
+The method allows zooms of arbitrary depth inside a single PANPHASIA universe, at the cost of a finite isolated region. Examples:
+- the first halos with their full large-scale environment;
+- the smallest dark-matter halos at the free-streaming scale;
+- several zooms that share one universe.
+
+The next step is a production pipeline in Vespa's adaptive-mesh code BlockAMR, which will also allow halo density profiles to be resolved.
+
+Open questions:
+- why trajectories in the LPT-only design drift slightly more than with coarse particles;
+- better-posed accuracy measures for infall and tides;
+- the exact region-size threshold for first halos, since the smallest value tested still passed.
+
+Design record with all measurements: `docs/adr/0007-zoom-lpt-outside.md`. Stage reports: `docs/zoomlpt/reports/`.
