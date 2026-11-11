@@ -627,3 +627,18 @@ end
 momenta(zr::ZoomRun) = zr.sim.p .+ zr.pf
 "Physical reduced acceleration g = −∇Φ̂ of the zone-N particles (frame force removed) at the last force evaluation."
 accel_physical(zr::ZoomRun) = zr.sim.acc .- zr.gff
+
+# ------------------------------------------------------------------------------------------------
+# GPU path (Float32, CUDA): methods are provided by the package extension ZoomLPTCUDAExt (loaded by `using CUDA`).
+# ------------------------------------------------------------------------------------------------
+function gpu_zoom end
+function gpu_compute_accel! end
+function gpu_step! end
+function gpu_run! end
+function gpu_positions end
+function gpu_momenta end
+function gpu_accel end
+function gpu_rel_positions end
+function gpu_shell_positions end
+function gpu_weights_S end
+function gpu_memory_bytes end
