@@ -354,6 +354,32 @@ The profile is also smoothed with the same B-spline as the elements.
 
 **Tables:** WP-G's T2a tables are regenerated with these defaults before the zoom runs.
 
+### T2a parent results and problems found before any zoom run (2026-11-10, WP-G, `T2a_parent.md`)
+**Parent run** (reference PM, CIC + 4th-order FD, 256³, L = 500):
+- 200 steps, uniform in ln a per segment (164 / 15 / 21 steps).
+- 0.87 s per step on 32 threads.
+- PANPHASIA `[Panph1,L8,(101,177,43),S1,CH-999,VESPA_T2A_L500]`, CLASS, σ₈ = 0.8102.
+- **FFTW.ESTIMATE is required for bit-reproducible runs.** MEASURE plans differ at round-off level.
+
+**Targets:** 10 halos of 1.3–2.8e15 M☉ (2018–4430 particles), with R_L = 16.8–20.2. All are > 30 h⁻¹Mpc apart, and R_S + t/2 ≤ 62 ≪ 0.4 L.
+
+**Chaos floor:** z = 0 positions are reproduced to 1e-6 h_mesh. C1–C5 give ~0. C6 ≈ 1.2e-3, which is KS discreteness. This PM at this resolution is not chaotic.
+
+**Three problems with the frozen T2a setup:**
+1. **C3 is not evaluable.** R_200 is 0.8–3.2 h⁻¹Mpc, below 2 cells (h = 1.95), so there are no bins. C3 is reported as "not evaluable" in T2a and deferred to T2b, which runs at higher resolution in BlockAMR. This is a design error at freezing time and is recorded as such.
+2. **The interior expansion becomes invalid at late times.**
+   - In 105 of 135 (target, B, z) cases, zone-F mass (weight > 1e-3) comes closer to x_c than the farthest zone-N particle.
+   - At z = 0, B = 10, the ratio is 0.61–0.96 for halos and down to 0.29 for random points.
+   - Cause: w = 0.64 R_N came from the linear T1a. Cluster infall and anisotropic collapse need w to be set from the Eulerian evolution.
+3. **Frame against the parent zone-N centre of mass:** 0.19, 0.11 and 0.07 h at B = 5, 10 and 15 for halos, and up to 0.56 h for random points.
+
+**Decision:**
+- Run T2a **as frozen**, and report it as such.
+- Additionally run a **declared variant, T2a-auto**, whose only change is the zone-S width. It is chosen automatically from the filtered LPT so that, at all D ≤ D_end, R_valid(D) ≥ max_{zone N} |x_LPT − x_c|(D) / 0.7, with zone S grown until that holds.
+- The criteria are unchanged.
+- Tables for both are regenerated with the current generator defaults (WP-D fix).
+- The oracle data were generated with the pre-fix far field (mesh_factor 2). This is noted. They are regenerated only if oracle results are within 2× of a criterion.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
