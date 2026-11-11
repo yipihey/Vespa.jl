@@ -603,6 +603,23 @@ Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 1
 - At equal fine resolution, in a box where the conventional zoom's coarse levels are cheap, the LPT outside is **less accurate than coarse N-body particles**, by a factor of 1.2–3 on halo-level measures. It is not cheaper per step here.
 - Its advantages are not shown by this test. They lie elsewhere: no coarse time steps and a precomputed, reusable outside; an infinite-universe embedding; and regimes such as high-z minihalos (T4) where conventional zooms need very large padded nested regions.
 
+### GPU table generator (2026-11-11, WP-K, `reports/zoomlpt/T0_generator_gpu.md`)
+`generate_table(...; device = :gpu, lean = true)` runs in Float32 on the device: a warp-per-chunk direct sum with Kahan accumulation, the PCS remainder and image correction with CUFFT, and the device nLPT (DiscoDJNative CUDA).
+
+**Agreement with the CPU table:** ≤ 1e-5 rms(g_N) for D ≥ 0.02. Float32 leaves an absolute floor of ~2e-7 rms ψ₁, which grows as 1/D, about 4e-5 at D = 0.005. Frame and zone S are identical.
+
+**Cost:**
+- Np = 256: 2.8 s, against ~3300 s on the CPU.
+- Np = 512: 31 s, within the 20 GiB cap.
+
+**Remainder mesh** (new default `mesh = :auto`): the far-field error depends only on the margin in mesh cells between the projection sphere and the nearest remainder source. Require ≥ 8 cells, and skip even-integer ratios M/Np, which put elements on mesh nodes. That replaces mesh_factor 3 (1536³ at Np = 512) with M ≈ 84.
+
+**Limits:**
+- At Np = 512 the de-aliasing (3/2 rule) grid does not fit, so nLPT runs term by term on the 512³ grid. It is accurate only for **k_c ≤ 0.4 k_Nyq**, a constraint on the T4 filter.
+- The GPU path does not support l_max > 31, order > 3, or `auto_shell_width` with `lean`.
+
+**Open, assigned before T4:** a uniform l = 1 table-against-Ewald difference of 2.7e-3 g_N in a wide, off-centre geometry. It predates the port. A uniform error maps onto C5 drift, so it may contribute to the LPT drift in T2a and T3 (3–4× the oracle's).
+
 ### T4 setup and calibration criterion (FROZEN 2026-11-11, before any T4 run; GPU only, reduced matrix)
 **Goal:** calibrate the local region criterion for high-z minihalos, where scale separation is weakest.
 
