@@ -8,7 +8,7 @@ const TDIR_A = joinpath(WH, "tables_auto")       # auto-width tables
 const ODIR_A = joinpath(WH, "oracle_auto")
 const NDIR = joinpath(WH, "ics_N")               # zone-N particle subsets of the parent ICs
 const RDIR = joinpath(WI, "runs")
-const ADIR = joinpath(WI, "analysis")
+const ADIR = get(ENV, "T2A_ADIR", joinpath(WI, "analysis"))
 for d in (RDIR, ADIR, joinpath(WI, "logs")); mkpath(d); end
 const OMEGA_M = 0.3099
 const TARGETS = ["halo01", "halo02", "halo03", "rand01"]
