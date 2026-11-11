@@ -99,7 +99,12 @@ function _validate(t::ZoomTable)
     for (nm, s) in (("shell", t.shell), ("inside_lpt", t.inside_lpt))
         s === nothing && continue
         n = length(s.V)
-        for (f, A) in (("q", s.q), ("psi1", s.psi1), ("psi2", s.psi2), ("psi_higher", s.psi_higher...))
+        # (psi_higher may be empty: order ≤ 2 tables carry no ψ₃…)
+        fields = Any[("q", s.q), ("psi1", s.psi1), ("psi2", s.psi2)]
+        for (i, A) in enumerate(s.psi_higher)
+            push!(fields, ("psi$(i + 2)", A))
+        end
+        for (f, A) in fields
             size(A) == (3, n) || error("ZoomTable: /$nm/$f must be 3×$n, got $(size(A))")
         end
     end

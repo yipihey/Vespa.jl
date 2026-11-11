@@ -2,10 +2,11 @@ using Test, Random, HDF5
 import ZoomLPT
 const ZL = ZoomLPT
 
-function _make_table(; with_inside=true, seed=1)
+function _make_table(; with_inside=true, seed=1, nhigher=1)
     rng = MersenneTwister(seed)
     Nt = 12; lmax = 6; n = 50
-    sh(n) = ZL.ShellData(randn(rng, 3, n), rand(rng, n), randn(rng, 3, n), randn(rng, 3, n), [randn(rng, 3, n)])
+    sh(n) = ZL.ShellData(randn(rng, 3, n), rand(rng, n), randn(rng, 3, n), randn(rng, 3, n),
+                         [randn(rng, 3, n) for _ in 1:nhigher])
     ZL.ZoomTable(;
         cosmology=Dict{String,Any}("Omega_m" => 0.3111, "Omega_b" => 0.0490, "Omega_L" => 0.6889, "H0" => 67.66,
                                    "sigma_8" => 0.8102, "n_s" => 0.9665, "w_0" => -1.0, "w_a" => 0.0, "m_nu" => 0.06),
@@ -94,6 +95,16 @@ _shell_eq(x::ZL.ShellData, y::ZL.ShellData) = x.q == y.q && x.V == y.V && x.psi1
             d = f["shell"]["V"]; v = read(d); v[1] = 0.0; write(d, v)
         end
         @test_throws ErrorException ZL.read_table(p3)
+    end
+
+    @testset "order-2 tables (no psi_higher) validate and round-trip" begin
+        t2 = _make_table(; nhigher=0)
+        @test isempty(t2.shell.psi_higher)
+        p2 = tempname() * ".h5"
+        ZL.write_table(p2, t2)
+        r2 = ZL.read_table(p2; verify=true)
+        @test _tables_equal(t2, r2)
+        rm(p2; force=true)
     end
 
     @testset "schema version mismatch errors clearly" begin
