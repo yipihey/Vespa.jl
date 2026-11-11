@@ -380,6 +380,20 @@ The profile is also smoothed with the same B-spline as the elements.
 - Tables for both are regenerated with the current generator defaults (WP-D fix).
 - The oracle data were generated with the pre-fix far field (mesh_factor 2). This is noted. They are regenerated only if oracle results are within 2× of a criterion.
 
+### T2a reduced and moved to the GPU (2026-11-10, by T. Abel's instruction; declared before any T2a zoom result was looked at)
+The CPU programme (WP-H, ~180 zoom runs) was stopped after 7 runs. Their results were not analysed.
+
+**T2a-lite:**
+- **Targets:** halo01, halo02 and halo03 (the three most massive) and rand01. B = 10 only.
+- **Runs per target:** the LPT zoom as frozen, the oracle zoom as frozen, and the LPT zoom with the auto shell width. That is 12 runs.
+- **Dropped:** B = 5 and 15, the order and filter variants, the oracle-auto runs, and the other 7 clusters.
+- **Medians** for C1–C6 are taken over the 3 clusters instead of 10. The criteria and thresholds are unchanged.
+
+**Zoom on the GPU:** a CUDA port of the reference PM (isolated mode, CIC + 4th-order FD, matched kernel, the zone-S deposit, far-field evaluation, the N∪S images) in **Float32**. The A6000 is slow in FP64.
+- The parent stays the existing CPU Float64 run.
+- The precision difference is a declared change. It is bounded by a CPU-GPU parity check before any T2a run.
+- Parity is required to ≤ 1e-4 h_mesh in positions after the full step list, on a small case.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
