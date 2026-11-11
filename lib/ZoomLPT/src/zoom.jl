@@ -590,7 +590,9 @@ function _ns_images(zr::ZoomRun, rel::AbstractMatrix, wts::AbstractVector, xc, R
     Xq = Xs .+ xc
     v3 = _interp6(Φ3, Xq .+ L, 3L)
     vL = _interp6(ΦL, Xq .- L .* floor.(Xq ./ L), L)
-    return project_sphere(reshape(vL .- v3, nθ, nφ), Rp; lmax)
+    a = project_sphere(reshape(vL .- v3, nθ, nφ), Rp; lmax)
+    IMAGE_DIPOLE_FIX[] && _add_image_dipole!(a, rel * (V .* wts), L)       # see generator.jl: tin-foil dipole field of the 3L stand-in
+    return a
 end
 
 # --- oracle far field, brief-literal (CROSS-CHECK ONLY: omits the periodic images of the inner set): direct inner sum + periodic remainder of F = V(1−W) elements

@@ -585,7 +585,13 @@ function _ns_images_gpu(gz::GPUZoom, xc, xcrel)
     ns = I.nθ * I.nφ
     @cuda threads = 128 blocks = cld(ns, 128) k_sphere!(I.vals, I.Phi3, I.PhiL, I.Xs, ns, ic[1], ic[2], ic[3], fc[1], fc[2], fc[3], ihm, M)
     vals = Array(I.vals)
-    return ZL.project_sphere(reshape(Float64.(vals), I.nθ, I.nφ), Rp; lmax = I.lmax)
+    a = ZL.project_sphere(reshape(Float64.(vals), I.nθ, I.nφ), Rp; lmax = I.lmax)
+    if ZL.IMAGE_DIPOLE_FIX[]      # tin-foil dipole field of the 3L stand-in (generator.jl `_add_image_dipole!`)
+        dN = Float64.(Array(d)); dS = Float64.(Array(gz.xS .- reshape(CuArray(xcr), 3, 1)))
+        pdip = I.V .* (vec(sum(dN; dims = 2)) .+ dS * Float64.(Array(gz.WS)))
+        ZL._add_image_dipole!(a, pdip, L)
+    end
+    return a
 end
 
 # ================================================================================================
@@ -1147,6 +1153,38 @@ function _periodic_solver_dev(M::Int, L::Float64)
     return PeriodicSolver(M, G, pf, pb, ĉ)
 end
 
+# dipole Σ w_j (x_j − x_c) of the inner set (per-block partial sums, host Float64 reduction); used for the 3L tin-foil l = 1 fix (ZL.IMAGE_DIPOLE_FIX)
+function k_gen_dipole!(part, lst, n, p::GenP, P1, P2, P3, t, to)
+    j = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    sh = CuStaticSharedArray(Float32, 256 * 3)
+    tid = threadIdx().x
+    wx = 0f0; wy = 0f0; wz = 0f0
+    if j <= n
+        e0 = Int(@inbounds lst[j]) - 1
+        x, y, z, s, dS, dO = _gen_elem(e0, p, P1, P2, P3)
+        w = (1f0 - _taper_d(dS, t)) * _taper_d(dO, to)
+        wx = w * x; wy = w * y; wz = w * z
+    end
+    @inbounds sh[tid] = wx; sh[256+tid] = wy; sh[512+tid] = wz
+    sync_threads()
+    stride = 128
+    while stride >= 1
+        if tid <= stride
+            @inbounds begin
+                sh[tid] += sh[tid+stride]; sh[256+tid] += sh[256+tid+stride]; sh[512+tid] += sh[512+tid+stride]
+            end
+        end
+        sync_threads()
+        stride >>= 1
+    end
+    if tid == 1
+        @inbounds begin
+            part[1, blockIdx().x] = sh[1]; part[2, blockIdx().x] = sh[257]; part[3, blockIdx().x] = sh[513]
+        end
+    end
+    return nothing
+end
+
 # ---- engine -------------------------------------------------------------------------------------------------------------------
 mutable struct GenGPU
     Np::Int; L::Float64; h::Float64; V::Float64; offset::Float64
@@ -1315,6 +1353,12 @@ function gpu_far_field!(G::GenGPU, D::Float64, M::Int)
             CUDA.unsafe_free!(rho3); CUDA.unsafe_free!(rhoL)
         end
         a_img = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), G.R_proj; lmax)
+        if ZL.IMAGE_DIPOLE_FIX[]
+            nb = cld(ninner, 256); part = CUDA.zeros(Float32, 3, nb)
+            @cuda threads = 256 blocks = nb k_gen_dipole!(part, G.lst, ninner, p, P1, P2, P3, t, to)
+            pdip = V .* vec(sum(Float64.(Array(part)); dims = 2)); CUDA.unsafe_free!(part)
+            ZL._add_image_dipole!(a_img, pdip, L)
+        end
     end
     CUDA.unsafe_free!(Xs32); CUDA.unsafe_free!(vals)
     return a_dir .+ a_rem .+ a_img, Rv, (; R_zero, R_proj = G.R_proj, a_direct = a_dir, a_rem, a_img, rmin_rem = rmin, M)

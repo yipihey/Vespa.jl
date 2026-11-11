@@ -745,6 +745,17 @@ function far_field_core(S, Xrel::AbstractMatrix, xc::AbstractVector)
     return alm, Rv, (; R_zero, R_proj, a_direct=a_dir, a_rem, a_img, rmin_rem=rmin)
 end
 
+# WP-K (l = 1 fix).  Φ_per,3L is used as a stand-in for the isolated potential of the compact set (the direct sum is isolated).  The k = 0-dropped
+# (tin-foil) 3L-periodic potential of a set with dipole p about the (spherical-profile) centre carries the uniform field p/(3 (3L)³) that the
+# isolated potential does not have; Φ_per,L − Φ_per,3L therefore had a spurious uniform field −p/(3(3L)³) (2.7e-3 g_N in the wide-annulus
+# T2a-like geometry, verified against Ewald and a brute-force PM).  Remove it: a_{1,m} += c_m (g = −∇Φ, R_{1,−1,0,1} = y, z, x).
+const IMAGE_DIPOLE_FIX = Ref(true)
+function _add_image_dipole!(a::AbstractVector, p::AbstractVector, L::Real)
+    c = p ./ (3 * (3L)^3)
+    a[lm_index(1, -1)] += c[2]; a[lm_index(1, 0)] += c[3]; a[lm_index(1, 1)] += c[1]
+    return a
+end
+
 function _image_correction(S, Xrel, xc, Xs, R_proj, nθ, nφ)
     L = S.L; V = S.zs.V
     M = S.image_mesh; hm = L / M; M3 = 3M
@@ -763,7 +774,9 @@ function _image_correction(S, Xrel, xc, Xs, R_proj, nθ, nφ)
     Xa = Xs .+ xc
     v3 = _interp6(Φ3, Xa .+ L, 3L)
     vL = _interp6(ΦL, Xa .- L .* floor.(Xa ./ L), L)
-    return project_sphere(reshape(vL .- v3, nθ, nφ), R_proj; lmax=S.l_max)
+    a = project_sphere(reshape(vL .- v3, nθ, nφ), R_proj; lmax=S.l_max)
+    IMAGE_DIPOLE_FIX[] && _add_image_dipole!(a, Xrel[:, S.inner_idx] * (V .* S.inner_w), L)
+    return a
 end
 
 # ---------------------------------------------------------------------------
