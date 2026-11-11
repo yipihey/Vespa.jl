@@ -46,6 +46,15 @@ extension `ZoomLPTDiscoDJExt` (load `DiscoDJNative`).
 """
 function nlpt_shapes end
 
+# GPU table generator (WP-K): implemented by the package extension ZoomLPTCUDAExt (`using CUDA`).
+# `gpu_far_fields(S, D; mesh)` -> (alm::Matrix, R_valid::Vector, info) for a host `ZoomSetup`;
+# `gpu_generate_table(f; ...)` builds the whole table on the device from a `LinearField` (no O(Np³) host arrays).
+function gpu_far_fields end
+const GPU_LAST = Ref{Any}(nothing)     # diagnostics of the last device-resident generation (engine, M, timers)
+function gpu_generator end
+function gpu_nlpt_shapes end   # ZoomLPTGPUShapesExt (CUDA + DiscoDJNative): Float32 nLPT shapes on the device
+function gpu_generate_table end
+
 # ---------------------------------------------------------------------------
 # linear fields
 # ---------------------------------------------------------------------------
@@ -292,7 +301,7 @@ struct ZoomSetup
     R_out::Float64
     t_out::Float64
     R_proj::Float64                   # 0 → chosen per D
-    mesh_factor::Int
+    mesh_factor::Real                 # remainder mesh M = round(Int, mesh_factor·Np) (Int ≥ 1; non-integers allowed)
     deconv::Bool
     assign_order::Int                 # 2 CIC, 3 TSC, 4 PCS
     image_correction::Bool
@@ -427,7 +436,7 @@ remainder source vanishes (`info.R_zero`, estimated at D = 0.5 and 1).
 """
 function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=nothing, order::Int=3,
                    k_c::Real=Inf, n::Real=4.0, l_max::Int=24, R_out=nothing, t_out=nothing,
-                   R_proj::Real=0.0, mesh_factor::Int=3, deconv::Bool=false,
+                   R_proj::Real=0.0, mesh_factor::Real=3, deconv::Bool=false,
                    assign::Symbol=:pcs, image_correction::Bool=true, image_mesh::Int=48, shapes=nothing,
                    auto_shell_width::Bool=false, auto_rho::Real=0.7, auto_Drange=(0.02, 1.0), auto_cap::Real=0.35)
     Np = npart(f); L = f.L; h = L / Np
@@ -437,7 +446,7 @@ function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=not
     to = t_out === nothing ? 0.05L : Float64(t_out)
     RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2: the inner part is empty/thin" RS tt Ro to
     Ro + to / 2 < L / 2 || throw(ArgumentError("R_out + t_out/2 must be < L/2 (profile ball must fit the box)"))
-    (f.offset == 1.0 && iseven(mesh_factor)) &&
+    (f.offset == 1.0 && mesh_factor isa Integer && iseven(mesh_factor)) &&
         @warn "mesh_factor is even with the cell-centred lattice: the elements sit exactly on mesh nodes and the assignment comb gives l = 4, 6, 8 errors (~1e-3 of rms g_N); use an odd mesh_factor (default 3)" mesh_factor
     zs = zone_split(Np, L; q_c, R_N, R_S=RS, t=tt, offset=f.offset)
     sh = shapes === nothing ? lpt_shapes(f; order, k_c, n) : shapes
@@ -710,7 +719,7 @@ function far_field_core(S, Xrel::AbstractMatrix, xc::AbstractVector)
     a_dir = isempty(S.inner_idx) ? zeros(nlm(S.l_max)) :
             interior_coeffs(Xrel[:, S.inner_idx], V .* S.inner_w; lmax=S.l_max)
     # (ii) periodic remainder on the mesh
-    M = S.mesh_factor * S.Np; hm = L / M
+    M = round(Int, S.mesh_factor * S.Np); hm = L / M
     Xr = Xrel[:, S.rem_idx]
     rmin = Inf
     for e in axes(Xr, 2)
@@ -776,6 +785,13 @@ end
                    cosmology=Dict(), provenance=Dict()) -> ZoomTable
     generate_table(f::LinearField; q_c, R_N, w, ..., N_t, Drange, Omega_m, ...)
 
+`device = :cpu` (default, Float64, unchanged) or `device = :gpu` (WP-K; Float32 CUDA, needs `using CUDA`): the far-field loop runs on the
+device — direct interior sum, PCS remainder + profile + CUFFT Poisson, image correction, same algorithm and same table as the CPU path
+(agreement ≤ 2e-5 rms g_N, see `reports/zoomlpt/T0_generator_gpu.md`).  `mesh` (GPU only) is the remainder-mesh size: `:auto` (default, the
+margin rule `(R_zero − R_proj)/hm ≥ 8`, no node-aligned M), `:cpu` (M = mesh_factor·Np as on the CPU), or an Int M.  With `lean = true`
+(LinearField method, GPU only) the LPT shapes (DiscoDJNative CUDA, Float32), the zone split and the far field are all computed on the device
+without O(Np³) host arrays; this is the path for Np = 512.
+
 Evaluate `far_field` and the frame at the `N_t` Chebyshev–Lobatto nodes of `Drange` (D-time, ADR D-time)
 and assemble the `ZoomTable`: `/shell` = zone-S elements (V·W_S, filtered ψ_1..ψ_order; ψ_2 = 0 for
 order 1), optional `/inside_lpt` = zone-N elements, frame arrays (`frame_accel` = d²x_c/dD²), etc.
@@ -784,15 +800,30 @@ the lattice-vs-analytic mass mismatch whose uniform-background field (dQ_F x/(3L
 deliberately NOT in the table (it cancels against the equal and opposite N∪S term, which the isolated zoom solve also omits).
 """
 function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
-                        store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}())
+                        store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
+                        device::Symbol=:cpu, mesh=:auto)
     zs = S.zs; Dn = table_nodes(Drange[1], Drange[2], N_t)
     alm = zeros(nlm(S.l_max), N_t); Rv = zeros(N_t)
     xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
-    for (k, D) in enumerate(Dn)
-        a, r, _ = far_field(S, D)
-        alm[:, k] = a; Rv[k] = r
-        xc[:, k], d1[:, k], d2[:, k] = frame_center(S, D)
-        lna[k] = _lna_of_D(D, Omega_m)
+    mesh_used = 0
+    if device === :gpu
+        hasmethod(gpu_far_fields, Tuple{ZoomSetup,Vector{Float64}}) ||
+            error("ZoomLPT.gpu_far_fields has no method: `using CUDA` to load the ZoomLPTCUDAExt extension")
+        alm, Rv, ginfo = gpu_far_fields(S, Dn; mesh)
+        mesh_used = ginfo.M
+        for (k, D) in enumerate(Dn)
+            xc[:, k], d1[:, k], d2[:, k] = frame_center(S, D)
+            lna[k] = _lna_of_D(D, Omega_m)
+        end
+    elseif device === :cpu
+        for (k, D) in enumerate(Dn)
+            a, r, _ = far_field(S, D)
+            alm[:, k] = a; Rv[k] = r
+            xc[:, k], d1[:, k], d2[:, k] = frame_center(S, D)
+            lna[k] = _lna_of_D(D, Omega_m)
+        end
+    else
+        throw(ArgumentError("device must be :cpu or :gpu"))
     end
     order = S.shapes.order
     function shell(idx, V)
@@ -811,6 +842,10 @@ function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::
     crit = Dict{String,Any}("dQ_F" => sum(zs.V .* zs.wF) - (S.L^3 - Qb), "R_out" => S.R_out, "t_out" => S.t_out, "l_max" => S.l_max,
                             "mesh_factor" => S.mesh_factor, "image_correction" => Int(S.image_correction),
                             "deconv" => Int(S.deconv), "assign_order" => S.assign_order, "R_proj_fixed" => S.R_proj)
+    if device === :gpu
+        crit["mesh_factor"] = mesh_used / S.Np; crit["mesh_M"] = mesh_used; crit["device"] = "gpu"
+        prov["generator"] = "ZoomLPT.generate_table (WP-D) on the GPU (WP-K, Float32)"
+    end
     return ZoomTable(; cosmology=cosmo, provenance=prov, q_c=zs.q_c, R_N=zs.R_N, R_S=zs.R_S, criterion=crit,
                      taper_t=zs.t, filter_kind="supergauss", filter_n=S.shapes.n, filter_kc=S.shapes.k_c,
                      lpt_order=order, level_offsets=[0], level_sizes=[length(zs.idxS)], level_dx=[zs.h],
@@ -820,8 +855,62 @@ function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::
 end
 
 function generate_table(f::LinearField; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
-                        store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(), kw...)
-    generate_table(ZoomSetup(f; kw...); N_t, Drange, Omega_m, store_inside, cosmology, provenance)
+                        store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
+                        device::Symbol=:cpu, mesh=:auto, kw...)
+    if device === :gpu && get(kw, :lean, false) == true
+        # device-resident path: LPT shapes, zone split and far field on the GPU, no O(Np³) host arrays (Np = 512 / T4)
+        hasmethod(gpu_generate_table, Tuple{LinearField}) ||
+            error("ZoomLPT.gpu_generate_table has no method: `using CUDA` (and DiscoDJNative) to load the extensions")
+        kw2 = Dict{Symbol,Any}(kw); delete!(kw2, :lean)
+        return gpu_generate_table(f; N_t, Drange, Omega_m, store_inside, cosmology, provenance, mesh, kw2...)
+    end
+    generate_table(ZoomSetup(f; kw...); N_t, Drange, Omega_m, store_inside, cosmology, provenance, device, mesh)
+end
+
+
+# ---------------------------------------------------------------------------
+# lean (device-resident) path helpers, WP-K
+# ---------------------------------------------------------------------------
+"""
+    zone_split_subset(Np, L, e; q_c, R_N, R_S, t, offset=1.0) -> NamedTuple
+
+The exact (Float64, same arithmetic as `zone_split`) zone data of the lattice elements with 1-based linear indices `e`
+(a superset of zones N and S): `idxN`, `idxS`, `wS`, `qS` (3×nS unwrapped positions), `qN`, `s`, plus `nF1` = number of
+listed elements in S with F weight in (0, 1] (those with s > R_S − t/2) and their `wF`.
+"""
+function zone_split_subset(Np::Int, L::Real, e::AbstractVector{<:Integer}; q_c, R_N::Real, R_S::Real, t::Real, offset::Real=1.0)
+    h = L / Np
+    qc = Float64[q_c[1], q_c[2], q_c[3]]
+    n = length(e); q = zeros(3, n); s = zeros(n)
+    for (a, ee) in enumerate(e)
+        e0 = ee - 1
+        i = e0 % Np; j = (e0 ÷ Np) % Np; k = e0 ÷ (Np * Np)
+        r2 = 0.0
+        for (c, ix) in enumerate((i, j, k))
+            ql = (ix + offset / 2) * h
+            d = ql - qc[c]
+            nsh = -round(Int, d / L)
+            q[c, a] = ql + nsh * L
+            r2 += (q[c, a] - qc[c])^2
+        end
+        s[a] = sqrt(r2)
+    end
+    iN = findall(<(R_N), s)
+    iS = findall(x -> x >= R_N && x < R_S + t / 2, s)
+    wS = [taper_weight(s[a]; R=R_S, t) for a in iS]
+    return (; idxN = e[iN], idxS = e[iS], wS, qN = q[:, iN], qS = q[:, iS], sN = s[iN], sS = s[iS])
+end
+
+# frame x_c(D), dx_c/dD, d²x_c/dD² from the zone-N mean shapes (3×order), as `frame_center`
+function _frame_from_mean(q_c::AbstractVector, mean_psi::AbstractMatrix, D::Real)
+    xc = Float64.(q_c); d1 = zeros(3); d2 = zeros(3)
+    for n in 1:size(mean_psi, 2), c in 1:3
+        m = mean_psi[c, n]
+        xc[c] += D^n * m
+        d1[c] += n * D^(n - 1) * m
+        d2[c] += n > 1 ? n * (n - 1) * D^(n - 2) * m : 0.0
+    end
+    return xc, d1, d2
 end
 
 """

@@ -19,6 +19,7 @@ DiscoDJNative = "a63bbb6b-882d-410c-bee8-eee95503f980"
 [extensions]
 ZoomLPTCUDAExt = "CUDA"
 ZoomLPTDiscoDJExt = "DiscoDJNative"
+ZoomLPTGPUShapesExt = ["CUDA", "DiscoDJNative"]
 
 [compat]
 julia = "1.10"

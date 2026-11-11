@@ -779,4 +779,766 @@ end
 ZL.gpu_periodic_momenta(g::GPUPeriodic) = Float64.(Array(g.p))
 ZL.gpu_periodic_accel(g::GPUPeriodic) = Float64.(Array(g.acc))
 
+
+# ================================================================================================
+# TABLE GENERATOR (WP-K, ADR-0007 "T0 generator GPU port"):  generate_table(...; device = :gpu)
+# ================================================================================================
+# The far field a_lm(D) of the zone-F elements, per D node, in Float32 on the device:
+#   (i)  direct interior multipole sum of the inner elements (s < R_out): one warp per chunk, lane m = one azimuthal order,
+#        irregular solid-harmonic recurrence in l, shared-memory accumulators, per-chunk partial sums reduced on the host in Float64
+#        (x̃ = x/ρ0 scaling keeps r̃^-(l+1) in range at l = 24)                                        -> k_gen_direct!
+#   (ii) periodic remainder: PCS deposit of (1−W_S)(1−T_out) on an M³ mesh, minus the B-spline-smoothed analytic profile,
+#        CUFFT Poisson solve (in place), 6-point Lagrange sampling on the projection sphere        -> k_gen_dep_rem!, k_gen_profile!, k_sphere1!
+#   (iii) image correction Φ_per,L − Φ_per,3L of the inner part (image_mesh = 48 → 144³ and 48³)    -> k_gen_dep_inner!, k_gen_profile!, k_sphere!
+# Element positions are never stored: x_j − x_c = h(n_j + g) + Σ_n Dⁿ(ψ_n,j) − shift is rebuilt in every kernel from the lattice index
+# (n_j an exact integer, g the fractional offset of q_c), the Float32 shapes (Np³×3 per order) and the host Float64 frame.
+# Only the l ≤ l_max projection of the ≈ 5000 sphere values and the frame stay on the host in Float64.
+struct GenP
+    Np::Int
+    hf::Float32
+    Ic1::Int; Ic2::Int; Ic3::Int            # floor(q_c / h)
+    g1::Float32; g2::Float32; g3::Float32   # offset/2 − frac(q_c/h)
+    sh1::Float32; sh2::Float32; sh3::Float32  # x_c − q_c  (frame shift)
+    d1::Float32; d2::Float32; d3::Float32   # Dⁿ for n = 1, 2, 3 (0 beyond the LPT order)
+    S2hi::Float32; S2lo::Float32; Sc::Float32   # inner edge of the S/F taper, R_S − t/2, in cells: (·)² as hi + lo, and the value
+    O2hi::Float32; O2lo::Float32; Oc::Float32   # inner edge of the T_out taper, R_out − t_out/2
+end
+
+# Taper weight from the signed distance d = r − (R − t/2) to the inner edge:  1 − smootherstep(d/t)
+@inline function _taper_d(d, t)
+    s = d / t
+    s <= 0f0 && return 1f0
+    s >= 1f0 && return 0f0
+    return 1f0 - s * s * s * (s * (6f0 * s - 15f0) + 10f0)
+end
+
+# s and its signed distances to the two taper edges, from the exact integer lattice offsets (n) and the small fractional offsets (g):
+#   s² = h²(N2 + c2),  N2 = n·n exact,  c2 = 2 n·g + g·g;   s − R_edge = h (N2 − R_c² + c2)/(s_c + R_c)  (difference of squares: no Float32
+#   cancellation at |s| ~ 10²h).  Without this the taper weights carry δw ~ ULP(s)/t random errors that add up in the cancelling direct sum.
+@inline function _gen_dist(n1::Int, n2::Int, n3::Int, a1, a2, a3, g1, g2, g3, p::GenP)
+    N2 = Float32(n1 * n1 + n2 * n2 + n3 * n3)
+    c2 = 2f0 * (Float32(n1) * g1 + Float32(n2) * g2 + Float32(n3) * g3) + g1 * g1 + g2 * g2 + g3 * g3
+    sc = sqrt(N2 + c2)
+    dS = p.hf * (((N2 - p.S2hi) - p.S2lo) + c2) / (sc + p.Sc)
+    dO = p.hf * (((N2 - p.O2hi) - p.O2lo) + c2) / (sc + p.Oc)
+    return p.hf * sc, dS, dO
+end
+
+# h(n + g) + (q − sh) with a single final rounding: n + g by two-sum, the product by fma
+@inline function _comp_pos(n::Int, g, hf, q, sh)
+    nf = Float32(n)
+    s1 = nf + g
+    bb = s1 - nf
+    e1 = (nf - (s1 - bb)) + (g - bb)
+    pp = hf * s1
+    pe = fma(hf, s1, -pp)
+    return pp + (pe + hf * e1 + (q - sh))
+end
+
+# (x_j − x_c, Lagrangian distance s_j) of lattice element e0 (0-based linear index, i fastest)
+@inline function _gen_elem(e0::Int, p::GenP, P1, P2, P3)
+    Np = p.Np
+    i = e0 % Np; j = (e0 ÷ Np) % Np; k = e0 ÷ (Np * Np)
+    n1 = i - p.Ic1; n1 -= Np * unsafe_trunc(Int, round((Float32(n1) + p.g1) / Np))
+    n2 = j - p.Ic2; n2 -= Np * unsafe_trunc(Int, round((Float32(n2) + p.g2) / Np))
+    n3 = k - p.Ic3; n3 -= Np * unsafe_trunc(Int, round((Float32(n3) + p.g3) / Np))
+    a1 = Float32(n1) + p.g1; a2 = Float32(n2) + p.g2; a3 = Float32(n3) + p.g3
+    s, dS, dO = _gen_dist(n1, n2, n3, a1, a2, a3, p.g1, p.g2, p.g3, p)
+    @inbounds begin
+        e = e0 + 1
+        x = _comp_pos(n1, p.g1, p.hf, p.d1 * P1[e, 1] + p.d2 * P2[e, 1] + p.d3 * P3[e, 1], p.sh1)
+        y = _comp_pos(n2, p.g2, p.hf, p.d1 * P1[e, 2] + p.d2 * P2[e, 2] + p.d3 * P3[e, 2], p.sh2)
+        z = _comp_pos(n3, p.g3, p.hf, p.d1 * P1[e, 3] + p.d2 * P2[e, 3] + p.d3 * P3[e, 3], p.sh3)
+    end
+    return x, y, z, s, dS, dO
+end
+
+# same element, plus the mesh coordinates split into an exact integer part and a small fractional part (no Float32 rounding at |u| ~ 10²-10³):
+#   u_c = (x_c)/hm + (i0 + f0) = [i0 + fld(n_c Mr, Np)] + [ (n_c Mr mod Np)/Np + g_c Mr/Np + ψ'_c/hm + f0 ],   hm = L/Mr·(Mr/Mr) , Mr/Np = h/hm
+@inline function _gen_cells(e0::Int, p::GenP, P1, P2, P3, Mr::Int, ihm, i01, i02, i03, f01, f02, f03)
+    Np = p.Np
+    i = e0 % Np; j = (e0 ÷ Np) % Np; k = e0 ÷ (Np * Np)
+    n1 = i - p.Ic1; n1 -= Np * unsafe_trunc(Int, round((Float32(n1) + p.g1) / Np))
+    n2 = j - p.Ic2; n2 -= Np * unsafe_trunc(Int, round((Float32(n2) + p.g2) / Np))
+    n3 = k - p.Ic3; n3 -= Np * unsafe_trunc(Int, round((Float32(n3) + p.g3) / Np))
+    a1 = Float32(n1) + p.g1; a2 = Float32(n2) + p.g2; a3 = Float32(n3) + p.g3
+    s, dS, dO = _gen_dist(n1, n2, n3, a1, a2, a3, p.g1, p.g2, p.g3, p)
+    ratio = Float32(Mr) / Float32(Np)
+    @inbounds begin
+        e = e0 + 1
+        q1 = (p.d1 * P1[e, 1] + p.d2 * P2[e, 1] + p.d3 * P3[e, 1]) - p.sh1
+        q2 = (p.d1 * P1[e, 2] + p.d2 * P2[e, 2] + p.d3 * P3[e, 2]) - p.sh2
+        q3 = (p.d1 * P1[e, 3] + p.d2 * P2[e, 3] + p.d3 * P3[e, 3]) - p.sh3
+    end
+    x = p.hf * a1 + q1; y = p.hf * a2 + q2; z = p.hf * a3 + q3
+    m1 = n1 * Mr; b1 = fld(m1, Np); r1 = m1 - b1 * Np
+    m2 = n2 * Mr; b2 = fld(m2, Np); r2 = m2 - b2 * Np
+    m3 = n3 * Mr; b3 = fld(m3, Np); r3 = m3 - b3 * Np
+    u1 = Float32(r1) / Np + p.g1 * ratio + q1 * ihm + f01
+    u2 = Float32(r2) / Np + p.g2 * ratio + q2 * ihm + f02
+    u3 = Float32(r3) / Np + p.g3 * ratio + q3 * ihm + f03
+    return x, y, z, s, dS, dO, i01 + b1, i02 + b2, i03 + b3, u1, u2, u3
+end
+
+# list builder: flag = 1 for inner elements (W_F·T_out > 0), 2 for remainder-only
+function k_gen_flags!(flag, n, p::GenP, t, to)
+    e0 = _tid() - 1
+    e0 >= n && return nothing
+    Np = p.Np
+    i = e0 % Np; j = (e0 ÷ Np) % Np; k = e0 ÷ (Np * Np)
+    n1 = i - p.Ic1; n1 -= Np * unsafe_trunc(Int, round((Float32(n1) + p.g1) / Np))
+    n2 = j - p.Ic2; n2 -= Np * unsafe_trunc(Int, round((Float32(n2) + p.g2) / Np))
+    n3 = k - p.Ic3; n3 -= Np * unsafe_trunc(Int, round((Float32(n3) + p.g3) / Np))
+    s, dS, dO = _gen_dist(n1, n2, n3, 0f0, 0f0, 0f0, p.g1, p.g2, p.g3, p)
+    wF = 1f0 - _taper_d(dS, t)
+    To = _taper_d(dO, to)
+    @inbounds flag[e0+1] = (wF * To > 0f0) ? UInt8(1) : UInt8(0)
+    return nothing
+end
+
+# Kahan-compensated accumulate: acc[i] += v with running compensation cmp[i]
+@inline function _kahan!(acc, cmp, i, v)
+    @inbounds begin
+        y = v - cmp[i]
+        tt = acc[i] + y
+        cmp[i] = (tt - acc[i]) - y
+        acc[i] = tt
+    end
+    return nothing
+end
+
+# ---- (i) direct interior sum -------------------------------------------------------------------------------------------------
+# partial[li(l,±m), blk] = Σ_{j in chunk} w_j Ĩ_lm(x̃_j), unnormalised (no √2, no −V/4π, no ρ0 factors: applied on the host)
+function k_gen_direct!(partial, lst, n, chunk, p::GenP, P1, P2, P3, RS, t, Ro, to, invrho, lmax, stride, ca, cb, fm, km)
+    lane = threadIdx().x - 1                 # = m
+    blk = blockIdx().x
+    accC = CuStaticSharedArray(Float32, 33 * 32)
+    accS = CuStaticSharedArray(Float32, 33 * 32)
+    cmpC = CuStaticSharedArray(Float32, 33 * 32)     # Kahan compensation terms
+    cmpS = CuStaticSharedArray(Float32, 33 * 32)
+    sx = CuStaticSharedArray(Float32, 32); sy = CuStaticSharedArray(Float32, 32)
+    sz = CuStaticSharedArray(Float32, 32); sw = CuStaticSharedArray(Float32, 32)
+    base = lane * stride
+    @inbounds for l in 0:lmax
+        accC[base+l+1] = 0f0; accS[base+l+1] = 0f0; cmpC[base+l+1] = 0f0; cmpS[base+l+1] = 0f0
+    end
+    m = lane
+    start = (blk - 1) * chunk
+    stop = min(n, start + chunk)
+    ntile = cld(max(stop - start, 0), 32)
+    for tile in 0:ntile-1
+        idx = start + tile * 32 + lane + 1
+        @inbounds if idx <= stop
+            e0 = Int(lst[idx]) - 1
+            x, y, z, s, dS, dO = _gen_elem(e0, p, P1, P2, P3)
+            w = (1f0 - _taper_d(dS, t)) * _taper_d(dO, to)
+            sx[lane+1] = x * invrho; sy[lane+1] = y * invrho; sz[lane+1] = z * invrho; sw[lane+1] = w
+        else
+            sx[lane+1] = 1f0; sy[lane+1] = 0f0; sz[lane+1] = 0f0; sw[lane+1] = 0f0
+        end
+        sync_warp()
+        if m <= lmax
+            for q in 1:32
+                @inbounds begin
+                    w = sw[q]
+                    w == 0f0 && continue
+                    x = sx[q]; y = sy[q]; z = sz[q]
+                    r2 = x * x + y * y + z * z
+                    sinv = 1f0 / r2
+                    # I_mm, I_m,-m by the ladder (cos/sin pair), starting from I_00 = 1/r
+                    c = sqrt(sinv); sn = 0f0
+                    for mm in 1:m
+                        f = fm[mm+1] * sinv
+                        c0 = c; s0 = sn
+                        c = f * (x * c0 - y * s0)
+                        sn = f * (x * s0 + y * c0)
+                    end
+                    _kahan!(accC, cmpC, base + m + 1, w * c)
+                    m > 0 && _kahan!(accS, cmpS, base + m + 1, w * sn)
+                    if m < lmax
+                        k_ = km[m+1] * sinv * z
+                        v1c = k_ * c; v1s = k_ * sn
+                        _kahan!(accC, cmpC, base + m + 2, w * v1c)
+                        m > 0 && _kahan!(accS, cmpS, base + m + 2, w * v1s)
+                        pc2 = c; ps2 = sn; pc1 = v1c; ps1 = v1s
+                        for l in m+2:lmax
+                            i = li(l, m)
+                            a_ = ca[i] * sinv; b_ = cb[i] * sinv
+                            nc = a_ * z * pc1 - b_ * pc2
+                            _kahan!(accC, cmpC, base + l + 1, w * nc)
+                            pc2 = pc1; pc1 = nc
+                            if m > 0
+                                ns = a_ * z * ps1 - b_ * ps2
+                                _kahan!(accS, cmpS, base + l + 1, w * ns)
+                                ps2 = ps1; ps1 = ns
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        sync_warp()
+    end
+    if m <= lmax
+        @inbounds for l in m:lmax
+            partial[li(l, m), blk] = accC[base+l+1]
+            m > 0 && (partial[li(l, -m), blk] = accS[base+l+1])
+        end
+    end
+    return nothing
+end
+
+# ---- PCS deposits ------------------------------------------------------------------------------------------------------------
+@inline function _pcs3!(rho, M, ii0, jj0, kk0, u1, u2, u3, ww)
+    ia, wa = _pcs_stencil(u1); ib, wb = _pcs_stencil(u2); ic, wc = _pcs_stencil(u3)
+    for c in 1:4
+        k = mod(kk0 + ic + c - 1, M) + 1
+        wk = ww * wc[c]
+        for b in 1:4
+            jj = mod(jj0 + ib + b - 1, M) + 1
+            wjk = wk * wb[b]
+            for a in 1:4
+                ii = mod(ii0 + ia + a - 1, M) + 1
+                CUDA.@atomic rho[ii, jj, k] += wjk * wa[a]
+            end
+        end
+    end
+    return nothing
+end
+
+# remainder: every lattice element, weight W_F (1 − T_out); also the min distance statistics R_valid (W_F > 1e-3) and rmin_rem
+function k_gen_dep_rem!(rho, M, n, p::GenP, P1, P2, P3, RS, t, Ro, to, ihm, f01, f02, f03, i01, i02, i03, fac, stat)
+    e0 = _tid() - 1
+    e0 >= n && return nothing
+    x, y, z, s, dS, dO, j1, j2, j3, u1, u2, u3 = _gen_cells(e0, p, P1, P2, P3, M, ihm, i01, i02, i03, f01, f02, f03)
+    wF = 1f0 - _taper_d(dS, t)
+    wF <= 0f0 && return nothing
+    ww = wF * (1f0 - _taper_d(dO, to))
+    r = sqrt(x * x + y * y + z * z)
+    if wF > 1f-3 && r < reinterpret(Float32, stat[1])
+        CUDA.@atomic stat[1] = min(stat[1], reinterpret(Int32, r))
+    end
+    ww <= 0f0 && return nothing
+    if r < reinterpret(Float32, stat[2])
+        CUDA.@atomic stat[2] = min(stat[2], reinterpret(Int32, r))
+    end
+    _pcs3!(rho, M, j1, j2, j3, u1, u2, u3, ww * fac)
+    return nothing
+end
+
+# image: the inner list, weight W_F T_out, on the 3L mesh around c3 = x_c + L   (Mi = mesh nodes per L; M3 = 3 Mi)
+function k_gen_dep_inner!(rho, M3, Mi, lst, n, p::GenP, P1, P2, P3, RS, t, Ro, to, ihm, f01, f02, f03, i01, i02, i03, fac)
+    jx = _tid()
+    jx > n && return nothing
+    e0 = Int(@inbounds lst[jx]) - 1
+    x, y, z, s, dS, dO, j1, j2, j3, u1, u2, u3 = _gen_cells(e0, p, P1, P2, P3, Mi, ihm, i01, i02, i03, f01, f02, f03)
+    w = (1f0 - _taper_d(dS, t)) * _taper_d(dO, to)
+    _pcs3!(rho, M3, j1, j2, j3, u1, u2, u3, w * fac)
+    return nothing
+end
+
+@inline _bspl4(u) = (a = abs(u); a < 1f0 ? (4f0 - 6f0 * a * a + 3f0 * a * a * a) / 6f0 : a < 2f0 ? (2f0 - a)^3 / 6f0 : 0f0)
+# profile value from the exact integer part N2 and the small correction c2 of r² (cells² of hm), edges e = (S2hi,S2lo,Sc,O2hi,O2lo,Oc)
+@inline function _pf_c(mode, N2, c2, hm, e, t, to)
+    sc = sqrt(N2 + c2)
+    dS = hm * (((N2 - e[1]) - e[2]) + c2) / (sc + e[3])
+    dO = hm * (((N2 - e[4]) - e[5]) + c2) / (sc + e[6])
+    wS = _taper_d(dS, t); wo = _taper_d(dO, to)
+    return mode == 1 ? (1f0 - wo) * (1f0 - wS) : wo * (1f0 - wS)
+end
+function _edges(hm::Float64, RS, t, Ro, to)
+    function ed(R)
+        c = R / hm; c2 = c * c; hi = Float32(c2)
+        return hi, Float32(c2 - Float64(hi)), Float32(c)
+    end
+    a = ed(RS - t / 2); b = ed(Ro - to / 2)
+    return (a[1], a[2], a[3], b[1], b[2], b[3])
+end
+
+# rho −= K_PCS * pf  (== ZL._profile_smooth: midpoint rule, sub = 2 samples per cell and axis, only within the taper layers)
+# node (i,j,k) 0-based; centre c = (ic + fc)·hm; minimum image in the box of M cells.
+function k_gen_profile!(rho, M, hm, ic1, ic2, ic3, fc1, fc2, fc3, mode, e, t, to)
+    idx = _tid()
+    idx > M * M * M && return nothing
+    i = (idx - 1) % M; j = ((idx - 1) ÷ M) % M; k = (idx - 1) ÷ (M * M)
+    @inbounds begin
+        # minimum-image integer cell offsets n_c of the node from the centre cell; the centre sits at n_c + fc_c (cells)
+        n1 = i - ic1; n1 -= M * unsafe_trunc(Int, round((Float32(n1) - fc1) / M))
+        n2 = j - ic2; n2 -= M * unsafe_trunc(Int, round((Float32(n2) - fc2) / M))
+        n3 = k - ic3; n3 -= M * unsafe_trunc(Int, round((Float32(n3) - fc3) / M))
+        N2 = Float32(n1 * n1 + n2 * n2 + n3 * n3)          # exact
+        # r² = Σ (n + w)²,  w = u − fc small:  N2 + c2,  c2 = 2 n·w + w·w   (no cancellation at |n| ~ 10²)
+        c20 = -2f0 * (n1 * fc1 + n2 * fc2 + n3 * fc3) + fc1 * fc1 + fc2 * fc2 + fc3 * fc3
+        r = hm * sqrt(N2 + c20)
+        pad = 3.4641016f0 * hm       # √3 · (P/2) · hm,  P = 4
+        near = (abs(hm * (((N2 - e[1]) - e[2]) + c20) / (sqrt(N2 + c20) + e[3]) - t / 2) < t / 2 + pad) |
+               (abs(hm * (((N2 - e[4]) - e[5]) + c20) / (sqrt(N2 + c20) + e[6]) - to / 2) < to / 2 + pad)
+        val = 0f0
+        if !near
+            val = _pf_c(mode, N2, c20, hm, e, t, to)
+        else
+            for c3 in 1:8
+                u3 = -2f0 + (c3 - 0.5f0) / 2
+                w3 = u3 - fc3; k3w = _bspl4(u3) / 2
+                for c2_ in 1:8
+                    u2 = -2f0 + (c2_ - 0.5f0) / 2
+                    w2 = u2 - fc2; w23 = k3w * _bspl4(u2) / 2
+                    for c1 in 1:8
+                        u1 = -2f0 + (c1 - 0.5f0) / 2
+                        w1 = u1 - fc1
+                        cc = 2f0 * (n1 * w1 + n2 * w2 + n3 * w3) + w1 * w1 + w2 * w2 + w3 * w3
+                        val += w23 * (_bspl4(u1) / 2) * _pf_c(mode, N2, cc, hm, e, t, to)
+                    end
+                end
+            end
+        end
+        rho[idx] -= val
+    end
+    return nothing
+end
+
+# single-mesh 6-point Lagrange sampling, vals[s] = Φ(Xs + x_c);  x_c/hm = ic + fc
+function k_sphere1!(vals, Phi, Xs, ns, ic1, ic2, ic3, fc1, fc2, fc3, ihm, M)
+    s = _tid()
+    s > ns && return nothing
+    @inbounds begin
+        u1 = Xs[1, s] * ihm + fc1; u2 = Xs[2, s] * ihm + fc2; u3 = Xs[3, s] * ihm + fc3
+        f1i = unsafe_trunc(Int, floor(u1)); f2i = unsafe_trunc(Int, floor(u2)); f3i = unsafe_trunc(Int, floor(u3))
+        wx = _lag6(u1 - f1i); wy = _lag6(u2 - f2i); wz = _lag6(u3 - f3i)
+        b1 = ic1 + f1i; b2 = ic2 + f2i; b3 = ic3 + f3i
+        v = 0f0
+        for c in 1:6
+            kL = mod(b3 + c - 3, M) + 1
+            for b in 1:6
+                jL = mod(b2 + b - 3, M) + 1
+                tL = 0f0
+                for a in 1:6
+                    tL += wx[a] * Phi[mod(b1 + a - 3, M) + 1, jL, kL]
+                end
+                v += wz[c] * wy[b] * tL
+            end
+        end
+        vals[s] = v
+    end
+    return nothing
+end
+
+# −1/k² /M³ in the rfft layout (M/2+1, M, M), built on the device
+function k_gen_green!(G, M, kf)
+    idx = _tid()
+    nh = M ÷ 2 + 1
+    idx > nh * M * M && return nothing
+    i = (idx - 1) % nh; j = ((idx - 1) ÷ nh) % M; k = (idx - 1) ÷ (nh * M)
+    kx = kf * Float32(i); ky = kf * Float32(j <= M ÷ 2 ? j : j - M); kz = kf * Float32(k <= M ÷ 2 ? k : k - M)
+    k2 = kx * kx + ky * ky + kz * kz
+    @inbounds G[idx] = k2 == 0f0 ? 0f0 : -1f0 / k2 / (Float32(M) * Float32(M) * Float32(M))
+    return nothing
+end
+
+function _periodic_solver_dev(M::Int, L::Float64)
+    nh = M ÷ 2 + 1
+    G = CUDA.zeros(Float32, nh, M, M)
+    kf = Float32(2π / L)
+    @cuda threads = 256 blocks = cld(nh * M * M, 256) k_gen_green!(G, M, kf)
+    r = CUDA.zeros(Float32, M, M, M)
+    pf = FFTW.plan_rfft(r)
+    ĉ = CUDA.zeros(ComplexF32, nh, M, M)
+    pb = FFTW.plan_brfft(ĉ, M)
+    return PeriodicSolver(M, G, pf, pb, ĉ)
+end
+
+# ---- engine -------------------------------------------------------------------------------------------------------------------
+mutable struct GenGPU
+    Np::Int; L::Float64; h::Float64; V::Float64; offset::Float64
+    q_c::Vector{Float64}
+    order::Int
+    P::Vector{CuMatrix{Float32}}              # Np³×3 per order
+    mean_psi::Matrix{Float64}                 # 3×order
+    l_max::Int; R_S::Float64; t::Float64; R_out::Float64; t_out::Float64; R_proj::Float64
+    image_mesh::Int
+    lst::CuVector{Int32}                      # inner elements (W_F T_out > 0), 1-based linear indices
+    ca::CuVector{Float32}; cb::CuVector{Float32}; fm::CuVector{Float32}; km::CuVector{Float32}
+    stat::CuVector{Int32}
+    solvers::Dict{Tuple{Int,Float64},Any}
+    timers::Dict{Symbol,Float64}
+end
+
+function _gen_params(G::GenGPU, D::Float64)
+    xs = G.q_c ./ G.h
+    Ic = floor.(Int, xs); fc = xs .- Ic
+    g = G.offset / 2 .- fc
+    shift = zeros(3); dn = zeros(3)
+    for n in 1:G.order
+        dn[n] = D^n
+        shift .+= G.mean_psi[:, n] .* D^n
+    end
+    xc = G.q_c .+ shift
+    function edge(R)             # (R/h)² as hi + lo, and R/h
+        c = R / G.h; c2 = c * c; hi = Float32(c2)
+        return hi, Float32(c2 - Float64(hi)), Float32(c)
+    end
+    S2 = edge(G.R_S - G.t / 2); O2 = edge(G.R_out - G.t_out / 2)
+    return GenP(G.Np, Float32(G.h), Ic[1], Ic[2], Ic[3], Float32(g[1]), Float32(g[2]), Float32(g[3]),
+                Float32(shift[1]), Float32(shift[2]), Float32(shift[3]), Float32(dn[1]), Float32(dn[2]), Float32(dn[3]),
+                S2[1], S2[2], S2[3], O2[1], O2[2], O2[3]), xc
+end
+
+function _gen_solver!(G::GenGPU, M::Int, Lbox::Float64)
+    get!(G.solvers, (M, Lbox)) do
+        # keep at most two solvers alive (memory): drop the other meshes
+        _periodic_solver_dev(M, Lbox)
+    end
+end
+
+function _gen_build_lists!(G::GenGPU)
+    n = G.Np^3
+    p, _ = _gen_params(G, 0.5)
+    flag = CUDA.zeros(UInt8, n)
+    P3 = G.order >= 3 ? G.P[3] : G.P[1]; P2 = G.order >= 2 ? G.P[2] : G.P[1]
+    @cuda threads = 256 blocks = cld(n, 256) k_gen_flags!(flag, n, p, Float32(G.t), Float32(G.t_out))
+    lst = findall(!iszero, flag)
+    CUDA.unsafe_free!(flag)
+    G.lst = CuVector{Int32}(lst)
+    CUDA.unsafe_free!(lst)
+    return G
+end
+
+function _gen_engine(; Np, L, offset, q_c, order, Pdev, mean_psi, l_max, R_S, t, R_out, t_out, R_proj, image_mesh)
+    order <= 3 || error("GPU generator: LPT order ≤ 3 only")
+    (offset == 0.0 || offset == 1.0) || error("GPU generator: lattice offset must be 0 or 1")
+    l_max <= 31 || error("GPU generator: l_max ≤ 31")
+    tab = ZL.harm_table(l_max)
+    G = GenGPU(Np, Float64(L), L / Np, (L / Np)^3, Float64(offset), Float64.(q_c), order, Pdev, Float64.(mean_psi), l_max, Float64(R_S), Float64(t),
+               Float64(R_out), Float64(t_out), Float64(R_proj), image_mesh, CuVector{Int32}(undef, 0),
+               CuArray(Float32.(tab.ca)), CuArray(Float32.(tab.cb)), CuArray(Float32.(tab.fm)), CuArray(Float32.(tab.km)),
+               CUDA.zeros(Int32, 2), Dict{Tuple{Int,Float64},Any}(), Dict{Symbol,Float64}())
+    _gen_build_lists!(G)
+    return G
+end
+
+function ZL.gpu_generator(S::ZL.ZoomSetup)
+    S.assign_order == 4 || error("GPU generator: PCS (order 4) assignment only")
+    S.deconv && error("GPU generator: deconv = true not implemented")
+    zs = S.zs
+    off = 2 * (zs.q[1, 1] - zs.L * zs.nshift[1, 1]) / zs.h
+    Pdev = [CuArray(Float32.(S.P[n])) for n in 1:S.shapes.order]
+    return _gen_engine(; Np = S.Np, L = S.L, offset = round(off), q_c = zs.q_c, order = S.shapes.order, Pdev, mean_psi = S.mean_psi,
+                       l_max = S.l_max, R_S = zs.R_S, t = zs.t, R_out = S.R_out, t_out = S.t_out, R_proj = S.R_proj, image_mesh = S.image_mesh)
+end
+
+# smallest FFT-friendly size ≥ M (factors 2,3,5,7)
+function _fft_friendly(M::Int; even = true)
+    while true
+        m = M; for p in (2, 3, 5, 7); while m % p == 0; m ÷= p; end; end
+        (m == 1 && (!even || iseven(M))) && return M
+        M += 1
+    end
+end
+
+"""
+    gpu_far_field!(G::GenGPU, D, M) -> (alm, R_valid, info)
+
+One D node on the device with a remainder mesh of M³ nodes.
+"""
+function gpu_far_field!(G::GenGPU, D::Float64, M::Int)
+    L = G.L; V = G.V; lmax = G.l_max; Np = G.Np; n = Np^3
+    p, xc = _gen_params(G, D)
+    P1 = G.P[1]; P2 = G.order >= 2 ? G.P[2] : P1; P3 = G.order >= 3 ? G.P[3] : P1
+    RS = Float32(G.R_S); t = Float32(G.t); Ro = Float32(G.R_out); to = Float32(G.t_out)
+    tm(f, key) = (t0 = time(); r = f(); CUDA.synchronize(); G.timers[key] = get(G.timers, key, 0.0) + time() - t0; r)
+    # (i) direct sum ----------------------------------------------------------------------------------------
+    ninner = length(G.lst)
+    a_dir = zeros(ZL.nlm(lmax))
+    rho0 = exp2(floor(log2(G.R_S - G.t / 2)))     # power of two: the x̃ = x/ρ0 scaling is exact in Float32
+    if ninner > 0
+        chunk = parse(Int, get(ENV, "GEN_CHUNK", "2048")); nblk = cld(ninner, chunk)
+        partial = CUDA.zeros(Float32, ZL.nlm(lmax), nblk)
+        stride = iseven(lmax + 1) ? lmax + 2 : lmax + 1
+        tm(:direct) do
+            @cuda threads = 32 blocks = nblk k_gen_direct!(partial, G.lst, ninner, chunk, p, P1, P2, P3, RS, t, Ro, to, Float32(1 / rho0), lmax, stride,
+                                                          G.ca, G.cb, G.fm, G.km)
+        end
+        raw = vec(sum(Float64.(Array(partial)); dims = 2))
+        CUDA.unsafe_free!(partial)
+        for l in 0:lmax, m in -l:l
+            sc = (m == 0 ? 1.0 : sqrt(2.0)) * rho0^(-(l + 1))
+            a_dir[ZL.lm_index(l, m)] = -V / (4π) * sc * raw[ZL.lm_index(l, m)]
+        end
+    end
+    # (ii) remainder ----------------------------------------------------------------------------------------
+    hm = L / M; ihm = Float32(1 / hm)
+    ic = floor.(Int, xc ./ hm); fc = Float32.(xc ./ hm .- ic)
+    nθ = 2lmax + 2; nφ = 4lmax + 4
+    Xs, _ = ZL.sphere_quadrature(G.R_proj, nθ, nφ)
+    Xs32 = CuArray(Float32.(Xs)); ns = nθ * nφ
+    vals = CUDA.zeros(Float32, ns)
+    sol = _gen_solver!(G, M, L)
+    rho = CUDA.zeros(Float32, M, M, M)
+    fill!(G.stat, reinterpret(Int32, Inf32))
+    fac = Float32(V / hm^3)
+    tm(:dep_rem) do
+        @cuda threads = 256 blocks = cld(n, 256) k_gen_dep_rem!(rho, M, n, p, P1, P2, P3, RS, t, Ro, to, ihm, fc[1], fc[2], fc[3], ic[1], ic[2], ic[3], fac, G.stat)
+    end
+    stat = Array(G.stat)
+    Rv = Float64(reinterpret(Float32, stat[1])); rmin = Float64(reinterpret(Float32, stat[2]))
+    R_zero = min(G.R_out - G.t_out / 2, rmin) - sqrt(3.0) * 2 * hm
+    G.R_proj < R_zero || error("R_proj = $(G.R_proj) must be < R_zero = $R_zero (remainder mesh M = $M too coarse for this R_proj)")
+    tm(:profile_rem) do
+        @cuda threads = 256 blocks = cld(M^3, 256) k_gen_profile!(rho, M, Float32(hm), ic[1], ic[2], ic[3], fc[1], fc[2], fc[3], 1, _edges(hm, G.R_S, G.t, G.R_out, G.t_out), t, to)
+    end
+    tm(:fft_rem) do
+        solve_periodic!(rho, sol, rho)
+    end
+    tm(:sample_rem) do
+        @cuda threads = 128 blocks = cld(ns, 128) k_sphere1!(vals, rho, Xs32, ns, ic[1], ic[2], ic[3], fc[1], fc[2], fc[3], ihm, M)
+    end
+    a_rem = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), G.R_proj; lmax)
+    CUDA.unsafe_free!(rho)
+    # (iii) image correction ----------------------------------------------------------------------------------
+    a_img = zeros(ZL.nlm(lmax))
+    if ninner > 0
+        Mi = G.image_mesh; M3 = 3Mi; hmi = L / Mi; ihmi = Float32(1 / hmi)
+        c3 = xc .+ L
+        i3 = floor.(Int, c3 ./ hmi); f3 = Float32.(c3 ./ hmi .- i3)
+        rho3 = CUDA.zeros(Float32, M3, M3, M3)
+        facI = Float32(V / hmi^3)
+        tm(:img) do
+            @cuda threads = 256 blocks = cld(ninner, 256) k_gen_dep_inner!(rho3, M3, Mi, G.lst, ninner, p, P1, P2, P3, RS, t, Ro, to, ihmi, f3[1], f3[2], f3[3], i3[1], i3[2], i3[3], facI)
+            @cuda threads = 256 blocks = cld(M3^3, 256) k_gen_profile!(rho3, M3, Float32(hmi), i3[1], i3[2], i3[3], f3[1], f3[2], f3[3], 2, _edges(hmi, G.R_S, G.t, G.R_out, G.t_out), t, to)
+            s3 = _gen_solver!(G, M3, 3L); sL = _gen_solver!(G, Mi, L)
+            rhoL = CUDA.zeros(Float32, Mi, Mi, Mi)
+            rhoL .= dropdims(sum(reshape(rho3, Mi, 3, Mi, 3, Mi, 3); dims = (2, 4, 6)); dims = (2, 4, 6))
+            solve_periodic!(rho3, s3, rho3)
+            solve_periodic!(rhoL, sL, rhoL)
+            icc = floor.(Int, xc ./ hmi); fcc = Float32.(xc ./ hmi .- icc)
+            @cuda threads = 128 blocks = cld(ns, 128) k_sphere!(vals, rho3, rhoL, Xs32, ns, icc[1], icc[2], icc[3], fcc[1], fcc[2], fcc[3], ihmi, Mi)
+            CUDA.unsafe_free!(rho3); CUDA.unsafe_free!(rhoL)
+        end
+        a_img = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), G.R_proj; lmax)
+    end
+    CUDA.unsafe_free!(Xs32); CUDA.unsafe_free!(vals)
+    return a_dir .+ a_rem .+ a_img, Rv, (; R_zero, R_proj = G.R_proj, a_direct = a_dir, a_rem, a_img, rmin_rem = rmin, M)
+end
+
+# ---- remainder-mesh rule --------------------------------------------------------------------------------------------------
+# The mesh solves a periodic Poisson problem for (rem − profile) sources that start at r ≥ rmin (the nearest remainder element over
+# the D range, rmin ≤ R_out − t_out/2); the PCS stencil reaches 2√3·hm further in, so the potential is harmonic inside
+#       R_zero = rmin − 2√3 hm ,
+# and is sampled on the sphere R_proj.  Measured (reports/zoomlpt/T0_generator_gpu.md): the mesh error against the mesh_factor-3 CPU result
+# depends on the margin  (R_zero − R_proj)/hm  only (and not on M/Np, h or D beyond the Float32 floor ≈ 4e-7 rms ψ₁):
+# 9e-6 → 6.7: 2.6e-5, 4.2: 4.8e-5, 2.9: 3.7e-5, 1.6: 5.5e-4 rms g_N at D = 0.04.  Rule:   (R_zero − R_proj)/hm ≥ MESH_K = 8.
+const MESH_K = Ref(8.0)
+const MESH_MIN = Ref(32)
+function _next_mesh(M::Int)           # even, 7-smooth, > M
+    M += 1
+    while true
+        m = M; for p in (2, 3, 5, 7); while m % p == 0; m ÷= p; end; end
+        (m == 1 && iseven(M)) && return M
+        M += 1
+    end
+end
+_default_rproj(Rz, R_S, R_N) = min(0.5 * (R_S + Rz), Rz - 0.25 * (Rz - R_N))
+# Elements sitting exactly on mesh nodes (cell-centred lattice, M/Np an even integer; node-centred lattice, M/Np an integer) put the whole
+# assignment-kernel anisotropy in phase ("comb"): measured 2.4e-4 vs 6e-5 rms g_N at M = 4Np with an 8 hm margin.  Such M are skipped.
+_node_aligned(M, Np, offset) = offset == 1.0 ? M % (2Np) == 0 : M % Np == 0
+
+"""
+    mesh_rule(rmin, R_proj, L; R_out, t_out, Np, offset) -> M
+
+Smallest even, 7-smooth M ≥ MESH_MIN, not node-aligned with the lattice, with (rmin' − 2√3 hm − R_proj)/hm ≥ MESH_K, rmin' = min(rmin, R_out − t_out/2).
+`R_proj` may be a number (fixed, from a ZoomSetup) or a function `Rz -> R_proj` (the default R_proj formula).
+"""
+function mesh_rule(rmin, R_proj, L; R_out, t_out, Np, offset = 1.0, Mmax = 4096, K = MESH_K[])
+    rm = min(rmin, R_out - t_out / 2)
+    M = MESH_MIN[]
+    while M <= Mmax
+        hm = L / M
+        Rz = rm - 2 * sqrt(3.0) * hm
+        Rp = R_proj isa Function ? R_proj(Rz) : R_proj
+        Rp < Rz && (Rz - Rp) / hm >= K && !_node_aligned(M, Np, offset) && return M
+        M = _next_mesh(M)
+    end
+    error("mesh_rule: no mesh up to M = $Mmax satisfies the margin rule (R_proj too close to the remainder sources)")
+end
+
+# Rv = min |x−x_c| over W_F > 1e-3 elements, rmin = min over remainder elements, at D (Float32 device pass, no deposit)
+function k_gen_stat!(stat, n, p::GenP, P1, P2, P3, RS, t, Ro, to)
+    e0 = _tid() - 1
+    e0 >= n && return nothing
+    x, y, z, s, dS, dO = _gen_elem(e0, p, P1, P2, P3)
+    wF = 1f0 - _taper_d(dS, t)
+    wF <= 0f0 && return nothing
+    ww = wF * (1f0 - _taper_d(dO, to))
+    r = sqrt(x * x + y * y + z * z)
+    if wF > 1f-3 && r < reinterpret(Float32, stat[1])
+        CUDA.@atomic stat[1] = min(stat[1], reinterpret(Int32, r))
+    end
+    if ww > 0f0 && r < reinterpret(Float32, stat[2])
+        CUDA.@atomic stat[2] = min(stat[2], reinterpret(Int32, r))
+    end
+    return nothing
+end
+
+function _gen_stat(G::GenGPU, D::Float64)
+    p, _ = _gen_params(G, D)
+    P1 = G.P[1]; P2 = G.order >= 2 ? G.P[2] : P1; P3 = G.order >= 3 ? G.P[3] : P1
+    fill!(G.stat, reinterpret(Int32, Inf32)); n = G.Np^3
+    @cuda threads = 256 blocks = cld(n, 256) k_gen_stat!(G.stat, n, p, P1, P2, P3, Float32(G.R_S), Float32(G.t), Float32(G.R_out), Float32(G.t_out))
+    st = Array(G.stat)
+    return Float64(reinterpret(Float32, st[1])), Float64(reinterpret(Float32, st[2]))     # (R_valid, rmin_rem)
+end
+
+function _resolve_mesh(G::GenGPU, mesh, Dn)
+    mesh isa Integer && return Int(mesh)
+    rmin = minimum(_gen_stat(G, D)[2] for D in (minimum(Dn), maximum(Dn)))
+    mesh === :auto && return mesh_rule(rmin, G.R_proj, G.L; G.R_out, G.t_out, G.Np, G.offset)
+    error("mesh must be :auto, :cpu or an Int M")
+end
+
+function ZL.gpu_far_fields(S::ZL.ZoomSetup, Dn::Vector{Float64}; mesh = :auto)
+    G = ZL.gpu_generator(S)
+    M = mesh === :cpu ? round(Int, S.mesh_factor * S.Np) : _resolve_mesh(G, mesh, Dn)
+    nD = length(Dn)
+    alm = zeros(ZL.nlm(S.l_max), nD); Rv = zeros(nD); infos = Any[]
+    for (k, D) in enumerate(Dn)
+        a, r, info = gpu_far_field!(G, D, M)
+        alm[:, k] = a; Rv[k] = r; push!(infos, info)
+    end
+    return alm, Rv, (; M, timers = copy(G.timers), infos)
+end
+
+# ---- device-resident table generator (no O(Np³) host arrays) -----------------------------------------------------------------
+function k_gen_uflag!(flag, n, p::GenP, rcut)
+    e0 = _tid() - 1
+    e0 >= n && return nothing
+    Np = p.Np
+    i = e0 % Np; j = (e0 ÷ Np) % Np; k = e0 ÷ (Np * Np)
+    n1 = i - p.Ic1; n1 -= Np * unsafe_trunc(Int, round((Float32(n1) + p.g1) / Np))
+    n2 = j - p.Ic2; n2 -= Np * unsafe_trunc(Int, round((Float32(n2) + p.g2) / Np))
+    n3 = k - p.Ic3; n3 -= Np * unsafe_trunc(Int, round((Float32(n3) + p.g3) / Np))
+    a1 = Float32(n1) + p.g1; a2 = Float32(n2) + p.g2; a3 = Float32(n3) + p.g3
+    @inbounds flag[e0+1] = (p.hf * sqrt(a1 * a1 + a2 * a2 + a3 * a3) < rcut) ? UInt8(1) : UInt8(0)
+    return nothing
+end
+
+"""
+    gpu_generate_table(f::LinearField; q_c, R_N, w|R_S, t=4h, order=3, k_c=Inf, n=4, l_max=24, R_out=0.4L, t_out=0.05L,
+                       R_proj=0, image_mesh=48, mesh=:auto, shapes=nothing, N_t, Drange, Omega_m, store_inside, ...) -> ZoomTable
+
+Whole table on the device (`generate_table(f; device = :gpu, lean = true, ...)`): LPT shapes (Float32, DiscoDJNative CUDA path unless
+`shapes` supplies device matrices), zone split (a Float32 superset on the device, the exact Float64 classification on the superset on the
+host), frame, far field.  Host memory stays O(zones N+S); the device holds the shapes (12 B/element/order·… = 36 B/element at order 3)
+plus the remainder mesh.
+"""
+function ZL.gpu_generate_table(f::ZL.LinearField; N_t::Int = 16, Drange = (0.02, 1.0), Omega_m::Real = 0.31, store_inside::Bool = false,
+                               cosmology = Dict{String,Any}(), provenance = Dict{String,Any}(), mesh = :auto,
+                               q_c, R_N::Real, w = nothing, R_S = nothing, t = nothing, order::Int = 3, k_c::Real = Inf, n::Real = 4.0,
+                               l_max::Int = 24, R_out = nothing, t_out = nothing, R_proj::Real = 0.0, image_mesh::Int = 48,
+                               shapes = nothing, ext = nothing, assign::Symbol = :pcs, deconv::Bool = false, image_correction::Bool = true,
+                               auto_shell_width::Bool = false, mesh_factor = nothing, nlpt_mode::Symbol = :auto)
+    auto_shell_width && error("GPU lean path: auto_shell_width is not implemented (use the host ZoomSetup path)")
+    assign === :pcs || error("GPU generator: PCS assignment only")
+    deconv && error("GPU generator: deconv not implemented")
+    image_correction || error("GPU generator: image_correction = false not implemented")
+    Np = ZL.npart(f); L = f.L; h = L / Np
+    RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
+    tt = t === nothing ? 4h : Float64(t)
+    Ro = R_out === nothing ? 0.4L : Float64(R_out)
+    to = t_out === nothing ? 0.05L : Float64(t_out)
+    RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2: the inner part is empty/thin" RS tt Ro to
+    Ro + to / 2 < L / 2 || throw(ArgumentError("R_out + t_out/2 must be < L/2 (profile ball must fit the box)"))
+    R_N <= RS - tt / 2 + 1e-12 || throw(ArgumentError("need R_N ≤ R_S − t/2 (sharp N/S edge inside the S/F taper)"))
+    tm0 = time()
+    # ---- shapes on the device
+    Pdev = if shapes === nothing
+        hasmethod(ZL.gpu_nlpt_shapes, Tuple{Array{Float64,3}}) || error("ZoomLPT.gpu_nlpt_shapes has no method: load DiscoDJNative together with CUDA")
+        # DiscoDJNative's de-aliased nLPT (3/2 rule, ext = 3Np/2) needs ≳ 18 ext³ floats: it does not fit in 20 GiB at Np = 512.  Above Np = 320 use the
+        # term-by-term engine on the Np³ grid (ext = Np: no padding).  That is accurate (≤ 3e-5 rms in ψ₃, measured) only for a band-limited field:
+        # k_c ≤ 0.4 k_Nyquist (super-Gaussian filter n = 6), otherwise quadratic/cubic aliasing makes ψ₂, ψ₃ wrong at the 5–50 % level.
+        mode_ = nlpt_mode === :auto ? (Np > 320 ? :lean : :fast) : nlpt_mode
+        ext_ = ext === nothing ? (Np > 320 ? Np : 3Np ÷ 2) : ext
+        if ext_ < 3Np ÷ 2 && !(k_c <= 0.4 * π * Np / L)
+            @warn "GPU generator: reduced de-aliasing grid ext = $ext_ < 3Np/2 with an unfiltered/weakly filtered field (k_c = $k_c > 0.4 k_Nyquist = $(0.4π * Np / L)): ψ₂, ψ₃ carry aliasing errors"
+        end
+        ZL.gpu_nlpt_shapes(f.delta; L, order, k_c, n, ext = ext_, mode = mode_)
+    else
+        shapes
+    end
+    GC.gc(); CUDA.reclaim(); CUDA.synchronize(); t_shapes = time() - tm0
+    G = _gen_engine(; Np, L, offset = f.offset, q_c, order, Pdev, mean_psi = zeros(3, order), l_max, R_S = RS, t = tt, R_out = Ro, t_out = to,
+                    R_proj = 0.0, image_mesh)
+    # ---- zone sets: Float32 superset on the device, exact classification on the host
+    nel = Np^3
+    p0, _ = _gen_params(G, 0.5)
+    flag = CUDA.zeros(UInt8, nel)
+    @cuda threads = 256 blocks = cld(nel, 256) k_gen_uflag!(flag, nel, p0, Float32(RS + tt / 2 + 1e-3 * h))
+    Ulist = Array(findall(!iszero, flag))
+    CUDA.unsafe_free!(flag)
+    zsub = ZL.zone_split_subset(Np, L, Ulist; q_c, R_N, R_S = RS, t = tt, offset = f.offset)
+    nN = length(zsub.idxN); nS = length(zsub.idxS)
+    nN > 0 || error("zone N is empty")
+    gather(idx, nth) = Float64.(Array(Pdev[nth][CuVector{Int}(idx), :]))        # m×3
+    mean_psi = zeros(3, order)
+    gN = [gather(zsub.idxN, nn) for nn in 1:order]
+    for nn in 1:order, c in 1:3
+        mean_psi[c, nn] = sum(@view gN[nn][:, c]) / nN
+    end
+    G.mean_psi = mean_psi
+    # ---- dQ_F  (exact counting; the elements beyond R_S + t/2 have W_F = 1)
+    Qb = 4π * ZL.TaperProfile(RS, tt).Q
+    nbeyond = nel - nN - nS
+    wFsum = nbeyond + sum((1 - zsub.wS[a] for a in eachindex(zsub.wS) if zsub.sS[a] > RS - tt / 2); init = 0.0)
+    dQ_F = G.V * wFsum - (L^3 - Qb)
+    # ---- R_proj and mesh: rmin = nearest remainder element over the D range; R_zero = rmin' − 2√3 hm
+    Dn = ZL.table_nodes(Drange[1], Drange[2], N_t)
+    rmin = minimum(_gen_stat(G, D)[2] for D in (Dn[1], Dn[cld(N_t, 2)], Dn[end]))
+    Rzof(M) = min(Ro - to / 2, rmin) - 2 * sqrt(3.0) * (L / M)
+    local Mmesh
+    if mesh isa Integer || mesh === :cpu
+        Mmesh = mesh === :cpu ? round(Int, (mesh_factor === nothing ? 3 : mesh_factor) * Np) : Int(mesh)
+        G.R_proj = R_proj > 0 ? Float64(R_proj) : _default_rproj(Rzof(Mmesh), RS, R_N)
+    elseif mesh === :auto
+        Mmesh = mesh_rule(rmin, R_proj > 0 ? Float64(R_proj) : (Rz -> _default_rproj(Rz, RS, R_N)), L; R_out = Ro, t_out = to, Np, offset = f.offset)
+        G.R_proj = R_proj > 0 ? Float64(R_proj) : _default_rproj(Rzof(Mmesh), RS, R_N)
+    else
+        error("mesh must be :auto or an Int")
+    end
+    # ---- far field + frame
+    alm = zeros(ZL.nlm(l_max), N_t); Rv = zeros(N_t)
+    xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
+    for (k, D) in enumerate(Dn)
+        a, r, _ = gpu_far_field!(G, D, Mmesh)
+        alm[:, k] = a; Rv[k] = r
+        xc[:, k], d1[:, k], d2[:, k] = ZL._frame_from_mean(q_c, mean_psi, D)
+        lna[k] = ZL._lna_of_D(D, Omega_m)
+    end
+    # ---- shell data
+    function shell(idx, q, V)
+        P1 = gather(idx, 1)
+        ZL.ShellData(q, V, collect(P1'), order >= 2 ? collect(gather(idx, 2)') : zeros(3, length(idx)),
+                     [collect(gather(idx, nn)') for nn in 3:order])
+    end
+    sh = shell(zsub.idxS, zsub.qS, G.V .* zsub.wS)
+    inside = store_inside ? shell(zsub.idxN, zsub.qN, fill(G.V, nN)) : nothing
+    cosmo = Dict{String,Any}("Omega_m" => Float64(Omega_m), "boxsize" => L, "Np" => Np)
+    merge!(cosmo, Dict{String,Any}(string(k) => v for (k, v) in cosmology))
+    prov = Dict{String,Any}("generator" => "ZoomLPT.generate_table (WP-D) on the GPU (WP-K, Float32, device-resident)", "lpt" => "DiscoDJNative nLPT (CUDA, Float32), D-time")
+    merge!(prov, Dict{String,Any}(string(k) => v for (k, v) in provenance))
+    crit = Dict{String,Any}("dQ_F" => dQ_F, "R_out" => Ro, "t_out" => to, "l_max" => l_max, "mesh_factor" => Mmesh / Np, "mesh_M" => Mmesh,
+                            "image_correction" => 1, "deconv" => 0, "assign_order" => 4, "R_proj_fixed" => G.R_proj, "device" => "gpu")
+    tab = ZL.ZoomTable(; cosmology = cosmo, provenance = prov, q_c = Float64.(q_c), R_N = Float64(R_N), R_S = RS, criterion = crit,
+                       taper_t = tt, filter_kind = "supergauss", filter_n = Float64(n), filter_kc = Float64(k_c),
+                       lpt_order = order, level_offsets = [0], level_sizes = [nS], level_dx = [h],
+                       D = Dn, lna = lna, interp = "chebyshev", time_var = "D", domain = [Drange[1], Drange[2]],
+                       x_c = xc, dx_c_dD = d1, frame_accel = d2, alm = alm, l_max = l_max, R_valid = Rv,
+                       shell = sh, inside_lpt = inside)
+    G.timers[:shapes] = t_shapes; G.timers[:total] = time() - tm0
+    ZL.GPU_LAST[] = (; M = Mmesh, nN, nS, nU = length(Ulist), rmin, R_proj = G.R_proj, ninner = length(G.lst), timers = copy(G.timers))
+    if shapes === nothing                       # the shapes were ours: release the device memory (the engine is not kept)
+        for P in Pdev; CUDA.unsafe_free!(P); end
+    end
+    CUDA.unsafe_free!(G.lst); empty!(G.solvers)
+    return tab
+end
+
 end # module
