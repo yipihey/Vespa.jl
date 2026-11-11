@@ -603,6 +603,37 @@ Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 1
 - At equal fine resolution, in a box where the conventional zoom's coarse levels are cheap, the LPT outside is **less accurate than coarse N-body particles**, by a factor of 1.2–3 on halo-level measures. It is not cheaper per step here.
 - Its advantages are not shown by this test. They lie elsewhere: no coarse time steps and a precomputed, reusable outside; an infinite-universe embedding; and regimes such as high-z minihalos (T4) where conventional zooms need very large padded nested regions.
 
+### T4 setup and calibration criterion (FROZEN 2026-11-11, before any T4 run; GPU only, reduced matrix)
+**Goal:** calibrate the local region criterion for high-z minihalos, where scale separation is weakest.
+
+**Parent:**
+- the reference PM (CIC + 4th-order FD), periodic, on the GPU in Float32; L = 1 h⁻¹Mpc, 512³ particles on a 512³ mesh;
+- Planck 2018 EE+BAO+SN, CLASS, σ₈ normalisation as in T2a;
+- δ from a MUSIC2 PANPHASIA unigrid run with a fresh descriptor, using **ZeroRadiation = yes**. That makes MUSIC's D₊ match the matter + Λ growth of `parent_ics` (see the T3 conv-MUSIC finding);
+- 2LPT initial conditions at z = 200, with 200 steps in ln a, segmented to land on z = 30, 25 and 20;
+- a chaos-floor rerun as in T2a.
+
+**Targets** (FoF b = 0.2 at z = 20):
+- 2 halos of 1–3e5 M☉ (≳ 200 particles);
+- 2 halos of 0.8–2e6 M☉.
+- The most isolated candidate in each mass bin is chosen (largest distance to a more massive halo), so the region does not engulf a bigger neighbour.
+
+**Zoom:**
+- **Region:** R_N = r_τ, the radius where D(z = 20)·δ̄_lin(< r) about q_c (top-hat, from the realization's own δ) first falls below τ, with τ ∈ {0.4, 0.5, 0.6, 0.7}. No extra buffer.
+- **Shell and far field:** w = 0.64 R_N (T1a), t = 4h, 3LPT outside, super-Gaussian n = 6 filter at Λ(z = 20) from the report-I rule (D σ_lin(k < Λ) = 0.82, evaluated with this box's spectrum), l_max = 24, N_t = 16 in D from z = 200 to 20.
+- **Tables** from the GPU generator (WP-K), checked against the CPU generator on one smaller case.
+- **Settings as T2a:** same mesh spacing, matched kernel, parent-coordinate mode, N∪S images, and the parent's step list.
+- **No oracle zooms in T4** (reduced matrix): 4 targets × 4 τ = 16 LPT zooms.
+
+**Measured:** C1–C6 as defined in T2a against the parent, at z = 30, 25 and 20. The T2a thresholds apply, with z = 20 taking z = 0's threshold and z = 30 and 25 taking those of z = 1 and 0.5. C3 is expected to be not evaluable (R_200 ≈ 1 cell) and is reported as such.
+
+**Calibration criterion (T4):**
+- For each target, τ_pass is the largest τ in the grid for which every evaluable criterion passes at all three outputs.
+- **τ_crit = min over targets of τ_pass.**
+- **T4 passes** if τ_crit exists in {0.4, …, 0.7}, i.e. the local criterion yields a working region for every target.
+- **Reported:** τ_crit; r(τ_crit)/R_L per target, compared with report L's 7–10 R_L prediction and WP-F's scouting medians; zoom cost per target.
+- **T4 fails** if some target fails even at τ = 0.4.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
