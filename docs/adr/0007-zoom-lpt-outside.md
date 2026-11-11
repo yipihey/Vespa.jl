@@ -469,6 +469,37 @@ No other changes. The B = 10 runs for halo01–03 are reused from T2a-lite.
 - **Runs:** halo04–halo10 at B = 15, LPT and oracle, with exactly the T2a-ext settings. halo01–03 at B = 15 are reused.
 - **Verdict:** medians over the 10 clusters against the frozen thresholds. This is reported as the B = 15 result of the frozen setup, which is not the primary buffer. The C6 zone-N variant and per-halo values are reported as before.
 
+### T2a-B15 result (2026-11-11, WP-I, `reports/zoomlpt/T2a_B15.md`): at B = 15 the LPT outside PASSES every frozen criterion over all 10 clusters
+Medians over 10 clusters, LPT / oracle:
+
+| crit | z = 1 | z = 0.5 | z = 0 | verdict |
+|---|---|---|---|---|
+| C1 (h) | 0.020 / 0.005 | 0.027 / 0.007 | 0.035 / 0.008 | PASS / PASS |
+| C2 | 0.0027 / 0 | 0.0071 / 0 | 0.0066 / 0.0012 | PASS / PASS |
+| C3 | not evaluable | | | – |
+| C4 (h) | 0.022 / 0.005 | 0.029 / 0.007 | 0.041 / 0.009 | PASS / PASS |
+| C5 (h) | 0.020 / 0.005 | 0.028 / 0.007 | 0.038 / 0.009 | PASS / PASS |
+| C6 | 0.0069 / 0.0028 | 0.0078 / 0.0032 | 0.0115 / 0.0033 | PASS / PASS |
+
+**From B = 10 to B = 15, LPT medians:**
+- C2 at z = 1: 0.032 → 0.0027. C2 at z = 0.5: 0.011 → 0.0071.
+- C6 at z = 0: 0.0255 → 0.0115.
+- C1 at z = 0: 0.051 → 0.035 h.
+- C5 at z = 0 is the one value that grows, 0.032 → 0.038 h, and it stays ≪ 0.1.
+
+**Outliers hidden by the medians:**
+- C2: halo01 at 0.027/0.029 (z = 1/0.5) and halo05 at 0.085 (z = 1, 259 FoF members).
+- C6: halo09 at 0.065 (z = 0). Its oracle is also high (0.074); against zone N only it is 0.027 for LPT and 0.004 for the oracle, i.e. inflow from beyond zone N reaching the sphere.
+
+**Cost:** 1–2 s per LPT zoom on the GPU, with a mesh of 80–98 cells.
+
+**Conclusion of T2a:**
+- With a 10 h⁻¹Mpc buffer, the LPT outside fails the frozen gate (C2 at z ≥ 0.5, C6 at z = 0).
+- With a **15 h⁻¹Mpc buffer it passes everything evaluable over all 10 clusters.** That is R_N ≈ R_L + 15, or 1.7–1.9 R_L.
+- Its excess over the oracle is still 3–5× in C1, C4 and C5, but it sits well inside the thresholds.
+- **D-region for clusters at z = 0: B = 15 h⁻¹Mpc.** This is decided on T2a's evidence, at this resolution and with this outside (3LPT, k_c = 0.245, n = 6).
+- C3 needs T2b, at higher resolution.
+
 
 
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
