@@ -188,6 +188,42 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
         end
     end
 
+    @testset "auto_shell_width (T2a-auto)" begin
+        # nonlinear-ish field, a small starting shell; the validity condition R_valid(D) ≥ max_N|x−x_c|(D)/ρ must come out
+        Sa = ZL.ZoomSetup(f; q_c, R_N=6.0, w=4.5, order=3, l_max=8, mesh_factor=3)
+        Ra = ZL.auto_shell_width(f; q_c, R_N=6.0, w0=4.5, order=3, rho=0.7, cap=0.45)
+        @test Ra.R_S >= Sa.zs.R_S && Ra.w ≈ Ra.R_S - 6.0
+        # independent check through far_field's own R_valid on a ZoomSetup built with the returned R_S
+        Sb = ZL.ZoomSetup(f; q_c, R_N=6.0, R_S=Ra.R_S, order=3, l_max=8, mesh_factor=3, shapes=Sa.shapes)
+        function ratio_min(S, Ds)
+            m = Inf
+            for D in Ds
+                Ψ = ZL.displacement(S.shapes, S.zs.idxN, D); xc, _, _ = ZL.frame_center(S, D)
+                rN = maximum(norm(S.zs.q[:, e] .+ Ψ[:, i] .- xc) for (i, e) in enumerate(S.zs.idxN))
+                m = min(m, ZL.far_field(S, D)[2] / rN)
+            end
+            return m
+        end
+        Dtest = range(0.05, 1.0; length=7)
+        if !Ra.capped
+            @test ratio_min(Sb, Dtest) >= 1 / 0.7 - 1e-9
+            @test Ra.ratio_min >= 1 / 0.7 - 1e-9
+        end
+        # minimality: one `step` (h/4) smaller and the grid condition is violated (unless R_S is the starting value)
+        if Ra.R_S > Sa.zs.R_S + 1e-12 && !Ra.capped
+            Rs = ZL.auto_shell_width(f; q_c, R_N=6.0, w0=Ra.w - h / 4, order=3, rho=0.7, cap=0.45, shapes=Sa.shapes)
+            @test Rs.R_S ≈ Ra.R_S
+        end
+        # the ZoomSetup option gives the same zone split
+        Sc = ZL.ZoomSetup(f; q_c, R_N=6.0, w=4.5, order=3, l_max=8, mesh_factor=3, auto_shell_width=true, auto_cap=0.45, shapes=Sa.shapes)
+        @test Sc.zs.R_S ≈ Ra.R_S
+        # a stricter ρ needs a wider shell, and a binding cap is reported and respected
+        Rt = ZL.auto_shell_width(f; q_c, R_N=6.0, w0=4.5, order=3, rho=0.4, cap=0.45, shapes=Sa.shapes)
+        @test Rt.R_S >= Ra.R_S
+        Rc = ZL.auto_shell_width(f; q_c, R_N=6.0, w0=4.5, order=3, rho=0.05, cap=0.30, shapes=Sa.shapes)
+        @test Rc.capped && Rc.R_S + Sa.zs.t / 2 <= 0.30 * L + 1e-9
+    end
+
     @testset "time table, round trip" begin
         tab = ZL.generate_table(S; N_t=16, Drange=(0.05, 1.0), Omega_m=0.31, store_inside=true,
                                 provenance=Dict("test" => "generator"))

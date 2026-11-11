@@ -303,6 +303,119 @@ struct ZoomSetup
     rem_w::Vector{Float64}            # (1−W_S)(1−T_out)
 end
 
+# ---------------------------------------------------------------------------
+# automatic shell width (T2a-auto, ADR-0007 "T2a parent results ... declared variant")
+# ---------------------------------------------------------------------------
+"""
+    auto_shell_width(zs, P, mp; rho=0.7, Drange=(0.02,1.0), nD=49, cap=0.35L, s_scan=cap+t, step=h/4) -> NamedTuple
+
+Smallest zone-S outer radius `R_S ≥ zs.R_S` (the starting value; in multiples of `step` above it) such that, at every D of a
+uniform grid of `nD` values in `Drange`, `R_valid(D) ≥ max_N |x − x_c|(D) / rho`.  Here `x(D) = q + Σ Dⁿψₙ` is the (filtered)
+LPT position of the lattice elements (shapes `P`, zone-N means `mp`, as in `ZoomSetup`), `max_N` runs over the zone-N elements,
+and `R_valid(D)` is `min |x − x_c|` over the zone-F elements of weight `1 − W_S > 1e-3`, exactly as `far_field_core` defines it.
+An element `j ∉ N` is *bad* if `|x_j − x_c|(D) < max_N|x − x_c|(D)/rho` for some grid D; R_S is the smallest value for which no bad
+element has F weight > 1e-3 (the taper is solved exactly).  `R_S` is capped at `cap − t/2` (default `cap = 0.35 L`, so that
+R_S + t/2 ≤ 0.35 L); `capped` reports whether the cap binds.  Only elements with s ≤ `s_scan` are examined.
+Returns `(R_S, w, capped, R_S_uncapped, s_bad, rN, Rneed, Dg, ratio_min)`; `ratio_min` = min_D R_valid(D)/max_N|x−x_c|(D) for the
+returned R_S over the scanned elements (≥ 1/rho unless capped).
+"""
+function _auto_shell_width(zs::ZoneSplit, P::Vector{<:AbstractMatrix}, mp::AbstractMatrix; rho::Real=0.7,
+                          Drange=(0.02, 1.0), nD::Int=49, cap::Real=0.35 * zs.L, s_scan::Real=cap + zs.t, step::Real=zs.h / 4)
+    t = zs.t; R_N = zs.R_N; order = size(mp, 2)
+    Dg = collect(range(Drange[1], Drange[2]; length=nD))
+    idxN = zs.idxN
+    scan = findall(s -> s >= R_N && s <= s_scan, zs.s)
+    # relative position of element e at D: (q−q_c) + Σ Dⁿψₙ − Σ Dⁿ mₙ  (= x_e(D) − x_c(D))
+    function relpos!(out, idx, D)
+        pw = ntuple(n -> D^n, order)
+        @inbounds for (a, e) in enumerate(idx), c in 1:3
+            v = zs.q[c, e] - zs.q_c[c]
+            for n in 1:order
+                v += pw[n] * (P[n][e, c] - mp[c, n])
+            end
+            out[c, a] = v
+        end
+        return out
+    end
+    function pfor(f, n)
+        nxt = Threads.Atomic{Int}(1)
+        ws = [Threads.@spawn begin
+                  while (k = Threads.atomic_add!(nxt, 1)) <= n
+                      f(k)
+                  end
+              end for _ in 1:Threads.nthreads()]
+        foreach(wait, ws)
+    end
+    rN = zeros(nD)
+    pfor(nD) do k
+        buf = Matrix{Float64}(undef, 3, length(idxN)); relpos!(buf, idxN, Dg[k])
+        rN[k] = sqrt(maximum(sum(abs2, buf; dims=1)))
+    end
+    Rneed = rN ./ rho
+    ns = length(scan); bad = fill(false, ns)  # Vector{Bool}: threads write distinct elements
+    nch = max(1, cld(ns, 20000)); chunk = cld(ns, nch)
+    pfor(nch) do ci
+        rng = ((ci - 1) * chunk + 1):min(ns, ci * chunk)
+        isempty(rng) && return
+        buf = Matrix{Float64}(undef, 3, length(rng)); idx = scan[rng]
+        for k in 1:nD
+            relpos!(buf, idx, Dg[k])
+            for (a, j) in enumerate(rng)
+                buf[1, a]^2 + buf[2, a]^2 + buf[3, a]^2 < Rneed[k]^2 && (bad[j] = true)
+            end
+        end
+    end
+    s_bad = any(bad) ? maximum(zs.s[scan[bad]]) : -Inf
+    R0 = zs.R_S
+    # smallest R with W_S(s_bad; R, t) ≥ 1 − 1e-3 (the element is then not in zone F)
+    Rneeded = R0
+    if isfinite(s_bad)
+        lo, hi = s_bad - t, s_bad + t
+        for _ in 1:80
+            mid = (lo + hi) / 2
+            taper_weight(s_bad; R=mid, t=t) >= 1 - 1e-3 ? (hi = mid) : (lo = mid)
+        end
+        Rneeded = max(R0, hi)
+    end
+    Ru = R0 + ceil((Rneeded - R0) / step - 1e-9) * step
+    Rcap = cap - t / 2
+    capped = Ru > Rcap
+    RS = capped ? max(R0, Rcap) : Ru
+    # diagnostic: ratio_min for the returned R_S (F elements = weight 1 − W_S > 1e-3 among the scanned ones)
+    Fidx = [e for e in scan if 1 - taper_weight(zs.s[e]; R=RS, t=t) > 1e-3]
+    ratio = Inf
+    if !isempty(Fidx)
+        rmin = fill(Inf, nD)
+        pfor(nD) do k
+            buf = Matrix{Float64}(undef, 3, length(Fidx)); relpos!(buf, Fidx, Dg[k])
+            rmin[k] = sqrt(minimum(sum(abs2, buf; dims=1)))
+        end
+        ratio = minimum(rmin ./ rN)
+    end
+    return (; R_S=RS, w=RS - R_N, capped, R_S_uncapped=Ru, s_bad, rN, Rneed, Dg, ratio_min=ratio)
+end
+
+"""
+    auto_shell_width(f::LinearField; q_c, R_N, w0, t=4h, order=3, k_c=Inf, n=4.0, shapes=nothing, rho=0.7,
+                     Drange=(0.02, 1.0), cap=0.35) -> NamedTuple
+
+Stand-alone form of the `auto_shell_width=true` option of `ZoomSetup` (same algorithm, see `_auto_shell_width`): starting from
+`w0` (zone-S width, `R_S = R_N + w0`) grow `R_S` until `R_valid(D) ≥ max_N|x−x_c|(D)/rho` for all D in `Drange` with the filtered LPT of
+`f`; `cap` is a fraction of L (R_S + t/2 ≤ cap·L).  Returns `(R_S, w, capped, R_S_uncapped, s_bad, rN, Rneed, Dg, ratio_min)`.
+"""
+function auto_shell_width(f::LinearField; q_c, R_N::Real, w0::Real, t=nothing, order::Int=3, k_c::Real=Inf, n::Real=4.0,
+                          shapes=nothing, rho::Real=0.7, Drange=(0.02, 1.0), cap::Real=0.35, kw...)
+    Np = npart(f); L = f.L; h = L / Np
+    tt = t === nothing ? 4h : Float64(t)
+    zs = zone_split(Np, L; q_c, R_N, R_S=R_N + w0, t=tt, offset=f.offset)
+    sh = shapes === nothing ? lpt_shapes(f; order, k_c, n) : shapes
+    P = _flat(sh); mp = zeros(3, order)
+    for nn in 1:order, c in 1:3
+        mp[c, nn] = sum(@view P[nn][zs.idxN, c]) / length(zs.idxN)
+    end
+    return _auto_shell_width(zs, P, mp; rho, Drange, cap=cap * L, kw...)
+end
+
 """
     ZoomSetup(f::LinearField; q_c, R_N, w=nothing, R_S=nothing, t=4h, order=3, k_c=Inf, n=4.0,
               l_max=24, R_out=0.4L, t_out=0.05L, R_proj=0.0, mesh_factor=3, deconv=false,
@@ -315,7 +428,8 @@ remainder source vanishes (`info.R_zero`, estimated at D = 0.5 and 1).
 function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=nothing, order::Int=3,
                    k_c::Real=Inf, n::Real=4.0, l_max::Int=24, R_out=nothing, t_out=nothing,
                    R_proj::Real=0.0, mesh_factor::Int=3, deconv::Bool=false,
-                   assign::Symbol=:pcs, image_correction::Bool=true, image_mesh::Int=48, shapes=nothing)
+                   assign::Symbol=:pcs, image_correction::Bool=true, image_mesh::Int=48, shapes=nothing,
+                   auto_shell_width::Bool=false, auto_rho::Real=0.7, auto_Drange=(0.02, 1.0), auto_cap::Real=0.35)
     Np = npart(f); L = f.L; h = L / Np
     RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
     tt = t === nothing ? 4h : Float64(t)
@@ -331,6 +445,16 @@ function ZoomSetup(f::LinearField; q_c, R_N::Real, w=nothing, R_S=nothing, t=not
     mp = zeros(3, order)
     for nn in 1:order, c in 1:3
         mp[c, nn] = sum(@view P[nn][zs.idxN, c]) / length(zs.idxN)
+    end
+    if auto_shell_width
+        # T2a-auto: grow R_S from its starting value until R_valid(D) ≥ max_N|x−x_c|(D)/auto_rho at all D (see `auto_shell_width`)
+        res = _auto_shell_width(zs, P, mp; rho=auto_rho, Drange=auto_Drange, cap=auto_cap * L)
+        res.capped && @warn "auto_shell_width: the cap R_S + t/2 ≤ $(auto_cap) L binds" R_S_uncapped = res.R_S_uncapped R_S = res.R_S
+        if res.R_S != zs.R_S
+            RS = res.R_S
+            zs = zone_split(Np, L; q_c, R_N, R_S=RS, t=tt, offset=f.offset)
+            RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2 after auto_shell_width" RS tt Ro to
+        end
     end
     sF = zs.s[zs.idxF]
     Tout = [taper_weight(s; R=Ro, t=to) for s in sF]
