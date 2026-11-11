@@ -1,6 +1,6 @@
 # ADR-0007: Zooms with exact N-body inside and LPT outside
 
-- **Status:** Proposed. T0 in progress. The decisions marked *pending* get their evidence from the stage named.
+- **Status:** Accepted (2026-11-11). Decided by T0–T6: hybrid design (nested N-body levels to R_T = 2 R_N, LPT-table isolated BCs beyond). Summary: `docs/zoomlpt/SUMMARY.md`.
 - **Date:** 2026-11-10
 - **Deciders:** T. Abel
 - **Builds on:**
