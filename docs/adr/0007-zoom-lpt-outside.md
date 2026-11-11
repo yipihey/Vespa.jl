@@ -429,6 +429,44 @@ The chaos floor is ~1e-6 for all criteria except C6, where it is 1e-3.
 
 No other changes. The B = 10 runs for halo01–03 are reused from T2a-lite.
 
+### T2a verdict (2026-11-11, WP-I, `reports/zoomlpt/T2a_ext.md`): FROZEN T2a (B = 10, 10 clusters) FAILS for the LPT outside and PASSES for the oracle; at B = 15 (3 clusters) both pass everything
+**Frozen T2a at B = 10,** medians over 10 clusters, LPT / oracle:
+
+| crit | z = 1 | z = 0.5 | z = 0 | verdict |
+|---|---|---|---|---|
+| C1 (h) | 0.023 / 0.006 | 0.036 / 0.008 | 0.051 / 0.008 | PASS / PASS |
+| C2 | **0.032** / 0 | **0.011** / 3e-4 | 0.020 / 8e-4 | **FAIL** / PASS |
+| C3 | not evaluable | | | – |
+| C4 (h) | 0.033 / 0.005 | 0.045 / 0.007 | 0.058 / 0.009 | PASS / PASS |
+| C5 (h) | 0.016 / 0.005 | 0.022 / 0.007 | 0.032 / 0.009 | PASS / PASS |
+| C6 | 0.015 / 0.004 | 0.018 / 0.005 | **0.0255** / 0.0155 | **FAIL** / PASS |
+
+**Per-halo values:**
+- **C2 merger flips:** halo09 is off by 0.28 at z = 1 and 0.48 at z = 0; halo02 by 0.235 at z = 0.5; halo10 by 0.16 at z = 1 and 0.5. Progenitors have only 259–590 particles at z = 1.
+- **C6 at z = 0:** 0.015–0.032 for every halo except halo09 (0.17).
+- **C5 drift:** every halo below 0.1 h, the largest being halo09 at 0.081 h.
+
+**The C6 variant** (zone-N particles only; not frozen):
+- The oracle falls to 0.004–0.006, so its frozen C6 values were reference composition.
+- The LPT variant has a median of 0.031, with 9 of 10 halos above 0.02. **The LPT C6 failure is genuine.**
+
+**B = 15** (halo01–03, part of the frozen setup but not the primary buffer):
+- LPT: C1 ≤ 0.032 h, C2 ≤ 0.013 (≤ 0.029 at z = 0.5 for halo01), C4 ≤ 0.047 h, C5 ≤ 0.042 h, C6 ≤ 0.009.
+- Oracle: everything ≤ 0.013.
+- All pass. On the same 3 halos, going from B = 10 to B = 15 moves C2 at z = 1 from 0.031 to 0.0017 and C6 at z = 0 from 0.023 to 0.009.
+
+**Expansion validity:** the ratio still drops below 1 at B = 15, to 0.63–0.90, and the runs pass anyway. Consistent with T2a-lite, it is not the error driver.
+
+**Cost:** about 1 s per LPT zoom (4.5 ms/step) and 6–13 s per oracle zoom. All 28 runs took ~2 GPU-minutes.
+
+**Reading:**
+- The LPT outside reproduces target centres, displacements and drift well within the thresholds at B = 10.
+- It does **not** keep progenitor masses within 1 % at z ≥ 0.5, or the inner density PDF within 0.02 at z = 0.
+- A 15 h⁻¹Mpc buffer appears sufficient. That is about 1.6–1.9 R_L in R_N/R_L, larger than report L's 10 h⁻¹Mpc estimate from the tide alone, but it rests on 3 halos so far.
+- **Proposed next step (GPU, ~1 min):** B = 15 for all 10 clusters, to make the B = 15 statement on the full frozen sample.
+
+
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
