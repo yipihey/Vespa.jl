@@ -603,6 +603,38 @@ Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 1
 - At equal fine resolution, in a box where the conventional zoom's coarse levels are cheap, the LPT outside is **less accurate than coarse N-body particles**, by a factor of 1.2–3 on halo-level measures. It is not cheaper per step here.
 - Its advantages are not shown by this test. They lie elsewhere: no coarse time steps and a precomputed, reusable outside; an infinite-universe embedding; and regimes such as high-z minihalos (T4) where conventional zooms need very large padded nested regions.
 
+### T4 parent results and the filter decision (2026-11-11, WP-L, `reports/zoomlpt/T4_parent.md`; decided before any T4 zoom)
+**The parent:**
+- 512³, L = 1 h⁻¹Mpc, PANPHASIA `[Panph1,L9,(211,347,431),S1,CH-999,VESPA_T4_L1]`, CLASS, ZeroRadiation = yes. MUSIC's D₊ matches `growth_D` to 6 digits.
+- GPU, 85 ms/step, 11 GiB of device memory.
+- The initial conditions use a de-aliasing extension of 5N/4 instead of 3N/2 (memory). At 256³ that costs ≤ 5e-5 h in x.
+
+**The chaos floor:** ≤ 5e-6 h in C1, C4 and C5; C6 ≤ 2.5e-3.
+
+**Targets** (z = 20):
+
+| target | particles | mass (M☉) | R_L (h⁻¹kpc) |
+|---|---|---|---|
+| A1 | 194 | 1.84e5 | 7.0 |
+| A2 | 133 | 1.26e5 | 6.2 |
+| B1 | 1317 | 1.25e6 | 13.3 |
+| B2 | 935 | 8.85e5 | 11.9 |
+
+All are isolated by more than 0.2 h⁻¹Mpc.
+
+**Region radii, median r_τ/R_L:** 5.97, 4.93, 3.99 and 3.14 at τ = 0.4, 0.5, 0.6 and 0.7.
+- This is lower than report L's 7–10, for two reasons: D(20) = 1.47 D(30), and the box lacks long modes. Beyond 10–20 R_L, D·δ̄ even goes negative.
+- All regions are feasible; the largest R_S is 0.13 L.
+
+**C2 is vacuous where the targets are not yet halos:** at z = 30 for all four, and at z = 25 for A1 and A2. Those cells are not evaluable, and τ_pass uses the evaluable cells only.
+
+**The filter (decided):** the frozen report-I rule has no solution, because D σ_lin over all box modes is only 0.666 < 0.82.
+- The rule exists to keep the modes LPT can carry. When even the full field stays below the threshold, the binding limit is numerical: the GPU nLPT at Np = 512 has no 3/2 de-aliasing and is accurate only for k_c ≤ 0.4 k_Nyq.
+- **Primary: k_c = 0.4 k_Nyq, n = 6.**
+- **Labelled diagnostic:** k_c = 0.2 k_Nyq at each target's τ_pass, 4 runs.
+
+**Order:** before the T4 zooms, WP-K's l = 1 investigation must report. If it changes the tables, T4 uses the fixed generator.
+
 ### GPU table generator (2026-11-11, WP-K, `reports/zoomlpt/T0_generator_gpu.md`)
 `generate_table(...; device = :gpu, lean = true)` runs in Float32 on the device: a warp-per-chunk direct sum with Kahan accumulation, the PCS remainder and image correction with CUFFT, and the device nLPT (DiscoDJNative CUDA).
 
