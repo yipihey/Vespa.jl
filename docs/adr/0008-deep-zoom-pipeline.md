@@ -1,0 +1,79 @@
+# ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
+
+- **Status:** Proposed (2026-11-11). Stage P0 written; P1 and P3 started.
+- **Deciders:** T. Abel
+- **Builds on:**
+  - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
+  - BlockAMR (`lib/BlockAMR`): UInt128 block origins exact beyond 60 levels, multi-mass particles, `rho_ext`, a topgrid plus level gravity;
+  - MUSIC2 (our fork, branch `music2`) and PANPHASIA.
+
+## Goal
+Run zoom simulations of arbitrarily small regions inside one PANPHASIA universe with BlockAMR. The extreme target is the smallest dark-matter halos, at the free-streaming scale of a WIMP-like CDM model: about 10⁻⁶ M☉, forming at z ≈ 30–60.
+- **Simulated volume:** finite and isolated. The fine region plus one or two coarse N-body shells reach out to twice its radius.
+- **The rest of the universe** enters through a precomputed table of the interior multipole expansion of its LPT potential.
+
+## P0. Scale budget (why the current tools are not enough)
+
+**Size of the target:** ρ̄_m ≈ 4.1 × 10¹⁰ h² M☉ Mpc⁻³ comoving. A 10⁻⁶ M☉ halo therefore has a Lagrangian radius R_L ≈ 1.2 pc/h comoving. ADR-0007's minihalo result (R_N ≈ 4–7 R_L) suggests a fine region of about 5–10 pc/h, and the coarse shells reach about 20 pc/h.
+
+**Resolution:** ~50–100 cells across R_L means cells of ~0.02 pc/h.
+
+**Depth in PANPHASIA:** PANPHASIA's root cube is 25 000 Gpc/h, and its maximum octree level is 50 (cell ≈ 0.022 pc/h). The free-streaming cutoff damps all power below ~0.1–1 pc, so phases finer than level 50 do not matter. **The target is reachable at PANPHASIA's maximum depth.** A larger free-streaming mass (warmer dark matter) leaves margin.
+
+**Depth in the simulation:**
+- In a 100 Mpc/h universe, R_L/L ≈ 1.2e-8 ≈ 2⁻²⁶·³, so the fine level is ≈ 2³³–2³⁴ cells per box side.
+- In a 1 Gpc/h universe it is ≈ 2³⁷.
+
+**Tool limits:**
+- **MUSIC2** computes level sizes as `1 << level` in 32-bit integers. It cannot exceed level 30; our CONTEXT run reached 29.
+- **BlockAMR:** UInt128 origins, exact; on the device, positions are split into an integer plus a Float32 fraction. No limit.
+- **The ZoomLPT table** is relative to the expansion centre and has no depth limit. The generator, however, currently handles only one periodic grid of sources.
+
+**Transfer function:** the CDM transfer function is needed to k ≈ 10⁷ h/Mpc, with the free-streaming and kinetic-decoupling cutoff. The default CLASS output stops far below that.
+
+## Pipeline stages
+
+### P1. Deep initial conditions (started)
+1. **Audit MUSIC2** (our fork) for 32-bit level arithmetic and absolute-index overflow: `1 << level`, offsets, PANPHASIA plugin indices, output plugins.
+   - Decide between a 64-bit patch of MUSIC2 (preferred: it keeps the validated multi-scale convolution of Hahn & Abel 2011, 2LPT and the PANPHASIA plugin) and a new generator.
+   - Patch on branch `music2-deep`.
+2. **Validation beyond level 31:** PANPHASIA's resolution and box independence gives a reference. The same physical sub-volume can be generated
+   - as the deep level of a nested run, and
+   - as a small periodic box from the PANPHASIA sub-cube descriptor.
+
+   Their short-wavelength modes must agree to PANPHASIA's level-to-level consistency, measured in ADR-0007 T0: 1 − C ≈ 10⁻⁶–10⁻⁴.
+3. **High-k transfer function:**
+   - CLASS to k ≈ 10⁷ h/Mpc if feasible;
+   - otherwise a validated fit times the analytic free-streaming and kinetic-decoupling damping (e.g. Green, Hofmann & Schwarz 2005 — to be verified on ADS);
+   - delivered through MUSIC2's `camb_file` plugin with the column convention established in ADR-0007.
+
+### P2. Hierarchical outside table
+Extend `generate_table` to sources on MUSIC2's nested levels:
+- each level contributes the LPT elements of its own shell, i.e. outside the next finer level's region;
+- the root level contributes the periodic remainder and image correction;
+- the frame comes from the nested LPT centre of mass;
+- the schema records the level layout (`/lpt` levels exist in `zoomlpt-table/1`);
+- GPU, Float32 with compensated sums.
+
+**Validation:** a nested-source table against a unigrid-source table for the same universe at a depth where both are possible.
+
+### P3. BlockAMR coupling (started)
+1. **Isolated topgrid:** zero-padded Hockney FFT with a matched kernel, as an option next to the periodic topgrid. The refined levels keep their Dirichlet boundaries from the coarser potential.
+2. **External potential:** add Σ a_lm(D) R_lm to the topgrid potential only.
+   - It is harmonic inside the region, so the level solves, whose Dirichlet values come from the coarse potential, represent it automatically.
+   - Particles and gas see it through the existing kicks.
+3. **Zone-S deposit:** LPT shell elements at their analytic positions go into `rho_ext` each step. The analytic tapered-background profile is applied as well.
+4. **Frame:** a comoving frame following the LPT centre of mass. Because the topgrid cannot follow a region that moves many region sizes, the fictitious uniform force is taken from the table. Positions are frame-relative, and the frame trajectory is recorded to map back.
+5. **Hybrid initial conditions:** multi-mass particles (fine plus 2³/4³ merged shells, or MUSIC2 nested levels) inside R_T, read into BlockAMR.
+6. **Validation (ADR-0007 T2b):**
+   - reproduce the reference-PM hybrid result for one T2a cluster in BlockAMR at the same resolution;
+   - then use AMR refinement to measure the halo density profile against a conventional nested zoom in BlockAMR.
+
+### P4. Demonstrations
+1. **A first-halo zoom** (10⁵–10⁶ M☉, z = 20) embedded in a 100 Mpc/h PANPHASIA universe, compared with the periodic 1 h⁻¹Mpc result of ADR-0007 T4. The difference is the effect of the missing long modes.
+2. **A free-streaming-scale microhalo at z ≈ 30.** The run plan and cost estimate are put to T. Abel before any run exceeding ~2 GPU-hours.
+
+## Constraints (standing)
+- Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
+- CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
+- Pass criteria are frozen before results, and only quantities the resolution can measure are frozen.
