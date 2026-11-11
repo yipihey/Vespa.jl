@@ -465,6 +465,10 @@ No other changes. The B = 10 runs for halo01–03 are reused from T2a-lite.
 - A 15 h⁻¹Mpc buffer appears sufficient. That is about 1.6–1.9 R_L in R_N/R_L, larger than report L's 10 h⁻¹Mpc estimate from the tide alone, but it rests on 3 halos so far.
 - **Proposed next step (GPU, ~1 min):** B = 15 for all 10 clusters, to make the B = 15 statement on the full frozen sample.
 
+**T2a-B15** (declared 2026-11-11 before the runs; approved by T. Abel):
+- **Runs:** halo04–halo10 at B = 15, LPT and oracle, with exactly the T2a-ext settings. halo01–03 at B = 15 are reused.
+- **Verdict:** medians over the 10 clusters against the frozen thresholds. This is reported as the B = 15 result of the frozen setup, which is not the primary buffer. The C6 zone-N variant and per-halo values are reported as before.
+
 
 
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
