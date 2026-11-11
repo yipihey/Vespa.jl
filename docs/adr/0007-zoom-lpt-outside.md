@@ -394,6 +394,34 @@ The CPU programme (WP-H, ~180 zoom runs) was stopped after 7 runs. Their results
 - The precision difference is a declared change. It is bounded by a CPU-GPU parity check before any T2a run.
 - Parity is required to ≤ 1e-4 h_mesh in positions after the full step list, on a small case.
 
+### T2a-lite result (2026-11-11, WP-I, `reports/zoomlpt/T2a_lite.md`): FAILS as frozen (C2 at z = 1, C6 at z = 0); passes C1, C4 and C5
+**The GPU zoom port** is a CUDA extension in Float32.
+- **Parity against the CPU Float64 zoom:** max 9.7e-5 h_mesh after 160 steps, a PASS with only 3 % margin. The margin is set by Float32 rounding of the large cancelling S-shell and ball potentials. It may grow with R_S.
+- **Cost:** 3–6 ms per step for LPT zooms and ~40 ms for oracle zooms; < 1 GiB of device memory.
+
+**Verdict at B = 10,** medians over halo01–03:
+
+| crit | z = 1 | z = 0.5 | z = 0 | LPT verdict | oracle |
+|---|---|---|---|---|---|
+| C1 (h) | 0.032 | 0.040 | 0.051 | PASS | 0.007–0.014 |
+| C2 | **0.031** | 0.009 | 0.007 | **FAIL at z = 1** | ≤ 7e-4 |
+| C3 | – | – | – | not evaluable | – |
+| C4 (h) | 0.037 | 0.048 | 0.062 | PASS | 0.008–0.014 |
+| C5 (h) | 0.021 | 0.031 | 0.050 | PASS | 0.008–0.013 |
+| C6 | 0.0175 | 0.0154 | **0.0232** | **FAIL at z = 0** | **0.0206 at z = 0, FAIL** |
+
+The chaos floor is ~1e-6 for all criteria except C6, where it is 1e-3.
+- **The LPT outside's excess over the oracle** is 4–8× in C1, C4 and C5.
+- **The auto shell width** (R_valid/max ≥ 1.30 throughout) gives nearly identical C1–C5. Expansion validity is therefore not the limiting factor (post hoc).
+- **The oracle also fails C6 at z = 0,** so per the frozen rule this is attributed to the machinery or the criterion.
+  - Post hoc reading: the C6 sphere (R_N/2 about the parent target) contains, in the parent, particles from outside zone N. In the zoom those are zone-S LPT deposits, not particles.
+  - Matter from beyond R_N = R_L + 10 reaches the inner R_N/2 by z = 0.
+  - Against zone-N particles only, the oracle C6 is 0.004–0.005.
+- **C2 at z = 1:** this is the progenitor FoF mass, about 552 members. It is sensitive to FoF bridging; halo02 alone shows 0.235 at z = 0.5 from a merger flip. Three halos make the median noisy.
+- **rand01:** the LPT zoom fails C1, C4, C5 and C6. The oracle passes everything except C6 at z = 0. Random points have small R_L = 4 and so a thin region.
+
+**Status:** T2a-lite is **not passed as frozen.** The next step is put to T. Abel.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
