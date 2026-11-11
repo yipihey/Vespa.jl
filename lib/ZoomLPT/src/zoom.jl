@@ -642,3 +642,14 @@ function gpu_rel_positions end
 function gpu_shell_positions end
 function gpu_weights_S end
 function gpu_memory_bytes end
+
+# ------------------------------------------------------------------------------------------------
+# GPU periodic multi-mass PM (T3, WP-J): CIC with per-particle volume weights V_j, periodic CUFFT -1/k^2, FD4, KDK, Float32.
+# Methods in the CUDA extension.
+# ------------------------------------------------------------------------------------------------
+function gpu_periodic end
+function gpu_periodic_step! end
+function gpu_periodic_run! end
+function gpu_periodic_positions end
+function gpu_periodic_momenta end
+function gpu_periodic_accel end

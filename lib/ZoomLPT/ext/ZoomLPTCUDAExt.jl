@@ -631,4 +631,152 @@ ZL.gpu_shell_positions(gz::GPUZoom) = Float64.(Array(gz.xS)) .+ collect(gz.base)
 ZL.gpu_weights_S(gz::GPUZoom) = Float64.(Array(gz.WS))
 ZL.gpu_memory_bytes(gz::GPUZoom) = CUDA.total_memory() - CUDA.free_memory()
 
+# ================================================================================================
+# Periodic multi-mass PM (T3, WP-J): the same operator as the CPU `PMSim(mode = :periodic, operator = :cic_fd4)`:
+# CIC deposit with per-particle weights W_j = V_j/h³, periodic −1/k² (CUFFT R2C/C2R, continuous kernel, k = 0 dropped),
+# 4th-order FD gradient, CIC interpolation, KDK with the same Gauss-Legendre kick/drift factors.
+# PRECISION.  Float32 throughout.  Positions are stored in MESH units u = x/h ∈ [0, N) as a Float32 pair (hi, lo): `hi` is the
+# wrapped mesh-relative position and `lo` the compensated (two-sum) residual of every drift, so the position accumulates
+# to ≈ 1e-9 cell instead of the 1.5e-5 cell spacing of Float32 near 256.  Momenta, accelerations, ρ and Φ are plain Float32.
+# DETERMINISM.  Float32 atomics in the deposit => last-bit run-to-run differences.
+# ================================================================================================
+function k_pdeposit!(rho, Xh, Xl, W, n, N)
+    j = _tid()
+    j > n && return nothing
+    @inbounds begin
+        u1 = Xh[1, j]; u2 = Xh[2, j]; u3 = Xh[3, j]
+        i1 = unsafe_trunc(Int, floor(u1)); i2 = unsafe_trunc(Int, floor(u2)); i3 = unsafe_trunc(Int, floor(u3))
+        fx = (u1 - i1) + Xl[1, j]; fy = (u2 - i2) + Xl[2, j]; fz = (u3 - i3) + Xl[3, j]
+        gx = 1f0 - fx; gy = 1f0 - fy; gz = 1f0 - fz
+        ax = mod(i1, N) + 1; ay = mod(i2, N) + 1; az = mod(i3, N) + 1
+        bx = ax == N ? 1 : ax + 1; by = ay == N ? 1 : ay + 1; bz = az == N ? 1 : az + 1
+        w = W[j]
+        CUDA.@atomic rho[ax, ay, az] += w * gx * gy * gz
+        CUDA.@atomic rho[bx, ay, az] += w * fx * gy * gz
+        CUDA.@atomic rho[ax, by, az] += w * gx * fy * gz
+        CUDA.@atomic rho[bx, by, az] += w * fx * fy * gz
+        CUDA.@atomic rho[ax, ay, bz] += w * gx * gy * fz
+        CUDA.@atomic rho[bx, ay, bz] += w * fx * gy * fz
+        CUDA.@atomic rho[ax, by, bz] += w * gx * fy * fz
+        CUDA.@atomic rho[bx, by, bz] += w * fx * fy * fz
+    end
+    return nothing
+end
+
+function k_pinterp!(acc, g1, g2, g3, Xh, Xl, n, N)
+    j = _tid()
+    j > n && return nothing
+    @inbounds begin
+        u1 = Xh[1, j]; u2 = Xh[2, j]; u3 = Xh[3, j]
+        i1 = unsafe_trunc(Int, floor(u1)); i2 = unsafe_trunc(Int, floor(u2)); i3 = unsafe_trunc(Int, floor(u3))
+        fx = (u1 - i1) + Xl[1, j]; fy = (u2 - i2) + Xl[2, j]; fz = (u3 - i3) + Xl[3, j]
+        gx = 1f0 - fx; gy = 1f0 - fy; gz = 1f0 - fz
+        ax = mod(i1, N) + 1; ay = mod(i2, N) + 1; az = mod(i3, N) + 1
+        bx = ax == N ? 1 : ax + 1; by = ay == N ? 1 : ay + 1; bz = az == N ? 1 : az + 1
+        w000 = gx * gy * gz; w100 = fx * gy * gz; w010 = gx * fy * gz; w110 = fx * fy * gz
+        w001 = gx * gy * fz; w101 = fx * gy * fz; w011 = gx * fy * fz; w111 = fx * fy * fz
+        acc[1, j] = w000 * g1[ax, ay, az] + w100 * g1[bx, ay, az] + w010 * g1[ax, by, az] + w110 * g1[bx, by, az] +
+                    w001 * g1[ax, ay, bz] + w101 * g1[bx, ay, bz] + w011 * g1[ax, by, bz] + w111 * g1[bx, by, bz]
+        acc[2, j] = w000 * g2[ax, ay, az] + w100 * g2[bx, ay, az] + w010 * g2[ax, by, az] + w110 * g2[bx, by, az] +
+                    w001 * g2[ax, ay, bz] + w101 * g2[bx, ay, bz] + w011 * g2[ax, by, bz] + w111 * g2[bx, by, bz]
+        acc[3, j] = w000 * g3[ax, ay, az] + w100 * g3[bx, ay, az] + w010 * g3[ax, by, az] + w110 * g3[bx, by, az] +
+                    w001 * g3[ax, ay, bz] + w101 * g3[bx, ay, bz] + w011 * g3[ax, by, bz] + w111 * g3[bx, by, bz]
+    end
+    return nothing
+end
+
+# compensated periodic drift  u += fac·p  (fac in mesh units per unit p)
+function k_pdrift!(Xh, Xl, P, n, fac, Nf)
+    j = _tid()
+    j > n && return nothing
+    @inbounds for c in 1:3
+        t = fac * P[c, j] + Xl[c, j]
+        xh = Xh[c, j]
+        s = xh + t
+        z = s - xh
+        lo = t - z
+        if s >= Nf
+            s -= Nf
+        elseif s < 0f0
+            s += Nf
+        end
+        Xh[c, j] = s; Xl[c, j] = lo
+    end
+    return nothing
+end
+
+mutable struct GPUPeriodic
+    n::Int; N::Int; h::Float64; L::Float64; Ωm::Float64; a::Float64
+    Xh::CuMatrix{Float32}; Xl::CuMatrix{Float32}; p::CuMatrix{Float32}; acc::CuMatrix{Float32}
+    W::CuVector{Float32}
+    rho::CuF3; phi::CuF3; g1::CuF3; g2::CuF3; g3::CuF3
+    solver::PeriodicSolver
+    acc_valid::Bool
+    timers::Dict{Symbol,Float64}
+end
+
+"""
+    gpu_periodic(x, p, V; N, L, Ωm, a) -> GPUPeriodic
+
+Periodic multi-mass PM on the GPU.  `x` (3×n, comoving h⁻¹Mpc, any wrapping), `p` (3×n, p = a²dx/dt with H0 = 1) and the volume
+weights `V` (ΣV = L³ for a full box; ρ/ρ̄ = Σ V_j δ_D) as for `PMSim(mode = :periodic)`; mesh N³, h = L/N, mesh origin 0.
+"""
+function ZL.gpu_periodic(x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector; N::Int, L::Real, Ωm::Real, a::Real)
+    n = size(x, 2); h = L / N
+    size(x, 1) == 3 && size(p) == size(x) && length(V) == n || error("x,p must be 3×n, V length n")
+    u = mod.(Float64.(x) ./ h, N)
+    uh = Float32.(u); ul = Float32.(u .- Float64.(uh))
+    uh .= ifelse.(uh .>= Float32(N), uh .- Float32(N), uh)       # Float32 rounding can give exactly N
+    solver = PeriodicSolver(N, Float64(L))
+    GPUPeriodic(n, N, h, Float64(L), Float64(Ωm), Float64(a), CuArray(uh), CuArray(ul), CuArray(Float32.(p)), CUDA.zeros(Float32, 3, n),
+                CuArray(Float32.(V ./ h^3)), CUDA.zeros(Float32, N, N, N), CUDA.zeros(Float32, N, N, N),
+                CUDA.zeros(Float32, N, N, N), CUDA.zeros(Float32, N, N, N), CUDA.zeros(Float32, N, N, N),
+                solver, false, Dict{Symbol,Float64}())
+end
+
+function ZL.gpu_compute_accel!(g::GPUPeriodic, a = g.a)
+    N = g.N; n = g.n
+    t0 = time()
+    fill!(g.rho, 0f0)
+    @cuda threads = 128 blocks = _blocks(n) k_pdeposit!(g.rho, g.Xh, g.Xl, g.W, n, N)
+    solve_periodic!(g.phi, g.solver, g.rho)
+    @cuda threads = 128 blocks = cld(N^3, 128) k_grad!(g.g1, g.g2, g.g3, g.phi, N, N, Float32(1 / (12g.h)))
+    @cuda threads = 128 blocks = _blocks(n) k_pinterp!(g.acc, g.g1, g.g2, g.g3, g.Xh, g.Xl, n, N)
+    CUDA.synchronize()
+    g.timers[:force] = get(g.timers, :force, 0.0) + (time() - t0)
+    g.acc_valid = true
+    return g.acc
+end
+
+function ZL.gpu_periodic_step!(g::GPUPeriodic, a_next)
+    a = g.a
+    a_next > a || error("gpu_periodic_step!: a_next must exceed a")
+    g.acc_valid || ZL.gpu_compute_accel!(g, a)
+    am = sqrt(a * a_next); Ωm = g.Ωm; k = 1.5 * Ωm
+    g.p .+= Float32(k * ZL.kick_factor(a, am, Ωm)) .* g.acc
+    @cuda threads = 128 blocks = _blocks(g.n) k_pdrift!(g.Xh, g.Xl, g.p, g.n, Float32(ZL.drift_factor(a, a_next, Ωm) / g.h), Float32(g.N))
+    ZL.gpu_compute_accel!(g, a_next)
+    g.p .+= Float32(k * ZL.kick_factor(am, a_next, Ωm)) .* g.acc
+    g.a = a_next
+    return g
+end
+
+function ZL.gpu_periodic_run!(g::GPUPeriodic, a_list; callback = nothing)
+    for (i, an) in enumerate(a_list)
+        an <= g.a && continue
+        ZL.gpu_periodic_step!(g, an)
+        CUDA.synchronize()
+        callback === nothing || callback(g, i)
+    end
+    return g
+end
+
+"Host Float64 positions in [0, L) (hi + lo)."
+function ZL.gpu_periodic_positions(g::GPUPeriodic)
+    u = Float64.(Array(g.Xh)) .+ Float64.(Array(g.Xl))
+    return mod.(u, g.N) .* g.h
+end
+ZL.gpu_periodic_momenta(g::GPUPeriodic) = Float64.(Array(g.p))
+ZL.gpu_periodic_accel(g::GPUPeriodic) = Float64.(Array(g.acc))
+
 end # module
