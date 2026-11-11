@@ -603,6 +603,27 @@ Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 1
 - At equal fine resolution, in a box where the conventional zoom's coarse levels are cheap, the LPT outside is **less accurate than coarse N-body particles**, by a factor of 1.2–3 on halo-level measures. It is not cheaper per step here.
 - Its advantages are not shown by this test. They lie elsewhere: no coarse time steps and a precomputed, reusable outside; an infinite-universe embedding; and regimes such as high-z minihalos (T4) where conventional zooms need very large padded nested regions.
 
+### Image-correction dipole bug (2026-11-11, WP-K, `T0_generator_gpu.md` addendum); T2a and T3 LPT numbers to be rerun
+**The bug:**
+- The table's image correction used Φ_per,3L as the isolated potential of the inner direct-sum set.
+- A tin-foil 3L periodic potential of a set with dipole p carries an extra uniform field p/(3(3L)³), which went into a₁ₘ.
+- **Size:** 2.7e-3 g_N in a wide off-centre geometry, matching the inner dipole's prediction to three digits. Against an independent brute-force periodic PM, Ewald was right.
+- **Fix** (commit e87ca605): add p/(3(3L)³) to a₁ₘ on the CPU and GPU generators and in the zoom's N∪S image term. Error vs Ewald falls to ~2e-5 (l = 1: 9e-6).
+
+**Effect:**
+- **Rigid zone-N shift:** for halo01_B15 the l = 1 force error was 1.5e-3 g_N, which displaces zone N rigidly by 0.0045, 0.0059 and 0.0079 h at z = 1, 0.5 and 0. That is the size of T3's LPT − conv-merge C5 gap (~0.005 h).
+- **Oracle data:** WG's oracle data were made with the same far field and are also affected.
+- **conv-merge, conv-MUSIC and the parent** use no table and are unaffected.
+
+**Declared rerun (T2a-fix and T3-fix), before any post-fix result:**
+1. Regenerate the B = 10 and B = 15 tables for halo01–10 with the fixed GPU generator. The settings are as frozen, except that the auto remainder mesh is now the generator default.
+2. Rerun the LPT zooms with exactly the T2a-ext and T2a-B15 settings (40 runs).
+3. Recompute the frozen T2a verdicts at B = 10 and B = 15 over 10 halos, and the frozen T3 criterion using the new LPT B = 15 values for halo01–03 against the unchanged conv-merge.
+4. Report pre-fix and post-fix side by side. The post-fix numbers supersede the pre-fix ones as the result of the frozen tests.
+5. Oracle zooms are not rerun, to keep the matrix small. Oracle numbers stay pre-fix and are flagged as such.
+
+**T4** runs only with the fixed generator.
+
 ### T4 parent results and the filter decision (2026-11-11, WP-L, `reports/zoomlpt/T4_parent.md`; decided before any T4 zoom)
 **The parent:**
 - 512³, L = 1 h⁻¹Mpc, PANPHASIA `[Panph1,L9,(211,347,431),S1,CH-999,VESPA_T4_L1]`, CLASS, ZeroRadiation = yes. MUSIC's D₊ matches `growth_D` to 6 digits.
