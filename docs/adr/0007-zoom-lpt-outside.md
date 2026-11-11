@@ -422,6 +422,13 @@ The chaos floor is ~1e-6 for all criteria except C6, where it is 1e-3.
 
 **Status:** T2a-lite is **not passed as frozen.** The next step is put to T. Abel.
 
+**T2a-ext** (declared 2026-11-11 before any of these runs; GPU; approved by T. Abel):
+1. **All 10 clusters at B = 10,** LPT (frozen width) and oracle. This restores the frozen T2a sample, so its verdict, with medians over 10, is **the frozen T2a verdict**. T2a-lite was a 3-halo subset.
+2. **halo01–03 at B = 15,** LPT and oracle. A frozen-setup buffer, reported against the same thresholds.
+3. **A C6 variant**, labelled as a variant and not frozen: the PDF in the R_N/2 sphere computed from zone-N particles only in both runs. It is reported next to the frozen C6, which remains the verdict criterion.
+
+No other changes. The B = 10 runs for halo01–03 are reused from T2a-lite.
+
 ### T2a setup and pass criteria (FROZEN 2026-11-10, before any T2a run)
 **Setup:**
 - **Parent:** the reference PM, periodic, L = 500 h⁻¹Mpc, N_p = 256³ particles on a 256³ mesh.
