@@ -624,6 +624,60 @@ Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 1
 
 **T4** runs only with the fixed generator.
 
+### T2a-fix / T3-fix result (2026-11-11, WP-M, `reports/zoomlpt/T2a_T3_fix.md`): no verdict changes
+**Reruns:** 20 tables regenerated with the fixed GPU generator (3.3 s each) and 20 LPT zooms rerun. The oracle values stay pre-fix and are flagged.
+
+**T2a at B = 10:** still FAIL.
+- C2 at z = 1: 0.0318 → 0.0318. C2 at z = 0.5: 0.0111 → 0.0107. C6 at z = 0: 0.0255 → 0.0256.
+
+**T2a at B = 15:** still PASS.
+
+**C5 drift medians (h):**
+
+| | z = 1 | z = 0.5 | z = 0 |
+|---|---|---|---|
+| B = 10, pre-fix | 0.016 | 0.022 | 0.032 |
+| B = 10, post-fix | 0.018 | 0.027 | 0.038 |
+| B = 15, pre-fix | 0.020 | 0.028 | 0.038 |
+| B = 15, post-fix | 0.020 | 0.028 | 0.037 |
+
+**T3:** still FAIL, with 6 failing cells after the fix instead of 5. C5 at z = 0.5 now fails too. The LPT/conv-merge ratio in C5 is 2.06, 1.74 and 1.26 at z = 1, 0.5 and 0.
+
+**The dipole fix does not remove the LPT drift excess.** Per-halo C5 changes are of both signs and up to 0.012 h, larger than the predicted 0.005–0.008 h.
+
+**This comparison is confounded:**
+- pre-fix tables: CPU Float64 with mesh_factor 2;
+- post-fix tables: GPU Float32 with the auto mesh.
+
+The source of the drift excess stays open: likely the LPT outside itself (zone S and the l = 1 far field), not the table.
+
+### T4 result (2026-11-11, WP-M, `reports/zoomlpt/T4.md`): PASS as frozen, τ_crit = 0.4, at the edge of the grid
+**τ_pass per target:** A1 0.5, A2 0.4, B1 0.7, B2 0.5. That gives **τ_crit = 0.4** (set by A2), the lowest value in the grid, so A2's margin is not bracketed.
+
+**r(τ_crit)/R_L:** 5.35, 6.73, 4.32 and 6.59; median 6.0. That is below report L's 7–10 and close to WP-F's z = 20 scouting medians.
+
+**What sets the cut-offs:**
+- **C1, C4 and C5 are ≤ 0.01 h in every cell,** 10–50× below the thresholds. The one exception is A2 at τ = 0.7, z = 25, where C1 = 0.31 h: a shrinking-sphere jump on a 5-particle group, while C4 and C5 there are 0.002 h.
+- **C2 at z = 20** is ≤ 0.016.
+- **Every τ_pass cut-off is set by frozen C6 at z = 20.**
+  - Failing cells: A1 at τ ≥ 0.6, A2 at τ ≥ 0.5, B2 at τ ≥ 0.6.
+  - The zone-N-only C6 variant (not frozen) is ≤ 0.0087 in every cell. With it τ_crit would be 0.6 (post hoc).
+  - As in T2a, the frozen C6 includes parent material from outside zone N inside the sphere. There is no oracle in T4 to confirm this attribution.
+
+**The k_c = 0.2 k_Nyq diagnostic:** passes everywhere, with equal or larger errors than the primary filter.
+
+**Expansion validity:** the ratio falls to 0.68–1.02 at z = 20. Again, it does not limit accuracy.
+
+**Cost:** zoom meshes of 58–174³, 0.5–2 GiB, 1–11 s per run; tables 31 s each. About 23 GPU-minutes for all of A and B.
+
+**Deviation:** the frozen spec required a CPU-generator check of one T4 table. It was not done, since CPU runs are excluded and a 512³ CPU table is impractical. GPU-versus-CPU agreement was established at Np ≤ 256 (WP-K).
+
+**Reading:**
+- At z = 20 the LPT outside reproduces minihalo trajectories, centres and drift to ≤ 0.01 h with regions of only 4–7 R_L.
+- The frozen region rule is τ = 0.4, which corresponds to 4.3–6.7 R_L for these targets in this box.
+- The binding criterion is the frozen C6, which partly measures inflow from beyond R_N rather than zoom error.
+- T4 is not a stringent test of LPT accuracy. Apart from C6, every threshold is met by more than 10×, so tighter, minihalo-appropriate criteria would be needed to discriminate further.
+
 ### T4 parent results and the filter decision (2026-11-11, WP-L, `reports/zoomlpt/T4_parent.md`; decided before any T4 zoom)
 **The parent:**
 - 512³, L = 1 h⁻¹Mpc, PANPHASIA `[Panph1,L9,(211,347,431),S1,CH-999,VESPA_T4_L1]`, CLASS, ZeroRadiation = yes. MUSIC's D₊ matches `growth_D` to 6 digits.
