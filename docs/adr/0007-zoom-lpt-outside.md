@@ -563,6 +563,46 @@ Medians over 10 clusters, LPT / oracle:
 - conv-MUSIC is reported against the same quantities but is not part of the pass criterion, because its initial mismatch is a property of MUSIC nesting.
 - C3 is not evaluable here either.
 
+### T3 result (2026-11-11, WP-J, `reports/zoomlpt/T3.md`): FAILS as frozen. The LPT outside is 1.2–3× less accurate than conventional coarse particles (conv-merge); both pass all T2a thresholds
+**Floor:** the GPU Float32 unigrid parent reproduces the CPU Float64 parent to ≤ 1.2e-5 h (C1, C4, C5); C6 ≈ 7e-4.
+
+Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 15 / conv-merge / conv-MUSIC:
+
+| C | z = 1 | z = 0.5 | z = 0 |
+|---|---|---|---|
+| C1 | 0.020 / 0.0099 / 0.085 | 0.028 / 0.014 / 0.162 | 0.032 / 0.027 / 0.185 |
+| C2 | 0.0017 / 0 / 0.125 | 0.0076 / 0.0167 / 0.299 | 0.0132 / 0.0044 / 0.053 |
+| C4 | 0.024 / 0.010 / 0.129 | 0.033 / 0.0165 / 0.184 | 0.047 / 0.030 / 0.246 |
+| C5 | 0.014 / 0.0098 / 0.041 | 0.021 / 0.017 / 0.057 | 0.033 / 0.028 / 0.083 |
+| C6 | 0.0063 / 0.0036 / 0.011 | 0.0075 / 0.0050 / 0.012 | 0.0093 / 0.0065 / 0.013 |
+
+- **Five cells fail the frozen T3 test** (≤ 1.5 × conv-merge or ≤ 0.25 × threshold): C1 at z = 0.5, C2 at z = 0, C4 at z = 0.5, and C6 at z = 1 and 0.5 (the last by 0.4 %).
+- The LPT/conv-merge ratio is 1.2–2.4 in C1, C4, C5 and C6, and 3 in C2 at z = 0.
+- conv-merge itself fails C2 at z = 0.5 (0.0167), from a merger flip in halo01.
+
+**conv-MUSIC** (not part of the criterion) fails 6 of 15 thresholds. Its level-8 initial conditions differ from the parent's by 2.6 % of the rms displacement.
+- About 60 % of that is a coherent 1.8–2.2 % amplitude excess. The likely cause is **our** convention: MusicSpec's default ZeroRadiation = no puts radiation in MUSIC's growth factor, while `parent_ics` uses matter + Λ.
+- The rest, 1.6–1.7 % rms, is MUSIC's nesting.
+- So conv-MUSIC as run mixes a convention mismatch with the nesting effect. A rerun with ZeroRadiation = yes would separate them.
+
+**Contamination** (conventional runs, heavy = level-7 or level-6 particles):
+- 0 within R_200 and within 2 R_200 at every output z. The nearest heavy particle at z = 0 is at 22–25 h⁻¹Mpc.
+- But 14–19 % of the mass inside the zone-N Eulerian sphere at z = 0 is level-7 particles.
+- In the LPT zoom that infalling mass is the deposited zone S. Neither representation is "clean" at R_N by z = 0.
+
+**Cost at this size:**
+- Equal GPU time per step: LPT 4.7–5.0 ms (84–92³ isolated mesh, ~25k particles plus ~100k deposited elements) against conventional 4.2 ms (256³ periodic, ~317k particles).
+- **Setup is more expensive for LPT:** `generate_table` took ~3200–3400 s of CPU per target at Np = 256. The cause is the direct sum over ~16.7M zone-F elements and PCS meshes at 3 × 256. MUSIC takes 27 s plus a 35 s converter.
+- The table generator needs a GPU port or a tree/FMM far sum before it is practical.
+
+**MUSIC2 issues found:**
+- `region = convex_hull` produced an empty level-8 mask in this build; `ellipsoid` was used instead.
+- MUSIC masks 2³ blocks by their centre, so the ellipsoid was fitted to zone-N points inflated by 2 h.
+
+**Reading:**
+- At equal fine resolution, in a box where the conventional zoom's coarse levels are cheap, the LPT outside is **less accurate than coarse N-body particles**, by a factor of 1.2–3 on halo-level measures. It is not cheaper per step here.
+- Its advantages are not shown by this test. They lie elsewhere: no coarse time steps and a precomputed, reusable outside; an infinite-universe embedding; and regimes such as high-z minihalos (T4) where conventional zooms need very large padded nested regions.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
