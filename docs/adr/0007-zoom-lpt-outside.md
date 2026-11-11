@@ -624,6 +624,60 @@ Medians over halo01–03, h_mesh units for C1, C4 and C5. Each cell is LPT B = 1
 
 **T4** runs only with the fixed generator.
 
+### Design pivot (2026-11-11, proposed by T. Abel and supported by T1–T4): nested N-body levels inside, LPT only as isolated boundary conditions consistent with the PANPHASIA universe
+**The evidence:**
+- **T1 swap experiments:** the error comes from **zone-S LPT trajectories** (4e-2), not from the far-field table (3e-3, later fixed to ~2e-5 against Ewald).
+- **T2a:** a larger N-body buffer (B = 15) fixed the failures. A wider LPT shell (auto width) did not help.
+- **T3:** coarse N-body particles are 1.2–3× more accurate near the region than the LPT outside.
+
+**Revised design ("hybrid"):**
+- **Fine N-body region:** zone N_f.
+- **Nested coarse N-body levels:** 1–2 levels, mass ratios 8 and 64, as in MUSIC's level layout, out to a Lagrangian truncation radius R_T.
+- **Beyond R_T:** the zone-S taper and the far-field table supply **isolated boundary conditions** for the finite region. The table is computed from the PANPHASIA universe; for tests, from the periodic parent box including its remainder and images.
+- **What this removes:** the coarse periodic box. The simulated volume is finite, and modes larger than any simulated box enter through the table.
+
+**This is the method's contribution:** zooms embedded in an arbitrarily large PANPHASIA volume at the cost of a finite isolated region. The lack of long modes in small boxes was shown in the T4 scouting run: 26–60 % of σ² missing at 10–50 R_L in 2 h⁻¹Mpc.
+
+### T6 hybrid test (FROZEN 2026-11-11, before any run; GPU only)
+**Targets:** halo01–03 of the T2a universe.
+
+**Fine region:** zone N at B = 10, R_N = R_L + 10, where the pure LPT outside failed T2a.
+
+**Coarse levels:** the parent's particles merged by mass, centre of mass and momentum, using WP-J's conv-merge code.
+- 2³ merges for R_N ≤ s < R_2 = R_N + 0.5 (R_T − R_N);
+- 4³ merges for R_2 ≤ s < R_T.
+
+**Truncation radius:** R_T ∈ {1.5, 2, 3} × R_N.
+
+**Beyond R_T:**
+- the table from the fixed GPU generator, with its region radius set to R_T;
+- w = 0.64 R_T, t = 4h, 3LPT, k_c = 0.245, n = 6, l_max = 24, N_t = 16.
+
+**Zoom settings:** the reference PM as in T2a and T3 (same h, matched kernel, parent-coordinate mode, N∪S images, the parent's step list).
+
+**Comparison:** conv-merge with the same fine region (B = 10) and the same level layout extended over the whole periodic box, 3 runs. In total there are 9 hybrid and 3 conv-merge runs.
+
+**Criteria:** C1–C6 as defined in T2a, against the parent. C3 is not evaluable.
+- **T6 passes at R_T** if, for every (C, z), the hybrid median over the 3 halos is ≤ 1.5 × the conv-merge (B = 10) median, or ≤ 0.25 × the T2a threshold.
+- **The result** is the smallest R_T that passes.
+- **Also reported:**
+  - the frozen T2a verdict for the hybrid at each R_T;
+  - particle counts and isolated mesh size against conv-merge;
+  - contamination: coarse particles within R_200, 2 R_200 and the fine-region sphere.
+
+### T5 (FROZEN 2026-11-11, before any analysis): several zooms in one PANPHASIA universe, consistent with the parent
+**Runs:** no new runs. The post-fix T2a B = 15 LPT zooms (10 halos, one universe) and the T6 hybrid runs are analysed.
+
+Per zoom, at z = 1, 0.5 and 0:
+- **E1, bulk flow:** the mass-weighted mean momentum of the zone-N (fine) particles, zoom against parent. |Δp̄| ≤ 0.02 |p̄_parent|.
+- **E2, tide:** the traceless tidal tensor at the target centre from all mass outside the target's Lagrangian radius R_L, by direct sum.
+  - In the zoom: particles plus zone-S elements plus the far table.
+  - In the parent: particles.
+  - Pass: ‖ΔT‖ R_200 ≤ 1e-3 g_self(R_200), with g_self = G M_200/R_200² in reduced units.
+- **E3, positions:** C1, as frozen.
+
+**T5 passes** if the medians over the 10 zooms pass E1–E3 at all z, and no single zoom exceeds 3× a threshold. Per-zoom values are reported.
+
 ### T2a-fix / T3-fix result (2026-11-11, WP-M, `reports/zoomlpt/T2a_T3_fix.md`): no verdict changes
 **Reruns:** 20 tables regenerated with the fixed GPU generator (3.3 s each) and 20 LPT zooms rerun. The oracle values stay pre-fix and are flagged.
 
