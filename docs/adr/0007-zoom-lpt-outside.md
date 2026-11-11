@@ -537,6 +537,32 @@ Medians over 10 clusters, LPT / oracle:
 
 **Not frozen:** the order and filter variants are diagnostics, chosen post hoc, and are reported as such.
 
+### T3 setup and criteria (FROZEN 2026-11-11, before any T3 run; GPU only, reduced matrix)
+**Goal:** the LPT-outside zoom against a conventional nested zoom with the same PANPHASIA universe and targets. Accuracy, cost, setup complexity, contamination.
+
+**Solver:** all runs use the reference PM (CIC + 4th-order FD, 256³ periodic mesh, L = 500, the parent's step list), on the GPU in Float32. A conventional zoom is then a periodic multi-mass PM run, and only the outside representation differs. A multi-mass run in BlockAMR is deferred to T2b, where the solver changes anyway.
+- **Floor:** a GPU Float32 run of the unigrid parent against the CPU Float64 parent, measured with C1–C6 at every output z.
+
+**Targets:** halo01–03. The high-resolution Lagrangian region is the LPT zoom's zone N at B = 15 (|q − q_c| < R_L + 15). The LPT B = 15 runs are reused from T2a-B15.
+
+**Conventional zooms, two variants:**
+1. **conv-MUSIC.** A MUSIC2 nested zoom with the T2a descriptor, `[Panph1,L8,(101,177,43),S1,CH-999,VESPA_T2A_L500]`, and the same cosmology and transfer function.
+   - Levels: levelmin = 6 (64³), levelmax = 8 (256³ equivalent, the parent resolution).
+   - The level-8 region covers the zone-N Lagrangian sphere (MUSIC `region = ellipsoid` or `convex_hull` fitted to the zone-N lattice points), with default padding.
+   - 2LPT, z_start = 49. Output in multi-mass HDF5 (arepo format), un-shifted using MUSIC's domain shift from its log.
+   - Includes MUSIC's nested-versus-unigrid initial mismatch (WP-C: 3–8 % rms in δ). It is reported, not corrected.
+2. **conv-merge.** The same level layout as conv-MUSIC, but every particle comes from the **parent's own initial conditions**. Level-8 particles are taken as they are. Coarse particles are mass-weighted merges of 2³ (level 7) or 4³ (level 6) parent particles, with centre-of-mass position and momentum.
+   - The initial conditions are thereby identical to the parent's. The only difference left is coarse N-body particles versus the LPT outside.
+
+**Measured:** C1–C6 as frozen in T2a, against the parent, for the LPT B = 15, conv-merge and conv-MUSIC zooms. Also:
+- **contamination:** the number and mass fraction of heavy (non-level-8) particles within R_200 and 2 R_200 of the target at each output z, and within the zone-N Eulerian sphere at z = 0;
+- **cost:** particle counts, mesh, GPU time per step, setup steps and wall time;
+- **conv-MUSIC initial mismatch:** level-8 initial displacements against the parent's.
+
+**Pass criterion (T3):** the LPT zoom is at least as accurate as the conventional zoom if, for every (C, z) with C ∈ {C1, C2, C4, C5, C6}, the LPT median over the 3 halos is ≤ 1.5 × the conv-merge median, or ≤ 0.25 × the frozen T2a threshold.
+- conv-MUSIC is reported against the same quantities but is not part of the pass criterion, because its initial mismatch is a property of MUSIC nesting.
+- C3 is not evaluable here either.
+
 ### PM reference solver facts that bound later gates (T0, WP-B)
 - **Pair force:** isolated CIC + 4th-order finite difference is ≤ 1 % median beyond ~6 cells (2 % at 4 cells).
 - **Pancake:** the linear Zel'dovich pancake reaches ~7e-4 with 80 steps. Near shell crossing the error is 1/n_x mesh-limited, 0.15 cells.
