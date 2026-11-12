@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1 and P3 done; P1b and P2 in progress.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1, P1b, P2 and P3 done; P1c in progress; P5 next.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -116,6 +116,26 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 5. This applies to all levels beyond ~25. MUSIC's displacements are acceptable at ≤ 25, and P2's tests at ≤ 16 are unaffected.
 
 **Assigned:** P1c.
+
+### P2 result (2026-11-11, `docs/zoomlpt/reports/P2_nested_table.md`)
+**API:**
+- `nested_sources(m1, m2; q_ref, D)`: every MUSIC level contributes the cells not covered by a finer level, positioned from exact integer lattice offsets relative to `q_ref`.
+- `nested_setup(...)`: errors if zone S is not covered at spacing ≤ h_top.
+- `generate_table_nested(...; device = :gpu)`.
+- The background profile is normalised to the discrete weight sum by default.
+
+**Validation:**
+- **Bookkeeping:** exact. A one-level hierarchy reproduces the unigrid generator to 1e-16. GPU against CPU: 2.8e-5.
+- **MUSIC nested (levels 7–9) against unigrid 512³, same descriptor:** far-field Δg = 1.7e-3 rms(g_N), 80 % uniform (l = 1). Of that:
+  - bookkeeping: 2.4e-4;
+  - MUSIC's nested-versus-unigrid field mismatch: 1.9e-3, shrinking with source distance (1.3e-3 → 1.2e-5).
+- **Deep case** (levels 7–16, 4.85M elements): a table in 2.3–3.0 s on the GPU (2 GiB). Chebyshev off-node error 1e-7.
+
+**Requirements carried into P5:**
+1. **Store the shell relative to the target.** `/shell/q` is currently absolute Float64, which is adequate only to level ~30. Store it as an integer lattice index relative to the target plus a fraction, as P1c does.
+2. **Take `q_ref` from MUSIC's actual finest patch** (`music_level_center`). MUSIC quantises the refinement region; one patch was off by 0.44 Mpc/h.
+3. **Choose `Drange` automatically from R_valid(D),** with zone-F sources kept outside the Eulerian zone-N radius.
+4. **At depth > ~25, the sources' ψ must come from the P1c nested correction solver,** not from MUSIC's displacements. `nested_sources` must accept ψ per level directly.
 
 ### P3 result (2026-11-11, `docs/zoomlpt/reports/P3_blockamr.md`)
 **Implemented in BlockAMR, all opt-in:**
