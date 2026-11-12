@@ -148,8 +148,9 @@ end
 Per AMR level l = 1..amr_levels: the number of tier-0 (`fine`) and of coarse (tier ≥ 1, `coarse`) particles lying inside refined 8-cell tiles, and `by_tier[t+1, l]` = the number of tier-t particles
 in refined tiles of level l (so that a tier-following refinement can be checked: tier t must not appear above its own level).  The fine-tier-only restriction holds iff `coarse` is all zero (`ok`).
 """
-function tier_refined_overlap(hz::HybridZoom)
+function tier_refined_overlap(hz::HybridZoom; tier = nothing)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("tier_refined_overlap: call set_tiers! first")
+    tr = tier === nothing ? tr : (tier = collect(Int8.(tier)),)
     hier = hz.hier; B = hier.B; nl = min(hz.amr_levels, length(hier.levels) - 1)
     u = hcat([Float64.(to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
     fine = Int[]; coarse = Int[]; nt = Int(maximum(tr.tier)) + 1; by_tier = zeros(Int, nt, nl)
@@ -167,4 +168,137 @@ function tier_refined_overlap(hz::HybridZoom)
         for t in 0:nt-1; by_tier[t+1, l] = count(inb .& (tr.tier .== t)); end
     end
     return (; fine, coarse, by_tier, ok = all(==(0), coarse))
+end
+
+# ── P9b: LATTICE HOLE ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# The analytic spherical hole (the −ρ̄ that removes the uniform background of the region) does not cancel the RAGGED cell union actually deposited (particles + shell, several levels):
+# at ψ = 0 the source is not zero and the net force on the set is a D-independent floor (ADR-0008 P9, ⟨g′⟩ ≈ 7e-4).  The lattice hole deposits −V (particles) and −V·W (shell elements)
+# at their LAGRANGIAN positions q (frame-relative, i.e. the ψ = 0 image of the same deposit, with the same kernels, same sub-points for softened tiers), so that it cancels exactly at ψ = 0.
+const _LATHOLE = IdDict{Any,Any}()
+
+mutable struct LatticeHole
+    qparts::Any          # (px,py,pz) device Float32, Lagrangian positions in box units (frame mode: q/L + 1/2)
+    shell0::Any          # ShellData with ψ = 0 (same qrel, weights) or nothing
+    buf::Any; tmp::Any; tmp2::Any
+    keep_analytic::Bool
+end
+
+"""
+    set_lattice_hole!(hz, qrel; keep_analytic = false) -> hz
+
+Switch the −1 background of the isolated region from the analytic taper hole to the lattice hole.  `qrel` (3×n, h⁻¹Mpc) = the particles' Lagrangian positions relative to the table
+centre (`ic.q`); the shell comes from the spec.  `:frame` mode only.  The analytic hole is switched off (`hz.use_hole = false`) unless `keep_analytic`; `clear_lattice_hole!` restores it.
+"""
+function set_lattice_hole!(hz::HybridZoom, qrel::AbstractMatrix; keep_analytic::Bool = false)
+    hz.mode === :frame || error("set_lattice_hole!: :frame mode only")
+    be = hz.hier.be; L = hz.L; n = size(qrel, 2); n == length(hz.ax) || error("set_lattice_hole!: $n positions for $(length(hz.ax)) particles")
+    dev(a) = to_device(be, Float32.(a), Float32)
+    qp = (px = dev(qrel[1, :] ./ L .+ 0.5), py = dev(qrel[2, :] ./ L .+ 0.5), pz = dev(qrel[3, :] ./ L .+ 0.5))
+    sh = hz.spec.shell
+    sh0 = sh === nothing ? nothing : ShellData(sh.qrel, zero(sh.psi), sh.vw, sh.nS, sh.nord, nothing)
+    z = () -> device_zeros(be, Float32, (hz.N^3,))
+    _LATHOLE[hz] = LatticeHole(qp, sh0, z(), z(), z(), keep_analytic)
+    keep_analytic || (hz.use_hole = false)
+    return hz
+end
+clear_lattice_hole!(hz::HybridZoom) = (delete!(_LATHOLE, hz); hz.use_hole = true; hz)
+
+# fills lat.buf with −(ψ = 0 image of particles + shell) on the topgrid
+function _lattice_hole!(hz, lat::LatticeHole, tiers, D, off)
+    fill!(lat.buf, 0.0f0)
+    if tiers !== nothing && tiers.nsoft > 0
+        h2 = (parts = lat.qparts, N = hz.N, rho = lat.tmp, rhoext = lat.tmp2, bad = hz.bad)
+        _tier_deposit!(h2, tiers)
+    else
+        deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, hz.bad)
+    end
+    lat.buf .-= lat.tmp
+    if lat.shell0 !== nothing
+        deposit_shell!(lat.tmp, lat.shell0, D, off, hz.L, hz.N, hz.bad)
+        lat.buf .-= lat.tmp
+    end
+    return lat.buf
+end
+
+# ── P9b: TIER-FOLLOWING STATIC REFINEMENT ─────────────────────────────────────────────────────────────────────────────────────
+# Tier j (block d_j) is resolved by the level l_j = ceil(log2(h_top/d_j)) (cell ≤ d_j).  Level l+1 is refined (static, by PRESENCE, frozen IC positions) wherever particles of tiers with
+# l_j ≥ l+1 are present: nested footprints, finest tier deepest, and a tier-j particle never lies in a refined block finer than its own level except in the dilation layer at its tier boundary.
+const _TIERREF = IdDict{Any,Any}()
+struct TierRefinement
+    lj::Vector{Int}                 # per tier
+    static_parts::Function          # l -> frozen SoA of the particles that drive level l+1
+    static_mass::Function
+    lstatic::Int                    # = max l_j: levels 1..lstatic are static (policy.must_refine_lmax)
+    rtier::Vector{Int8}
+end
+
+"""
+    set_tier_refinement!(hz, d_tier; policy-compatible) -> NamedTuple(lj, lstatic)
+
+`d_tier[j+1]` = block side of tier j (h⁻¹Mpc).  Requires `set_tiers!` first.  Returns `lj` and `lstatic`; build the policy with
+`BlockRefinementPolicy(...; dm_criterion = true, must_refine_lmax = lstatic, lmax = lstatic + ndyn)` and `hz.amr_levels = lmax`.  The existing dynamic refinement on tier 0 acts at l ≥ lstatic (via `hz.fine_idx`).
+"""
+function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2)
+    tr = get(_TIERS, hz, nothing); tr === nothing && error("set_tier_refinement!: call set_tiers! first")
+    rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))      # refinement tier: the radial shell a particle sits in (skin singles carry the tier of their shell)
+    be = hz.hier.be; htop = hz.L / hz.N
+    lj = [max(0, ceil(Int, log2(htop / d) - 1e-9)) for d in d_tier]
+    lst = maximum(lj)
+    p0 = hz.parts; m0 = hz.mass
+    cache = Dict{Int,Any}()
+    pxh = Array(p0.px); pyh = Array(p0.py); pzh = Array(p0.pz)
+    function sel(l)                       # particles driving the refinement of level l -> l+1: tiers with lj >= l+1
+        get!(cache, l) do
+            ids = findall(t -> lj[Int(t)+1] >= l + 1, rt)
+            isempty(ids) && (ids = findall(==(0), rt))
+            if r_out !== nothing                  # trim the outer rim of the outermost driving tier by the footprint spill (tile of level l + dilation), so the refined union stops at the tier boundary
+                jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+                rad = [sqrt((Float64(pxh[i]) - 0.5)^2 + (Float64(pyh[i]) - 0.5)^2 + (Float64(pzh[i]) - 0.5)^2) * hz.L for i in ids]
+                keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
+                any(keep) && (ids = ids[keep])
+            end
+            ix = to_device(be, Int32.(ids), Int32)
+            (parts = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix], vx = p0.vx[ix], vy = p0.vy[ix], vz = p0.vz[ix]), mass = m0[ix])
+        end
+    end
+    _TIERREF[hz] = TierRefinement(lj, l -> sel(l).parts, l -> sel(l).mass, lst, rt)
+    return (; lj, lstatic = lst)
+end
+
+"Regrid now with the tier-following static levels (call once before the first force evaluation)."
+function tier_regrid!(hz::HybridZoom)
+    tref = get(_TIERREF, hz, nothing)
+    hz.policy === nothing && error("tier_regrid!: no policy")
+    _do_regrid!(hz, tref)
+    hz.acc_valid = false
+    return hz
+end
+function _do_regrid!(hz, tref)
+    kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
+    if hz.fine_idx === nothing
+        regrid!(hz.hier, hz.policy; parts = hz.parts, mass_code = hz.mass, kw...)
+    else
+        ix = hz.fine_idx; pt = hz.parts
+        fp = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix])
+        regrid!(hz.hier, hz.policy; parts = fp, mass_code = hz.mass[ix], kw...)
+    end
+end
+
+"""
+    tier_refine_violations(hz) -> NamedTuple(lj, frac, count, by_tier)
+
+Tier-j particles inside refined tiles of a level l > l_j (finer than the tier), per tier, as a count and as a fraction of the tier.
+"""
+function tier_refine_violations(hz::HybridZoom)
+    tref = get(_TIERREF, hz, nothing); tref === nothing && error("no tier refinement")
+    ov = tier_refined_overlap(hz; tier = tref.rtier)
+    nt = length(tref.lj); cnt = zeros(Int, nt); frac = zeros(nt)
+    for t in 0:nt-1
+        nj = count(==(t), tref.rtier)
+        for l in 1:size(ov.by_tier, 2)
+            l > tref.lj[t+1] && (cnt[t+1] += ov.by_tier[t+1, l])      # counted once per violating level (a particle in l_j+1 and l_j+2 counts twice)
+        end
+        frac[t+1] = nj > 0 ? cnt[t+1] / nj : 0.0
+    end
+    return (; lj = tref.lj, frac, count = cnt, by_tier = ov.by_tier)
 end

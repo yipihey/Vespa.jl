@@ -1,5 +1,6 @@
 # test_tiers.jl — ADR-0008 P9 particle tiers: cube-averaged sub-point deposit/gather (softening of coarse tiers), mass conservation, contamination bookkeeping (CPU, duck-typed state).
 const BA = BlockAMR
+using Random
 
 @testset "P9 tiers: cube-averaged deposit and gather" begin
     be = BA.backend(:cpu); N = 32
@@ -40,4 +41,27 @@ const BA = BlockAMR
     BA._tier_gather!(hz2, tr, false)
     @test isapprox(hz2.ax[2], px[2] - 0.5f0; atol = 2e-4) && isapprox(hz2.ay[2], 2 * (py[2] - 0.5f0); atol = 4e-4) && isapprox(hz2.az[3], 3 * (pz[3] - 0.5f0); atol = 6e-4)
     @test hz2.ax[1] == 0 && hz2.ax[2] != 0           # the fine particle is untouched by the group gather
+end
+
+@testset "P9b lattice hole: cancels the psi = 0 deposit exactly (CPU, duck-typed)" begin
+    N = 32; n = 200
+    rng = Random.Xoshiro(3)
+    q = (px = 0.3f0 .+ 0.4f0 .* rand(rng, Float32, n), py = 0.3f0 .+ 0.4f0 .* rand(rng, Float32, n), pz = 0.3f0 .+ 0.4f0 .* rand(rng, Float32, n))
+    m = fill(1f-3, n)
+    lat = BA.LatticeHole(q, nothing, zeros(Float32, N^3), zeros(Float32, N^3), zeros(Float32, N^3), false)
+    hz = (N = N, L = 1.0, mass = m, bad = zeros(Int32, 1))
+    BA._lattice_hole!(hz, lat, nothing, 0.0, (0.0, 0.0, 0.0))
+    rho = zeros(Float32, N^3); BA.deposit_topgrid!(rho, q, m, N, zeros(Int32, 1))
+    @test maximum(abs.(lat.buf .+ rho)) == 0 && sum(lat.buf) < 0
+    # with softened tiers the hole uses the same sub-points
+    groups = BA.TierGroup[]
+    c = ((0:1) .+ 0.5) ./ 2 .- 0.5; ox = Float32[]; oy = Float32[]; oz = Float32[]
+    for k in c, j in c, i in c; push!(ox, Float32(i)); push!(oy, Float32(j)); push!(oz, Float32(k)); end
+    push!(groups, BA.TierGroup(Int32.(1:50), 2, ox, oy, oz, (fill(2.0f0 / N, 50), m[1:50] ./ 8)))
+    mm = copy(m); mm[1:50] .= 0
+    tr = BA.ParticleTiers(zeros(Int8, n), fill(1.0 / N, n), true, groups, mm, 50, Dict(1 => 2))
+    BA._lattice_hole!(hz, lat, tr, 0.0, (0.0, 0.0, 0.0))
+    h2 = (parts = q, N = N, rho = zeros(Float32, N^3), rhoext = zeros(Float32, N^3), bad = zeros(Int32, 1))
+    BA._tier_deposit!(h2, tr)
+    @test maximum(abs.(lat.buf .+ h2.rho)) < 1f-6
 end

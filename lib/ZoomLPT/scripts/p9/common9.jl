@@ -11,7 +11,7 @@ const TABLE = joinpath(WM, "t4", "tables", "B1_tau0.4.h5")
 const RF_CELLS = parse(Float64, get(ENV, "P9_RF", "10")); const RF = RF_CELLS * H_MESH      # frozen run: 10 cells; P9_RF=14,18 are the labelled post-hoc fine-radius scans
 const TAG = RF_CELLS == 10.0 ? "" : @sprintf("_rf%02d", round(Int, RF_CELLS))
 # variants: name -> block sizes (tier merges); radii from ZoomLPT.tier_radii (geometric R_f -> R_T with J = length(sizes) tiers)
-const VARIANTS = Dict("H2" => [1, 4], "H3" => [1, 2, 4], "H4" => [1, 2, 4, 8])
+const VARIANTS = Dict("H1" => [1], "H2" => [1, 4], "H3" => [1, 2, 4], "H4" => [1, 2, 4, 8])
 function load_rt()
     d, hd = readdlm(joinpath(WL, "rtau.csv"), ','; header = true)
     ci(nm) = findfirst(==(nm), vec(hd))
@@ -21,7 +21,7 @@ function load_rt()
     error("no r_tau")
 end
 "tier outer radii of a variant (H2: [R_f, R_T]; Hn: geometric)"
-variant_radii(name, RT) = (J = length(VARIANTS[name]); name == "H2" ? [RF, RT] : ZoomLPT.tier_radii(; R_f = RF, R_T = RT, dx_f = H_MESH, n_tiers = J))
+variant_radii(name, RT) = name == "H1" ? [RT] : (J = length(VARIANTS[name]); name == "H2" ? [RF, RT] : ZoomLPT.tier_radii(; R_f = RF, R_T = RT, dx_f = H_MESH, n_tiers = J))
 
 minimg1(d) = d - L_BOX * round(d / L_BOX)
 lattice_ijk(e) = ((e - 1) % NP, ((e - 1) ÷ NP) % NP, (e - 1) ÷ NP^2)

@@ -115,3 +115,38 @@ See the commit message / final summary for the suites run (ZoomLPT CPU suite inc
 * Softening is implemented and unit-tested, and runs in the driver on the real P8 IC (1.06 M particles), but in that IC every block is smaller than the grid cell so no particle is actually softened; the cube-averaged force has not yet been exercised on a case where it acts (needs the microhalo or a dedicated test with h_top < d_j).
 * Tier-following refinement, lattice hole, per-tier gravity source for the outer tiers: designed, not implemented.
 * `generator.jl` unchanged; per-band laws in one table need a schema change.
+
+---
+# Addendum P9b (2026-11-12): lattice hole, tier-following refinement, validation attempt, measured cost
+
+Criteria frozen BEFORE the runs: `P9b_criteria_frozen.md`. Code: `lib/BlockAMR/src/zoom_tiers.jl` (+ 4 lines in `zoom_hybrid.jl`), scripts `p9/{lattice_hole_probe,run_bamr,synthetic_tiers}.jl`. `deepdisp.jl`/`StreamFFT` untouched. The GPU DeepDisp had not landed (no commit in `git log`) when this was written.
+
+## 1. Lattice hole (opt-in `set_lattice_hole!`, analytic hole kept as the default)
+The source gets −V at the Lagrangian position q (+ c_b L) of every particle and −V·W of every shell element, deposited with the same kernels (and the same sub-points for softened tiers), also in the refined-level `rho_ext`. Probe on the P8 `shallow_ode` case (`lattice_hole_probe.jl`):
+
+| | analytic hole | lattice hole |
+|---|---|---|
+| NULL test (psi = 0, no ext, frame = 0): ⟨g′⟩ | 7.0e-4 (5.1e-2 \|g_f\|) | **7.1e-9 (5.2e-7 \|g_f\|)** |
+| NULL: max over particles \|g′\| | 1.8e-3 (0.13 \|g_f\|) | **9.6e-8 (7.0e-6 \|g_f\|)** |
+| real, a_start: ⟨g′⟩/\|g_f\| | 5.65e-2 | **6.8e-3** |
+| real, evolved to a = 0.041 (24 steps) | (P8: 1.2e-2) | 1.5e-2 – 1.7e-2; CoM − x_c ≤ 0.0028 R_N (analytic: 0.002) |
+
+* Q1 verdict: the geometric floor is gone (8.3x lower at a_start; the null test is at Float32 level). Against the frozen numbers: the null MEAN passes (5e-7 < 1e-6), the null MAX misses my 1e-6 by 7x (7e-6, Float32 Hockney roundoff); the real ⟨g′⟩/\|g_f\| = 6.8e-3 **misses the 4e-3 target**, and later in the run it is 1.5e-2, i.e. not better than before. So what remains is a D-DEPENDENT inconsistency (grows with g_f), not geometry; its likely source is the discretisation of the shell/Φ_ext force on the 32^3 topgrid (h = 0.78 vs R_N = 2), unexamined. C5 did not improve (0.0028 R_N).
+
+## 2. Tier-following refinement (opt-in `set_tier_refinement!`, `tier_regrid!`, `tier_refine_violations`)
+Tier j is refined to l_j = ceil(log2(h_top/d_j)); level l+1 is flagged (static, frozen IC positions, via the existing `static_parts` function hook of `regrid!`, no change to the policy API) where particles of tiers with l_j >= l+1 are present. `set_tier_refinement!(...; r_out)` additionally trims the outer rim of the outermost driving tier by the footprint spill ((B/2 − 1 + nbuf) cells of the level), so the refined union stops at the tier boundary.
+**Design rule found: h_top = the OUTERMOST tier's block.** The particle set's outer boundary must lie on level 0, because the zone-S shell enters refined levels only at topgrid resolution; with refined cells at the boundary the edge particles run away.
+**Geometry constraint found:** a tier shell must be wider than the refinement tile (8 cells of the level, plus dilation). Microhalo-like geometry (60 fine cells in R_f, doubling radii, so every shell is 30 own-cells wide) satisfies it; the T4 B1 parent (R_f = 18, R_T = 29 cells, shells 5-12 cells wide) does not.
+
+Synthetic microhalo-like test (`synthetic_tiers.jl`, nested lattice at psi = 0, 60 cells per R_f, doubling tiers):
+| case | particles | static levels | live blocks / level | tier-j particles in tiles finer than l_j | per-step (global KDK) |
+|---|---|---|---|---|---|
+| 5 tiers, h_top = d_3 (tier 4 = 2 h_top, softened ns = 2: 791 856 particles) | 4.07 M | 3 | 5832, 184, 184, 184 | 0.55 % per tier (12 % without the rim trim) | 0.59 s |
+| **13 tiers, h_top = d_12 (microhalo-like)** | **10.4 M** | **12** | 729, 184 x 12 | **0.55 % per tier** | **1.21 s** (116 ns/particle-step, 4.1 GiB) |
+Q5 (<= 2 % per tier): PASS in this geometry. Softening acts for the first time (tier 4, ns = 2) and the run is stable. Tier 0 loses its outer rim to level 11 (717 760 of 904 960 particles reach l_0 = 12): the fine region is resolved to d_0 only inside R_f minus ~1 tile.
+
+## 3. T4 B1 validation in BlockAMR (frozen file): NOT COMPLETED, Q1-Q4 void
+Runner `run_bamr.jl` (T4 B1 table, R_f = 18 cells, H1 all singles / H2 / H3 / H4, lattice hole, tier-following refinement, h_top = outermost block) runs, but every refined configuration diverges (H1 and H4 at step ~88, a = 0.0135, z = 73): a few outer-edge particles accelerate away ("particles within 2 cells of the box edge"). Diagnosis (`P9_DEBUG`): with the tile-granularity constraint above the refined footprint covers the whole R_T = 29 cell region, so tier-3 particles (mass x512) sit in blocks of their own spacing/8; the median |p| grows 6x faster than Zel'dovich from the first steps. The topgrid-only runs (h_top = 8 cells) complete but are unresolved (C4 1-3 h) and say nothing. Controls H1 (no tiers) fails equally, so this is not tier-specific: it is BlockAMR with 3 static levels on a 3.7 h_top region. Q5 on this geometry: 94 %/194 %/265 % of tiers 1/2/3 in too-fine tiles at IC time. Verdict: the T4 parent is the wrong size for tier-following AMR; the machinery test is the synthetic one above (no dynamics) and the ZoomRun validation of P9 (tiers on a uniform mesh). The BlockAMR path with real dynamics at depth is still unvalidated against a parent; the next test needs a parent with >= 60 cells per R_f (e.g. 1024^3 in 1 h^-1 Mpc, 8 GB of ICs) or the microhalo itself against a P8-style forced-fine reference.
+
+## 4. Microhalo cost (measured at scale, ψ = 0 synthetic, 12 static levels)
+13 tiers, 1.04e7 particles (doubling radii; the planned geometric g = 1.97 layout has 7.9e6): **1.21 s per global KDK step** (topgrid 144^3, 12 tier-following levels, no table physics). Scaled to 7.9e6 particles: ~0.9-1.0 s/step; 300-600 steps = 5-10 GPU-minutes (the earlier 3-10 min estimate stands). Table/Φ_ext/shell terms add a few % (T4: 20 ms/step). The DeepDisp prep estimate (6-16 min) remains unmeasured: update when the GPU port lands.

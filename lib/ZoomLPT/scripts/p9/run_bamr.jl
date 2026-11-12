@@ -1,0 +1,96 @@
+# P9b step 3 (GPU): the T4 B1 merged-lattice tier sets in BlockAMR's HybridZoom (isolated topgrid + static tier-following refinement + lattice hole + cube-averaged softening),
+# T4 B1_tau0.4 table, WL 200-step list, outputs z = 30, 25, 20 (all particles).   H1 = all singles (control).
+#   JULIA_CUDA_HARD_MEMORY_LIMIT=20GiB P9_RF=18 julia -t 8 --project=<snap>/lib/ZoomLPT/scripts/p3_blockamr lib/ZoomLPT/scripts/p9/run_bamr.jl H1 H2 H3 H4
+#   env: P9_LATHOLE=0 (analytic hole), P9_TIERREF=0 (fine-tier-only refinement), P9_NDYN (dynamic levels beyond the static ones, default 0), P9_NB (default 32), P9_NAMR (default 3)
+using BlockAMR, ZoomLPT, CUDA, HDF5, Printf, LinearAlgebra, Statistics
+const BA = BlockAMR; const ZL = ZoomLPT
+include(joinpath(@__DIR__, "common9.jl"))
+const LATHOLE = get(ENV, "P9_LATHOLE", "1") == "1"; const TIERREF = get(ENV, "P9_TIERREF", "1") == "1"
+const NDYN = parse(Int, get(ENV, "P9_NDYN", "0"))
+const SUF = (haskey(ENV, "P9_LSTAT") ? "_lstat$(ENV["P9_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
+const al = step_list(); const nst = length(al)
+const outk = Dict{Int,Int}(); for (j, z) in enumerate(OUT_Z); outk[argmin(abs.(al .- 1 / (1 + z)))] = j; end
+be = BA.backend(:cuda)
+tab = ZL.read_table(TABLE)
+
+function run_one(name)
+    out = joinpath(RDIR, "bamr_$(name)$(TAG)$(SUF).h5"); isfile(out) && (say("exists: $out"); return)
+    ic = h5open(joinpath(ICDIR, "tier_$(name)$(TAG).h5"), "r") do h
+        (; x = read(h["x"]), p = read(h["p"]), V = read(h["V"]), size = read(h["size"]), lid = Int.(read(h["lid"])), q = read(h["q"]), r_out = read(h["r_out"]), sizes = Int.(read(h["sizes"])))
+    end
+    n = length(ic.V); qc = tab.q_c
+    # DESIGN RULE (found in P9b): h_top = the OUTERMOST tier's block, so the particle set's outer boundary lies on level 0 (the zone-S shell is deposited at topgrid resolution); inner tiers refine one level per halving
+    h_top = H_MESH * maximum(ic.sizes); nam = round(Int, log2(maximum(ic.sizes)))
+    Rcov = tab.R_S + 0.5 * tab.taper_t + 2h_top
+    NB = parse(Int, get(ENV, "P9_NB", string(16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16)))); L = NB * h_top
+    mtier = Int8[round(Int, log2(Int(s))) for s in ic.size]
+    qrel = [minimg1(ic.q[c, j] - qc[c]) for c in 1:3, j in 1:n]
+    srad = vec(sqrt.(sum(abs2, qrel; dims = 1)))
+    shell = [min(searchsortedfirst(ic.r_out, s; lt = (a, b) -> a <= b), length(ic.r_out)) for s in srad]          # 1-based radial shell
+    rtier = Int8[ic.size[j] > 1 ? mtier[j] : Int8(round(Int, log2(ic.sizes[shell[j]]))) for j in 1:n]       # blocks: own tier; singles (incl. skin): the block size of their shell
+    spec = BA.zoom_spec(be, tab; N = NB, L, Ωm = OMEGA_M)
+    ntier = nam + 1
+    d_tier = [H_MESH * 2.0^j for j in 0:ntier-1]
+    lj = [max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier]
+    lstat = parse(Int, get(ENV, "P9_LSTAT", string(TIERREF ? maximum(lj) : nam))); lmax = lstat + NDYN
+    hier = AMRHierarchy(; nbase = (NB, NB, NB), B = parse(Int, get(ENV, "P9_B", "16")), backend = :cuda, T = (get(ENV, "P9_T", "f16") == "f32" ? Float32 : Float16), nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
+    init_base_level!(hier); build_level_tables!(hier, 0)
+    it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
+    pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = 3.0, nbuf = parse(Int, get(ENV, "P9_NBUF", "2")), every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)
+    t0 = time()
+    hz = HybridZoom(hier, spec, it; x = ic.x, p = ic.p, V = ic.V, a0 = al[1], mode = :frame, gradient = :native, amr_levels = lmax, policy = pol, regrid_every = 4,
+                    mg = (ncycle = 12, mgeps = 1e-5))
+    BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = (rtier .== 0) .& (mtier .== 0))
+    TIERREF && lmax > 0 && BA.set_tier_refinement!(hz, d_tier; rtier)
+    if !TIERREF   # fine-tier-only static mesh: the P6a path (static_parts = the tier-0 particles at every level)
+        BA.get_tiers(hz)
+    end
+    LATHOLE && BA.set_lattice_hole!(hz, qrel)
+    lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end        # one regrid refines one level deeper
+    BA.hybrid_compute_accel!(hz, al[1]); CUDA.synchronize()
+    tier_nsoft = BA.get_tiers(hz).nsoft
+    live = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]
+    say(@sprintf("%s%s: %d particles (mass tiers %s, refinement tiers %s), lj = %s, static levels %d, live blocks per level %s, softened %d, setup %.1f s", name, SUF, n,
+                 string([count(==(t), mtier) for t in 0:ntier-1]), string([count(==(t), rtier) for t in 0:ntier-1]), string(lj), lstat, string(live), tier_nsoft, time() - t0))
+    if TIERREF && lmax > 0
+        v0 = BA.tier_refine_violations(hz)
+        say(@sprintf("  IC-time refinement check: tier-j particles in tiles finer than l_j: count %s of %s (frac %s); by-tier x level matrix %s", string(v0.count), string([count(==(t), rtier) for t in 0:ntier-1]), string(round.(v0.frac, digits = 3)), string(v0.by_tier)))
+    end
+    m0 = sum(Float64, hz.rho) / NB^3
+    pos_out = zeros(Float32, 3, n, length(OUT_Z)); viol = Any[]
+    wall = zeros(nst); tl = Ref(time()); last_i = Ref(1); fail = ""
+    try
+        BA.hybrid_run!(hz, al[2:end]; callback = (h, i) -> begin
+            wall[i+1] = time() - tl[]; tl[] = time(); last_i[] = i + 1
+            if haskey(outk, i + 1)
+                pos_out[:, :, outk[i+1]] = Float32.(BA.hybrid_positions(h))
+                TIERREF && lmax > 0 && push!(viol, (OUT_Z[outk[i+1]], BA.tier_refine_violations(h)))
+            end
+            if get(ENV, "P9_DEBUG", "0") == "1" && i % 4 == 0
+                u = hcat([Float64.(BA.to_host(getfield(h.parts, f))) for f in (:px, :py, :pz)]...)'; v = hcat([Float64.(BA.to_host(getfield(h.parts, f))) for f in (:vx, :vy, :vz)]...)'
+                r = vec(maximum(abs.(u .- 0.5); dims = 1)) .* L; sp = vec(sqrt.(sum(abs2, v; dims = 1))) .* L
+                say(@sprintf("  dbg step %d a=%.5f maxr %.4f medr %.4f max|p| %.3e med|p| %.3e argmax r idx %d tier %d", i, h.a, maximum(r), median(r), maximum(sp), median(sp), argmax(r), mtier[argmax(r)]))
+            end
+            i % 50 == 0 && say(@sprintf("  %s step %d/%d  %.3f s/step", name, i, nst - 1, wall[i+1]))
+        end)
+    catch err
+        fail = sprint(showerror, err); say("DIVERGED/FAILED $name at step $(last_i[]): $fail")
+    end
+    CUDA.synchronize()
+    m1 = sum(Float64, hz.rho) / NB^3
+    h5open(out * ".tmp", "w") do h
+        h["pos_out"] = pos_out; h["V"] = ic.V; h["size"] = ic.size; h["lid"] = Int32.(ic.lid); h["step_seconds"] = wall; h["out_z"] = OUT_Z; h["lj"] = lj; h["rtier"] = rtier
+        for (z, v) in viol; h[@sprintf("viol_frac_z%.0f", z)] = v.frac; h[@sprintf("viol_count_z%.0f", z)] = v.count; h[@sprintf("viol_by_tier_z%.0f", z)] = v.by_tier; end
+        a = attrs(h); a["variant"] = name; a["fail_msg"] = fail; a["fail_step"] = isempty(fail) ? 0 : last_i[]; a["last_step_done"] = last_i[] - 1; a["mass_drift"] = m1 / m0 - 1
+        a["wall_run_s"] = sum(wall); a["n_particles"] = n; a["nsoft"] = tier_nsoft; a["lathole"] = LATHOLE ? 1 : 0; a["tierref"] = TIERREF ? 1 : 0; a["NB"] = NB; a["h_top"] = h_top; a["n_amr_static"] = lstat
+        a["gpu_mem_gib"] = (CUDA.total_memory() - CUDA.free_memory()) / 2^30
+    end
+    mv(out * ".tmp", out; force = true)
+    say(@sprintf("%s: %d steps, %.1f s (%.3f s/step), mass drift %.1e %s", basename(out), last_i[] - 1, sum(wall), sum(wall) / max(1, last_i[] - 1), m1 / m0 - 1, isempty(fail) ? "" : "[FAILED]"))
+    for (z, v) in viol; say(@sprintf("  z=%.0f tier-refinement violations (tier-j particles in tiles finer than l_j): count %s frac %s", z, string(v.count), string(round.(v.frac, digits = 4)))); end
+    hz = nothing; hier = nothing; GC.gc(); CUDA.reclaim()
+end
+for nm in ARGS
+    try; run_one(nm); catch err; say("FAILED $nm: " * sprint(showerror, err, catch_backtrace())); end
+end
+say("DONE")

@@ -3,7 +3,8 @@
 #   julia -t 16 --project=$P9ENV analyze_tiers.jl [variants...]
 using HDF5, Printf, Statistics
 include(joinpath(@__DIR__, "common9.jl")); include(joinpath(@__DIR__, "..", "t4", "metrics.jl"))
-const VARS = isempty(ARGS) ? ["H2", "H3", "H4", "ALL"] : ARGS
+const PFX = get(ENV, "P9_PFX", "run_"); const SUF = get(ENV, "P9_SUF", "")      # P9b: P9_PFX=bamr_ analyses the BlockAMR runs
+const VARS = isempty(ARGS) ? (PFX == "run_" ? ["H2", "H3", "H4", "ALL"] : ["H1", "H2", "H3", "H4"]) : ARGS
 const THR = Dict(30.0 => (C1 = 0.1, C2 = 0.01, C4 = 0.1), 25.0 => (C1 = 0.1, C2 = 0.01, C4 = 0.1), 20.0 => (C1 = 0.25, C2 = 0.03, C4 = 0.5))
 const THR_C5 = 0.1; const THR_C6 = 0.02
 tg = h5open(joinpath(WL, "targets.h5"), "r")
@@ -21,14 +22,14 @@ for v in VARS
         h5open(f, "r") do h
             ids = Int.(read(h["ids"])); pos = Float32.(read(h["pos_out"]))
             runs[v] = (; pos, size = ones(Int8, length(ids)), lid = ids, V = fill(H_MESH^3, length(ids)), nlast = Int(read_attribute(h, "last_step_done")), fail = Int(read_attribute(h, "fail_step")),
-                       ms = 1e3 * read_attribute(h, "wall_run_s") / 200, mesh = Int(read_attribute(h, "mesh_N")), mem = read_attribute(h, "gpu_mem_gib"), nS = length(read(h["a"])) * 0)
+                       ms = 1e3 * read_attribute(h, "wall_run_s") / 200, mesh = Int(haskey(attrs(h), "mesh_N") ? read_attribute(h, "mesh_N") : read_attribute(h, "NB")), mem = read_attribute(h, "gpu_mem_gib"), nS = length(read(h["a"])) * 0)
         end
     else
-        f = joinpath(RDIR, "run_$v$(TAG).h5")
+        f = joinpath(RDIR, "$(PFX)$v$(TAG)$(SUF).h5")
         isfile(f) || (say("missing $f"); continue)
         h5open(f, "r") do h
             runs[v] = (; pos = read(h["pos_out"]), size = read(h["size"]), lid = Int.(read(h["lid"])), V = read(h["V"]), nlast = Int(read_attribute(h, "last_step_done")), fail = Int(read_attribute(h, "fail_step")),
-                       ms = 1e3 * read_attribute(h, "wall_run_s") / 200, mesh = Int(read_attribute(h, "mesh_N")), mem = read_attribute(h, "gpu_mem_gib"), nS = Int(read_attribute(h, "nS_elements")))
+                       ms = 1e3 * read_attribute(h, "wall_run_s") / 200, mesh = Int(haskey(attrs(h), "mesh_N") ? read_attribute(h, "mesh_N") : read_attribute(h, "NB")), mem = read_attribute(h, "gpu_mem_gib"), nS = haskey(attrs(h), "nS_elements") ? Int(read_attribute(h, "nS_elements")) : 0)
         end
     end
 end
@@ -82,7 +83,7 @@ for (jz, z) in enumerate(OUT_Z)
     Xp = nothing; GC.gc()
 end
 sort!(rows; by = r -> (r.v, -r.z))
-open(joinpath(ADIR, "results$(TAG).csv"), "w") do io
+open(joinpath(ADIR, "results$(TAG)$(PFX == "run_" ? "" : "_bamr")$(SUF).csv"), "w") do io
     println(io, "variant,z,n_particles,n_fine,C1_h,C2,C4_h,C5_h,C6_zoneN,C6_all,M_run,M_ref,coarse_frac_R200,coarse_frac_2R200,coarse_frac_fine_sphere,n_coarse_R200,n_coarse_2R200,n_coarse_finesphere,nearest_coarse_cells,diverged,ms_per_step,mesh_N,gpu_gib")
     for r in rows
         @printf io "%s,%.0f,%d,%d,%.6g,%.6g,%.6g,%.6g,%.6g,%.6g,%d,%d,%.4g,%.4g,%.4g,%d,%d,%d,%.4g,%d,%.4g,%d,%.3g\n" r.v r.z r.nP r.nfine r.C1 r.C2 r.C4 r.C5 r.C6N r.C6all r.M_run r.M_ref r.f200 r.f2200 r.ffine r.n200 r.n2200 r.nfinesph r.dmin_cells r.fail r.ms r.mesh r.mem
@@ -134,5 +135,5 @@ for v in VARS, z in OUT_Z
     @printf io "| %s | %.0f | %d | %d | %d, %.3f | %.2f |\n" v z r.n200 r.n2200 r.nfinesph r.ffine r.dmin_cells
 end
 println(io, "\nR_200 = $(round(R200 / H_MESH, digits = 2)) cells; R_f = $(RF_CELLS) cells.")
-write(joinpath(ADIR, "verdict$(TAG).md"), String(take!(io)))
+write(joinpath(ADIR, "verdict$(TAG)$(PFX == "run_" ? "" : "_bamr")$(SUF).md"), String(take!(io)))
 say("DONE")

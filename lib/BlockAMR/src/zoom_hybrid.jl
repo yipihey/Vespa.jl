@@ -204,6 +204,11 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     nb = Int(Array(hz.bad)[1])
     nb > 0 && error("HybridZoom: $nb particle/shell element(s) within 2 cells of the box edge at a = $a (enlarge the box)")
     hz.rhoext .= hz.rho .+ hz.rhos
+    lat = get(_LATHOLE, hz, nothing)                     # ADR-0008 P9b (opt-in): lattice hole
+    if lat !== nothing
+        _lattice_hole!(hz, lat, tiers, D, (cb[1] * L, cb[2] * L, cb[3] * L))     # the ψ = 0 image sits at q_rel + c_b L (no frame offset dq)
+        hz.rhoext .+= lat.buf
+    end
     gh = get(_GASHOOK, hz, nothing)                       # ADR-0008 P7c (opt-in): gas density + no-table background in the topgrid source
     gh === nothing || _gas_topgrid_source!(hz, gh)
     isolated_solve!(hz.iso, hz.φ, hz.rhoext)
@@ -217,6 +222,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     if amr
         hz.rhoext .= hz.rhos
         hz.use_hole && add_hole_density!(hz.rhoext, N, sp.hole, cb)
+        lat === nothing || (hz.rhoext .+= lat.buf)
         gh === nothing || _gas_level_background!(hz, gh)
         for l in 1:min(hz.amr_levels, length(hier.levels) - 1)
             isempty(hier.levels[l+1].live) && continue
@@ -249,13 +255,7 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
     if hz.policy !== nothing && hz.nstep % hz.regrid_every == 0
-        if hz.fine_idx === nothing
-            regrid!(hz.hier, hz.policy; parts = hz.parts, mass_code = hz.mass)
-        else
-            ix = hz.fine_idx; pt = hz.parts
-            fp = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix])
-            regrid!(hz.hier, hz.policy; parts = fp, mass_code = hz.mass[ix])
-        end
+        _do_regrid!(hz, get(_TIERREF, hz, nothing))
     end
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
