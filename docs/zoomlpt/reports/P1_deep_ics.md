@@ -181,3 +181,99 @@ The 1 - 2 % at high k is MUSIC's cell/PANPHASIA window near Nyquist (the same fa
 4. Table caveat: the CLASS shape is the z = 100 CDM spectrum. For z_start = 1000 rebuild from the z2 file (differs by baryon-velocity effects at k > 1). The WIMP damping is the GHS05 *fit* (accurate to ~10 % in the cutoff region per the paper; the exact result needs a Boltzmann treatment with kinetic decoupling, e.g. Bertschinger 2006).
 5. The 1e6 CLASS point (validation of the extension over a second decade) was not completed; the extension is validated over one decade (k_J = 1e4 -> 1e5, -0.2 %).
 6. Output beyond the generic format (Enzo / Gadget / Arepo) cannot represent these levels. BlockAMR should read the generic HDF5 plus the log (shift) and use integer lattice origins (UInt128) as in ADR-0008.
+
+---
+
+# P1b: 2LPT and displacements at depth, and the microhalo IC dress rehearsal
+
+Scripts: `deep_p1b.jl` (2LPT, runs 1LPT+2LPT of (a) and (b)), `p1b_disp.jl` (FD vs spectral), `p1b_spec_vs_b.jl`, `p1b_wimp.jl` (WIMP rehearsal);
+`detrend` in `deep_validate.jl` is now a tensor-Legendre fit (stable to degree ~12). Data: `p1/p1b/`. All runs one MUSIC at a time, 16 threads.
+
+## Headline
+**delta is exact to level 48; MUSIC2's displacement field (psi1, psi2, and therefore velocities) is NOT usable beyond level ~27-30.** The nested multigrid/FFT Poisson step
+differentiates the *absolute* potential in double precision: the roundoff in the gradient is eps*|phi|/h, which grows as 2^level, while the physical short-mode displacement
+shrinks as 2^-level. Fix: compute psi1 (and psi2) per level *spectrally from the level's own delta* after removing a low-order polynomial (the long-mode/bulk part comes from the coarse levels or the LPT table).
+That recipe reproduces the sub-cube result as well as delta does (below).
+
+## 1. 2LPT at depth (levelmin 7 -> 33, 40, 48; `use_2LPT = yes`, WIMP-free table, generic output)
+
+(a) stability, rms of MUSIC's dx (box units) over each level patch of the 2LPT run, every 4th level:
+
+| lmax | levels 7 / 11 / 15 / 19 / 23 / 27 | 31 | 35 | 39 | 43 | 47 | wall / RSS (2LPT) | 1LPT wall / RSS |
+|---|---|---|---|---|---|---|---|---|
+| 33 | 4.8e-4 / 8.7e-5 / 8.8e-6 / 9.1e-7 / 8.4e-8 / 7.5e-9 | 1.8e-9 | | | | | 6.2 s / 356 MB | 8.4 s / 248 MB |
+| 40 | same | 2.6e-9 | 3.9e-8 | 4.8e-7 | | | 6.8 s / 380 MB | 9.4 s / 265 MB |
+| 48 | same | 6.5e-9 | 1.8e-6 | 4.4e-4 | 6.9e-2 | **3.2** (> box!) | 8.3 s / 409 MB | 11 s / 282 MB |
+
+Everything stays finite (no NaN/overflow), delta is unaffected, but the displacement rms must fall as ~2^-level (gradient across the patch); it turns around at level ~30 and then grows as 2^level:
+that is the roundoff floor, not physics. The same happens in the 1LPT runs. The ratio rms(d2-d1)/rms(d1) per level is 7.04e-3 (= 0.56 D at D = 0.0126) for all levels <= 32 and meaningless after:
+it is set by the base-level bulk flow and cannot be used as a short-mode check (the per-level rms of delta is 0.056 (L8) ... 0.28 (L32); (3/7) x sigma_delta,eff(L7 = 0.045) x O(1) = 0.019 x 0.36, consistent in order of magnitude).
+
+(b) sub-cube comparison of psi1 and psi2 = (2LPT - 1LPT) (physical units, Legendre degree 6/10 removed, Hann): 1 - C = 0.3 ... 1.0 and amplitude ratio 0.0-0.6 in every shell at L33, 40, 48
+(e.g. L33 psi1 k=[8,12): 1-C = 0.88, amp 0.027). The *comparison itself is not the limit* - see Sec. 2 - MUSIC's deep displacement is noise. For psi2 the expected difference between (a) and the periodic cube is
+real: the 2LPT source phi_,ii phi_,jj - phi_,ij^2 couples the short modes to the missing long modes (a long-mode tidal tensor T_ij times a short mode gives a short-mode psi2 piece of relative size ~ T/ (1) ~ sigma_long ~ 0.05-0.1 at z = 100,
+plus the 3/7-weighted mode-coupling of the short modes among themselves, which the sub-cube *does* contain); so even with correct numerics only the short-short part should agree, to ~ (3/7)*sigma_long ~ few %. I did not
+implement a spectral psi2 (DiscoDJNative `compute_core` on the patch delta is the existing tool, T0 Sec. 2), so **psi2 at depth is unvalidated and MUSIC's own psi2 is unusable beyond level ~28.**
+
+## 2. Independent displacement check (finest patch, 1LPT, FD order 6 as in the config)
+
+psi1 spectral = i k delta_k / k^2 from MUSIC's delta on the finest patch (degree-3 polynomial removed, periodic FFT on the whole 96^3), compared on the central 64^3 with MUSIC's `DM_dx`, both with a degree-10 polynomial removed and Hann-windowed.
+amp = spectral / MUSIC; 1 - C per shell:
+
+| level | default accuracy | k=[4,6) | [8,12) | [16,24) | [24,32) (Nyquist) |
+|---|---|---|---|---|---|
+| 20 | 1e-5 | 8e-8, amp 1.0000 | 2e-9..3e-6, 1.0000 | 1e-9..1e-6, 1.0000 | 5e-5, 1.0001 |
+| 24 | 1e-5 | 1.2e-5, 0.9986 | 1.1e-3, 1.0018 | 4.5e-4, 1.0000 | 1.6e-4, 0.9999 |
+| 27 | 1e-5 | 4.4e-4, 0.995 | 0.12, 0.91 | 0.044, 0.96 | 1.0e-3, 0.998 |
+| 30 | 1e-5 | 4.4e-4, 0.985 | 0.74, 0.22 | 0.66, 0.35 | 0.045, 1.01 |
+| 33 | 1e-5 | 0.39, 0.65 | 0.84, 0.024 | 0.96, 0.042 | 0.61, 0.40 |
+| 33 | 1e-12 | 0.019, 0.95 | 0.079, 0.91 | 0.38, 0.62 | 0.59, 0.42 |
+
+So **FD order 6 is perfectly adequate in itself** (agreement 1e-9...1e-6 at level 20, Nyquist shell 5e-5 as expected for the FD transfer), and the failure at depth is arithmetic: the
+roundoff estimate eps*phi/h = 1e-16 x 1e-4 / 1.2e-10 ~ 1e-10 box units at level 33 equals the physical short-mode displacement (6e-11); it grows 2^15-fold by level 48 (rms noise 3.6e-5 Mpc/h vs 2.7e-13 expected). The MG `accuracy` is a secondary
+effect (tightening to 1e-12 at L33 improves 1-C by 20x but does not fix it).
+
+**Recipe that works:** psi1 from the spectral solution on the level's own delta. Spectral(delta_a at the finest patch) vs the independent unigrid MUSIC displacement of the sub-cube (b), x component, Legendre-10 removed:
+
+| level | k=[3,4) | [4,6) | [6,8) | [8,12) | [12,16) | [16,24) | [24,32) | amp(b/x) |
+|---|---|---|---|---|---|---|---|---|
+| 33 | 7.6e-3 | 1.1e-3 | 1.7e-4 | 2.3e-5 | 5.7e-6 | 1.7e-6 | 2.3e-4 | 0.98-1.001 |
+| 48 | 4.6e-3 | 1.6e-3 | 1.8e-4 | 3.5e-5 | 6.5e-6 | 2.0e-6 | 2.4e-4 | 0.987-1.0004 |
+
+(MUSIC's own `DM_dx` on the same patch vs (b): 1 - C = 0.3-0.99.) i.e. spectral psi1 agrees with the sub-cube to the same level as delta, to level 48.
+
+Consequences for ADR-0008: P2/P3 must not take displacements or velocities from MUSIC levels > ~27. Use delta from MUSIC (exact) and form psi_k = i k delta_k/k^2 (and psi2 spectrally) per level on the CPU/GPU, with the bulk displacement supplied by the coarse levels / LPT table;
+or patch MUSIC to difference a *relative* potential (subtract a per-patch quadratic fit before the FD gradient) - not done.
+
+## 3. Microhalo IC dress rehearsal (WIMP 100 GeV, T_kd = 30 MeV table `tf_wimp_cut.txt`, 100 Mpc/h universe)
+
+levelmin 7 -> levelmax 31 (finest cell 4.66e-8 Mpc/h = **0.0466 pc/h**), finest patch 128^3 (5.96e-6 Mpc/h across), padding 8, zstart = 100, 1LPT, generic output.
+**Wall 10.2 s, max RSS 344 MB** (16 threads; same for the no-cut table). Coarser patches 34-36^3 (levels 8-26), 40, 46, 58, 82, 128 for levels 27-31 (cutoff-sized: the chain widens only where the cutoff removes small scales).
+
+sigma(delta) at z = 100 per level (rms about the patch mean = all modes the patch resolves, and "octave" = sqrt(var - var(2^3 block mean)), the variance contributed by the last factor-2 in scale):
+
+| level | cell (pc/h) | rms(delta) | octave |
+|---|---|---|---|
+| 10 | 9.8e4 | 0.079 | 0.048 |
+| 16 | 1.5e3 | 0.140 | 0.076 |
+| 22 | 24 | 0.182 | 0.100 |
+| 25 | 3.0 | 0.197 | 0.094 |
+| 27 | 0.75 | 0.170 | 0.038 |
+| 28 | 0.37 | 0.147 | 0.021 |
+| 29 | 0.19 | 0.125 | 0.011 |
+| 30 | 0.093 | 0.133 | 0.0062 |
+| 31 | 0.047 | 0.127 | 0.0031 |
+
+The octave variance is ~0.05-0.10 per factor 2 in scale down to level 25 (log-growth CDM) and then falls by 30x between level 25 and 31: the cutoff (k_fs = 2.5e6 h/Mpc, wavelength 2.5 pc/h = level 25.5) is resolved and the finest levels are essentially smooth,
+as required for ~50 cells across R_L. (The rms about the patch mean falls with the patch size; it does not include the box's long modes.)
+
+P(k) on the finest level (central 64^3 cut from the 128^3 patch, Legendre-10 removed, Hann; cut vs no-cut on identical phases; power ratio per shell, k_f = 2.1e6 h/Mpc):
+P_cut/P_nocut = 1.9e-4 at k/k_fs = 2.1 (|D|^2 = 6.4e-4), 7.5e-5 at 2.9, 4.1e-5 at 4.1, 2.4e-5 at 5.8, 2.8e-8 at 8.3, 4.6e-10 at 11.6, 1.6e-11 at 16.6, 5.7e-13 at 23.3.
+The cutoff is clearly present (the full-patch windowed power above k_fs is 3.4 % for the cut table vs 79 % for the no-cut one), and the ratio tracks |D|^2 within a factor 3 at k = 2 k_fs; beyond k ~ 3 k_fs the measured
+ratio sits at a numerical floor (1e-5 ... 1e-13, falling slowly) far above the Gaussian |D|^2 (<1e-6): window/polynomial-removal leakage and the 1e-8 relative accuracy of the nested construction; that floor is
+negligible for the physics (power above 3 k_fs is < 1e-4 of the nocut value) but means the exponential tail is not tested beyond ~1e-6 on a nested patch. The exponential tail was verified mode-by-mode in the periodic box (Sec. 4 of P1: 1-2 %, down to 5.6e-4 in amplitude).
+
+## 4. Updated open problems
+1. Displacements/velocities from MUSIC at depth (> level ~27) are roundoff; spectral per-level psi1 is validated (to 48), spectral psi2 is **not** done.
+2. The 2LPT sub-cube comparison of psi2 short modes remains to be done with a spectral psi2 (expected mismatch: long-mode tides, ~few %).
+3. Rehearsal used 1LPT, no baryons; a 64^3-patch variant and a z = 1000 table are straightforward.

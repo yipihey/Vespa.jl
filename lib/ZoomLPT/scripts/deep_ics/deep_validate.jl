@@ -18,16 +18,16 @@ function descriptor(lev, org, side, name)
     @sprintf("[Panph1,L%d,(%d,%d,%d),S%d,CH%d,%s]", lev, org..., side, ch, name)
 end
 
-function write_conf(path; lmin, lmax, box, desc, tf, filename="ic.hdf5", center="0.3,0.5,0.6", dims="96,96,96", zstart=100)
+function write_conf(path; lmin, lmax, box, desc, tf, filename="ic.hdf5", center="0.3,0.5,0.6", dims="96,96,96", zstart=100, lpt2=false, acc="1e-5", extra="")
     open(path, "w") do io
         println(io, "[setup]\nboxlength = $box\nzstart = $zstart\nlevelmin = $lmin\nlevelmax = $lmax\npadding = 8")
         lmax > lmin && println(io, "ref_center = $center\nref_dims = $dims")
-        println(io, "align_top = no\nbaryons = no\nuse_2LPT = no\n")
+        println(io, "align_top = no\nbaryons = no\nuse_2LPT = $(lpt2 ? "yes" : "no")\n")
         println(io, "[cosmology]\nOmega_m = 0.3099\nOmega_L = 0.6901\nOmega_b = 0.0489\nH0 = 67.7\nsigma_8 = 0.8159\nn_s = 0.9665")
         println(io, "transfer = camb_file\ntransfer_file = $tf\n")
         println(io, "[random]\ngenerator = PANPHASIA\ndescriptor = $desc\n")
         println(io, "[output]\nformat = generic\nfilename = $filename\n")
-        println(io, "[poisson]\nfft_fine = yes\naccuracy = 1e-5\npre_smooth = 3\npost_smooth = 3\nsmoother = gs\nlaplace_order = 6\ngrad_order = 6")
+        println(io, "[poisson]\nfft_fine = yes\naccuracy = $acc\npre_smooth = 3\npost_smooth = 3\nsmoother = gs\nlaplace_order = 6\ngrad_order = 6")
     end
 end
 
@@ -84,12 +84,14 @@ function window3(a)
     return a .* reshape(w, n, 1, 1) .* reshape(w, 1, n, 1) .* reshape(w, 1, 1, n)
 end
 
-"remove a polynomial of total degree <= deg (least squares) in cell coords"
+"remove a tensor-Legendre polynomial of total degree <= deg (least squares); stable to deg ~12"
 function detrend(a, deg)
     n = size(a, 1); x = collect(range(-1, 1, length=n))
+    P = zeros(n, deg + 1); P[:, 1] .= 1; deg >= 1 && (P[:, 2] .= x)
+    for m in 2:deg; P[:, m+1] .= ((2m - 1) .* x .* P[:, m] .- (m - 1) .* P[:, m-1]) ./ m; end
     cols = Vector{Vector{Float64}}()
     for i in 0:deg, j in 0:deg-i, k in 0:deg-i-j
-        push!(cols, vec([x[p]^i * x[q]^j * x[r]^k for p in 1:n, q in 1:n, r in 1:n]))
+        push!(cols, vec(reshape(P[:, i+1], n, 1, 1) .* reshape(P[:, j+1], 1, n, 1) .* reshape(P[:, k+1], 1, 1, n)))
     end
     X = reduce(hcat, cols); c = X \ vec(a)
     return a .- reshape(X * c, size(a))
