@@ -221,6 +221,32 @@ It must NOT be used against a discrete-particle reference: ADR-0007's T1 Ewald c
 **P4a** (B1 of T4 in the 128 h^-1Mpc universe, levels 7-16, z 200 -> 20): r_τ 57.4 -> 81.1 kpc/h; at matched resolution the halo is ~2x as massive and appears ~2 redshift units earlier than in the periodic parent, long-mode density +0.15 at z = 20 is reproduced. **But the frame check C5 fails (CoM of the particles lags the LPT frame by 0.9-1.15 R_N, the particles carry only 36 % of the bulk flow), independent of AMR depth and weakly dependent on the outside filter; P4a is therefore not a validated result.**
 **Constraints found:** table validity to z = 20 needs R_S ~ 0.5-0.7 h^-1Mpc, and with the 0.7 rule and MUSIC's half-box limit only a coarser zone-S level (n_amr = 3 layout) or a 0.37 h^-1Mpc fine patch fits; no coarse inside shell results.
 
+### P6b result (2026-11-12, `docs/zoomlpt/reports/P6b_P4a.md`): the deep path runs end to end; P4a fails frame consistency and is NOT a validated result
+**Lattice subtraction** (per table node, stored as `/far/alm_lattice`, on by default):
+- A uniform level 7–48 lattice now gives l ≥ 2 at ~7e-9 g_ball and l = 1 at roundoff.
+- **Valid for continuum universes only.** Against a discrete-particle reference, such as a periodic parent PM, the unperturbed lattice has a real far field (3.4e-4 g_N), so use `lattice_subtract = false` there. With the matching reference (perturbed minus unperturbed Ewald) the agreement is 3e-6.
+
+**Deep provider:** `psi_provider = :auto` uses DeepDisp beyond level 20, with the P1d rules enforced against the actual MUSIC patches. DeepDisp now works in MUSIC's stored frame; it failed before for targets near the box edge.
+
+**P4a setup:**
+- Universe `[Panph1,L3,(3,5,5),S2,CH-999]`, 128 h⁻¹Mpc. The T4 box is at offset (19, 27, 111). My task brief gave an invalid L2 descriptor.
+- Phases agree with T4 at high pass: correlation 0.9995, 1 − C ≤ 2e-4.
+- **Embedding adds a long-mode D·Δδ̄ = +0.15 at the target** on all scales from 4 to 400 kpc/h. r_τ(0.4) grows from 57 to 81 kpc/h (×1.41).
+
+**P4a results, for the record only (not validated):**
+- Mass within 57 kpc: ×1.12 and ×1.17 at z = 30 and 20, as predicted before the run (×1.10, ×1.15).
+- FoF mass: ×2.1 at z = 20 (predicted ≤ 1.7). Core profile +25–30 %.
+- Resolution sensitivity: with one AMR level fewer, the halo forms ~3.7 redshift units later.
+
+**C5 FAILS in every run.** The particle centre of mass lags the LPT frame monotonically from step 1, antiparallel to the frame motion. It reaches 0.87–1.15 R_N by z = 20. The particles carry only 36 % of the LPT bulk flow.
+- This is independent of AMR depth and worse with the cleaner outside filter. The shallow P6a case (MUSIC provider, no lattice subtraction) passed.
+- **Hypotheses:**
+  - (i) An inconsistent bulk reference: DeepDisp's ψ is relative to V at q_ref, while the frame is the zone-N mean, so the particles start with a net momentum relative to the frame.
+  - (ii) The l = 1 outside force does not balance the frame acceleration (the shell's net force, or a lattice-subtraction or frame-relative sign).
+- **Assigned:** P6c, identity checks at a_start and on/off ablations.
+
+**Cost:** preparation 1405 s (MUSIC 300 s; DeepDisp 1017 s on CPU, a candidate for a GPU port; table 77 s). Runs 2 min each; ~12 GPU-minutes in total.
+
 ### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
 **API:**
 - `DeepZoomSpec` and `prepare_deep_zoom(spec; workdir)` (`src/deepzoom.jl`, plus `scripts/p5_driver/`).
