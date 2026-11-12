@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Proposed (2026-11-11). Stage P0 written; P1 and P3 started.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1, P2 and P3 in progress.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -72,6 +72,15 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 ### P4. Demonstrations
 1. **A first-halo zoom** (10⁵–10⁶ M☉, z = 20) embedded in a 100 Mpc/h PANPHASIA universe, compared with the periodic 1 h⁻¹Mpc result of ADR-0007 T4. The difference is the effect of the missing long modes.
 2. **A free-streaming-scale microhalo at z ≈ 30.** The run plan and cost estimate are put to T. Abel before any run exceeding ~2 GPU-hours.
+
+### P5. End-to-end driver
+A `DeepZoomSpec` (universe: descriptor, box and cosmology; target: centre or halo selection, mass and redshift; region criterion τ; levels; dark-matter model for the transfer cutoff) goes in. The driver then:
+1. runs MUSIC2 twice, for the inside and for the filtered outside;
+2. builds the hybrid multi-mass initial conditions;
+3. generates the outside table;
+4. writes a BlockAMR run configuration.
+
+Everything is recorded in one provenance file, so that many extreme runs are routine and reproducible.
 
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
