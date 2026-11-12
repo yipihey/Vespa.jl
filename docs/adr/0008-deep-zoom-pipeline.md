@@ -543,6 +543,23 @@ Fixing M and z_coll selects δ(R_L) = 1.686/D(z_coll). A small LPT-valid region 
 
 These isolated microhalos are a biased population. Typical microhalos need the many-level design (r_τ ~ 1e4 R_L at z = 30). **Awaiting T. Abel's choice of population.**
 
+### P9. Decision (2026-11-12, T. Abel): the many-nested-level hybrid is the general design
+"Many nested levels is the way to go. It'll be the most flexible for us."
+
+**The design:**
+- **Fine N-body region R_f:** a few R_L.
+- **Nested coarse N-body levels:** each level doubles the particle spacing (mass ×8) and the outer radius, so particles per level are ≈ constant. They reach the LPT-valid radius R_T = r_τ(z_end), from the local criterion on the realization's own δ.
+- **Beyond R_T:** the outside table, with CLASS per-band growth laws.
+- **Level count:** n_lev ≈ log₂(R_T/R_f), e.g. 2–3 for clusters (T6), ~12 for microhalos at z = 30.
+
+**Order:**
+1. The GPU DeepDisp / StreamFFT port, in progress.
+2. In parallel, P9:
+   - the many-level layout in the driver;
+   - BlockAMR with many particle tiers: refinement on the fine tier only, coarse-particle softening, contamination tracking;
+   - validation against a periodic parent with many levels (merged-lattice tiers, as in T6);
+   - then the microhalo.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
