@@ -608,6 +608,27 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 2. Validate BlockAMR at depth against a parent that resolves the tiers: a fresh small periodic PANPHASIA box (~0.25 h⁻¹Mpc at 512³), with R_f ≥ 60 cells and frozen criteria.
 3. Isolate the residual ⟨g′⟩ that grows with g_f.
 
+### P9c result (2026-11-12, `P9_many_level.md` addendum)
+**Cause of the refined-run divergence:**
+- The refined level-1 union extended beyond the **validity sphere of Φ_ext**. Φ_ext is an interior multipole series, valid only inside the source-free sphere (≈ `hole.rl`). The divergent series entered the Dirichlet rings of every refined level.
+- In T4 the union reached 0.433 against a valid radius of 0.090.
+
+**Checks:**
+- Self-gravity is correct to 1e-3 on levels 1–3.
+- With Φ_ext off, levels match the topgrid to 6e-4.
+- With h_top = 2h, where the union fits, Φ_ext on and off agree to 5e-5.
+
+**Layout rule:** R_valid ≥ ~14 h_top, plus rim spill. **Decision:** this is a **hard error** in the layout and driver, not a warning. The microhalo layout satisfies it (R_T = 60 d₁₂); T4 does not.
+
+**Residual ⟨g′⟩:** mesh discretisation, second order in h, dominated by the zone-S shell's CIC smearing next to the particle boundary. At NB = 64 it is 2.7e-3 at the end, which meets the ≤ 4e-3 target with no code change. The a_start value (~2e-4 absolute) is not isolated.
+
+**Validation against a parent at depth is infeasible under 20 GiB:** 3–4 tiers need a 1024³–2048³ parent (51–200 GB of ICs).
+
+**Options for T. Abel:**
+- (a) An out-of-core GPU parent: particles in host memory, PM solve with StreamFFT Path B. A 1024³ parent at ~10 s/step would take ~30–40 GPU-min.
+- (b) An internal consistency test: 5-tier against 2-tier of the same smaller microhalo, ~0.5 GPU-h.
+- (c) Proceed to the microhalo with self-consistency checks only.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
