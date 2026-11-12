@@ -488,6 +488,38 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 - Cost: 1–8 GPU-h per run, ~10 GPU-h best guess for all 4.
 - Staged: a 0.5 GPU-h coarse version, then one full-resolution pair to measure throughput.
 
+### P8 interim (2026-11-12): microhalos are not scale-separated, so the hybrid needs many nested N-body levels
+**Target:** ν(R_L) = 3.25σ, environment −0.10σ, in a 1024 h⁻¹Mpc universe `[Panph1,L2,(1,2,1),S1,CH-999,VESPA_MICROHALO_1]`.
+- R_L = 1.2e-6 h⁻¹Mpc; level 34 for 20 cells per R_L.
+- WIMP 100 GeV, M_cut = 1.04e-6 M☉.
+- A_s normalisation, checked against CLASS to ±2 %.
+- Linear collapse at z ≈ 34.
+
+**The τ = 0.4 region about the target:**
+
+| z_end | 150 | 100 | 80 | 60 | 45 | 30 |
+|---|---|---|---|---|---|---|
+| r_τ / R_L | 169 | 445 | 974 | 2.5e3 | 6.5e3 | 1.0e4 |
+
+- **Cause:** the cut-off CDM spectrum is log-flat (n_eff → −3). A 3σ peak at R_L sits in a mildly nonlinear continuum on all larger scales: the conditional mean is ~1.7 at 140 R_L.
+- **A fine region to r_τ is infeasible:** 1e11–1e16 cells. The P6a/P1d layouts reach only 3–6 R_L at n_amr ≤ 4. The forced R_N = 3 R_L test was stopped and is not used.
+- **This is the scale-separation limit ADR-0007 anticipated** for n_eff → −3.
+
+**Growth law:** `ode_law` is the rank-2 ODE of the Ω_c-source dynamics, consistent by construction.
+- Against CLASS: 5.6e-4 for k ≥ 1e4 h/Mpc, but 4 % (1e3–1e4), 12 % (10–1e3), 14 % (0.1–10) and 47 % (1e-3–0.1). Those are baryons clustering.
+- Per-band CLASS-SVD laws (rank 3–4) are CLASS-faithful, but their derivative is not consistent.
+- **⟨g′⟩/|g_f| = 5.7e-2 at a_start** in the shallow case. The cause is a D-independent absolute floor of ~7e-4, not yet isolated.
+- **Fixed:** the clamped frame stencil in `BlockAMRZoomLPTExt` (3–5 % in g_f). C5 improved from 0.022 to 0.002 R_N.
+
+**DeepDisp on the CPU:** ~75 min for this hierarchy (28–33 levels, ~350³ patches, serial FFTW). A GPU port is estimated at a 20–50× speed-up.
+
+**Citations** (ADS, refereed): Ishiyama et al. 2010; Anderhalden & Diemand 2013; Ishiyama 2014; Delos et al. 2018a,b; Power et al. 2003; Diemand et al. 2005.
+
+**Proposed design for microhalos (for T. Abel's decision):**
+- About 12 nested coarse N-body levels (mass ratio 8, constant particles per level ≈ 1e6) from a ~3 R_L fine region out to r_τ(z_end), with the LPT table beyond.
+- At z_end ≈ 30: ~1e7 particles, r_τ ≈ 12 kpc/h, embedded in the 1 Gpc/h universe.
+- The outside table uses CLASS per-band laws. The inside dynamics is smooth-baryon, valid at k ≳ 1e3.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
