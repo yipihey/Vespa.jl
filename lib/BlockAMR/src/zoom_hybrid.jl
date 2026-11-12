@@ -174,6 +174,20 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     pxx = parts.px; Rmax = sqrt(Float64(maximum((pxx .- Float32(cb[1])) .^ 2 .+ (parts.py .- Float32(cb[2])) .^ 2 .+
                                                    (parts.pz .- Float32(cb[3])) .^ 2)))
     Rev = Rmax + 4 / N
+    # P6c: the refined levels take their Dirichlet rings from the topgrid φ, so Φ_ext must be evaluated out to the farthest corner of the refined union too
+    # (it was only evaluated within the particles' radius: blocks reaching beyond the particles then carried a ring WITHOUT Φ_ext, which removed the whole
+    # l >= 1 outside force from every particle gathered at a refined level -> the CoM lagged the frame, ADR-0008 P6c)
+    if hz.amr_levels > 0 && length(hier.levels) > 1 && !isempty(hier.levels[2].live)
+        lev1 = hier.levels[2]; Pc = Float64(hier.nbase[1]) * 2.0; Bc = lev1.B; Rb = 0.0
+        for s in lev1.live
+            o = lev1.meta[s].origin
+            for ca in (0, 1), cb2 in (0, 1), cc in (0, 1)
+                d2 = ((Float64(o[1]) + ca * Bc) / Pc - cb[1])^2 + ((Float64(o[2]) + cb2 * Bc) / Pc - cb[2])^2 + ((Float64(o[3]) + cc * Bc) / Pc - cb[3])^2
+                Rb = max(Rb, sqrt(d2))
+            end
+        end
+        Rev = max(Rev, Rb + 4 / N)
+    end
     fill!(hz.bad, Int32(0))
     deposit_topgrid!(hz.rho, parts, hz.mass, N, hz.bad)
     if sp.shell !== nothing && hz.use_shell
