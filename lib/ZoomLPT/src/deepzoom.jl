@@ -65,6 +65,7 @@ Base.@kwdef struct DeepZoomSpec
     deep_pad::Int = 16                # margin pad (MUSIC `padding`, cells per level) for DeepDisp hierarchies
     used_frac::Float64 = 0.7          # the used radius stays within this fraction of each level's inscribed footprint sphere
     deep_root_min::Int = 7            # root level ≥ 7 (128³)
+    ext_validity_check::Bool = true   # P9c: refuse layouts whose refined level-1 union (≥ 8√3 h_top) reaches beyond the validity radius of Φ_ext (R_S − t/2); false only for debugging
 end
 
 "Does a hierarchy with `lmax` levels fall under the P1d DeepDisp production rules of `spec`?"
@@ -154,6 +155,23 @@ function music_patch_extents(; E_f::Real, lmax::Int, levelmin::Int, padding::Rea
     return G
 end
 
+
+"""
+    ext_validity_check(; h_top, R_S, t, n_amr, margin_cells = 2, what = "layout")
+
+HARD rule (ADR-0008 P9c): the refined levels' Dirichlet rings carry Φ_ext, an interior multipole series valid only to R_valid = R_S − t/2.  With B = 16 blocks the refined level-1 union is at least one
+block cube about the target, i.e. reaches ≥ 8√3 h_top (13.9 h_top) from the centre (the footprint cascade usually makes it larger).  A layout with `R_union > R_valid − margin_cells·h_top` is refused with the numbers.
+"""
+function ext_validity_check(; h_top::Real, R_S::Real, t::Real, n_amr::Integer, margin_cells::Real=2.0, what::AbstractString="layout")
+    n_amr > 0 || return (; ok=true, R_union=0.0, R_valid=R_S - t / 2)
+    R_union = 8 * sqrt(3.0) * h_top; R_valid = R_S - t / 2
+    R_union <= R_valid - margin_cells * h_top ||
+        error("$what: the refined union (>= 8√3 h_top = $(round(R_union, sigdigits=4)) h⁻¹Mpc about the target) reaches beyond the validity radius of Φ_ext, R_S − t/2 = $(round(R_valid, sigdigits=4)) " *
+              "(margin $(margin_cells) h_top): refined-level forces would be wrong (ADR-0008 P9c).  Need R_S − t/2 − $(margin_cells) h_top ≥ 13.9 h_top, i.e. the outermost tier/topgrid cell h_top ≤ $(round((R_valid) / (8 * sqrt(3.0) + margin_cells), sigdigits=3)) " *
+              "(R_T ≳ 9 outermost-tier blocks).  Use a finer topgrid (fewer AMR levels) or a larger R_T.")
+    return (; ok=true, R_union, R_valid)
+end
+
 """
     deep_zoom_layout(spec, R_N, w) -> NamedTuple
 
@@ -196,7 +214,8 @@ function deep_zoom_layout(spec::DeepZoomSpec, R_N::Real, w::Real)
         2 * G[2] > L / 2 && error("deep_zoom_layout: covering R_cov = $(round(Rcov, sigdigits=4))" * (deep ? " within $(spec.used_frac) of the inscribed sphere of level $l_top (P1d)" : "") *
                                   " needs padding $pad, whose level-$(spec.levelmin + 1) patch (half-extent $(round(G[2], sigdigits=4))) exceeds half the box: use more AMR levels (coarser l_top), a smaller zone S, or a larger fine tier")
     end
-    NB = 16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16)
+    NB = max(64, 16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16))          # P9c: 64 is the default minimum topgrid
+    spec.ext_validity_check && ext_validity_check(; h_top, R_S, t, n_amr=spec.n_amr, what="deep_zoom_layout")
     nfine = (2E_f / dx_f)^3
     return (; lmax, l_top, n_amr=spec.n_amr, dx_fine=dx_f, h_top, R_N=Float64(R_N), R_T, R_S, w=Float64(w), t, Rcov, E_f, padding=pad, G,
             ref_extent=2E_f / L, NB, L_dom=NB * h_top, n_fine_cells=nfine)
@@ -442,7 +461,7 @@ end
 # P9: the many-nested-level hybrid.  Particle TIERS j = 0..J−1 (tier 0 = the fine region), spacing d_j = 2^j dx_f, mass 8^j m_f, each tier a MUSIC level
 # (ℓ_j = lmax − j) restricted to its own spherical Lagrangian shell r_in_j ≤ s < r_out_j; the LPT table starts at R_T = r_out_{J−1}.
 # ---------------------------------------------------------------------------------------------------------------------------------------------
-export many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
+export ext_validity_check, many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
 
 """
     tier_softening(d; soft_fac = 1/2.38, eps_min = 0.0) -> ε
@@ -504,9 +523,13 @@ pad ≥ `deep_pad` such that every tier's used radius r_out is ≤ `used_frac` o
 """
 function many_level_layout(; R_f::Real, R_T::Real, dx_f::Real, L::Real, n_tiers::Union{Nothing,Integer}=nothing, growth::Real=2.0, mode::Symbol=:geometric,
                            N_tier::Union{Nothing,Real}=nothing, levelmin::Int=7, deep_pad::Int=16, used_frac::Real=0.7, R_L=nothing,
-                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0)
+                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0, w_factor::Real=0.64, check_ext::Bool=true)
     lmax = ceil(Int, log2(L / dx_f) - 1e-9); dxf = L / 2.0^lmax
     r_out = tier_radii(; R_f, R_T, dx_f=dxf, mode, n_tiers, growth, N_tier); J = length(r_out)
+    # P9c: tier-following refinement puts h_top = the outermost tier's block; Φ_ext must be valid over the refined union
+    h_top = dxf * 2.0^(J - 1); R_S = R_T * (1 + w_factor)
+    extchk = check_ext ? ext_validity_check(; h_top, R_S, t=4h_top, n_amr=J - 1, margin_cells, what="many_level_layout") : (; ok=false, R_union=NaN, R_valid=NaN)
+    NB = max(64, 16 * cld(ceil(Int, 2.4 * (R_S + 4h_top) / h_top), 16))
     r_in = vcat(0.0, r_out[1:end-1])
     # MUSIC nesting: the finest patch half-extent E_f must hold the fine sphere inside `used_frac` of its inscribed sphere; every coarser tier j sits on level lmax − j
     E_f = R_f / used_frac + dxf
@@ -528,7 +551,7 @@ function many_level_layout(; R_f::Real, R_T::Real, dx_f::Real, L::Real, n_tiers:
     n_tot = sum(t -> t.n_part, tiers); n_all = 4π / 3 * R_T^3 / dxf^3
     return (; tiers, J, lmax, dx_f=dxf, R_f=Float64(R_f), R_T=Float64(R_T), R_L=R_L, n_total=n_tot, n_allfine=n_all, saving=n_all / n_tot,
             padding=pad, E_f, ref_extent=2E_f / L, G, lowest_tier_level=lowest, growth=(R_T / R_f)^(1 / (J - 1)), mode,
-            n_cells_music_total=sum(t -> t.n_cells_music, tiers), mass_ratio_total=8^(J - 1))
+            n_cells_music_total=sum(t -> t.n_cells_music, tiers), mass_ratio_total=8^(J - 1), h_top, NB, L_dom=NB * h_top, R_S, R_union_min=extchk.R_union, R_valid=extchk.R_valid)
 end
 
 """

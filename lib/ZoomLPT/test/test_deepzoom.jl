@@ -71,7 +71,7 @@ end
 # ---------------------------------------------------------------------------------------------------------------------------------------------
 @testset "deepzoom P6a: layout, relative interfaces, deep hierarchy (levels to 48)" begin
     L = 100.0; lmax = 48; dxf = L / 2.0^lmax
-    spec = ZL.DeepZoomSpec(; name="synthetic48", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, deepdisp_above=100, n_amr=3, amr_footprint=false)
+    spec = ZL.DeepZoomSpec(; name="synthetic48", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, deepdisp_above=100, n_amr=3, amr_footprint=false, ext_validity_check=false)
     R_N = 30 * dxf; R_T = 2R_N; w = 1.1 * R_T
     lay = ZL.deep_zoom_layout(spec, R_N, w)
     @test lay.lmax == 48 && lay.l_top == 45 && lay.h_top ≈ 8dxf && lay.NB % 16 == 0 && lay.NB * lay.h_top ≥ 2.4 * lay.Rcov * (1 - 1e-12)
@@ -133,7 +133,7 @@ end
 
 @testset "deepzoom P6a: relative table frame (schema + shell_psi_rel)" begin
     L = 100.0; lmax = 20; dxf = L / 2.0^lmax; R_N = 50dxf; R_T = 2R_N
-    sp = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=3, amr_footprint=false)
+    sp = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=3, amr_footprint=false, ext_validity_check=false)
     lay = ZL.deep_zoom_layout(sp, R_N, R_T)
     ns = ZL.nested_synthetic(; L, lmax, levelmin=7, E_f=lay.E_f, padding=lay.padding, order=2, bulk=[0.4 0.03; -0.2 0.0; 0.1 0.0],
                              psi_local=(l, st, n, o) -> [1e-6 .* sin.(0.1 .* (1:n[1])) .* ones(1, n[2], n[3], 3) for _ in 1:o])
@@ -158,7 +158,7 @@ end
 @testset "deepzoom P6b: P1d production rules and the lattice-subtracted table" begin
     # --- P1d rules: root >= 128^3, pad >= 16, used radius <= 0.7 of the inscribed spheres (errors carry the numbers)
     L = 100.0; lmax = 30; dxf = L / 2.0^lmax; R_N = 40dxf; R_T = 2R_N
-    sp = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=10, amr_footprint=false)
+    sp = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=10, amr_footprint=false, ext_validity_check=false)
     @test ZL.is_deep(sp, 30) && !ZL.is_deep(sp, 20)
     lay = ZL.deep_zoom_layout(sp, R_N, 1.1R_T)
     rc = ZL.deep_rules_check(sp, lmax; padding=lay.padding, G=lay.G, l_top=lay.l_top, Rcov=lay.Rcov, R_T=lay.R_T)
@@ -168,15 +168,15 @@ end
     G2 = copy(lay.G); G2[lay.l_top-sp.levelmin+1] = 1.1 * lay.Rcov
     err = try; ZL.deep_rules_check(sp, lmax; padding=lay.padding, G=G2, l_top=lay.l_top, Rcov=lay.Rcov, R_T=lay.R_T); ""; catch e; sprint(showerror, e); end
     @test occursin("P1d production rules violated", err) && occursin("finest outside level $(lay.l_top)", err) && occursin("> 0.7", err)
-    sp6 = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(1.0, 1.0, 1.0)), levelmin=6, levelmax=lmax, n_amr=3, amr_footprint=false)
+    sp6 = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(1.0, 1.0, 1.0)), levelmin=6, levelmax=lmax, n_amr=3, amr_footprint=false, ext_validity_check=false)
     err6 = try; ZL.deep_zoom_layout(sp6, R_N, R_T); ""; catch e; sprint(showerror, e); end
     @test occursin("root level", err6) && occursin("levelmin = 6", err6)
     # shallow hierarchies keep the old rule (no pad 16 / 0.7)
-    sps = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(1.0, 1.0, 1.0)), levelmax=18, n_amr=3, amr_footprint=false)
+    sps = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(1.0, 1.0, 1.0)), levelmax=18, n_amr=3, amr_footprint=false, ext_validity_check=false)
     @test ZL.deep_zoom_layout(sps, 100 * L / 2.0^18, 300 * L / 2.0^18).padding >= 8
     # --- lattice subtraction (CPU Float64: the unperturbed reference is the same arithmetic => exactly zero for the uniform lattice)
     lm = 20; dxl = L / 2.0^lm; RN = 50dxl; RT = 2RN
-    spl = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lm, n_amr=3, amr_footprint=false)
+    spl = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lm, n_amr=3, amr_footprint=false, ext_validity_check=false)
     layl = ZL.deep_zoom_layout(spl, RN, RT)
     ns = ZL.nested_synthetic(; L, lmax=lm, levelmin=7, E_f=layl.E_f, padding=layl.padding, order=2, bulk=[0.4 0.03; -0.2 0.0; 0.1 0.0])
     NS = ZL.nested_setup(ns.src; R_N=RT, w=RT, h_top=layl.h_top, t=layl.t, mean_psi=ZL.nested_mean_psi(ns.src, RT), l_max=6, R_out=0.3L, t_out=0.05L)
@@ -223,4 +223,23 @@ end
         @test length(bl) < 0.6 * count(>(0), want)
         @test maximum(b[1] for b in bl) == sizes[end]
     end
+end
+
+
+@testset "deepzoom P9c: Φ_ext validity is a hard layout rule" begin
+    ZL = ZoomLPT
+    # T4-like: R_f = 18 h, R_T = 29.4 h, 4 tiers -> h_top = 8 h, R_S = 48 h < 14 h_top: refused with the numbers
+    h = 1 / 512
+    err = try; ZL.many_level_layout(; R_f=18h, R_T=29.4h, dx_f=h, L=1.0, n_tiers=4, levelmin=3, deep_pad=1); ""; catch e; sprint(showerror, e); end
+    @test occursin("validity radius of Φ_ext", err) && occursin("13.9", err)
+    # the override (debugging) skips the rule
+    err2 = try; ZL.many_level_layout(; R_f=18h, R_T=29.4h, dx_f=h, L=1.0, n_tiers=4, levelmin=3, deep_pad=1, check_ext=false); ""; catch e; sprint(showerror, e); end
+    @test !occursin("Φ_ext", err2)
+    # microhalo-like: 60 cells in R_f, 5 doubling tiers: h_top = 16 d_0, R_S = 98 h_top: passes; NB >= 64
+    d0 = 1024.0 / 2.0^34
+    v = ZL.many_level_layout(; R_f=60d0, R_T=960d0, dx_f=d0, L=1024.0, levelmin=8)
+    @test v.J == 5 && v.NB >= 64 && v.R_union_min < v.R_valid
+    @test_throws ErrorException ZL.ext_validity_check(; h_top=1.0, R_S=15.0, t=4.0, n_amr=3)
+    @test ZL.ext_validity_check(; h_top=1.0, R_S=40.0, t=4.0, n_amr=3).ok
+    @test ZL.ext_validity_check(; h_top=1.0, R_S=5.0, t=4.0, n_amr=0).ok          # no refinement: no rule
 end

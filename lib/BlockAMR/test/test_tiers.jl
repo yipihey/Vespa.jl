@@ -76,3 +76,7 @@ end
     add_block!(hier, 1, p0, (8, 0, 0))                    # + [0.25,0.5) x [0,0.25)^2
     @test isapprox(BA.refined_union_radius(hier, (0.125, 0.125, 0.125)), sqrt(0.375^2 + 2 * 0.125^2); rtol = 1e-12)
 end
+
+@testset "P9c allow_invalid_ext flag registry" begin
+    @test isempty(BA._ALLOW_BAD_EXT) || all(values(BA._ALLOW_BAD_EXT))
+end

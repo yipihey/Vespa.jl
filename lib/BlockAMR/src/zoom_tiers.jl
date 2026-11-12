@@ -11,6 +11,7 @@
 #   3. CONTAMINATION DIAGNOSTICS: `tier_contamination` (coarse mass/count/nearest distance within given radii of a centre) and `tier_refined_overlap`.
 
 const _TIERS = IdDict{Any,Any}()
+const _ALLOW_BAD_EXT = IdDict{Any,Bool}()      # HybridZoom(...; allow_invalid_ext = true): debugging override of the Φ_ext validity error
 
 "One softened group: particles (device indices) of one sub-point count ns."
 struct TierGroup{I,O}

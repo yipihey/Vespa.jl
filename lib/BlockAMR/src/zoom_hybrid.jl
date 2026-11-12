@@ -103,7 +103,7 @@ DM-only hybrid zoom state.  Particles at scale factor `a0` are given EITHER
 """
 function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x = nothing, p = nothing, x_rel = nothing, p_rel = nothing, V, a0,
                     mode::Symbol = :frame, gradient::Symbol = :native, amr_levels::Int = 0, mg::NamedTuple = (;),
-                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing)
+                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing, allow_invalid_ext::Bool = false)
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
     gradient in (:native, :fd4) || error("gradient must be :native or :fd4")
     N = hier.nbase[1]; L = spec.L; be = hier.be
@@ -129,10 +129,12 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
     parts = (px = dev(u[1, :]), py = dev(u[2, :]), pz = dev(u[3, :]), vx = dev(v[1, :]), vy = dev(v[2, :]), vz = dev(v[3, :]))
     hz.Wq .= Wq; hz.xcq .= xq0; hz.x0q .= xq0
     hz.W .= hz.q_c .+ Wq; hz.pf .= pf; hz.xc .= hz.q_c .+ xq0; hz.D = D; hz.started = true
-    return HybridZoom(hier, parts, hz.mass, spec, iso, N, L, mode, gradient, hz.rho, hz.rhos, hz.rhoext, hz.φ, hz.g1, hz.g2, hz.g3,
+    hz2 = HybridZoom(hier, parts, hz.mass, spec, iso, N, L, mode, gradient, hz.rho, hz.rhos, hz.rhoext, hz.φ, hz.g1, hz.g2, hz.g3,
                       hz.ax, hz.ay, hz.az, hz.bad, hz.a, hz.W, hz.pf, hz.xc, hz.D, false, true, true, true, true,
                       amr_levels, hz.phase, mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm,
                       hz.q_c, hz.Wq, hz.xcq, hz.x0q, NTuple{4,Float64}[])
+    allow_invalid_ext && (_ALLOW_BAD_EXT[hz2] = true)
+    return hz2
 end
 
 """
@@ -182,7 +184,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         Rev = max(Rev, Rb + 4 / N)
         # ADR-0008 P9c: Φ_ext is an interior multipole expansion, valid only inside the sphere free of explicit sources (≈ the taper's inner radius).  A refined union that reaches beyond it puts the
         # divergent series into the Dirichlet rings of the refined levels (observed: bulk force errors of 1e-2 and runaway particles).  Keep the level-1 footprint inside `hole.rl`.
-        Rb > sp.hole.rl && @warn "HybridZoom: the refined union reaches r = $(round(Rb * L, sigdigits = 4)) from the expansion centre but Φ_ext is valid only to $(round(sp.hole.rl * L, sigdigits = 4)) (hole.rl): refined-level forces are WRONG; reduce the refined footprint (h_top, policy zoom_r)" maxlog = 1
+        Rb > sp.hole.rl && !get(_ALLOW_BAD_EXT, hz, false) && error("HybridZoom: the refined union reaches r = $(round(Rb * L, sigdigits = 4)) from the expansion centre but Φ_ext is valid only to $(round(sp.hole.rl * L, sigdigits = 4)) (hole.rl): refined-level forces are WRONG; reduce the refined footprint (larger topgrid resolution / fewer AMR levels, policy zoom_r), or pass allow_invalid_ext = true to HybridZoom for debugging (ADR-0008 P9c)")
     end
     fill!(hz.bad, Int32(0))
     tiers = get(_TIERS, hz, nothing)                     # ADR-0008 P9 (opt-in): cube-averaged force of the coarse tiers
