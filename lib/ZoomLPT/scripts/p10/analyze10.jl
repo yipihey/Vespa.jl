@@ -100,6 +100,7 @@ for v in VARS, z in OUT_Z
     (v == "H1" || !haskey(runs, v)) && continue
     r = get_(v, z); @printf io "| %s | %.0f | %.4f | %.4f | %.4f | %.4f | %.4f |\n" v z r.rel.C1 r.rel.C2 r.rel.C4 r.rel.C5 r.rel.C6
 end
+println(io, "\nQ8 (H_v vs the all-fine control H1, thresholds as Q3): ", join((let ok = all(z -> (r = get_(v, z); t = THR[z]; r.rel.C1 <= t.C1 && r.rel.C4 <= t.C4 && r.rel.C5 <= THR_C5 && r.rel.C6 <= THR_C6 && (!evalC2(r) || r.rel.C2 <= t.C2)), OUT_Z); "$v=$(ok ? "PASS" : "FAIL")" end for v in VARS if v != "H1" && haskey(runs, v) && haskey(runs, "H1")), ", "))
 println(io, "\nContamination (coarse = block > 1; about the parent centre):\n")
 println(io, "| variant | z | coarse within R200 | within 2 R200 | within R_f (n, mass frac) | nearest coarse [cells] | mass drift |\n|---|---|---|---|---|---|---|")
 for v in VARS, z in OUT_Z

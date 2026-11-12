@@ -7,7 +7,7 @@ const BA = BlockAMR; const ZL = ZoomLPT
 include(joinpath(@__DIR__, "common_h10.jl"))
 const LATHOLE = get(ENV, "P10_LATHOLE", "1") == "1"; const TIERREF = get(ENV, "P10_TIERREF", "1") == "1"
 const NDYN = parse(Int, get(ENV, "P10_NDYN", "0"))
-const SUF = (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
+const SUF = (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
 const al = step_list(); const nst = length(al)
 const outk = Dict{Int,Int}(); for (j, z) in enumerate(OUT_Z); outk[argmin(abs.(al .- 1 / (1 + z)))] = j; end
 be = BA.backend(:cuda)
@@ -20,7 +20,7 @@ function run_one(name)
     end
     n = length(ic.V); qc = tab.q_c
     # DESIGN RULE (found in P9b): h_top = the OUTERMOST tier's block, so the particle set's outer boundary lies on level 0 (the zone-S shell is deposited at topgrid resolution); inner tiers refine one level per halving
-    h_top = H_MESH * maximum(ic.sizes); nam = round(Int, log2(maximum(ic.sizes)))
+    h_top = H_MESH * max(maximum(ic.sizes), HTOP_CELLS); nam = round(Int, log2(h_top / H_MESH))      # P10: the H1 control uses the same topgrid (h_top = 4 cells, 2 static levels) as H2/H3
     Rcov = tab.R_S + 0.5 * tab.taper_t + 2h_top
     NB = parse(Int, get(ENV, "P10_NB", string(16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16)))); L = NB * h_top
     mtier = Int8[round(Int, log2(Int(s))) for s in ic.size]
@@ -38,7 +38,7 @@ function run_one(name)
     it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
     pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = 3.0, nbuf = parse(Int, get(ENV, "P10_NBUF", "2")), every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)
     t0 = time()
-    hz = HybridZoom(hier, spec, it; x = ic.x, p = ic.p, V = ic.V, a0 = al[1], mode = :frame, gradient = :native, amr_levels = lmax, policy = pol, regrid_every = 4,
+    hz = HybridZoom(hier, spec, it; x = ic.x, p = ic.p, V = ic.V, a0 = al[1], mode = :frame, gradient = Symbol(get(ENV, "P10_GRAD", "native")), amr_levels = lmax, policy = pol, regrid_every = 4,
                     mg = (ncycle = 12, mgeps = 1e-5))
     BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = (rtier .== 0) .& (mtier .== 0))
     TIERREF && lmax > 0 && BA.set_tier_refinement!(hz, d_tier; rtier)
@@ -48,11 +48,18 @@ function run_one(name)
     LATHOLE && BA.set_lattice_hole!(hz, qrel)
     lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end        # one regrid refines one level deeper
     BA.hybrid_compute_accel!(hz, al[1]); CUDA.synchronize()
+    # identity checks at a_start (Q1/ADR): <p'>/|p_f| (V-weighted mean momentum minus frame momentum) and <g'>/|g_f| (V-weighted mean total acceleration, frame force included)
+    let (D_, xcq_, pf_, gf_, dq_) = BA._frame(spec, al[1]), w_ = ic.V ./ sum(ic.V)
+        Aall = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+        pmean = ic.p * w_ .- collect(pf_); gmean = Aall * w_
+        global ID_PP = norm(pmean) / norm(collect(pf_)); global ID_GG = norm(gmean) / norm(collect(gf_))
+        say(@sprintf("  IDENTITY a_start: <p'>/|p_f| = %.3e   <g'>/|g_f| = %.3e   (|p_f| = %.4e, |g_f| = %.4e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_))))
+    end
     tier_nsoft = BA.get_tiers(hz).nsoft
     live = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]
     say(@sprintf("%s%s: %d particles (mass tiers %s, refinement tiers %s), lj = %s, static levels %d, live blocks per level %s, softened %d, setup %.1f s", name, SUF, n,
                  string([count(==(t), mtier) for t in 0:ntier-1]), string([count(==(t), rtier) for t in 0:ntier-1]), string(lj), lstat, string(live), tier_nsoft, time() - t0))
-    if TIERREF && lmax > 0
+    if TIERREF && lmax > 0 && maximum(rtier) > 0
         v0 = BA.tier_refine_violations(hz)
         say(@sprintf("  IC-time refinement check: tier-j particles in tiles finer than l_j: count %s of %s (frac %s); by-tier x level matrix %s", string(v0.count), string([count(==(t), rtier) for t in 0:ntier-1]), string(round.(v0.frac, digits = 3)), string(v0.by_tier)))
     end
@@ -64,7 +71,7 @@ function run_one(name)
             wall[i+1] = time() - tl[]; tl[] = time(); last_i[] = i + 1
             if haskey(outk, i + 1)
                 pos_out[:, :, outk[i+1]] = Float32.(BA.hybrid_positions(h))
-                TIERREF && lmax > 0 && push!(viol, (OUT_Z[outk[i+1]], BA.tier_refine_violations(h)))
+                TIERREF && lmax > 0 && maximum(rtier) > 0 && push!(viol, (OUT_Z[outk[i+1]], BA.tier_refine_violations(h)))
             end
             if get(ENV, "P10_DEBUG", "0") == "1" && i % 4 == 0
                 u = hcat([Float64.(BA.to_host(getfield(h.parts, f))) for f in (:px, :py, :pz)]...)'; v = hcat([Float64.(BA.to_host(getfield(h.parts, f))) for f in (:vx, :vy, :vz)]...)'
@@ -83,7 +90,7 @@ function run_one(name)
         for (z, v) in viol; h[@sprintf("viol_frac_z%.0f", z)] = v.frac; h[@sprintf("viol_count_z%.0f", z)] = v.count; h[@sprintf("viol_by_tier_z%.0f", z)] = v.by_tier; end
         a = attrs(h); a["variant"] = name; a["fail_msg"] = fail; a["fail_step"] = isempty(fail) ? 0 : last_i[]; a["last_step_done"] = last_i[] - 1; a["mass_drift"] = m1 / m0 - 1
         a["wall_run_s"] = sum(wall); a["n_particles"] = n; a["nsoft"] = tier_nsoft; a["lathole"] = LATHOLE ? 1 : 0; a["tierref"] = TIERREF ? 1 : 0; a["NB"] = NB; a["h_top"] = h_top; a["n_amr_static"] = lstat
-        a["gpu_mem_gib"] = (CUDA.total_memory() - CUDA.free_memory()) / 2^30
+        a["identity_pp"] = ID_PP; a["identity_gg"] = ID_GG; a["gpu_mem_gib"] = (CUDA.total_memory() - CUDA.free_memory()) / 2^30
     end
     mv(out * ".tmp", out; force = true)
     say(@sprintf("%s: %d steps, %.1f s (%.3f s/step), mass drift %.1e %s", basename(out), last_i[] - 1, sum(wall), sum(wall) / max(1, last_i[] - 1), m1 / m0 - 1, isempty(fail) ? "" : "[FAILED]"))
