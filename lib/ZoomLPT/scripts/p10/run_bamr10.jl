@@ -7,7 +7,7 @@ const BA = BlockAMR; const ZL = ZoomLPT
 include(joinpath(@__DIR__, "common_h10.jl"))
 const LATHOLE = get(ENV, "P10_LATHOLE", "1") == "1"; const TIERREF = get(ENV, "P10_TIERREF", "1") == "1"
 const NDYN = parse(Int, get(ENV, "P10_NDYN", "0"))
-const SUF = (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
+const SUF = (get(ENV, "P10_HTOP_EXACT", "0") == "1" ? "_ex" : "") * (get(ENV, "P10_TRIM", "0") == "1" ? "_trim" * get(ENV, "P10_MARG", "") : "") * (HTOP_CELLS != 4.0 ? "_ht$(Int(HTOP_CELLS))" : "") * (get(ENV, "P10_T", "f16") == "f32" ? "_f32" : "") * get(ENV, "P10_TABLE_TAG", "") * (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
 const al = step_list(); const nst = length(al)
 const outk = Dict{Int,Int}(); for (j, z) in enumerate(OUT_Z); outk[argmin(abs.(al .- 1 / (1 + z)))] = j; end
 be = BA.backend(:cuda)
@@ -20,7 +20,7 @@ function run_one(name)
     end
     n = length(ic.V); qc = tab.q_c
     # DESIGN RULE (found in P9b): h_top = the OUTERMOST tier's block, so the particle set's outer boundary lies on level 0 (the zone-S shell is deposited at topgrid resolution); inner tiers refine one level per halving
-    h_top = H_MESH * max(maximum(ic.sizes), HTOP_CELLS); nam = round(Int, log2(h_top / H_MESH))      # P10: the H1 control uses the same topgrid (h_top = 4 cells, 2 static levels) as H2/H3
+    h_top = H_MESH * (get(ENV, "P10_HTOP_EXACT", "0") == "1" ? HTOP_CELLS : max(maximum(ic.sizes), HTOP_CELLS)); nam = round(Int, log2(h_top / H_MESH))      # P10: the H1 control uses the same topgrid (h_top = 4 cells, 2 static levels) as H2/H3
     Rcov = tab.R_S + 0.5 * tab.taper_t + 2h_top
     NB = parse(Int, get(ENV, "P10_NB", string(16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16)))); L = NB * h_top
     mtier = Int8[round(Int, log2(Int(s))) for s in ic.size]
@@ -41,7 +41,7 @@ function run_one(name)
     hz = HybridZoom(hier, spec, it; x = ic.x, p = ic.p, V = ic.V, a0 = al[1], mode = :frame, gradient = Symbol(get(ENV, "P10_GRAD", "native")), amr_levels = lmax, policy = pol, regrid_every = 4,
                     mg = (ncycle = 12, mgeps = 1e-5))
     BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = (rtier .== 0) .& (mtier .== 0))
-    TIERREF && lmax > 0 && BA.set_tier_refinement!(hz, d_tier; rtier)
+    TIERREF && lmax > 0 && BA.set_tier_refinement!(hz, d_tier; rtier, (get(ENV, "P10_TRIM", "0") == "1" ? (; r_out = ic.r_out, nbuf = parse(Int, get(ENV, "P10_NBUF", "2")), marg_fac = parse(Float64, get(ENV, "P10_MARG", "1"))) : (;))...)
     if !TIERREF   # fine-tier-only static mesh: the P6a path (static_parts = the tier-0 particles at every level)
         BA.get_tiers(hz)
     end

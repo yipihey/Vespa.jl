@@ -239,7 +239,7 @@ end
 `d_tier[j+1]` = block side of tier j (h⁻¹Mpc).  Requires `set_tiers!` first.  Returns `lj` and `lstatic`; build the policy with
 `BlockRefinementPolicy(...; dm_criterion = true, must_refine_lmax = lstatic, lmax = lstatic + ndyn)` and `hz.amr_levels = lmax`.  The existing dynamic refinement on tier 0 acts at l ≥ lstatic (via `hz.fine_idx`).
 """
-function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2)
+function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 1.0)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("set_tier_refinement!: call set_tiers! first")
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))      # refinement tier: the radial shell a particle sits in (skin singles carry the tier of their shell)
     be = hz.hier.be; htop = hz.L / hz.N
@@ -253,7 +253,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
             ids = findall(t -> lj[Int(t)+1] >= l + 1, rt)
             isempty(ids) && (ids = findall(==(0), rt))
             if r_out !== nothing                  # trim the outer rim of the outermost driving tier by the footprint spill (tile of level l + dilation), so the refined union stops at the tier boundary
-                jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+                jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
                 rad = [sqrt((Float64(pxh[i]) - 0.5)^2 + (Float64(pyh[i]) - 0.5)^2 + (Float64(pzh[i]) - 0.5)^2) * hz.L for i in ids]
                 keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
                 any(keep) && (ids = ids[keep])

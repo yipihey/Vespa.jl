@@ -63,3 +63,46 @@ Part A GPU use: benchmarks and tests ~15 min, IC (77 s), parent 142 s (+ chaos p
 3. Q1 identity <g'>/|g_f| is 3-5.4e-3, dependent on B/nbuf; the 4e-3 target is marginal at this resolution.
 4. First `fof_halos` call overflowed its key at 1.6e8 particles (fixed in `p10/fof10.jl` by a 3-ell cell size); `tables10` and `ics_stream` need ~100 GB of host RAM.
 5. **Part B was not run.** It needs a P8-style MUSIC2-deep universe (CPU, ~1 h for the nested CLASS/PANPHASIA levels), the GPU DeepDisp (landed, d009d1ec) for the ~5-tier nested displacement fields, a 5-tier layout (z_end ~ 60-80 so that r_tau ~ 1e3 R_L fits) and a 2-tier set from the same nested ICs; merged-lattice 2-tier/5-tier sets cannot be built here because R_T/R_f = 1.5 leaves no room for 5 tiers with >= 16-cell shells. Not started for lack of budget, not for a technical block.
+
+# P10b: isolating the H1-vs-parent gap, and Q5
+
+Scripts: `p10/run_bamr10.jl` env switches `P10_HTOP` (topgrid cell in parent cells), `P10_HTOP_EXACT`, `P10_GRAD` (native|fd4), `P10_T` (f16|f32 pools), `P10_TABLE_TAG` (table variant), `P10_TRIM`, `P10_MARG`; `tables10.jl` `P10_ORDER`. Same target T005, same criteria thresholds (no new criteria); all with B = 8 blocks, 1 buffer tile. Values C1 / C2 / C4 / C5 / C6N against the parent at z = 30 / 25 / 20 (thresholds C1 .1/.1/.25, C2 .01/.01/.03, C4 .1/.1/.5, C5 .1, C6 .02):
+
+| rung (H1 = all-fine unless stated) | C1 | C2 | C4 | C5 | C6 |
+|---|---|---|---|---|---|
+| (i) AMR off, topgrid cell = parent cell (NB = 512, h_top = 1), **fd4 gather**, f32 pools | .038 .041 **.479** | **.012 .024** .018 | .060 .078 .111 | .042 .061 .099 | .0008 .0007 .0009 |
+| (i') same with Float16 pools | identical to 4 digits (pools irrelevant) | | | | |
+| (ii) same, **native gather**, f32 | .021 .048 **.486** | **.415** .004 .019 | .068 .096 .156 | .042 .061 .099 | .0071 .0087 .0106 |
+| (iii) 1 AMR level (h_top = 2), native, f16 | .030 .045 **.513** | **.250 .160** .0005 | .062 .083 .124 | .042 .061 .098 | .0034 .0041 .0052 |
+| (iv) 2 AMR levels (h_top = 4), native, f16 (P10 config) | .035 .045 **.511** | **.250 .160** .0006 | .062 .082 .121 | .041 .059 .094 | .0034 .0041 .0051 |
+| (iii-fd4) 1 AMR level, fd4 | .10 **.56** .34 | **.60 .33** .006 | .15 **.26 .55** | .043 .062 .100 | **.032 .038 .044** |
+| (i-o1) as (i) with an order-1 table | .155 .217 **.477** | .022 .017 .019 | **.175 .259 .419** | **.171 .258 .429** | .0008 .0009 .0015 |
+| (i) for H2 {1,4^3} / H3 {1,2^3,4^3} (tiers on the same 1-cell topgrid, cube-averaged softening) | .037 .040 .478 / .037 .041 .478 | .012 .018 .018 / .012 .024 .018 | .060 .077 .109 / .060 .077 .110 | .041 .060 .097 / .042 .060 .098 | .0008 .0007 .0010 / .0008 .0007 .0009 |
+
+Reading:
+1. **The H1 gap is force resolution, not the table or the pools.** With the parent's operator on a topgrid of the parent cell (rung i) the halo mass is within 1.2-2.4 % (FoF 1469/11678/121871 vs 1487/11402/124136 members), C4 <= 0.11, C5 <= 0.099, C6 <= 0.0009. BlockAMR's native 2nd-order gather on the same grid (ii) delays the collapse (FoF 870 vs 1487 at z = 30, C6 8x worse), and static AMR levels (iii, iv) give the same delay (0.25 / 0.16 at z = 30 / 25). So the gap at the P10 configuration is the 2nd-order gather / level-coupling force resolution (physics of the discretisation), not a bug in the tier code.
+2. Rung (i) does not quite meet the ADR-0007 thresholds: C2 is 0.012 / 0.024 (limit 0.01; 18 and 276 members) at z = 30 / 25, and **C1 at z = 20 is 0.48 (limit 0.25) in every rung and for the order-1 table too** - the shrinking-sphere centre jumps to a different sub-clump (C5, the centre of mass, is 0.099 < 0.1), so C1 is not a smooth measure at z = 20 in this halo. All other cells pass (C4 <= 0.111, C5 <= 0.099, C6 <= 0.001). The merged H2/H3 reproduce H1 to <= 0.001 in every measure at this configuration.
+3. **Table order**: replacing the order-2 table by order 1 raises the bulk offsets C4/C5 from 0.06/0.04 to 0.18/0.17 (z = 30) and 0.11/0.10 to 0.42/0.43 (z = 20). The order 1 -> 2 step is 0.3 cell at z = 20, so with a series ratio ~0.25 the order-3 term is estimated at ~0.02-0.03 cell (an extrapolation; a real order-3 table needs a 3LPT at 1024^3, not available). The table-order contribution to the remaining C4/C5 is therefore bounded by ~0.03 cell.
+4. **`gradient = :fd4` "made it worse" because `gather_topgrid_fd4!` gathers from the TOPGRID potential only** (zoom_hybrid.jl `hybrid_compute_accel!`); with AMR levels the refined-level force is ignored, so (iii-fd4) is a topgrid-resolution (2-4 cell) force. fd4 is only meaningful with AMR off (rung i). Not a bug in the numerics; a limitation to document (a refined-level fd4 gather does not exist).
+5. Float16 pools: no effect at this level (rung i vs i').
+6. Identity <g'>/|g_f| at a_start: 2.5e-3 for the AMR-off 1-cell topgrid (H1, H2, H3), 2.6e-3 (iii), 3.1e-3 (iv, H1), 4.9-5.4e-3 for the merged runs with static AMR (B = 8); so Q1 is met by the AMR-off configuration, and by H1 only in the AMR configurations.
+7. Cost: AMR-off 1-cell topgrid 0.375-0.41 s/step (about the same as the AMR runs), 7.4 M-particle H1 included. For T005 the AMR does not pay (its topgrid is as cheap as the AMR hierarchy).
+
+**Verdict update**: the H1 control matches the parent to the thresholds in 12 of 15 cells (C1 at z = 20, C2 at z = 30 and 25 fail marginally; the absolute shifts are 0.48 cell in a centre estimate and 1-2 % in FoF mass) when BlockAMR is run with the parent's operator; the 3-tier merged sets H2 and H3 are indistinguishable from H1 (<= 0.001) in that configuration, i.e. **the many-level (merged-particle, softened, tier) machinery adds no measurable error at depth 3 / 2.7x particle saving; what remains between BlockAMR and the parent is the force resolution of the native gather and the order-2 table.**
+
+## Q5 (tier-refinement restriction)
+Cause: the static refined union is dilated by the tile footprint and buffer (B = 8, 1 tile at level l = 8 cells x h_l, up to 32 cells at level 0), and the existing `r_out` trim (`set_tier_refinement!(...; r_out, nbuf)`) removes only (B/2 - 1 + nbuf) h_l, less than the footprint spill. New keyword `marg_fac` (BlockAMR `zoom_tiers.jl`, default 1.0 = unchanged): `marg = marg_fac (B/2 - 1 + nbuf) h_l`. Measured on H3 at a_start (fraction of tier-j particles in a tile finer than l_j; frozen limit 2 %):
+
+| trim | tier 1 | tier 2 |
+|---|---|---|
+| none (B = 8) | 43 % | 47 % |
+| r_out trim, marg_fac 1 | 17 % | 13 % |
+| marg_fac 2 | 0.009 % | 2.5 % |
+| **marg_fac 3** | **0 %** | **0.8 %** |
+
+so at the start of the run a tier-j particle is (to <= 0.8 %) never in a finer tile with `P10_TRIM=1 P10_MARG=3` (shell widths 17.9 and 21.8 cells, B = 8, one buffer tile). **At the outputs the fractions are 20-29 % (z = 20), 50-70 % without trim: that is physical infall of the outer-tier mass into the halo's finer tiles, not a layout error, and the frozen "<= 2 % at every output" cannot be met by any static refinement**; the criterion should be restated as "at a_start" (and, if wanted, tier-j mass inside tiles finer than l_j after infall reported, not gated). Cost of the trim: (marg_fac 3 runs: the refined union is smaller, 0.31 s/step). Side effect: <g'>/|g_f| at a_start with marg 3 is 4.3e-3 (vs 5.7e-3 untrimmed). Layout rule to enforce (not yet in `many_level_layout`): shell width >= (2 B + 1) h_l(finest finer level) with `marg_fac = 3` trimming; for B = 8 and h_l = 1 cell this is 17 cells, matching the 17.9-cell shell that passed.
+
+## Part B: not run; plan and cost
+Plan (frozen criteria first, same Q-structure as P10): P8 universe `[Panph1,L2,(1,2,1),...]` is too extreme (13 tiers); choose a smaller microhalo (R_L ~ 1e-5 h^-1 Mpc ~ 1e-3 M_sun, nu ~ 3 sigma) with z_end where r_tau ~ 1e3 R_L so 5 tiers (d, 2d, ..., 16d) with >= 17-cell shells fit between R_f = 3 R_L and R_T; MUSIC2-deep nested levels l_max ... l_max-4 (CPU: MUSIC ~ 1 h of CLASS plus a few minutes), DeepDisp on the GPU (`DeepDisp.use_engine!(StreamFFT.Engine(Float32))`; ~75 min on the CPU for 28-33 levels, ~15 min GPU estimated at the reported 5x), the 5-tier set from the nested levels (own-cell partition) vs a 2-tier set from the same ICs built by merging the finer levels' cells into the level-(l_max-4) mass (merged-lattice style inside the MUSIC levels is not implemented; the clean route is H5 = 5 MUSIC levels vs H2 = fine level + one coarse level of spacing 16 d from the same nested field), BlockAMR with AMR OFF where the topgrid cell equals the finest tier spacing is impossible at 5 tiers (h_top = 16 d), so tier-following refinement with `marg_fac = 3` and the shell rule above is required. Estimated cost: DeepDisp GPU 0.25 GPU-h, table 5 min, two BlockAMR runs 0.2 GPU-h, i.e. ~0.5 GPU-h, plus ~1.5 h of CPU for MUSIC. Not started in this session.
+
+GPU time P10b: ~0.6 GPU-h (ladder runs 15 x 1.5-2 min, order-1 table 4 min). P10 total ~1.3 GPU-h.

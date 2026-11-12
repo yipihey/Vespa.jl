@@ -6,7 +6,8 @@ const TARGET = get(ENV, "P10_TARGET", "T001"); const ZEND = parse(Float64, get(E
 const HTOP_CELLS = parse(Float64, get(ENV, "P10_HTOP", "4"))
 const HD = joinpath(WL, "hybrid_" * TARGET); const ICDIR = joinpath(HD, "ics"); const RDIR = joinpath(HD, "runs"); const ADIR = joinpath(HD, "analysis")
 for d in (HD, ICDIR, RDIR, ADIR); mkpath(d); end
-const TABLE = joinpath(WL, "tables", @sprintf("%s_z%.0f_h%g.h5", TARGET, ZEND, HTOP_CELLS))
+const TABLE_H = parse(Float64, get(ENV, "P10_TABLE_H", "4"))      # h_top the table was generated for (taper t = 4 TABLE_H cells)
+const TABLE = joinpath(WL, "tables", @sprintf("%s_z%.0f_h%g%s.h5", TARGET, ZEND, TABLE_H, get(ENV, "P10_TABLE_TAG", "")))
 function target_rows()
     d, hd = readdlm(joinpath(WL, "rtau.csv"), ','; header = true); ci(nm) = findfirst(==(nm), vec(hd))
     row = first(i for i in axes(d, 1) if String(d[i, ci("target")]) == TARGET && Float64(d[i, ci("z_end")]) == ZEND && Float64(d[i, ci("tau")]) == TAU)

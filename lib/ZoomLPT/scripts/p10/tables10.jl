@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "common10.jl")); include(joinpath(@__DIR__, "ics_stre
 FFTW.set_num_threads(1)
 name = ARGS[1]; zend = parse(Float64, ARGS[2]); htop = length(ARGS) >= 3 ? parse(Float64, ARGS[3]) : 4.0
 tag = length(ARGS) >= 4 ? ARGS[4] : ""
+ORD = parse(Int, get(ENV, "P10_ORDER", "2"))
 d, hd = readdlm(joinpath(WL, "rtau.csv"), ','; header = true); ci(nm) = findfirst(==(nm), vec(hd))
 row = first(i for i in axes(d, 1) if String(d[i, ci("target")]) == name && Float64(d[i, ci("z_end")]) == zend && Float64(d[i, ci("tau")]) == 0.4)
 RN = Float64(d[row, ci("r_tau_cells")]) * H_MESH
@@ -35,8 +36,8 @@ D0 = ZL.growth_D(1 / (1 + ZSTART_PM); Ωm = OMEGA_M); D1 = ZL.growth_D(1 / (1 + 
 t_ = 4htop * H_MESH
 prov = Dict("target" => name, "z_end" => zend, "R_N" => RN, "panphasia_descriptor" => DESCRIPTOR, "shapes" => "StreamFFT psi1, psi2 (c2 = 3/7), k_c = 0.4 k_Nyq n = 6, LPT order 2", "h_top_cells" => htop)
 t0 = time()
-tab = ZL.generate_table(f; N_t = 16, Drange = (D0, D1), Omega_m = OMEGA_M, device = :gpu, lean = true, q_c = qc, R_N = RN, w = 0.64RN, t = t_, order = 2, k_c = kc, n = nfilt,
-                        l_max = 24, shapes = Pdev, provenance = prov,
+tab = ZL.generate_table(f; N_t = 16, Drange = (D0, D1), Omega_m = OMEGA_M, device = :gpu, lean = true, q_c = qc, R_N = RN, w = 0.64RN, t = t_, order = ORD, k_c = kc, n = nfilt,
+                        l_max = 24, shapes = Pdev[1:ORD], provenance = prov,
                         cosmology = Dict("sigma_8" => SIGMA8, "n_s" => 0.96822, "H0" => 67.742, "Omega_b" => 0.048891054, "transfer" => "CLASS"))
 tt = time() - t0
 ZL.write_table(path * ".tmp", tab); ZL.read_table(path * ".tmp"); mv(path * ".tmp", path)
