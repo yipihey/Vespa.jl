@@ -8,7 +8,7 @@ ENV["BAM_TCMB_FLOOR"] = "0"
 
 mutable struct Trk; a::Float64; v::Vector{Float64}; xe::Float64; end
 
-function build_gaszoom(icspath; vscale = 1.0, B = 8, dlna = 0.01, coarsen = 2, pad = 4, chem = (;), amr = 0, refine = nothing)
+function build_gaszoom(icspath; vscale = 1.0, zoom_r = 0.15, B = 8, dlna = 0.01, coarsen = 2, pad = 4, chem = (;), amr = 0, refine = nothing)
     ics = read_ics(icspath); th = read_thermo()
     ng = Int(ics.gas["n"]); dxg = ics.gas["dx"]; m = coarsen; nc = ng ÷ m; N = nc + 2pad; dx0 = m * dxg
     L = N * dx0           # topgrid domain: the gas cube padded by `pad` cells per side with the uniform outside state
@@ -24,11 +24,12 @@ function build_gaszoom(icspath; vscale = 1.0, B = 8, dlna = 0.01, coarsen = 2, p
     p_rel = a0 .* v ./ 100
     Vp = fill(dxl^3 * fc, size(x, 2))
     it = BlockAMR.isolated_topgrid(be, N, 1 / N)
-    spec = BlockAMR.ZoomSpec(; Ωm = gc.Ωb + gc.Ωc, L, frame_state = a -> (1.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+    spec = BlockAMR.ZoomSpec(; Ωm = (gc.Ωb + gc.Ωc) * parse(Float64, get(ENV, "P7C_GSCALE", "1")), L, frame_state = a -> (1.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
                            alm_at = D -> zeros(1), kick_factor = gc.kick, drift_factor = gc.drift, ext = nothing, hole = nothing, shell = nothing,
                            q_c = zeros(3), frame_rel = a -> (1.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
-    hz = HybridZoom(hier, spec, it; x_rel = x_rel, p_rel = p_rel, V = Vp, a0 = a0, mode = :frame, gradient = :native, amr_levels = amr,
-                    mg = (ncycle = 12, mgeps = 1e-5))
+    pol = amr > 0 ? BlockRefinementPolicy(; dthresh = 0.01, nbuf = 2, every = 4, lmax = amr, zoom_center = (0.5, 0.5, 0.5), zoom_r = zoom_r, zoom_lmin = 1) : nothing
+    hz = HybridZoom(hier, spec, it; x_rel = x_rel, p_rel = p_rel, V = Vp, a0 = a0, mode = :frame, gradient = :native, amr_levels = amr, ldm = amr,
+                    policy = pol, regrid_every = 4, mg = (ncycle = 12, mgeps = 1e-5))
     hz.use_ext = false; hz.use_hole = false; hz.use_shell = false
     # mask W: cell centres within R_ics of the target (same selection as the CDM lattice)
     Rics = ics.target["R_ics"]; W = zeros(Float32, N^3)
@@ -49,6 +50,7 @@ function build_gaszoom(icspath; vscale = 1.0, B = 8, dlna = 0.01, coarsen = 2, p
     δbc = cavg(δb); vcc = [cavg(vgc[d, :, :, :]) for d in 1:3]
     v0full = Tuple(ics.frame["v_bc"])
     for d in 1:3; vcc[d] .-= (1 - vscale) * v0full[d]; end      # vscale != 1: rescaled streaming (control run), cell fluctuations kept
+    get(ENV, "P7C_UNIFV", "0") == "1" && for d in 1:3; vcc[d] .= vscale * v0full[d]; end   # diagnostic: remove the IC velocity structure of the gas (uniform stream)
     v0 = vscale .* v0full; vb0 = BlockAMR.gas_code_velocity(gc, a0, v0)
     D0 = fill(fb, N, N, N); VX = fill(vb0[1], N, N, N); VY = fill(vb0[2], N, N, N); VZ = fill(vb0[3], N, N, N)
     ci = pad+1:pad+nc

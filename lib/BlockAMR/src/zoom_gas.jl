@@ -470,6 +470,11 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     # outside state: evolve to a_next first (its mid-point value defines the drag), boundary installed with the START state
     install_bc!(gs, a, a_next)
     o = gs.outside
+    if hz !== nothing && hz.policy !== nothing && hz.nstep % hz.regrid_every == 0          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
+        regrid!(hier, hz.policy; parts = hz.parts, mass_code = hz.mass)
+        hybrid_compute_accel!(hz, a)
+    end
+    hz !== nothing && (hz.nstep += 1)
     xe0 = gas_xe(gc, o)
     gs.drag && drag_snapshot!(hier)
     k = hz === nothing ? 0.0 : 1.5 * hz.spec.Ωm

@@ -40,28 +40,34 @@ function cube_vrel()
     pxh = [Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]; pvh = [Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:vx, :vy, :vz)]
     inb = trues(length(pxh[1])); for d in 1:3; ci = floor.(Int, pxh[d] .* N) .+ 1; inb .&= (ci .>= first(rng)) .& (ci .<= last(rng)); end
     vcdm = BlockAMR.gas_kms(gc, gs.a, ntuple(d -> mean(pvh[d][inb]), 3)); vgas = BlockAMR.gas_kms(gc, gs.a, ntuple(d -> sum(vx[d]) / sum(D[rng, rng, rng]), 3))
-    collect(vgas) .- collect(vcdm)
+    collect(vgas) .- collect(vcdm), collect(vcdm)
 end
-mutable struct Ode; a::Float64; v::Vector{Float64}; xe::Float64; end
-ode = Ode(gs.a, cube_vrel(), BlockAMR.gas_xe(gc, gs.outside))
-function ode_to!(a)
-    xe0 = ode.xe; xe1 = BlockAMR.gas_xe(gc, gs.outside); la0 = log(ode.a); la1 = log(a); n = max(1, ceil(Int, (la1 - la0) / 2e-4)); h = (la1 - la0) / n; la = la0; vv = ode.v
-    f(l, vv) = (aa = exp(l); xe = xe0 + (xe1 - xe0) * (l - la0) / (la1 - la0); g = BlockAMR.gas_drag_over_H(gc, aa, xe); t = drag_target(ics, aa); [-vv[d] - g * (vv[d] - t[d]) for d in 1:3])
+mutable struct Ode; a::Float64; v::Vector{Float64}; xe::Float64; u::Vector{Float64}; end
+_vr0, _u0 = cube_vrel()
+ode = Ode(gs.a, _vr0, BlockAMR.gas_xe(gc, gs.outside), _u0)
+# P7d: the relative-velocity law has the target (v_t - u_c) where u_c is the measured CDM cube-mean velocity relative to the static frame (gas and CDM share gravity, the drag acts on the gas only)
+hist = [(log(gs.a), BlockAMR.gas_xe(gc, gs.outside))]       # x_e(ln a) at every root step: Gamma ~ x_e changes by x4 in the first output interval (P7d: the first reference used 2 end points)
+function xe_at(l)
+    j = clamp(searchsortedlast(first.(hist), l), 1, length(hist) - 1); t = (l - hist[j][1]) / (hist[j+1][1] - hist[j][1]); hist[j][2] * (1 - t) + hist[j+1][2] * t
+end
+function ode_to!(a, unow)
+    la0 = log(ode.a); la1 = log(a); n = max(1, ceil(Int, (la1 - la0) / 2e-4)); h = (la1 - la0) / n; la = la0; vv = ode.v
+    f(l, vv) = (aa = exp(l); g = BlockAMR.gas_drag_over_H(gc, aa, xe_at(l)); t = drag_target(ics, aa); uu = ode.u .+ (unow .- ode.u) .* (l - la0) / (la1 - la0); [-vv[d] - g * (vv[d] - (t[d] - uu[d])) for d in 1:3])
     for _ in 1:n
         k1 = f(la, vv); k2 = f(la + h/2, vv .+ h/2 .* k1); k3 = f(la + h/2, vv .+ h/2 .* k2); k4 = f(la + h, vv .+ h .* k3)
         vv = vv .+ h/6 .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4); la += h
     end
-    ode.a = a; ode.v = vv; ode.xe = xe1; vv
+    ode.a = a; ode.v = vv; ode.u = copy(unow); vv
 end
 @printf("cube-mean gas-minus-CDM velocity at z0: %s km/s (frame.v_bc ball mean %s)\n", string(round.(ode.v; digits = 3)), string(round.(vref0; digits = 3)))
 print("   z  "); for g in groups; @printf(" g_c[%s]  s/s_pred", g[1]); end; println(" | rms(dc)  rms(db)  db/dc | |<v>_b-<v>_c| |v_ODE| dv/|v0|")
 rows = NamedTuple[]
 for z in zs
-    gaszoom_run!(gs, 1 / (1 + z))
+    gaszoom_run!(gs, 1 / (1 + z); callback = g -> push!(hist, (log(g.a), BlockAMR.gas_xe(gc, g.outside))))
     c, b, sc, sb = fields()
     cl = read_class(z); Tc = ratio(cl, kmag, :c); R = ratio(cl, kmag, :bc)
     cpred = (Tc ./ Tc0) .* c0
-    vrel = cube_vrel(); vod = ode_to!(gs.a); dvm = nv(vrel .- vod) / nv(vref0)
+    vrel, ucn = cube_vrel(); vod = ode_to!(gs.a, ucn); dvm = nv(vrel .- vod) / nv(vref0)
     @printf("%5d  ", z)
     gcs = Float64[]; sr = Float64[]
     for (nm, mk) in groups
