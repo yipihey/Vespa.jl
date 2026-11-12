@@ -277,3 +277,68 @@ negligible for the physics (power above 3 k_fs is < 1e-4 of the nocut value) but
 1. Displacements/velocities from MUSIC at depth (> level ~27) are roundoff; spectral per-level psi1 is validated (to 48), spectral psi2 is **not** done.
 2. The 2LPT sub-cube comparison of psi2 short modes remains to be done with a spectral psi2 (expected mismatch: long-mode tides, ~few %).
 3. Rehearsal used 1LPT, no baryons; a 64^3-patch variant and a z = 1000 table are straightforward.
+
+---
+
+# P1c: nested displacement solver (`scripts/deep_ics/deepdisp.jl`) - delta from MUSIC, psi1/psi2/T from a nested spectral solver
+
+Module `DeepDisp` (script module, not yet in `ZoomLPT.jl`: P2/P5 have modified `musicfields.jl`/`generator.jl`, so I kept the include out; it needs only `HDF5, FFTW, LinearAlgebra`).
+Files: `deepdisp.jl` (solver + `deepdisp_provider`), `deepdisp_tests.jl` (unit tests), `deepdisp_validate.jl` (modes `music`, `cube`, `scale`), `p1c_wimp.jl`, `p1c_sweep.jl`,
+`test_deepdisp_provider.jl`. Data and logs: `p1/p1c_*.txt`. Julia: one process `-t 8`; **FFTW must run with `FFTW.set_num_threads(1)`** (threaded plans segfault in `spawn_apply`, one crash seen).
+
+## P1c.1 What it computes
+Units: Mpc/h; delta = MUSIC `rho` at z_start (or `rho/D` = D=1; the solver is linear/quadratic so both work); psi_k = i k delta_k/k^2 (div psi1 = -delta), T_ij = k_i k_j delta_k/k^2 (= d_i d_j phi, tr T = delta),
+2LPT in the DiscoDJ/T0 convention div psi2 = -(3/14) S, S = (tr T)^2 - tr T^2 (psi2 carries the -3/7 weight; = MUSIC (2LPT - 1LPT) up to the FD source error).
+* Root (periodic, 128^3): FFT; S with the 3/2 rule. **Check against DiscoDJNative `compute_core` on a band-limited 64^3 field: psi1 4e-16, psi2 6e-16 (max relative error) - criterion 1e-9.**
+* Level l > lmin, domain-decomposition form with a smooth outside field (`deep_step`):
+  `psi_l = iso_l(delta_l) + Poly[ psi_{l-1} - iso_{l-1}(delta_{l-1} 1_fp) ]`, same for T, and for psi2 with the source `S_l` (from the FULL `T_l`) tapered at the patch edge.
+  `iso` = zero-padded spectral solve (pad = n/2); the coarse `iso` runs on a padded domain *physically identical* to the fine one (footprint +- pad), so the neutralising k=0 background and the periodic images cancel;
+  `Poly` = degree-10 tensor-Legendre fit on the whole footprint (the outside-source field is harmonic: smooth) evaluated at the fine cell centres.
+* Frame-relative storage: `psi'_l = psi_l - V_l`, `V_l` = psi_l at the cell containing the target, accumulated in Float64 (`V_l = V_{l-1} + increment`; converges to a constant: 5.716e-2 Mpc/h from level 22 on).
+
+### Why not the literal correction form (measured, level-20 finest patch vs MUSIC dx, 1 - C per shell k = 3 ... 24)
+| form | 1 - C |
+|---|---|
+| `psi_l = I[psi_{l-1}] + iso(delta_l - I[delta_{l-1}])`, I = Lagrange order 16 | 1e-2 ... 5e-2 (worst in the shells at 0.5-0.75 of the coarse Nyquist) |
+| `iso_l(delta_l) + I[psi_{l-1} - iso_{l-1}(delta_{l-1} 1_fp)]`, order 16 / order 4 | 2e-4 ... 4e-3 / 1e-4 ... 2e-3 |
+| same with the degree-10 polynomial instead of I (**final**) | 4e-8 ... 2e-6 (Nyquist shell 1.3e-4) |
+The interpolation operator I leaves images above the coarse Nyquist (Lagrange order 16: error 3e-8 / 7e-4 / 8e-2 at k = 0.25 / 0.5 / 0.75 of the coarse Nyquist) which cancel between `I[psi]` and `I[delta]` only for a perfectly band-limited I.
+Delta-leakage: with MUSIC's footprint restriction the coarse `delta` in the footprint is the block mean of the fine one; the low-k leakage of `delta - I[delta_c]` is (k h)^2/6 relative (1.6e-3 at 64 cells), harmless, but the image problem above is not. The padded edge error for a compact test source
+(`deepdisp_tests.jl`): central-half relative error vs pad = 2n: 3.8e-2 (pad 0), 1.8e-2 (n/6), 9e-3 (n/2), 4e-3 (n) - this is the single-solve edge error; in the decomposition form it cancels (below).
+Two pitfalls found on the way (both fixed in the code): (i) differing pad geometry of the two `iso` solves gives an isotropic tide error (the uniform neutralising background; gradient trace off by 0.028 against delta = -0.037);
+(ii) any extrapolation ring in the polynomial fit blows up at the patch edge (rms 7x MUSIC at the outer 4 cells): fit over the whole footprint (`bring = 0`). For psi2 the footprint integral of S is a boundary term, and `T_f` is unreliable in the edge cells:
+the source is tapered over `min(n/8, 12)` cells and the coarse source is subtracted with the block-averaged window.
+
+## P1c.2 Validation (criteria stated before the final runs)
+1. **Where MUSIC is reliable (level 20, 96^3 finest patch, vs MUSIC `dx`)**: short modes (shells k = 3 ... 24 of the central 64^3, degree-10 polynomial removed) 1 - C <= 1e-4, amplitude 1 +- 1e-3. Result: dx 4.8e-7, 7.9e-8, 1.5e-7, 2.1e-6, 2.2e-7, 1.1e-6 (Nyquist shell 1.3e-4); dz 4e-7 ... 5.7e-9 ... 1.2e-6; amp 1.0000 +- 2e-4. PASS.
+   Full field (smooth part included): rms difference 3.2 % (x), 4.9 % (z) of the rms; linear-gradient diagonal within 2-8 % (the smooth part carries the polynomial-fit uncertainty, see sweep).
+   psi2 vs MUSIC (2LPT-1LPT) on this *unfiltered* spectrum: 1 - C = 5e-4, 3e-4, 4e-4, 7e-4 (k <= 12), 3e-3 (12-16), 2e-2, 1.2e-1 (Nyquist); amplitude ratio 0.994 ... 1.02 for k <= 12 and then 1.09 ... 2.04: MUSIC's finite-difference 2LPT source droops at high k (T0 sec. 2b), the spectral one does not; window gradient of psi2 agrees (0.0022 vs 0.0022).
+   Root solve vs DiscoDJNative: 6e-16 (above).
+2. **At depth against the independent periodic sub-cube (b)** (cube 64^3 inside the 96^3 finest patch; spectral/MUSIC-unigrid psi1 of the sub-cube): same estimator and levels as P1b; criterion: as good as delta (1 - C of the delta comparison 1e-4 ... 1e-6 for k >= 6).
+   psi1 x, 1 - C for k = [3,4) [4,6) [6,8) [8,12) [12,16) [16,24) [24,32):
+   * L33: 7.7e-3, 1.1e-3, 1.7e-4, 2.3e-5, 5.7e-6, 1.7e-6, 4.2e-4 (amp 0.980 ... 1.001)
+   * L48: 4.6e-3, 1.5e-3, 1.8e-4, 3.5e-5, 6.5e-6, 2.0e-6, 7.0e-4 (amp 0.988 ... 1.000)
+   identical to the spectral-from-delta numbers of P1b (the lowest shells are the long-mode difference of (b)). T11: L33 9.5e-3, 6.7e-4, 1.1e-4, 9.2e-6, 1.5e-6, 3.1e-7, 3.3e-4. PASS (MUSIC's own displacement on the same patch: 1 - C = 0.3-0.99).
+   **psi2 short-short part**: against the bare sub-cube psi2 (spectral psi2 of delta_b) 1 - C = 0.2-0.43 and amplitude 0.52-0.78 (L33) - expected: the 2LPT source has the cross term 2 (dbar delta_b - Tbar_ij T_b,ij) between the cube-mean tide (L33: T = (0.043, -0.194, 0.046, 0.158, -0.029, 0.091); L48: (-0.215, -0.493, 0.014, 0.293, 0.013, 0.076)) and the short modes, comparable to the short-short term at z_start.
+   Adding this linear tidal coupling to the sub-cube result (`psi2_pred = psi2_b + (3/14) iso^-1 [2 (dbar delta_b - Tbar T_b)]`): 1 - C = 7.5e-2, 5.8e-2, 3.6e-2, 3.4e-2, 3.0e-2, 3.8e-2, 5.7e-2 (L33), 1.1e-2, 4.0e-3, 2.2e-3, 2.2e-3, 2.0e-3, 2.8e-3, 8.9e-3 (L48), amplitude 1.00 +- 0.05 (L33), 1.03-1.07 (L48). The remainder is the variation of the tide across the cube (L33's cube sits at a stronger tidal gradient). Criterion (short-short + linear tide to 10 %) PASS.
+3. **No roundoff turn-around** (L48, 42 levels, 45 s, 1 FFT thread): rms(psi') over each level patch [Mpc/h]: 6.5e-2 (L7), 7.2e-3 (L12), 5.2e-4 (L17), 3.1e-5 (L22), 1.2e-6 (L27), 4.8e-8 (L32), 2.1e-9 (L37), 1.0e-10 (L42), 5.2e-12 (L47), 3.9e-12 (L48); in cells: 0.08, 0.30, 0.68, 1.3, 1.6, 2.0, 2.9, 4.4, 7.4, 11 - i.e. `~ |T| x patch size` (|T| ~ 0.2-0.5 at the cube) and monotone, vs P1b where MUSIC's rms grew to 3.2 box units at level 47. rms(psi2')/cell: 3.5e-4 ... 0.66 (monotone). `|V|` constant to 12 digits below level 22 (Float64 chain exact).
+4. **WIMP microhalo rehearsal (levelmax 31, cell 0.0466 pc/h, 128^3 finest patch, cutoff table)**: solve 49 s for 25 levels; frame-relative rms(psi')/cell: 0.30 (L12), 0.68 (L17), 1.07 (L20), 1.49 (L23), 1.58 (L26), 2.6 (L29), 3.9 (L30), 6.4 (L31); rms(psi2')/cell 0.003 ... 0.22 (smooth, no spikes);
+   finest max |psi'| = 1.22e-6 Mpc/h = 26 cells over the 128-cell patch (tidal gradient x size), bulk V = (-0.0435, 0.0338, 0.0153) Mpc/h = 1.2e6 cells (the frame). T trace equals delta exactly; trace of the linear gradient of psi' (central half) 0.297 vs -mean(delta) 0.322 (8 %: the polynomial-fit uncertainty of the smooth part).
+
+## P1c.3 Sensitivity (level 20, finest patch; relative rms difference to the baseline pad = n/2, degree 10; psi1_x / psi2_x, raw | short part after deg-10 polynomial removal)
+pad n/4: 6.6e-4 | 2.2e-3, 9.6e-4 | 3.0e-3; pad n: 1.5e-3 | 2.0e-3, 1.8e-3 | 2.9e-3; degree 6: 7.0e-2 | 1e-14, 0.25 | 4.5e-2; degree 8: 7.6e-2 | 1e-14, 0.11 | 3.2e-2; degree 12: 5.4e-2 | 1.7e-3, 0.18 | 3.5e-2;
+taper 6: 0 | 0 for psi1, 2.3e-2 | 9.3e-3 for psi2. (Degree 14 on the small footprints is unstable - Runge: the degree is capped by the number of fit points and should stay <= 12.)
+Short modes: insensitive (2e-3 amplitude = 2e-6 in 1 - C). **The smooth part (the tide-gradient across the finest patch, which dominates the raw rms) is uncertain at 3-8 % for psi1 and 10-25 % for psi2** (the psi2 smooth part is itself ~1 % of psi1).
+
+## P1c.4 Provider interface and the shallow cross-check with `:music`
+`deepdisp_provider(; order=2, pad, bdeg, bring, sring_max, taper) -> f` implements the P5 interface `f(ld) -> (psi1, psi2, V1, V2)` (stateful; consumes `ld.delta`, `ld.start`, `ld.q_ref`, `ld.boxlength`;
+the root array is rolled to the true frame internally and rolled back; the reference cell is the one containing `ld.q_ref`). Use: `ZoomLPT.nested_sources(m1, m2; q_ref, D, provider = DeepDisp.deepdisp_provider())`.
+`test_deepdisp_provider.jl` (L20 hierarchy, 14 levels, 1LPT + 2LPT runs of the unfiltered table; provider 59 s): identical element tiling; the frame-relative psi1 of all 4.1M elements agrees with the `:music` provider to **2.6 %** rms (per level's own cells: 2.6 %, 4.4 %, 4.5 %, 3.4 %, 3.5 % for L7, 10, 14, 17, 20), the bulk psi1 at the target to **1.1 %** (-3.447, 2.679, 1.211 vs -3.499, 2.682, 1.202 Mpc/h);
+psi2 frame-relative 13 % rms (9-21 % per level) and bulk 4.5 % - limited by MUSIC's FD 2LPT source for an unfiltered spectrum (the reference); thresholds in the test: psi1 5 %, psi2 25 %: 5/5 pass. The full table (`generate_table_nested`, GPU) comparison was not run here.
+
+## P1c.5 Open items
+1. The smooth part (tide gradient) is the weak spot: 3-8 % (psi1), 10-25 % (psi2). Fix: fit a *harmonic* generating polynomial chi (psi = grad chi, T = grad grad chi) jointly to the outside-field psi and T data (solid harmonics, (N+2)^2 unknowns instead of 286 independent coefficients: consistent curl/div-free, stable to higher degree, extrapolates to the edge cells).
+2. Cells within ~4 fine cells of a patch edge are unreliable (8 % at the outer 2 cells at levels 10-14, MUSIC-comparison); they belong to the sources far from the target; the P2 table uses them with their volume weights.
+3. MUSIC `:music` psi2 comparison is limited by MUSIC's own FD source error on unfiltered spectra; with filtered tables (P2/P5) 3 % is expected.
+4. Cost: 1 s/level (1 FFT thread, 96-128^3 patches); the polynomial fit dominates (QR of 40^3 x 286); can be moved to a GPU or reduced by fitting on a 24^3 subsample.
+5. Integration: `deepdisp.jl` can be moved to `src/` and included after `musicfields.jl` once the P2/P5 edits are committed (adds `FFTW` as a dependency); nothing in ZoomLPT was changed.
