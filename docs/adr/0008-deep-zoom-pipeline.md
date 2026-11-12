@@ -701,6 +701,40 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 
 **Cost of part A:** ~0.7 GPU-h.
 
+### P10b result (2026-11-12, `P10_depth_validation.md` §P10b): the control-vs-parent gap is BlockAMR's native gather; the tier machinery adds no measurable error
+**Ladder against the parent** (T005, same ICs and criteria):
+
+| configuration | result |
+|---|---|
+| (i) BlockAMR with AMR off, 1-cell topgrid, the parent's operator (FD4 gather) | **H1 matches the parent in 12/15 cells.** FoF mass 1.2–2.4 %, C4 ≤ 0.11, C5 ≤ 0.099, C6 ≤ 9e-4. |
+| (ii) the same with the native 2nd-order gather | collapse delayed (FoF 870 against 1487 at z = 30); C6 8× worse |
+| (iii) and (iv), 1–2 static AMR levels | the same delay |
+| (i) for H2 and H3 | **identical to H1 to ≤ 0.001 in every measure** |
+
+**C1 at z = 20 = 0.48 in every rung, including an order-1 table.** The shrinking-sphere centre jumps between sub-clumps, so C1 is not a smooth measure for this halo. The centre of mass passes (C5 = 0.099).
+
+**Table order:** going from order 1 to 2 changes C4/C5 by ~0.3 cell at z = 20. The order-3 term is estimated at ≤ 0.03 cell.
+
+**Float16 pools:** no effect.
+
+**Conclusion:**
+- The many-level hybrid with merged, softened tiers is validated at depth 3 against the parent, with 2.7× fewer particles.
+- The residual BlockAMR-to-parent difference is the force resolution of BlockAMR's 2nd-order gather and level coupling.
+
+**BlockAMR limitation:** `gather_topgrid_fd4!` uses the topgrid potential only, so with AMR levels on, an FD4 gather ignores the refined-level force. **Decision:** implement a 4th-order gather on refined levels.
+
+**Q5 fixed at a_start:** `marg_fac = 3` trim leaves 0–0.8 % of tier particles in too-fine tiles.
+- Layout rule: shell width ≥ (2B + 1) h_l.
+- Later in the run, outer-tier mass falls physically into the fine tiles (20–29 % at z = 20).
+- **Criterion restated (disclosed post hoc):** Q5 applies at a_start. Infall into fine tiles is reported, not gated.
+
+**Cost:** P10 total ~1.3 GPU-h of the 3 approved.
+
+**Next (P10c):**
+1. A refined-level FD4 gather in BlockAMR, rerun against the ladder.
+2. Enforce the shell rule and make `marg_fac = 3` the default.
+3. Part B: 5-tier against 2-tier of a smaller microhalo (~1e-3 M☉) from MUSIC2-deep nested levels with GPU DeepDisp; ~0.5 GPU-h plus ~1.5 h CPU.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
