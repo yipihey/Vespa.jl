@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P3 done; P1 and P2 in progress.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1 and P3 done; P1b and P2 in progress.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -68,6 +68,36 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 6. **Validation (ADR-0007 T2b):**
    - reproduce the reference-PM hybrid result for one T2a cluster in BlockAMR at the same resolution;
    - then use AMR refinement to measure the halo density profile against a conventional nested zoom in BlockAMR.
+
+### P1 result (2026-11-11, `docs/zoomlpt/reports/P1_deep_ics.md`): MUSIC2-deep is viable, to PANPHASIA's maximum depth
+**MUSIC2 (branch `music2-deep`):**
+- **64-bit patch** of level arithmetic and absolute indices, in mesh.hh, main.cc, random_panphasia.cc, the PANPHASIA descriptor prototypes, the Fortran `2**lextra`, and the region and output plugins.
+- **Bit-identical** to `music2` on 5 configurations up to level 28.
+- **Not deep-capable:** the MUSIC RNG (refuses levelmax > 30) and the enzo/gadget_tetmesh/gamer2/tipsy/arepo/swift outputs. **The `generic` output is deep-safe** (relative offsets only). Consumers must use integer lattice indices, since doubles are only ~16 ulp per cell at level 48.
+
+**Two non-overflow bugs fixed:**
+1. `largest_power_two_lte` garbled the field for descriptor sides that are powers of two (S2, S4, …).
+2. `convolution::perform` re-adds a DC constant on the wrong cells. The constant scales as 1/√V, so as shipped MUSIC2 becomes **unstable beyond ~level 22 in a 100 Mpc/h universe** (rms δ ~ 3e4). New key `dc_fix`, on automatically for levelmax > 30 or very small boxes; otherwise unchanged.
+   - Our CONTEXT ICs were made with MUSIC1. Whether MUSIC1 shares this code path is unchecked.
+
+**Deep validation:**
+- A 100 Mpc/h universe nested from levelmin 7 to levelmax 48 (PANPHASIA level 50) takes 11.5 s and 281 MB.
+- Against an independent periodic sub-cube box, the finest level agrees to 1 − C = 1e-7 … 5e-4 per k shell (2e-4 in the near-Nyquist shell). The amplitude ratio is 1.000 ± 2e-3.
+- There is no degradation from level 20 to 48.
+
+**Transfer function** (`scripts/deep_ics/deep_tf.jl`):
+- CLASS at z = 100 up to k = 1e5 h/Mpc (311 s). Beyond that, a Mészáros-logarithmic extension, matched in value and slope, reproduces CLASS at 1e5 to 0.2 % when matched at 1e4.
+- Times the Green, Hofmann & Schwarz (2005) free-streaming and kinetic-decoupling damping.
+- Defaults (100 GeV, T_kd = 30 MeV): k_fs = 2.5e6 h/Mpc, M_cut = 1.0e-6 M☉. Validated in MUSIC2 to 1–2 % up to 3 k_fs.
+- Citations verified on ADS.
+
+**Open:**
+- 2LPT, levelmin_TF and baryons at depth;
+- an independent check of the displacements at depth;
+- the CLASS extension is validated over only one decade;
+- the box length, D₊ and domain shift must be taken from the MUSIC log (the `generic` output does not carry them).
+
+**Follow-up assigned (P1b):** 2LPT and the displacement check at depth.
 
 ### P3 result (2026-11-11, `docs/zoomlpt/reports/P3_blockamr.md`)
 **Implemented in BlockAMR, all opt-in:**
