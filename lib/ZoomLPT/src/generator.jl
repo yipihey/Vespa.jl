@@ -930,6 +930,14 @@ function zone_split_subset(Np::Int, L::Real, e::AbstractVector{<:Integer}; q_c, 
 end
 
 # frame x_c(D), dx_c/dD, d²x_c/dD² from the zone-N mean shapes (3×order), as `frame_center`
+function _frame_from_mean(q_c::AbstractVector, mean_psi::AbstractMatrix, D::Real, law)
+    xc = Float64.(q_c); d1 = zeros(3); d2 = zeros(3)
+    n = size(mean_psi, 2); w = order_weights(law, D, n); dw = order_dweights(law, D, n); d2w = order_d2weights(law, D, n)
+    for o in 1:n, c in 1:3
+        m = mean_psi[c, o]; xc[c] += w[o] * m; d1[c] += dw[o] * m; d2[c] += d2w[o] * m
+    end
+    return xc, d1, d2
+end
 function _frame_from_mean(q_c::AbstractVector, mean_psi::AbstractMatrix, D::Real)
     xc = Float64.(q_c); d1 = zeros(3); d2 = zeros(3)
     for n in 1:size(mean_psi, 2), c in 1:3
@@ -1000,6 +1008,7 @@ struct NestedSetup
     rem_idx::Vector{Int}
     rem_w::Vector{Float64}             # (1−W_S)(1−T_out)
     info::NamedTuple
+    law::Any                           # P7a: nothing (legacy D^n weights) | LawTime (components c_i(a), θ-based; time variable D := W_1)
 end
 
 # smallest distance from the target to the cube of side dx about `q` (per-axis clamp)
@@ -1018,7 +1027,7 @@ dx ≤ h_top, else this throws with the offending level and distance (extend the
 (`nested_mean_psi` of the inside run); default = V-weighted mean over s < R_N of THIS (filtered) source.
 """
 function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_top::Real, t=nothing, R_out=nothing, t_out=nothing,
-                      l_max::Int=24, R_proj::Real=0.0, image_mesh::Int=48, mean_psi=nothing, normalize_profile::Bool=true)
+                      l_max::Int=24, R_proj::Real=0.0, image_mesh::Int=48, mean_psi=nothing, normalize_profile::Bool=true, law=nothing)
     L = src.L
     RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
     tt = t === nothing ? 4 * Float64(h_top) : Float64(t)
@@ -1063,12 +1072,23 @@ function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_t
             per_level_own=copy(src.level_sizes), per_level_S=cnt(idxS), per_level_inner=cnt(idxF[ii]), per_level_rem=cnt(idxF[ir]),
             n_rem_nonroot=count(e -> src.li[e] != 1, idxF[ir]), tiling_err=nested_check_tiling(src))
     return NestedSetup(src, L, Float64(h_top), Float64(R_N), RS, tt, Ro, to, l_max, Float64(R_proj), image_mesh, normalize_profile, mp, s,
-                       idxN, idxS, wS, idxF, wF, ii, win[ii], ir, wrm[ir], info)
+                       idxN, idxS, wS, idxF, wF, ii, win[ii], ir, wrm[ir], info, law)
 end
 
 "Positions x_e(D) − x_c(D) (3×m, Float64) of the elements `idx`: qrel + Σ Dⁿ(ψ_n − m_n)."
 function nested_positions(NS::NestedSetup, idx::AbstractVector{Int}, D::Real)
     src = NS.src; X = Matrix{Float64}(undef, 3, length(idx))
+    if NS.law !== nothing                                                  # P7a: x = q + Σ_o W_o(D) ψ_o
+        w = order_weights(NS.law, D, src.order)
+        @inbounds for (a, e) in enumerate(idx), c in 1:3
+            v = src.qrel[c, e]
+            for o in 1:src.order
+                v += w[o] * (src.psi[o][c, e] + (src.bulk[c, o] - NS.mean_psi[c, o]))
+            end
+            X[c, a] = v
+        end
+        return X
+    end
     @inbounds for (a, e) in enumerate(idx), c in 1:3
         v = src.qrel[c, e]; Dn = 1.0
         for o in 1:src.order
@@ -1081,7 +1101,7 @@ function nested_positions(NS::NestedSetup, idx::AbstractVector{Int}, D::Real)
 end
 
 # frame x_c(D), dx_c/dD, d²x_c/dD² (x_c = q_ref + Σ Dⁿ m_n)
-nested_frame(NS::NestedSetup, D::Real) = _frame_from_mean(NS.src.q_ref, NS.mean_psi, D)
+nested_frame(NS::NestedSetup, D::Real) = NS.law === nothing ? _frame_from_mean(NS.src.q_ref, NS.mean_psi, D) : _frame_from_mean(NS.src.q_ref, NS.mean_psi, D, NS.law)
 
 # nearest remainder element over a set of D (Float64): rmin for the R_zero / mesh rule
 function _nested_rmin(NS::NestedSetup, Ds)
@@ -1148,8 +1168,9 @@ nested level, levelmin first); `criterion` carries the full hierarchy (`nest_lev
 function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31, device::Symbol=:gpu, mesh=:auto,
                                store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
                                filter_kc::Real=Inf, filter_n::Real=0.0, q_frame::String="relative", rel_frame::Bool=false,
-                               D_end=nothing, D_start::Real=0.02, valid_rho::Real=0.7, valid_margin::Real=0.9, lattice_subtract::Bool=true)
+                               D_end=nothing, D_start::Real=0.02, valid_rho::Real=0.7, valid_margin::Real=0.9, lattice_subtract::Bool=true, growth=nothing)
     src = NS.src
+    NS.law === nothing || growth !== nothing || @warn "generate_table_nested: NS.law is set but no `growth` dict (law_dict) given: the table will not record its growth law"
     vr = nothing
     if Drange === :auto || D_end !== nothing
         vr = nested_valid_range(NS; rho=valid_rho)
@@ -1164,8 +1185,8 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
     Dn = table_nodes(Drange[1], Drange[2], N_t)
     xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
     for (k, D) in enumerate(Dn)
-        xc[:, k], d1[:, k], d2[:, k] = rel_frame ? _frame_from_mean(zeros(3), NS.mean_psi, D) : nested_frame(NS, D)     # rel_frame: x_c − q_c, never adds the absolute q_ref
-        lna[k] = _lna_of_D(D, Omega_m)
+        xc[:, k], d1[:, k], d2[:, k] = rel_frame ? (NS.law === nothing ? _frame_from_mean(zeros(3), NS.mean_psi, D) : _frame_from_mean(zeros(3), NS.mean_psi, D, NS.law)) : nested_frame(NS, D)     # rel_frame: x_c − q_c, never adds the absolute q_ref
+        lna[k] = NS.law === nothing ? _lna_of_D(D, Omega_m) : log(lt_a(NS.law, D))
     end
     alm = zeros(nlm(NS.l_max), N_t); Rv = zeros(N_t); mesh_used = 0; Rp_used = 0.0; alm_lat = nothing
     if device === :gpu
@@ -1200,9 +1221,10 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
     # rel_frame: ψ_n − m_n = psi + (bulk − m_n), the small difference formed first (both are O(1) Mpc/h numbers that nearly cancel)
     bm = src.bulk .- NS.mean_psi
     function shell(idx, V)
-        c1 = rel_frame ? bm[:, 1] : src.bulk[:, 1]; c2 = order >= 2 ? (rel_frame ? bm[:, 2] : src.bulk[:, 2]) : zeros(3)
-        ShellData(q_frame == "relative" ? src.qrel[:, idx] : src.q_ref .+ src.qrel[:, idx], V, src.psi[1][:, idx] .+ c1,
-                  order >= 2 ? src.psi[2][:, idx] .+ c2 : zeros(3, length(idx)), Matrix{Float64}[])
+        cs(o) = rel_frame ? bm[:, o] : src.bulk[:, o]
+        psis = [src.psi[o][:, idx] .+ cs(o) for o in 1:order]
+        ShellData(q_frame == "relative" ? src.qrel[:, idx] : src.q_ref .+ src.qrel[:, idx], V, psis[1],
+                  order >= 2 ? psis[2] : zeros(3, length(idx)), order >= 3 ? psis[3:end] : Matrix{Float64}[])
     end
     sh = shell(NS.idxS, src.V[NS.idxS] .* NS.wS)
     inside = store_inside ? shell(NS.idxN, src.V[NS.idxN]) : nothing
@@ -1226,7 +1248,8 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
                      lpt_order=order, level_offsets=shell_off, level_sizes=NS.info.per_level_S, level_dx=copy(src.level_dx),
                      D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
                      x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, alm_lattice=alm_lat, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside,
-                     shell_q_frame=q_frame, x_c_frame=rel_frame ? "relative" : "absolute", shell_psi_frame=rel_frame ? "relative" : "absolute")
+                     shell_q_frame=q_frame, x_c_frame=rel_frame ? "relative" : "absolute", shell_psi_frame=rel_frame ? "relative" : "absolute",
+                     growth = growth)
 end
 generate_table(NS::NestedSetup; kw...) = generate_table_nested(NS; kw...)
 
@@ -1263,5 +1286,5 @@ function nested_mask(NS::NestedSetup; s_lo::Real=-Inf, s_hi::Real=Inf, keep_rem:
     keep = [s_lo <= NS.s[NS.idxF[ia]] < s_hi for ia in NS.inner_idx]
     return NestedSetup(NS.src, NS.L, NS.h_top, NS.R_N, NS.R_S, NS.t, NS.R_out, NS.t_out, NS.l_max, NS.R_proj, NS.image_mesh, NS.normalize_profile,
                        NS.mean_psi, NS.s, NS.idxN, NS.idxS, NS.wS, NS.idxF, NS.wF, NS.inner_idx[keep], NS.inner_w[keep],
-                       keep_rem ? NS.rem_idx : Int[], keep_rem ? NS.rem_w : Float64[], NS.info)
+                       keep_rem ? NS.rem_idx : Int[], keep_rem ? NS.rem_w : Float64[], NS.info, NS.law)
 end

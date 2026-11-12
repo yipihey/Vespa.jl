@@ -79,7 +79,9 @@ struct ShellData{A2,A3,A1}
     vw::A1
     nS::Int
     nord::Int
+    wfun::Any             # P7a opt-in: D -> order weights (tuple/vector, ≥ nord entries); nothing = legacy Dⁿ
 end
+ShellData(qrel, psi, vw, nS, nord) = ShellData(qrel, psi, vw, nS, nord, nothing)
 
 """
     deposit_shell!(rho, sh, D, offset_phys, L, N, bad)
@@ -90,7 +92,7 @@ CIC-deposit the zone-S elements at x = q + Σ Dⁿψₙ − x_c + `offset_phys` 
 function deposit_shell!(rho, sh::ShellData, D::Real, offset_phys, L::Real, N::Int, bad)
     fill!(rho, 0.0f0)
     sh.nS == 0 && return rho
-    pw = ntuple(o -> Float32(D^o), 4)
+    pw = sh.wfun === nothing ? ntuple(o -> Float32(D^o), 4) : (w = sh.wfun(D); ntuple(o -> o <= length(w) ? Float32(w[o]) : 0.0f0, 4))
     _shell_dep_k!(get_backend(rho))(rho, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pw...,
                                     Float32(offset_phys[1]), Float32(offset_phys[2]), Float32(offset_phys[3]),
                                     Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad; ndrange = sh.nS)

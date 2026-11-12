@@ -63,3 +63,12 @@ end
 drift_factor(a1, a2, Ωm) = _gl_integrate(a -> 1 / (a^3 * pm_E(a, Ωm)), a1, a2)
 "Kick factor ∫ da /(a²E) over [a1,a2]."
 kick_factor(a1, a2, Ωm) = _gl_integrate(a -> 1 / (a^2 * pm_E(a, Ωm)), a1, a2)
+
+# P7a (ADR-0008) opt-in radiation-aware background: `lin = nothing` (legacy flat ΛCDM, bit-identical) or `lin = (bg = LinBackground, Ω = Ω_source)`.
+# KDK coefficients: kick = (3/2) Ω_source ∫da/(a²E), drift = ∫da/(a³E); E from the CLASS table (lincosmo.jl) when `lin` is given.
+_kdk_kick(::Nothing, Ωm, a1, a2) = (1.5 * Ωm) * kick_factor(a1, a2, Ωm)
+_kdk_kick(lin, Ωm, a1, a2) = (1.5 * lin.Ω) * kick_factor(a1, a2, lin.bg)
+_kdk_drift(::Nothing, Ωm, a1, a2) = drift_factor(a1, a2, Ωm)
+_kdk_drift(lin, Ωm, a1, a2) = drift_factor(a1, a2, lin.bg)
+"`lin` option from a background and a source mode (`:smooth_baryon` | `:all`)."
+lin_option(bg, mode::Symbol=:smooth_baryon) = (; bg, Ω = src_omega(bg, mode), mode)

@@ -719,6 +719,7 @@ mutable struct GPUPeriodic
     solver::PeriodicSolver
     acc_valid::Bool
     timers::Dict{Symbol,Float64}
+    lin::Any
 end
 
 """
@@ -727,7 +728,7 @@ end
 Periodic multi-mass PM on the GPU.  `x` (3×n, comoving h⁻¹Mpc, any wrapping), `p` (3×n, p = a²dx/dt with H0 = 1) and the volume
 weights `V` (ΣV = L³ for a full box; ρ/ρ̄ = Σ V_j δ_D) as for `PMSim(mode = :periodic)`; mesh N³, h = L/N, mesh origin 0.
 """
-function ZL.gpu_periodic(x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector; N::Int, L::Real, Ωm::Real, a::Real)
+function ZL.gpu_periodic(x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector; N::Int, L::Real, Ωm::Real, a::Real, lin = nothing)
     n = size(x, 2); h = L / N
     size(x, 1) == 3 && size(p) == size(x) && length(V) == n || error("x,p must be 3×n, V length n")
     u = mod.(Float64.(x) ./ h, N)
@@ -737,7 +738,7 @@ function ZL.gpu_periodic(x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector
     GPUPeriodic(n, N, h, Float64(L), Float64(Ωm), Float64(a), CuArray(uh), CuArray(ul), CuArray(Float32.(p)), CUDA.zeros(Float32, 3, n),
                 CuArray(Float32.(V ./ h^3)), CUDA.zeros(Float32, N, N, N), CUDA.zeros(Float32, N, N, N),
                 CUDA.zeros(Float32, N, N, N), CUDA.zeros(Float32, N, N, N), CUDA.zeros(Float32, N, N, N),
-                solver, false, Dict{Symbol,Float64}())
+                solver, false, Dict{Symbol,Float64}(), lin)
 end
 
 function ZL.gpu_compute_accel!(g::GPUPeriodic, a = g.a)
@@ -758,11 +759,11 @@ function ZL.gpu_periodic_step!(g::GPUPeriodic, a_next)
     a = g.a
     a_next > a || error("gpu_periodic_step!: a_next must exceed a")
     g.acc_valid || ZL.gpu_compute_accel!(g, a)
-    am = sqrt(a * a_next); Ωm = g.Ωm; k = 1.5 * Ωm
-    g.p .+= Float32(k * ZL.kick_factor(a, am, Ωm)) .* g.acc
-    @cuda threads = 128 blocks = _blocks(g.n) k_pdrift!(g.Xh, g.Xl, g.p, g.n, Float32(ZL.drift_factor(a, a_next, Ωm) / g.h), Float32(g.N))
+    am = sqrt(a * a_next); Ωm = g.Ωm; lin = g.lin
+    g.p .+= Float32(ZL._kdk_kick(lin, Ωm, a, am)) .* g.acc
+    @cuda threads = 128 blocks = _blocks(g.n) k_pdrift!(g.Xh, g.Xl, g.p, g.n, Float32(ZL._kdk_drift(lin, Ωm, a, a_next) / g.h), Float32(g.N))
     ZL.gpu_compute_accel!(g, a_next)
-    g.p .+= Float32(k * ZL.kick_factor(am, a_next, Ωm)) .* g.acc
+    g.p .+= Float32(ZL._kdk_kick(lin, Ωm, am, a_next)) .* g.acc
     g.a = a_next
     return g
 end
@@ -1614,6 +1615,7 @@ end
 struct NestSet
     n::Int
     Qh::CuMatrix{Float32}; Ql::CuMatrix{Float32}; A::CuMatrix{Float32}; B::CuMatrix{Float32}   # n×3
+    C::Vector{CuMatrix{Float32}}   # P7a: displacement fields of orders 3.. (growth components beyond two); empty in the legacy path
     W::CuVector{Float32}        # V·w (this set's weight)
     wF::CuVector{Float32}       # 1 − W_S (for R_valid)
     X::CuMatrix{Float32}        # scratch: positions at the current D
@@ -1628,17 +1630,28 @@ function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, 
         A[a, c] = src.psi[1][c, e] + bm[c, 1]
         src.order >= 2 && (B[a, c] = src.psi[2][c, e] + bm[c, 2])
     end
-    src.order <= 2 || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂)")
+    src.order <= 2 || NS.law !== nothing || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂); orders 3.. only with a growth law (P7a)")
+    Cs = CuMatrix{Float32}[]
+    for o in 3:src.order
+        Co = zeros(n, 3)
+        @inbounds for (a, e) in enumerate(ids), c in 1:3; Co[a, c] = src.psi[o][c, e] + bm[c, o]; end
+        push!(Cs, CuArray(Float32.(Co)))
+    end
     Qh = Float32.(q); Ql = Float32.(q .- Float64.(Qh))
     W = Float32.(src.V[ids] .* wvec)
-    return NestSet(n, CuArray(Qh), CuArray(Ql), CuArray(Float32.(A)), CuArray(Float32.(B)), CuArray(W), CuArray(Float32.(wF)), CUDA.zeros(Float32, n, 3))
+    return NestSet(n, CuArray(Qh), CuArray(Ql), CuArray(Float32.(A)), CuArray(Float32.(B)), Cs, CuArray(W), CuArray(Float32.(wF)), CUDA.zeros(Float32, n, 3))
 end
-_nest_free!(s::NestSet) = (for a in (s.Qh, s.Ql, s.A, s.B, s.W, s.wF, s.X); CUDA.unsafe_free!(a); end)
+_nest_free!(s::NestSet) = (for a in (s.Qh, s.Ql, s.A, s.B, s.W, s.wF, s.X, s.C...); CUDA.unsafe_free!(a); end)
 
-function _nest_positions!(s::NestSet, D::Float64)
+function _nest_positions!(s::NestSet, w::AbstractVector{<:Real})      # w = order weights W_1, W_2 (legacy: D, D²; P7a: law components / 2LPT weight)
     s.n == 0 && return s
-    d1 = Float32(D); d2 = Float32(D * D)
-    s.X .= (s.Qh .+ (d1 .* s.A .+ d2 .* s.B)) .+ s.Ql
+    d1 = Float32(w[1]); d2 = Float32(w[2])
+    if isempty(s.C)
+        s.X .= (s.Qh .+ (d1 .* s.A .+ d2 .* s.B)) .+ s.Ql
+    else
+        s.X .= (s.Qh .+ (d1 .* s.A .+ d2 .* s.B)) .+ s.Ql
+        for (o, Co) in enumerate(s.C); s.X .+= Float32(w[2+o]) .* Co; end
+    end
     return s
 end
 
@@ -1858,11 +1871,11 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     end
     for (kD, D) in enumerate(Dn)
         xc = ZL.nested_frame(NS, D)[1]                  # absolute, Float64: only enters through its fractional mesh coordinate
-        _nest_positions!(SI, D); _nest_positions!(SR, D)
+        wD = ZL.order_weights(NS.law, D, max(2, NS.src.order)); _nest_positions!(SI, wD); _nest_positions!(SR, wD)
         a_k, rv_k, inf_k = node_alm(xc)
         alm[:, kD] = a_k; Rv[kD] = rv_k; push!(infos, inf_k)
         if lattice            # P6b: the unperturbed lattice (Ψ = 0: X = qrel) at the SAME frame position, mesh and projection
-            _nest_positions!(SI, 0.0); _nest_positions!(SR, 0.0)
+            _nest_positions!(SI, zeros(max(2, NS.src.order))); _nest_positions!(SR, zeros(max(2, NS.src.order)))
             alm_lat[:, kD] = node_alm(xc)[1]
         end
     end

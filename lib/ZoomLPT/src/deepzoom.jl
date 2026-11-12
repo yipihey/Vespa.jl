@@ -252,12 +252,16 @@ end
 The multi-mass N-body particle set of the hybrid zoom from the INSIDE nested sources: every own cell with centre distance s < R_T from the target is one particle of
 mass V = dx_ℓ³ (single / 2³ / 4³ ... = MUSIC levels ℓ_max, ℓ_max−1, ...), at x = q + Σ Dⁿψ_n, p = a³E D′ Σ n Dⁿ⁻¹ψ_n (D = D(a0) of `growth_D`).
 
+P7a: with `law::LawTime` the orders of `src` are the growth components (+ 2LPT) and x = q + Σ_o W_o(D0) ψ_o, p = a³E(a0) Σ_o (dW_o/da) ψ_o with the THETA-BASED dW_o/da of the law
+(radiation-aware E, no f·H·ψ); `Omega_m` is then unused.  `law = nothing` is the legacy path, unchanged.
+
 FRAME-RELATIVE output (ADR-0008 P6a): the frame is x_c(a0) = q_ref + Σ D0ⁿ m_n (m_n = V-weighted mean ψ_n of the set).  `xrel` (3×n Float64) = x − x_c(a0) = qrel + Σ D0ⁿ(ψ_n − m_n)
 and `prel` = p − p_f(a0) = a³E D′ Σ n D0ⁿ⁻¹(ψ_n − m_n), both formed from the STORED local ψ (the bulk ψ of the target never enters, no big-number cancellation): exact to 1e-16 of the
 distance at any level.  Also returned: `x_c0_rel` = Σ D0ⁿ m_n (= x_c(a0) − q_ref, the frame offset the table's x_c is relative to), `x_c0` (absolute, Float64, bookkeeping only),
 `p` (absolute canonical momentum, legacy: p = p_f + prel in Float64), `V`, `level`, `qrel`, `mean_psi` (absolute, 3×order), `q_ref`.
 """
-function hybrid_particles(src::NestedSources, R_T::Real; a0::Real, Omega_m::Real, order::Int=src.order)
+function hybrid_particles(src::NestedSources, R_T::Real; a0::Real, Omega_m::Real, order::Int=src.order, law=nothing)
+    law === nothing || return _hybrid_particles_law(src, R_T, a0, order, law)
     D0 = growth_D(a0; Ωm=Omega_m); Dp = growth_dDda(a0; Ωm=Omega_m)
     pref = a0^3 * pm_E(a0, Omega_m) * Dp
     ids = [e for e in 1:length(src) if sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2) < R_T]
@@ -285,6 +289,31 @@ function hybrid_particles(src::NestedSources, R_T::Real; a0::Real, Omega_m::Real
     lev = [src.levels[Int(src.li[e])] for e in ids]
     return (; xrel, prel, p, V=src.V[ids], level=lev, qrel, x_c0_rel=xc0_rel, x_c0=src.q_ref .+ xc0_rel, a_start=Float64(a0), D0, mean_psi=m, q_ref=copy(src.q_ref), R_T=Float64(R_T),
             p_f0=pf)
+end
+
+function _hybrid_particles_law(src::NestedSources, R_T::Real, a0::Real, order::Int, law)
+    D0 = lt_D(law, a0); w = lt_weights(law, D0)[1:order]; dwda = lt_dWda(law, D0)[1:order]
+    pref = a0^3 * lt_E(law, a0)
+    ids = [e for e in 1:length(src) if sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2) < R_T]
+    isempty(ids) && error("hybrid_particles: no cell inside R_T = $R_T")
+    n = length(ids)
+    mloc = _mean_psi_local(src, R_T); m = mloc .+ src.bulk
+    xrel = Matrix{Float64}(undef, 3, n); prel = zeros(3, n); qrel = src.qrel[:, ids]
+    for (a, e) in enumerate(ids), c in 1:3
+        v = src.qrel[c, e]
+        for o in 1:order
+            dpsi = src.psi[o][c, e] - mloc[c, o]
+            prel[c, a] += pref * dwda[o] * dpsi
+            v += w[o] * dpsi
+        end
+        xrel[c, a] = v
+    end
+    xc0_rel = zeros(3); pf = zeros(3)
+    for o in 1:order
+        pf .+= pref * dwda[o] .* m[:, o]; xc0_rel .+= w[o] .* m[:, o]
+    end
+    lev = [src.levels[Int(src.li[e])] for e in ids]
+    return (; xrel, prel, p=prel .+ pf, V=src.V[ids], level=lev, qrel, x_c0_rel=xc0_rel, x_c0=src.q_ref .+ xc0_rel, a_start=Float64(a0), D0, mean_psi=m, q_ref=copy(src.q_ref), R_T=Float64(R_T), p_f0=pf)
 end
 
 "V-weighted mean of the STORED local ψ_n (no bulk added) over the elements with |qrel| < R: the mean_psi of `nested_mean_psi` minus `src.bulk`, without the cancellation."
@@ -379,4 +408,32 @@ function read_deep_zoom_ics(path::AbstractString)
            p=read(h["p"]), V=read(h["V"]), level=Int.(read(h["level"])), q=read(h["qrel"]), RT=read(a["R_T"]),
            RN=haskey(a, "R_N") ? read(a["R_N"]) : NaN, a_start=read(a["a_start"]), q_c=read(a["q_ref"]), target="deepzoom")
     end
+end
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# P7a: nested sources for a scale-dependent growth law (r components + optional 2LPT)
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+export nested_sources_law
+"""
+    nested_sources_law(m1, m2; q_ref, D, law::GrowthLaw, make_provider, origin=nothing) -> NestedSources
+
+One `NestedSources` whose orders are the r growth components ψ^(i) = nested solution of δ̂·B_i(k) (`make_provider(filter, order) -> provider`, e.g. `(f, o) -> ZoomLPT.DeepDisp.deepdisp_provider(; order = o, filter = f)`),
+followed (if `m2 !== nothing`) by the 2LPT displacement of the UNFILTERED field (weight D_eff², scale-independent regime only; its provider is `make_provider(nothing, 2)`).
+All pieces share one level layout.  Pair it with `LawTime(law, bg; order2 = m2 !== nothing)` in `nested_setup(...; law)` / `hybrid_particles(...; law)`.
+"""
+function nested_sources_law(m1, m2; q_ref, D, law, make_provider, origin=nothing)
+    r = size(law.c, 1)
+    comps = [nested_sources(m1, nothing; q_ref, D, provider=make_provider(lin_Bfun(law, i), 1), origin) for i in 1:r]
+    s0 = comps[1]
+    for s in comps; (length(s) == length(s0) && s.qrel == s0.qrel) || error("component sources differ in geometry"); end
+    psi = Matrix{Float64}[s.psi[1] for s in comps]
+    bulk = hcat([s.bulk[:, 1] for s in comps]...)
+    if m2 !== nothing
+        s2 = nested_sources(m1, m2; q_ref, D, provider=make_provider(nothing, 2), origin)
+        length(s2) == length(s0) || error("2LPT source geometry differs")
+        push!(psi, s2.psi[2]); bulk = hcat(bulk, s2.bulk[:, 2])
+    end
+    return NestedSources(s0.L, s0.levelmin, s0.q_ref, size(bulk, 2), s0.levels, s0.level_dx, s0.level_n, s0.level_start, s0.level_offsets, s0.level_sizes, s0.li, s0.qrel, s0.V,
+                         psi, bulk, s0.delta)
 end

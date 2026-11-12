@@ -29,6 +29,8 @@ include("ball.jl")
 include("schema.jl")
 # WP-B
 include("pm.jl")
+# P7a (ADR-0008): radiation-aware background and scale-dependent linear growth (CLASS tables)
+include("lincosmo.jl")
 # WP-C
 include("musicfields.jl")
 # WP-D (table generator; nLPT via the DiscoDJNative package extension)

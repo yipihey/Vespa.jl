@@ -2,7 +2,7 @@
 
 """
     PMSim(; mode=:periodic|:isolated, N, h, origin=(0,0,0), Ωm, x, p, V, a,
-            soft=0.0, deconvolve=false, margin=1, fft_flags=FFTW.MEASURE, fft_threads=1)
+            lin=nothing, soft=0.0, deconvolve=false, margin=1, fft_flags=FFTW.MEASURE, fft_threads=1)
 
 Particles: `x`,`p` are 3×n Float64 (comoving h⁻¹Mpc; p = a²dx/dt, H0=1), `V` volume weights
 (mean density 1 ⇔ ΣV = box volume, periodic).  Mesh: N³ nodes at `origin + (i-1)h`.
@@ -52,13 +52,14 @@ mutable struct PMSim
     pre!::Any
     post!::Any
     operator::Symbol
+    lin::Any                 # nothing | lin_option(bg, mode): P7a radiation-aware background / smooth-baryon source (opt-in)
 end
 
 function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                x::AbstractMatrix, p::AbstractMatrix, V::AbstractVector, a::Real,
                soft::Real = 0.0, deconvolve::Bool = false, margin::Int = 1, fft_flags = FFTW.MEASURE, fft_threads::Int = 1,
                kernel::Symbol = :sampled, kernel_M::Int = 0,
-               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing, post! = nothing, operator::Symbol = :cic_fd4)
+               extra_source! = nothing, extra_accel! = nothing, ball = nothing, pre! = nothing, post! = nothing, operator::Symbol = :cic_fd4, lin = nothing)
     mode in (:periodic, :isolated) || error("mode must be :periodic or :isolated")
     dims = N isa Integer ? (Int(N), Int(N), Int(N)) : Tuple{Int,Int,Int}(Tuple(N))
     mode === :isolated && !(dims[1] == dims[2] == dims[3]) && error("isolated mode needs a cubic grid")
@@ -77,7 +78,7 @@ function PMSim(; mode::Symbol, N, h::Real, origin = (0.0, 0.0, 0.0), Ωm::Real,
                  zeros(3, n), false, margin, extra_source!, extra_accel!, ball,
                  zeros(dims), zeros(dims .+ 4),
                  (zeros(dims), zeros(dims), zeros(dims)),
-                 [zeros(dims) for _ in 1:nc], solver, pre!, post!, operator)
+                 [zeros(dims) for _ in 1:nc], solver, pre!, post!, operator, lin)
 end
 
 # --- analytic ball / taper hook (ball.jl): t = 0 sharp δ=-1 ball, t > 0 smooth profile δ = −taper_weight
@@ -182,11 +183,11 @@ function step!(sim::PMSim, a_next)
     a = sim.a
     a_next > a || error("step!: a_next must exceed sim.a")
     sim.acc_valid || compute_accel!(sim, a)
-    am = sqrt(a * a_next); Ωm = sim.Ωm; k = 1.5 * Ωm
-    _kick!(sim.p, sim.acc, k * kick_factor(a, am, Ωm))
-    _drift!(sim, drift_factor(a, a_next, Ωm))
+    am = sqrt(a * a_next); Ωm = sim.Ωm; lin = sim.lin
+    _kick!(sim.p, sim.acc, _kdk_kick(lin, Ωm, a, am))
+    _drift!(sim, _kdk_drift(lin, Ωm, a, a_next))
     compute_accel!(sim, a_next)
-    _kick!(sim.p, sim.acc, k * kick_factor(am, a_next, Ωm))
+    _kick!(sim.p, sim.acc, _kdk_kick(lin, Ωm, am, a_next))
     sim.a = a_next
     return sim
 end

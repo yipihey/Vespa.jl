@@ -13,6 +13,8 @@
 #   /far         dataset alm[(l_max+1)^2, N_t], R_valid[N_t]; attr l_max
 #   /shell       datasets q[3,N_S], V[N_S], psi1[3,N_S], psi2[3,N_S] (+ psi3, psi4, ... optional)
 #   /inside_lpt  (optional) same datasets as /shell
+#   /growth      (optional, P7a) scale-dependent growth law: datasets a, D, W[nord,na], dWda, aE, E, Bk, B; attrs ncomp, nord, order2, kref, scale, species, kband, err, ... (see lincosmo.jl `law_dict`)
+#                psi_n of /shell are then the r growth COMPONENTS ψ^(i) (+ the 2LPT ψ₂ last if order2): x = q + Σ_o W_o(D) ψ_o, time var D := W_1
 #
 # Checksum: SHA-256 over every dataset in the file in sorted-path order; each contributes
 # its path, element type, dims and raw little-endian bytes.  CONSERVATIVE EXTENSION (deviation
@@ -91,6 +93,7 @@ Base.@kwdef struct ZoomTable
     shell_psi_frame::String = "absolute" # "absolute": /shell/psi_n = ψ_n(q) of the LPT element;  "relative": ψ_n − m_n with m_n = criterion `mean_psi` (3×order, the frame's own
                                          # V-weighted mean ψ), so that x − x_c(D) = qrel + Σ Dⁿ ψ_rel_n exactly as stored (no big-number cancellation, ADR-0008 P6a);
                                          # /shell attr `psi_frame`.  Old files read as "absolute".
+    growth::Union{Nothing,Dict{String,Any}} = nothing   # ADR-0008 P7a: scale-dependent growth law (`law_dict`): x = q + Σ_o W_o(D) ψ_o with θ-based dW_o/da; nothing = legacy x = q + Σ Dⁿψ_n
     created::String = string(Dates_now_string())
 end
 
@@ -255,6 +258,13 @@ function write_table(path::AbstractString, t::ZoomTable)
         t.alm_lattice === nothing || (g["alm_lattice"] = t.alm_lattice)
         _write_shell!(f, "shell", t.shell, t.shell_q_frame, t.shell_psi_frame)
         t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt, t.shell_q_frame, t.shell_psi_frame)
+        if t.growth !== nothing                              # P7a: only written when present, so legacy tables keep their exact bytes/checksum
+            g = HDF5.create_group(f, "growth")
+            for k in sort!(collect(keys(t.growth)))
+                v = t.growth[k]
+                v isa AbstractArray ? (g[k] = v) : (HDF5.attributes(g)[k] = v)
+            end
+        end
     end
     # checksum from the file contents
     HDF5.h5open(path, "r+") do f
@@ -312,8 +322,15 @@ function read_table(path::AbstractString; verify::Bool=true)
             shell_q_frame=haskey(HDF5.attributes(f["shell"]), "q_frame") ? String(read(HDF5.attributes(f["shell"])["q_frame"])) : "absolute",
             x_c_frame=haskey(HDF5.attributes(f["frame"]), "x_c_frame") ? String(read(HDF5.attributes(f["frame"])["x_c_frame"])) : "absolute",
             shell_psi_frame=haskey(HDF5.attributes(f["shell"]), "psi_frame") ? String(read(HDF5.attributes(f["shell"])["psi_frame"])) : "absolute",
+            growth=haskey(f, "growth") ? _read_growth(f["growth"]) : nothing,
             created=read(a["created"]))
     end
+end
+function _read_growth(g)
+    d = Dict{String,Any}()
+    for k in keys(g); d[k] = read(g[k]); end
+    for k in keys(HDF5.attributes(g)); d[k] = read(HDF5.attributes(g)[k]); end
+    return d
 end
 
 

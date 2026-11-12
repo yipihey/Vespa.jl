@@ -81,9 +81,9 @@ end
     poisson_all(src, h; pad, taper, want=:psiT|:psi)
 Zero-padded (isolated-like) spectral solve of lap phi = src on a patch with cell size h; returns
 (psi (n,3), T (n,6)) for :psiT or (psi,) for :psi, where psi_k = i k src_k/k^2, T_ij,k = k_i k_j src_k/k^2.
-pad=0 with a periodic full box is the root solve.
+pad=0 with a periodic full box is the root solve.  `filter` (P7a) = function k -> B(k) multiplying the solution in Fourier space (scale-dependent growth components); nothing = unchanged.
 """
-function poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0)
+function poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0, filter=nothing)
     n = size(src); N = n .+ 2pad
     s = copy(src)
     if taper > 0
@@ -103,6 +103,7 @@ function poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0)
     KX = reshape(kx, :, 1, 1); KY = reshape(ky, 1, :, 1); KZ = reshape(kz, 1, 1, :)
     K2 = KX .^ 2 .+ KY .^ 2 .+ KZ .^ 2
     G0 = F ./ ifelse.(K2 .== 0, Inf, K2)                       # F/k^2 with the k=0 mode removed
+    filter === nothing || (G0 = G0 .* filter.(sqrt.(K2)))      # P7a: multiply by the growth-component filter B_i(k) (k = 0 is already removed)
     back(G) = crop(irfft(G, N[3], [3, 1, 2]))
     ψ = zeros(n..., 3)
     ψ[:, :, :, 1] .= scale .* back(im .* KX .* G0); ψ[:, :, :, 2] .= scale .* back(im .* KY .* G0); ψ[:, :, :, 3] .= scale .* back(im .* KZ .* G0)
@@ -153,9 +154,9 @@ function S_dealiased(T)
 end
 
 "Periodic root solve: psi_1, T, psi_2 (3/2-rule product) from delta on a full periodic box of side L."
-function solve_periodic(δ, L)
+function solve_periodic(δ, L; filter=nothing)
     N = size(δ, 1); h = L / N
-    ψ, T = poisson_all(δ, h; pad=0)
+    ψ, T = poisson_all(δ, h; pad=0, filter)
     S = S_dealiased(T)
     ψ2 = poisson_all(S, h; pad=0, scale=3 / 14)[1]
     return ψ, T, ψ2, S
@@ -289,27 +290,27 @@ iso = zero-padded spectral solve on physically identical padded domains; Q = fie
 is off by ~3 % per level).  Fit_harm = `harmfit_eval`.  Measured alternatives (report P1c.1): the literal correction form I[psi]+iso(delta - I[delta]) gives 1-C ~ 1e-2
 in the shells above 0.5 coarse Nyquist; Legendre polynomials instead of the harmonic fit: smooth part 3-8 % off.
 """
-function deep_root(r::DLevel, L, c)
-    ψ, T, ψ2, S = solve_periodic(r.δ, L)
+function deep_root(r::DLevel, L, c; filter=nothing)
+    ψ, T, ψ2, S = solve_periodic(r.δ, L; filter)
     V = [ψ[c..., d] for d in 1:3]; V2 = [ψ2[c..., d] for d in 1:3]
     for d in 1:3; ψ[:, :, :, d] .-= V[d]; ψ2[:, :, :, d] .-= V2[d]; end
     return DRes(r.l, r.start, r.n, ψ, V, T, ψ2, V2, S)
 end
 
-function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5)  # iso pad = padfrac*n
+function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter=nothing, filter_B0=1.0)  # iso pad = padfrac*n
     h = L / 2.0^lv.l; p = pad === nothing ? round(Int, padfrac * maximum(lv.n)) : pad
     lo = ntuple(d -> Int(lv.start[d] ÷ 2 - plv.start[d]), 3); hi = ntuple(d -> lo[d] + lv.n[d] ÷ 2, 3)
     (all(lo .>= 0) && all(hi .<= plv.n) && all(iseven.(lv.start)) && all(iseven.(lv.n))) || error("level $(lv.l): footprint outside parent or odd start/size")
     fp = ntuple(d -> lo[d]+1:hi[d], 3); fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
     p2 = 2 * (p ÷ 2)
     hc = 2h
-    ψc, Tc = poisson_all(plv.δ[fp...], hc; pad=p2 ÷ 2)
-    ψi, Ti = poisson_all(lv.δ, h; pad=p2, taper)
+    ψc, Tc = poisson_all(plv.δ[fp...], hc; pad=p2 ÷ 2, filter)
+    ψi, Ti = poisson_all(lv.δ, h; pad=p2, taper, filter)
     Bpsi = Array{Float64,3}[pr.ψ[fp..., d] .- ψc[:, :, :, d] for d in 1:3]
     BT = Array{Float64,3}[pr.T[fp..., q] .- Tc[:, :, :, q] for q in 1:6]
     sring = clamp(round(Int, minimum(lv.n) / 8), 2, sring_max)
     Ndc = prod(fpn .+ p2); Ndf = prod(lv.n .+ 2p2)          # padded-domain cell counts (coarse: fp + 2 (p2/2); fine: n + 2 p2)
-    ac = sum(plv.δ[fp...]) / Ndc / 3; af = sum(lv.δ) / Ndf / 3
+    ac = filter_B0 * sum(plv.δ[fp...]) / Ndc / 3; af = filter_B0 * sum(lv.δ) / Ndf / 3     # filter_B0 = B(k→0): the removed k=0 mode of the filtered source (P7a)
     EψH, ETH = harmfit_eval(Bpsi, BT, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit, r1, r2, ac, af)
     Ev = vcat(ETH, EψH)               # 6 T comps then 3 psi comps
     Tf = similar(Ti); ψn = similar(ψi)
@@ -353,8 +354,9 @@ Stateful displacement provider for `ZoomLPT.nested_sources(m1, m2; q_ref, D, pro
 increasing order. `ld.delta` (linear delta at D=1, in MUSIC's stored layout; the root array is rolled to the true frame internally and rolled back) drives the solver;
 psi1, psi2 (nx,ny,nz,3), Mpc/h at D=1, frame-relative with psi_abs = psi + V, V = level value at the cell containing `ld.q_ref`. psi2 = nothing for order 1.
 kw are passed to `deep_step` (hdeg, rfit, r1, r2, padfrac, sring_max, taper).
+`filter` (P7a, default nothing = unchanged) = k -> B_i(k): every solve multiplies by B_i, i.e. the provider returns the displacement of the scale-dependent growth component ψ^(i) (δ̂ B_i); use with `order=1`.
 """
-function deepdisp_provider(; order=2, kw...)
+function deepdisp_provider(; order=2, filter=nothing, kw...)
     state = Ref{Any}(nothing); lmin = Ref(0)
     return function (ld)
         # P6b: the solver works in MUSIC's STORED (domain-shifted) frame, in which every nested patch is contiguous (no wrap at the periodic boundary of the true frame, which a target within
@@ -368,10 +370,10 @@ function deepdisp_provider(; order=2, kw...)
         gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)               # ... in the stored frame
         c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
         if ld.first
-            res = deep_root(lv, ld.boxlength, c)
+            res = deep_root(lv, ld.boxlength, c; filter)
         else
             plv, pr = state[]
-            res = deep_step(pr, plv, lv, ld.boxlength, c; kw...)
+            res = deep_step(pr, plv, lv, ld.boxlength, c; filter, filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), kw...)
         end
         state[] = (lv, res)
         return (res.ψ, order >= 2 ? res.ψ2 : nothing, copy(res.V), copy(res.V2))
