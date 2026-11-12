@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1, P2 and P3 in progress.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P3 done; P1 and P2 in progress.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -68,6 +68,36 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 6. **Validation (ADR-0007 T2b):**
    - reproduce the reference-PM hybrid result for one T2a cluster in BlockAMR at the same resolution;
    - then use AMR refinement to measure the halo density profile against a conventional nested zoom in BlockAMR.
+
+### P3 result (2026-11-11, `docs/zoomlpt/reports/P3_blockamr.md`)
+**Implemented in BlockAMR, all opt-in:**
+- `isolated_topgrid.jl`: a device Hockney solve with the matched kernel, which is the exact real-space form of BlockAMR's −1/k²;
+- `zoom_external.jl`: Φ_ext added to the topgrid potential only, the taper hole, and the zone-S deposit rebuilt on the device;
+- `zoom_hybrid.jl`: the `HybridZoom` driver, with `:frame` and `:cells` modes, and native or 4th-order FD gather;
+- `ext/BlockAMRZoomLPTExt.jl` (weakdep ZoomLPT).
+
+**Tests:** 19/19 new GPU unit tests pass, and the existing BlockAMR suite subset is 194/194.
+- Isolated topgrid against Float64: 2.7e-7.
+- Φ_ext on a refined level: 2.1e-3 relative, better than on the topgrid. **The refined levels inherit the external field through their Dirichlet boundaries, as designed.**
+- Uniform ball with taper: 4.5e-5 g_self.
+
+**Parity with the ZoomLPT reference** (T6 halo01 hybrid, 200 steps):
+- With the reference's 4th-order FD gather: ≤ 5e-3 cell max and 9e-4 rms. That is exact coupling.
+- With BlockAMR's native 2nd-order gather, or in frame mode: 0.3–0.6 cell rms.
+- A fixed sub-cell shift of the reference mesh produces the same rms, so this is mesh-phase sensitivity of collapsed-halo particles, not a coupling error. The frame's rigid error is 0.002 cell.
+- Some of P3's frozen floors were set too tight and were missed. This is recorded in the report.
+
+**AMR demonstration:** three levels with regrid on fine particles, ~50 s. It runs, but does not yet show improved profiles, because the particle resolution is unchanged.
+
+**Coordinates:**
+- In hybrid mode BlockAMR's box is the **isolated domain** (`spec.L`, a few region radii), not the universe. World positions are x = u·L + W(a), with W in Float64.
+- Float32 domain-relative positions therefore suffice even for a ~50 pc microhalo domain (~3e-6 pc precision).
+- **The universe's depth enters only through the initial conditions and the table (P1/P2).** BlockAMR needs no deep-coordinate changes.
+
+**Open:**
+- DM-only: no gas coupling yet.
+- Merged coarse particles deposit as point masses on refined levels. Refinement should be restricted to fine particles, with coarse-particle softening.
+- The cost of the level solves (`init = :parent` every step) is not optimised.
 
 ### P4. Demonstrations
 1. **A first-halo zoom** (10⁵–10⁶ M☉, z = 20) embedded in a 100 Mpc/h PANPHASIA universe, compared with the periodic 1 h⁻¹Mpc result of ADR-0007 T4. The difference is the effect of the missing long modes.
