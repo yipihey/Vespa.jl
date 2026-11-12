@@ -377,6 +377,33 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 
 **P4b (the microhalo)** uses P7a with smooth baryons. Baryons are smooth below the Jeans mass (~1e4–1e5 M☉ at z ~ 30), so the streaming of a uniform baryon background exerts no force on a 1e-6 M☉ halo.
 
+### P7b result (2026-11-12, `docs/zoomlpt/reports/P7b_twofluid_ics.md`): two-fluid ICs with location-dependent streaming, validated
+**Route:** MUSIC2-deep runs on the same descriptor carry the CLASS Newtonian-gauge species transfers at z_start: δ_c and δ_b in one run, θ_c and θ_b in a second.
+- DeepDisp turns θ into frame-relative velocities. No growth-rate relation is used, and there is no depth limit.
+- MUSIC's own baryon route (growth-rate-scaled θ) agrees to 0.99999, but needs a per-z `vfact` calibration and is depth-limited.
+- The amplitude is calibrated empirically at high z: σ₈(cal) = 1.023 at z = 1000. This is fragile. A CLASS A_s normalisation would be cleaner.
+
+**v_bc validation (z = 1000):**
+- **Nested against a 512³ unigrid of the same 128 h⁻¹Mpc universe** (12 targets): 0.32 km/s rms (1.3 %), ≤ 2.1°.
+- **CLASS σ_bc = 28.6 km/s** at z = 1000 (30.3 at 1500). Over four 1024 h⁻¹Mpc boxes the Maxwellian matches to KS D ≈ 0.003.
+- **Coherence:** ξ = 0.95 at 2.5 h⁻¹Mpc and 0.5 at 25 h⁻¹Mpc.
+- **Universe size: ≥ 1 Gpc/h.** A 128 h⁻¹Mpc universe lacks k < 0.05 h/Mpc, so σ_bc drops to ~25 km/s.
+
+**Baryons and thermal state:**
+- δ_b is slaved to CDM below the Silk scale: δ_b = 7.3e-3 δ_c at z = 1000. A zero-δ_b option exists.
+- x_e and T_gas come from CLASS and agree with ChemistryKernels' Peebles integration to ≤ 0.5 % and 1.5e-5 for z = 1500–1000.
+
+**API:** `ZoomLPT.TwoFluid.build_twofluid_ics` → `TwoFluidICs`: the frame bulk velocities, CDM particles, the gas grid (δ_b, v_b, T, x_e), v_γ(a) for the drag, and provenance.
+
+**Citations** (ADS, refereed): Tseliakhovich & Hirata 2010; O'Leary & McQuinn 2012; Blas, Lesgourgues & Tram 2011; Ma & Bertschinger 1995; Fidler et al. 2015; Dalal, Pen & Seljak 2010.
+
+**P7c design** (from P7b §8):
+- Reuse `blockamr_cicass.jl`'s ChemistryKernels path and `compton_drag_over_H`. Its rate is identical to pmf-glm's.
+- `BlockAMR.compton_drag!` must take a **target velocity**, v_γ(target, a) + dVc_highk, instead of the gas bulk.
+- Γ/H ≈ 6e3 at z = 1000, so use pmf-glm's exact exponential update (`step_drag_exponential!`, `apply_linear_drag!(; target_velocity)`).
+- Gas inflow/outflow boundary conditions for the isolated domain come from the streaming baryon background.
+- **P7c starts once P7a lands** (radiation-aware background in BlockAMR).
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
