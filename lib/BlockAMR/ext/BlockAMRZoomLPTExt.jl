@@ -69,7 +69,9 @@ function BlockAMR.zoom_spec(be, table; N::Int, L::Real, Ωm::Real, rho0::Real = 
             xcq = y[1:3]
             pf = law_pf(a)
             ε = 1e-4 * a
-            gf = -(a^2 * ZL.lt_E(law, a) / (1.5 * Ωsrc)) .* ((law_pf(a + ε) .- law_pf(a - ε)) ./ (2ε))
+            # P8: the stencil is kept INSIDE the law's table range (D clamps there: a centred stencil at a_start halved the derivative of the lower half, a 3 % frame-force error)
+            alo = max(a - ε, law.a[1]); ahi = min(a + ε, law.a[end])
+            gf = -(a^2 * ZL.lt_E(law, a) / (1.5 * Ωsrc)) .* ((law_pf(ahi) .- law_pf(alo)) ./ (ahi - alo))
             dq = relpsi ? (0.0, 0.0, 0.0) : ntuple(c -> -xcq[c], 3)
             return (D, Tuple(xcq), Tuple(pf), Tuple(gf), dq)
         end

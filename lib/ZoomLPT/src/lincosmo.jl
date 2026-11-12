@@ -30,7 +30,7 @@
 #   growth_law_D(Ωm, a0)             the legacy r = 1 law c_1(a) = D(a) (bit-identical to `growth_D`, B_1 = 1)
 
 export LinBackground, LinTransfer, GrowthLaw, lin_E, lin_dlnE, src_omega, lin_T, lin_dlnT, lin_theta, lin_theta_rel,
-       separable, lin_c, lin_dc, lin_B, svd_rank_table, growth_law_D, lin_zrange, lin_kmax, LawTime, lt_weights, lt_dweights, lt_d2weights, lt_dWda, lt_dDda, lt_a, lt_D, lt_E,
+       separable, ode_law, lin_c, lin_dc, lin_B, svd_rank_table, growth_law_D, lin_zrange, lin_kmax, LawTime, lt_weights, lt_dweights, lt_d2weights, lt_dWda, lt_dDda, lt_a, lt_D, lt_E,
        order_weights, order_dweights, order_d2weights, lin_Bfun, lin_option
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -345,6 +345,40 @@ function separable(lt::LinTransfer, sp::Symbol; kband=(1e-3, 1e4), arange=(exp(l
     lnas = lt.lna[ia]; lkk = lk[ik]
     return GrowthLaw(sp, lnas, C, dC, lkk, B, (kband[1], kband[2]), err, errd, Float64(scale),
                      [Spl(lnas, C[i, :]) for i in 1:r], [Spl(lnas, dC[i, :]) for i in 1:r], [Spl(lkk, B[:, i]) for i in 1:r])
+end
+
+"""
+    ode_law(lt, sp=:c; kband, arange, nodes=0, scale=1.0, nper=40) -> GrowthLaw
+
+P8: the DYNAMICALLY CONSISTENT growth law of the integrators.  The PM / BlockAMR dynamics with the smooth-baryon source solves, for every k,
+δ'' + (2 + dlnE/dlna) δ' = 1.5 Ω_c a⁻³E⁻² δ  (' = d/dln a),  a linear 2nd-order ODE with k-independent coefficients.  Its solution from the CLASS
+initial data (δ0(k), δ0'(k)) at a0 is EXACTLY separable with rank 2:  g(k,a) = δ/δ0 = G1(a) + f0(k) G2(a),  f0(k) = δ0'/δ0 (CLASS θ_c-based initial
+growth rate), G1 (G2) the solution with (1,0) ((0,1)).  Hence c_1 = G1, B_1 ≡ 1, c_2 = G2, B_2 = f0(k) (no SVD, valid for any band, rank 2 for any
+accuracy), and dc_i/dln a are the exact derivatives of the same functions: positions, θ-based momenta, frame force and the table's D-derivatives all
+come from one solution of the equation that is integrated, so the mean-force identity <g'> = g_f holds by construction.  The difference to CLASS' own
+g(k,a) (baryons partly clustering at k ≲ 1e4) is physics, not fit error, and is returned as `err` (max relative difference, weights as in `separable`).
+`nodes > 0` resamples the a grid to that many nodes (uniform in ln a) for a smoother stored law.
+"""
+function ode_law(lt::LinTransfer, sp::Symbol=:c; kband=(1e-3, 1e4), arange=(exp(lt.lna[1]), 1.0), nodes::Int=0, floor::Real=0.02, scale::Real=1.0, nper::Int=40)
+    sp === :c || error("ode_law: only the CDM (smooth-baryon equation) has an ODE law")
+    ia = findall(l -> exp(l) >= arange[1] * (1 - 1e-9) && exp(l) <= arange[2] * (1 + 1e-9), lt.lna)
+    lk = lt.lnk[sp]; ik = findall(l -> exp(l) >= kband[1] * (1 - 1e-9) && exp(l) <= kband[2] * (1 + 1e-9), lk)
+    isempty(ia) && error("no a nodes"); isempty(ik) && error("no k nodes in band")
+    lnas = nodes > 0 ? collect(range(lt.lna[ia[1]], lt.lna[ia[end]]; length=nodes)) : lt.lna[ia]
+    bg = lt.bg
+    G1, dG1 = growth_ode(bg, bg.Ωc, lnas, 1.0, 0.0; nper); G2, dG2 = growth_ode(bg, bg.Ωc, lnas, 0.0, 1.0; nper)
+    M0 = lt.δ[sp][ik, ia[1]]; dM0 = lt.dδ[sp][ik, ia[1]]
+    f0 = dM0 ./ M0
+    C = vcat(G1', G2'); dC = vcat(dG1', dG2'); B = hcat(ones(length(ik)), f0)
+    # difference to CLASS' own g on the table nodes (informational)
+    Gc = lt.δ[sp][ik, ia] ./ M0; Wt = max.(abs.(Gc), floor .* [sqrt(sum(abs2, Gc[:, l]) / size(Gc, 1)) for l in 1:size(Gc, 2)]')
+    tl = lt.lna[ia]; s1 = Spl(lnas, G1); s2 = Spl(lnas, G2); d1 = Spl(lnas, dG1); d2 = Spl(lnas, dG2)
+    Go = [s1(l) + f * s2(l) for f in f0, l in tl]; err = maximum(abs.(Go .- Gc) ./ Wt)
+    dGc = lt.dδ[sp][ik, ia] ./ M0; dW = max.(abs.(dGc), floor .* [sqrt(sum(abs2, dGc[:, l]) / size(dGc, 1)) for l in 1:size(dGc, 2)]')
+    dGo = [d1(l) + f * d2(l) for f in f0, l in tl]; errd = maximum(abs.(dGo .- dGc) ./ dW)
+    lkk = lk[ik]
+    return GrowthLaw(sp, lnas, C, dC, lkk, B, (kband[1], kband[2]), err, errd, Float64(scale),
+                     [Spl(lnas, C[i, :]) for i in 1:2], [Spl(lnas, dC[i, :]) for i in 1:2], [Spl(lkk, B[:, i]) for i in 1:2])
 end
 
 """
