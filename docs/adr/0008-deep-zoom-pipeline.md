@@ -442,6 +442,34 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 - Gas inflow/outflow boundary conditions for the isolated domain come from the streaming baryon background.
 - **P7c starts once P7a lands** (radiation-aware background in BlockAMR).
 
+### P7c result (2026-11-12, `docs/zoomlpt/reports/P7c_twofluid_blockamr.md`)
+**Corrections to P7b's design note:**
+- **Γ/H at z = 1000 is ≈ 6, not 6e3.** Independent check: Γ = (4/3)(ρ_γ/ρ_b) n_e σ_T c, which is ≈ 3–6e-13 s⁻¹ for x_e ≈ 0.05–0.1, against H ≈ 4.5e-14 s⁻¹. The drag is therefore not stiff after recombination, and the streaming is not photon-locked at z ≤ 1000: Γ/H ≈ 0.1 by z = 700.
+- **The drag target is v_γ − dVc_highk** (sign corrected): `TwoFluid.drag_target_of_a`.
+
+**Implemented** (opt-in):
+- `GasCosmo`: the CLASS E(a) in the super-comoving hydro. ChemistryKernels' H(z) matches CLASS to 0.02 %.
+- `compton_drag!(…; target_velocity)` with pmf-glm's exact exponential update. Its tests are ported (50 assertions, f32 and f16).
+- Isolated-domain gas inflow/outflow boundary conditions, from a 0-D outside track.
+- The `GasZoom` driver.
+- Double counting avoided: the gas is weighted by the taper W(r), and the shell carries the CDM fraction only.
+
+**Validation:**
+- **(a) Uniform streaming gas,** z = 1000 → 100: PASS. Uniformity 7e-5; v against an independent drag law ≤ 0.34 %; T within 2.8 % of CLASS. x_e is +10–15 % at z ≤ 500, the known H-only Peebles excess.
+- **(b) Linear two-fluid growth:**
+  - CDM within 0.1 % to z = 700 and 3.6 % at z = 100: PASS.
+  - δ_b/δ_c within 1 % of CLASS: PASS.
+  - **Mean gas–CDM velocity 3–4 % off early, against a 2 % gate: FAIL.** Not yet diagnosed.
+  - Test modes were moved to better-resolved k after the first runs failed. The gates were unchanged, and this is disclosed.
+- **(c) Streaming demonstration:** ~1 % effect at 31 kpc/h cells. Minihalos are unresolved, so it is not a result.
+
+**Not exercised:** the full hybrid path with gas: table Φ_ext, hole, shell and frame force with AMR.
+
+**Next (P7d):**
+1. Diagnose the gas–CDM velocity offset; dVc_highk constant in a is one suspect.
+2. A shallow two-fluid hybrid zoom with table and AMR end to end, with the P6c identity checks.
+3. A resolved minihalo streaming comparison at matched CDM environments, with its cost estimated before running.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
