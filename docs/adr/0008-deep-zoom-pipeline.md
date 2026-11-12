@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1, P1b, P2 and P3 done; P1c in progress; P5 next.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1, P1b, P2, P3 and P5 done; P1c in progress; P6 (deep integration) next.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -136,6 +136,38 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 2. **Take `q_ref` from MUSIC's actual finest patch** (`music_level_center`). MUSIC quantises the refinement region; one patch was off by 0.44 Mpc/h.
 3. **Choose `Drange` automatically from R_valid(D),** with zone-F sources kept outside the Eulerian zone-N radius.
 4. **At depth > ~25, the sources' ψ must come from the P1c nested correction solver,** not from MUSIC's displacements. `nested_sources` must accept ψ per level directly.
+
+### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
+**API:**
+- `DeepZoomSpec` and `prepare_deep_zoom(spec; workdir)` (`src/deepzoom.jl`, plus `scripts/p5_driver/`).
+- It produces:
+  - the parent, the r_τ region, four MUSIC2-deep runs (inside and filtered outside, 1LPT and 2LPT), the hybrid multi-mass particles, the nested GPU table, `run.toml` and `provenance.toml`;
+  - `read_deep_zoom_ics` for BlockAMR's HybridZoom.
+- The schema gains relative shell coordinates (`q_frame = "relative"`, exact to ~1e-13 cell to level 48). The validity range is chosen automatically (`Drange = :auto`).
+
+**The ψ provider interface** for P1c:
+
+```
+psi_provider(ld) -> (psi1, psi2, V1, V2)
+```
+
+It is called once per level, coarse to fine. Its output is frame-relative, with V the level's ψ at q_ref. The `:music` provider is refused beyond level 25.
+
+**Shallow end-to-end test:**
+- 1e11 M☉/h, levels 7–11, z = 50 → 20; 1.06M particles in 3 tiers.
+- Preparation 137 s; table 40 s; HybridZoom 40 steps in 25 s on 1.9 GiB.
+- All criteria frozen beforehand pass: mass drift 4e-7, every particle inside the domain, the frame equal to the table's, the centre of mass within 0.002 R_N of x_c.
+
+**Deep dry run (levelmax 33):** MUSIC2-deep runs; `nested_sources` refuses the MUSIC provider, as designed.
+
+**Remaining before deep production (stage P6):**
+1. Size the MUSIC fine region by R_S, not R_N. In the shallow test the widened shell reached root-level cells, forcing h_top = 0.78 and a run without AMR.
+2. Make every coordinate input to BlockAMR frame-relative: shell ψ, q_c − x_c, and the particle x, all currently absolute. Absolute values are exact only to level ~25–35.
+3. Plug in the P1c provider.
+4. Select targets from a halo catalogue.
+5. Then run the demonstrations:
+   - P4a, a first-halo zoom in a 100 Mpc/h PANPHASIA universe, against ADR-0007 T4;
+   - P4b, the microhalo. Its plan and cost go to T. Abel first.
 
 ### P3 result (2026-11-11, `docs/zoomlpt/reports/P3_blockamr.md`)
 **Implemented in BlockAMR, all opt-in:**
