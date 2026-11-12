@@ -586,6 +586,28 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 - **a new validation, frozen before running,** using **R_f = 2.6 R_L — a value found post hoc in P9, declared as such**;
 - then the microhalo, once the GPU DeepDisp has landed.
 
+### P9b result (2026-11-12, `P9_many_level.md` addendum; criteria frozen in `P9b_criteria_frozen.md`)
+**Lattice hole** (`set_lattice_hole!`, opt-in):
+- The null test gives ⟨g′⟩ = 7e-9 (was 7e-4), so the geometric floor is gone. Max |g′| is 7e-6 |g_f|: roundoff, but it misses the frozen 1e-6.
+- In the shallow case, ⟨g′⟩/|g_f| at a_start drops from 5.7e-2 to 6.8e-3, which misses the 4e-3 target.
+- Later in the run it is 1.5–1.7e-2, growing with g_f. That residual is not geometric and is not yet isolated. One suspect: the shell and Φ_ext force discretisation on a coarse topgrid.
+
+**Tier-following refinement** (`set_tier_refinement!`, static levels, l_j = ⌈log₂(h_top/d_j)⌉):
+- Synthetic test: 0.55 % of particles per tier sit in tiles finer than their tier allows (criterion 2 %). Per-tier softening is exercised.
+- **Rules:** h_top must equal the outermost tier's spacing, and each tier shell must be wider than one refinement tile (≥ 8 cells plus dilation).
+
+**Frozen T4 BlockAMR validation: not completed (void).**
+- Every refined configuration, including the H1 control, diverges at z ≈ 73 as outer-edge particles run away.
+- T4 is too small for tier-following AMR: tier shells are 5–12 cells wide.
+- **BlockAMR with real dynamics at depth is still unvalidated against a parent.** The many-level design is validated only in the ZoomRun reference PM (P9).
+
+**Measured microhalo-scale cost:** 13 tiers, 1.04e7 particles, 12 static levels, ψ = 0 synthetic, without table, external field or shell. 1.21 s per KDK step, 4.1 GiB. The planned run would take ~5–10 GPU-min.
+
+**Next (P9c):**
+1. Diagnose the refined-run divergence, which appears in the control too.
+2. Validate BlockAMR at depth against a parent that resolves the tiers: a fresh small periodic PANPHASIA box (~0.25 h⁻¹Mpc at 512³), with R_f ≥ 60 cells and frozen criteria.
+3. Isolate the residual ⟨g′⟩ that grows with g_f.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
