@@ -560,6 +560,32 @@ These isolated microhalos are a biased population. Typical microhalos need the m
    - validation against a periodic parent with many levels (merged-lattice tiers, as in T6);
    - then the microhalo.
 
+### P9 result (2026-11-12, `docs/zoomlpt/reports/P9_many_level.md`; criteria frozen in `P9_criteria_frozen.md` before the runs)
+**Layout:** `many_level_layout`, with MUSIC padding solved under the P1d rules, and `merged_lattice_tiling`, exact to 1.5e-14.
+- Softening ε_j = d_j/2.38.
+- BlockAMR `zoom_tiers.jl` (opt-in): refinement driven by tier 0 only, cube-averaged coarse softening with momentum conserved, contamination diagnostics. A global KDK suffices.
+
+**T4 validation:** B1, R_T = r_τ(0.4, z = 20) = 4.3 R_L. At most 4 tiers fit.
+- **FAILS as frozen at R_f = 1.47 R_L.** The 2-tier hybrid fails C6 (0.0227). The 3–4-tier versions also fail C2 and C6 against the parent and against the 2-tier hybrid. C1, C4 and C5 are ≤ 0.037 h. No coarse particle comes within 2 R_200.
+- **Post hoc scan (labelled):** at R_f = 2.6 R_L, 2–4 tiers all pass, with C6 ≤ 0.005. Particles: 40–58k, against 106.5k for an all-fine region. The fine radius, not the number of tiers, decides the outcome.
+
+**The ⟨g′⟩ floor is explained:**
+- **Geometric.** The ragged multi-level cell union of particles and shell is not cancelled by the analytic spherical hole. A null test (ψ = 0, no external field, frame = 0) reproduces it: 7.0e-4.
+- **The suspicious hole-term component** is ⟨q_rel⟩/3, from coarse MUSIC lattices offset by half a cell, but that is not the floor.
+- **Fix:** a *lattice hole*, depositing −V at every particle's and shell element's Lagrangian position, with the null test as its acceptance test.
+
+**Design gaps for a 13-tier microhalo:**
+1. **Tier-following refinement** is needed, with one static AMR level per tier so that h ≤ d_j. One topgrid cannot serve 13 tiers.
+2. **The lattice hole.**
+
+**Microhalo plan** (P8 target, z_end = 30): 13 tiers from 3 R_L out to 1e4 R_L, 7.9e6 particles, MUSIC levelmin 8, padding 42.
+- **Estimated cost:** under 0.5 GPU-hour, once DeepDisp runs on the GPU. This is extrapolated.
+
+**Next (P9b):**
+- implement the lattice hole and tier-following refinement;
+- **a new validation, frozen before running,** using **R_f = 2.6 R_L — a value found post hoc in P9, declared as such**;
+- then the microhalo, once the GPU DeepDisp has landed.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
