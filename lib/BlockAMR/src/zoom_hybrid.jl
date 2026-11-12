@@ -178,15 +178,11 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     # (it was only evaluated within the particles' radius: blocks reaching beyond the particles then carried a ring WITHOUT Φ_ext, which removed the whole
     # l >= 1 outside force from every particle gathered at a refined level -> the CoM lagged the frame, ADR-0008 P6c)
     if hz.amr_levels > 0 && length(hier.levels) > 1 && !isempty(hier.levels[2].live)
-        lev1 = hier.levels[2]; Pc = Float64(hier.nbase[1]) * 2.0; Bc = lev1.B; Rb = 0.0
-        for s in lev1.live
-            o = lev1.meta[s].origin
-            for ca in (0, 1), cb2 in (0, 1), cc in (0, 1)
-                d2 = ((Float64(o[1]) + ca * Bc) / Pc - cb[1])^2 + ((Float64(o[2]) + cb2 * Bc) / Pc - cb[2])^2 + ((Float64(o[3]) + cc * Bc) / Pc - cb[3])^2
-                Rb = max(Rb, sqrt(d2))
-            end
-        end
+        Rb = refined_union_radius(hier, cb)
         Rev = max(Rev, Rb + 4 / N)
+        # ADR-0008 P9c: Φ_ext is an interior multipole expansion, valid only inside the sphere free of explicit sources (≈ the taper's inner radius).  A refined union that reaches beyond it puts the
+        # divergent series into the Dirichlet rings of the refined levels (observed: bulk force errors of 1e-2 and runaway particles).  Keep the level-1 footprint inside `hole.rl`.
+        Rb > sp.hole.rl && @warn "HybridZoom: the refined union reaches r = $(round(Rb * L, sigdigits = 4)) from the expansion centre but Φ_ext is valid only to $(round(sp.hole.rl * L, sigdigits = 4)) (hole.rl): refined-level forces are WRONG; reduce the refined footprint (h_top, policy zoom_r)" maxlog = 1
     end
     fill!(hz.bad, Int32(0))
     tiers = get(_TIERS, hz, nothing)                     # ADR-0008 P9 (opt-in): cube-averaged force of the coarse tiers

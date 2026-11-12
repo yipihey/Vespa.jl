@@ -150,3 +150,41 @@ Runner `run_bamr.jl` (T4 B1 table, R_f = 18 cells, H1 all singles / H2 / H3 / H4
 
 ## 4. Microhalo cost (measured at scale, ψ = 0 synthetic, 12 static levels)
 13 tiers, 1.04e7 particles (doubling radii; the planned geometric g = 1.97 layout has 7.9e6): **1.21 s per global KDK step** (topgrid 144^3, 12 tier-following levels, no table physics). Scaled to 7.9e6 particles: ~0.9-1.0 s/step; 300-600 steps = 5-10 GPU-minutes (the earlier 3-10 min estimate stands). Table/Φ_ext/shell terms add a few % (T4: 20 ms/step). The DeepDisp prep estimate (6-16 min) remains unmeasured: update when the GPU port lands.
+
+---
+# Addendum P9c (2026-11-12): the refined-run divergence, the depth-validation feasibility, the residual ⟨g′⟩
+
+Scripts: `p9/{floor_direct,deep_shallow}.jl` (+ debugging variants described below), code: `refined_union_radius`, `ext_footprint_check` (BlockAMR `zoom_tiers.jl`), guard in `zoom_hybrid.jl`.
+
+## 1. The divergence of refined hybrid runs: cause found and guarded
+**Cause: the refined level-1 union reaches beyond the validity sphere of Φ_ext.** Φ_ext is an interior multipole series, valid only inside the sphere free of explicit sources (≈ `hole.rl`, here 0.090 h⁻¹Mpc). T4 H4/H1 with h_top = 8 h and 3 static levels have 64 level-1 blocks (the footprint cascade fills the whole box, 0.5): the union reaches r = 0.433, 4.8× the validity radius. The divergent series is then written into the Dirichlet rings of the refined levels and corrupts every refined solve (the solve is global over the union).
+Evidence (T4 H1 ICs at a_start, force differences refined − topgrid-only, physical force without the frame term):
+* self-gravity only (ψ=0): the refined levels reproduce the uniform-ball field to 1e-3 (gradient −0.3333 per r at lstat 1, 2, 3): the level solves, MG and gather are correct. Lattice hole and shell+analytic hole at ψ=0: residual 1e-4 – 2e-4 for any lstat.
+* real ψ with lattice hole and no shell, Φ_ext off: lstat 1, 2, 3 agree with the topgrid to 6e-4 (resolution). Φ_ext on: lstat 3 differs by 1.35e-2 (median; bulk shift (5e-3, −2e-4, 3e-3) = the size of g_f), lstat 1 by a 1e-3 bulk shift.
+* the same test with h_top = 2 h (NB = 160, union well inside the sphere): Φ_ext on and off agree with the topgrid to 5e-5 at lstat 1 and 2. So the refinement machinery, the P6c ring fix, the taper hole on refined levels (shell + hole at lstat 3 vs 0: 5.7e-4, resolution level) and the per-level momentum kick are fine; (c) the timestep criterion plays no role (the forces are wrong at the first evaluation, before any step).
+* the run-time symptom: median |p| grows ~6x faster than Zel'dovich from the first steps and a few outer particles run away at step ~88 (z = 73).
+Fix: `hybrid_compute_accel!` now warns once when the union radius exceeds `hole.rl` ("refined-level forces are WRONG"; `ext_footprint_check(hz)` gives the numbers; unit test of `refined_union_radius`). The T4 B1 refined runs are therefore invalid by construction, not a hybrid bug. **Layout rule:** with B = 16 a level-1 block is 8 h_top wide and the cascade fills at least 2^3 of them, so Φ_ext validity needs R_valid ≳ 14 h_top (with the rims, more). With h_top = the outermost tier's block this means R_S = 1.64 R_T ≳ 14 d_outer: the outermost tier block must be ≲ R_T/9, i.e. the hierarchy needs R_T ≥ ~9 outer-tier blocks, with many levels cascade-spill larger. The microhalo layout (R_T = 60 d_12) satisfies it; the T4 B1 case (R_T = 3.7 d_outer) cannot. A policy `zoom_r` sphere is the tool to enforce it when the geometry allows.
+`deep_shallow.jl` (P8 shallow_ode ICs, NB = 64, tier-following, lattice hole) confirms by failing the same way: union 16.2 vs R_valid 6.7 (ratio 2.4), ⟨g′⟩/|g_f| = 0.5, 4.3 s/step (17 k level-5 blocks). Those MUSIC-level ICs are not shell-like tiers (every level reaches R_T), so they are not a tier-following test geometry either.
+
+## 2. Validation at depth against a fresh periodic parent: NOT DONE (infeasible as specified), no criteria file written
+Requirements from the findings: fine region ≥ 60 cells, each coarse tier shell ≥ 16 own cells (tile 8 + trim), table feasibility R_S = 1.64 R_T ≤ 0.35 N (periodic images).
+* 4 tiers {1, 2^3, 4^3, 8^3}: R_T ≥ 60 + 16·2 + 16·4 + 16·8 = 284 fine cells -> N ≥ 284·1.64/0.35 = 1330, i.e. a 2048^3 parent (ICs ~200 GB, particle state ~100 GB).
+* 3 tiers {1, 2^3, 4^3}: R_T ≥ 156 cells -> N ≥ 731, i.e. 1024^3 (ICs 51 GB Float64, particle state 25 GB Float32 + a periodic mesh: above the 20 GiB limit).
+* at the requested 512^3: R_T ≤ 109 cells; R_f = 60 leaves 49 cells for the coarse tiers: 2 tiers at most. A 0.25 h⁻¹Mpc box additionally puts R_L ≈ 23 cells at 4.5 % of the box.
+So the stated target (≥ 4 tiers, shells ≥ 16 cells, 512^3, 20 GiB) cannot be met; it would take either a >2048^3 parent on more than one GPU, or a forced-fine reference run (the same microhalo ICs with all tiers set to the fine mass in a smaller test region). Proposal: validate depth with a forced-fine BlockAMR run of a smaller microhalo (R_T ≈ 200 R_L-scale, 5 tiers, 5e6 particles, 0.5 GPU-hour), compared with the H2-style 2-tier run of the same ICs.
+
+## 3. The residual ⟨g′⟩ that grows with g_f: isolated (`floor_direct.jl`, shallow_ode, lattice hole, topgrid-only)
+Mesh force vs a direct sum at the particle positions (20 000 random particles; shell elements as points, Φ_ext from the stored a_lm via `eval_accel`):
+| | NB = 32 (h = 0.78) | NB = 64 (h = 0.39) |
+|---|---|---|
+| Φ_ext, mean diff mesh − direct, a_start / end | 5.2e-4 / 5.5e-4 \|g_f\| | 1.3e-4 / 1.4e-4 \|g_f\| |
+| shell, mean diff, a_start / end | 3.4e-2 / 6.4e-3 \|g_f\| (4.7e-4 / 2.2e-3 abs) | 9.9e-3 / 1.8e-3 \|g_f\| (1.4e-4 / 6.2e-4 abs) |
+| shell, rms per-particle diff, end | 0.127 \|g_f\| | 0.039 \|g_f\| |
+| **⟨g′⟩/\|g_f\|, end of run** | **1.6e-2** | **2.7e-3** |
+| ⟨g′⟩/\|g_f\|, a_start | 6.8e-3 | 1.6e-2 (abs 2.3e-4 vs 9.5e-5) |
+* Both terms scale as h^1.8-2 (second order): the residual is MESH DISCRETISATION. The CDM mean acceleration through Φ_ext is right to 1e-4–5e-4 |g_f|; the zone-S shell is the dominant piece: the CIC-smeared shell mass next to the particle boundary (elements within ~h of the particles) and the second-order gradient give a per-particle error of 4–13 % and a mean error of 0.2–0.6 % of |g_f| at NB = 32 that follows g_f.
+* With NB = 64 the ≤ 4e-3 target is met at the end (2.7e-3) without any code change. The a_start value (absolute ~2e-4, 1.6e-2 of a small g_f) is a different, small, non-g_f-scaling piece (a few hundred ppm of the force scale; not isolated).
+* Unattributed: at NB = 32 the shell + ext mean differences (2.2e-3 + 1.9e-4) are ~40 % of the end residual 5.6e-3; the rest is probably the ragged particle set's self-force and gradient error at the same order. The remedy is resolution: choose h_top so that d_outer/h is large near the particle/shell interface, or evaluate the shell by direct sum within a few h of the interface.
+
+## 4. Cost note
+13-tier synthetic: 1.21 s/step at 1.04e7 particles (unchanged). The refined runs with an invalid footprint are not a timing basis.

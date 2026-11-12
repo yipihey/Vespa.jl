@@ -65,3 +65,14 @@ end
     BA._tier_deposit!(h2, tr)
     @test maximum(abs.(lat.buf .+ h2.rho)) < 1f-6
 end
+
+@testset "P9c refined union radius (validity of Phi_ext on refined levels)" begin
+    hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = :cpu)
+    lev0 = init_base_level!(hier)
+    p0 = lev0.byorigin[(UInt128(0), UInt128(0), UInt128(0))]
+    add_block!(hier, 1, p0, (0, 0, 0))                    # level-1 block [0,16)^3 level-1 cells = box [0, 0.25)^3
+    R = BA.refined_union_radius(hier, (0.125, 0.125, 0.125))
+    @test isapprox(R, sqrt(3) * 0.125; rtol = 1e-12)
+    add_block!(hier, 1, p0, (8, 0, 0))                    # + [0.25,0.5) x [0,0.25)^2
+    @test isapprox(BA.refined_union_radius(hier, (0.125, 0.125, 0.125)), sqrt(0.375^2 + 2 * 0.125^2); rtol = 1e-12)
+end

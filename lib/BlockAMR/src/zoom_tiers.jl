@@ -302,3 +302,29 @@ function tier_refine_violations(hz::HybridZoom)
     end
     return (; lj = tref.lj, frac, count = cnt, by_tier = ov.by_tier)
 end
+
+"""
+    refined_union_radius(hier, cb) -> Float64
+
+Largest distance (box units) from the point `cb` to a corner of a level-1 block: the radius to which Φ_ext must be evaluated for the refined levels' Dirichlet rings (P6c), and the radius that
+must stay inside the validity sphere of the multipole expansion (P9c).
+"""
+function refined_union_radius(hier, cb)
+    lev1 = hier.levels[2]; Pc = Float64(hier.nbase[1]) * 2.0; Bc = lev1.B; Rb = 0.0
+    for s in lev1.live
+        o = lev1.meta[s].origin
+        for ca in (0, 1), cb2 in (0, 1), cc in (0, 1)
+            d2 = ((Float64(o[1]) + ca * Bc) / Pc - cb[1])^2 + ((Float64(o[2]) + cb2 * Bc) / Pc - cb[2])^2 + ((Float64(o[3]) + cc * Bc) / Pc - cb[3])^2
+            Rb = max(Rb, sqrt(d2))
+        end
+    end
+    return Rb
+end
+
+"`(; R_union, R_valid, ratio)` in h⁻¹Mpc: the refined level-1 union against the validity radius of Φ_ext; ratio > 1 means the refined-level forces are wrong."
+function ext_footprint_check(hz::HybridZoom)
+    cb = ntuple(c -> (hz.xcq[c] - hz.Wq[c]) / hz.L, 3)
+    Ru = (length(hz.hier.levels) > 1 && !isempty(hz.hier.levels[2].live)) ? refined_union_radius(hz.hier, cb) * hz.L : 0.0
+    Rv = Float64(hz.spec.hole.rl) * hz.L
+    return (; R_union = Ru, R_valid = Rv, ratio = Ru / Rv)
+end
