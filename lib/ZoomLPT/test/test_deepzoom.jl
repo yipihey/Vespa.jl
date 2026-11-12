@@ -65,3 +65,92 @@ const ZL = ZoomLPT
     pr = joinpath(mktempdir(), "r.h5"); ZL.write_table(pr, tabR); tR2 = ZL.read_table(pr)
     @test tR2.shell_q_frame == "relative" && ZL.shell_qrel(tR2) == ZL.shell_qrel(tabA)
 end
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# P6a (ADR-0008): MUSIC region sized by the zone-S radius, frame-relative IC/table interfaces, exact lattice origin.  CPU, no MUSIC.
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+@testset "deepzoom P6a: layout, relative interfaces, deep hierarchy (levels to 48)" begin
+    L = 100.0; lmax = 48; dxf = L / 2.0^lmax
+    spec = ZL.DeepZoomSpec(; name="synthetic48", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=3, amr_footprint=false)
+    R_N = 30 * dxf; R_T = 2R_N; w = 1.1 * R_T
+    lay = ZL.deep_zoom_layout(spec, R_N, w)
+    @test lay.lmax == 48 && lay.l_top == 45 && lay.h_top ≈ 8dxf && lay.NB % 16 == 0 && lay.NB * lay.h_top ≥ 2.4 * lay.Rcov * (1 - 1e-12)
+    @test lay.G[lay.l_top-spec.levelmin+1] ≥ lay.Rcov && lay.padding ≥ 8
+    # the layout's guaranteed half-extents hold for MUSIC's integer rule (emulated on a Int128 lattice, finest patch ~ (2·38)³ cells)
+    ns = ZL.nested_synthetic(; L, lmax, E_f=lay.E_f, padding=lay.padding, order=2, bulk=[0.31 0.01; -0.27 0.0; 0.12 0.0])
+    src = ns.src
+    @test length(src) < 6_000_000 && ZL.nested_check_tiling(src) < 1e-13
+    for l in spec.levelmin+1:lmax
+        st = ns.starts[l]; n = ns.sizes[l]; dxl = L / 2.0^l
+        cl = [Float64(ns.origin.idx2[a]) / 2.0^(lmax - l + 1) for a in 1:3]            # q_ref in level-l cells (exact: idx2 < 2^53)
+        half = minimum(min(cl[a] - Float64(st[a]), Float64(st[a] + n[a]) - cl[a]) for a in 1:3) * dxl
+        @test half ≥ lay.G[l-spec.levelmin+1] * (1 - 1e-9)            # the patch really contains the guaranteed extent
+    end
+    # nested_setup (zone S covered by cells with dx ≤ h_top) does not throw; a smaller padding is NOT enough once the margin is gone
+    mp = ZL.nested_mean_psi(src, R_T)
+    NS = ZL.nested_setup(src; R_N=R_T, w, h_top=lay.h_top, t=lay.t, mean_psi=mp, l_max=8)
+    @test NS.info.n_S > 100 && sum(NS.info.per_level_S[1:lay.l_top-spec.levelmin]) == 0     # no coarse cell in zone S
+    # qrel exact to the cell fraction at level 48 (the Float64 q_ref has 0.02-cell resolution there; the lattice origin has none)
+    fin = findall(src.li .== length(src.levels))
+    kk = src.qrel[:, fin] ./ dxf .- 0.5
+    @test maximum(abs.(kk .- round.(kk))) < 1e-6                 # q_ref sits on a cell corner (idx2 even): exactly half-integers in cells
+
+    # --- hybrid particles: frame-relative xrel/prel are formed from the stored local ψ only; the bulk never enters
+    a0 = 1 / 51; Ωm = 0.3099
+    zero_loc = (l, st, n, o) -> [zeros(n[1], n[2], n[3], 3) for _ in 1:o]
+    ns4 = ZL.nested_synthetic(; L, lmax, E_f=lay.E_f, padding=lay.padding, order=2, bulk=[5.0 0.1; -3.0 0.2; 2.0 -0.3], psi_local=zero_loc)
+    ns5 = ZL.nested_synthetic(; L, lmax, E_f=lay.E_f, padding=lay.padding, order=2, bulk=zeros(3, 2), psi_local=zero_loc)
+    ic4a = ZL.hybrid_particles(ns4.src, R_T; a0, Omega_m=Ωm); ic5 = ZL.hybrid_particles(ns5.src, R_T; a0, Omega_m=Ωm)
+    @test size(ic4a.xrel, 2) == length(ic4a.V) > 1000 && maximum(abs.(ic4a.xrel)) < 2 * R_T
+    @test ic4a.xrel == ic5.xrel && ic4a.prel == ic5.prel && ic4a.xrel == ic5.qrel      # zero local ψ: the lattice is at rest in the frame, whatever the bulk (Zel'dovich bulk flow)
+    @test maximum(abs.(ic5.prel)) == 0.0 && norm(ic4a.x_c0_rel) > 1e-3 && ic4a.p ≈ ic4a.p_f0 .+ ic4a.prel
+    # with local ψ the relative position is qrel + Σ D0ⁿ (ψ_n − mean): a bulk-shifted copy of the same local field gives bit-identical xrel
+    rl = Dict{Tuple,Any}()
+    psi_loc = (l, st, n, o) -> get!(rl, (l, o)) do; [1e-12 .* randn(n[1], n[2], n[3], 3) for _ in 1:o]; end
+    ns6 = ZL.nested_synthetic(; L, lmax, E_f=lay.E_f, padding=lay.padding, order=2, bulk=zeros(3, 2), psi_local=psi_loc)
+    ns7 = ZL.nested_synthetic(; L, lmax, E_f=lay.E_f, padding=lay.padding, order=2, bulk=[0.31 0.01; -0.27 0.0; 0.12 0.0], psi_local=psi_loc)
+    ic6 = ZL.hybrid_particles(ns6.src, R_T; a0, Omega_m=Ωm); ic7 = ZL.hybrid_particles(ns7.src, R_T; a0, Omega_m=Ωm)
+    @test ic6.xrel == ic7.xrel && ic6.prel == ic7.prel && maximum(abs.(ic6.xrel .- ic6.qrel)) > 0
+    # absolute-coordinate route for contrast: x_abs = q_ref + xrel + x_c0_rel in Float64 loses the sub-cell at level 48 (ulp(40) = 0.02 cell)
+    xabs = ic7.q_ref .+ (ic7.xrel .+ ic7.x_c0_rel)
+    err_abs = maximum(abs.((xabs .- ic7.q_ref .- ic7.x_c0_rel) .- ic7.xrel)) / dxf
+    @info "absolute Float64 round trip error at level 48 (cells)" err_abs
+    @test err_abs > 1e-3
+    # IC file round trip (exact), old files keep reading
+    pth = joinpath(mktempdir(), "ics48.h5"); ZL.write_deep_zoom_ics(pth, ic7; attrs=Dict("R_T" => R_T, "R_N" => R_N), origin=ns7.origin)
+    r = ZL.read_deep_zoom_ics(pth)
+    @test r.xrel == ic7.xrel && r.prel == ic7.prel && r.x_c0_rel == ic7.x_c0_rel && r.origin.idx2 == ns7.origin.idx2 && r.origin.level == 48
+    # lattice_absolute_position against BigFloat
+    o = (; level=48, idx2=(Int128(2)^60 + 12345, Int128(7), Int128(2)^90 + 1), boxlength=100.0)
+    rel = (1.234e-11, -3.3e-12, 2.0e-13)
+    ap = ZL.lattice_absolute_position(o, rel)
+    for a in 1:3
+        ref = BigFloat(o.idx2[a]) / 2 + BigFloat(rel[a]) / (BigFloat(100.0) / BigFloat(2)^48)
+        got = BigFloat(ap.cell[a]) + BigFloat(ap.frac[a])
+        @test abs(got - ref) < 1e-6
+    end
+end
+
+@testset "deepzoom P6a: relative table frame (schema + shell_psi_rel)" begin
+    L = 100.0; lmax = 20; dxf = L / 2.0^lmax; R_N = 50dxf; R_T = 2R_N
+    sp = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=3, amr_footprint=false)
+    lay = ZL.deep_zoom_layout(sp, R_N, R_T)
+    ns = ZL.nested_synthetic(; L, lmax, levelmin=7, E_f=lay.E_f, padding=lay.padding, order=2, bulk=[0.4 0.03; -0.2 0.0; 0.1 0.0],
+                             psi_local=(l, st, n, o) -> [1e-6 .* sin.(0.1 .* (1:n[1])) .* ones(1, n[2], n[3], 3) for _ in 1:o])
+    src = ns.src
+    mp = ZL.nested_mean_psi(src, R_T)
+    NS = ZL.nested_setup(src; R_N=R_T, w=R_T, h_top=lay.h_top, t=lay.t, mean_psi=mp, l_max=6, R_out=0.3L, t_out=0.05L)
+    kw = (; N_t=4, Drange=(0.03, 0.05), Omega_m=0.31, device=:cpu, mesh=24)
+    tA = ZL.generate_table_nested(NS; kw..., rel_frame=false)
+    tR = ZL.generate_table_nested(NS; kw..., rel_frame=true)
+    @test tA.x_c_frame == "absolute" && tR.x_c_frame == "relative" && tR.shell_psi_frame == "relative"
+    @test maximum(abs, ZL.table_xc_rel(tA) .- tR.x_c) < 1e-12 && maximum(abs, ZL.table_xc_abs(tR) .- tA.x_c) < 1e-12
+    pA = ZL.shell_psi_rel(tA); pR = ZL.shell_psi_rel(tR)
+    @test maximum(abs, pA[1] .- pR[1]) < 1e-12 && maximum(abs, pA[2] .- pR[2]) < 1e-12 && maximum(abs, pR[1]) < 1e-4       # stored relative ψ has the local magnitude
+    f = joinpath(mktempdir(), "t.h5"); ZL.write_table(f, tR); t2 = ZL.read_table(f)
+    @test t2.x_c_frame == "relative" && t2.shell_psi_frame == "relative" && t2.x_c == tR.x_c && t2.shell.psi1 == tR.shell.psi1
+    fa = joinpath(mktempdir(), "a.h5"); ZL.write_table(fa, tA); ta2 = ZL.read_table(fa)
+    @test ta2.x_c_frame == "absolute" && ta2.shell_psi_frame == "absolute"            # attrs absent in old-format files
+    D = 0.04
+    @test ZL.table_eval(tR, D)[2] ≈ ZL.table_eval(tA, D)[2] atol = 1e-12                # table_eval keeps returning the ABSOLUTE x_c
+end

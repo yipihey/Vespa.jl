@@ -84,6 +84,11 @@ Base.@kwdef struct ZoomTable
                                          # "relative": /shell/q = q − q_c (Float64, = (n + ½ − f)·dx from exact integer lattice offsets n and
                                          # the fraction f of q_c/dx: exact to 1e-16 of the DISTANCE, i.e. ≥ 1e-3 of a cell at ANY level up to 48
                                          # because |q − q_c| ≲ 10³ cells); /shell attr `q_frame`.  Old files (no attr) read as "absolute".
+    x_c_frame::String = "absolute"       # "absolute": /frame/x_c = x_c(D) in the box frame;  "relative": x_c(D) − q_c (Float64, magnitude of the frame's own motion, so the
+                                         # cancellation against the absolute q_c is never done in the consumers);  /frame attr `x_c_frame`.  Old files read as "absolute".
+    shell_psi_frame::String = "absolute" # "absolute": /shell/psi_n = ψ_n(q) of the LPT element;  "relative": ψ_n − m_n with m_n = criterion `mean_psi` (3×order, the frame's own
+                                         # V-weighted mean ψ), so that x − x_c(D) = qrel + Σ Dⁿ ψ_rel_n exactly as stored (no big-number cancellation, ADR-0008 P6a);
+                                         # /shell attr `psi_frame`.  Old files read as "absolute".
     created::String = string(Dates_now_string())
 end
 
@@ -189,9 +194,10 @@ function _setattrs!(g, d::AbstractDict)
     end
 end
 
-function _write_shell!(f, name, s::ShellData, q_frame::AbstractString="absolute")
+function _write_shell!(f, name, s::ShellData, q_frame::AbstractString="absolute", psi_frame::AbstractString="absolute")
     g = HDF5.create_group(f, name)
     HDF5.attributes(g)["q_frame"] = String(q_frame)
+    psi_frame == "absolute" || (HDF5.attributes(g)["psi_frame"] = String(psi_frame))      # absent = "absolute": old files and old checksums stay valid
     g["q"] = s.q; g["V"] = s.V; g["psi1"] = s.psi1; g["psi2"] = s.psi2
     for (i, P) in enumerate(s.psi_higher)
         g["psi$(i + 2)"] = P
@@ -241,10 +247,11 @@ function write_table(path::AbstractString, t::ZoomTable)
         HDF5.attributes(g)["domain"] = isempty(t.domain) ? [minimum(t.D), maximum(t.D)] : t.domain
         g = HDF5.create_group(f, "frame")
         g["x_c"] = t.x_c; g["dx_c_dD"] = t.dx_c_dD; g["frame_accel"] = t.frame_accel
+        t.x_c_frame == "absolute" || (HDF5.attributes(g)["x_c_frame"] = String(t.x_c_frame))
         g = HDF5.create_group(f, "far")
         g["alm"] = t.alm; g["R_valid"] = t.R_valid; HDF5.attributes(g)["l_max"] = t.l_max
-        _write_shell!(f, "shell", t.shell, t.shell_q_frame)
-        t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt, t.shell_q_frame)
+        _write_shell!(f, "shell", t.shell, t.shell_q_frame, t.shell_psi_frame)
+        t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt, t.shell_q_frame, t.shell_psi_frame)
     end
     # checksum from the file contents
     HDF5.h5open(path, "r+") do f
@@ -300,6 +307,8 @@ function read_table(path::AbstractString; verify::Bool=true)
             shell=_read_shell(f["shell"]),
             inside_lpt=haskey(f, "inside_lpt") ? _read_shell(f["inside_lpt"]) : nothing,
             shell_q_frame=haskey(HDF5.attributes(f["shell"]), "q_frame") ? String(read(HDF5.attributes(f["shell"])["q_frame"])) : "absolute",
+            x_c_frame=haskey(HDF5.attributes(f["frame"]), "x_c_frame") ? String(read(HDF5.attributes(f["frame"])["x_c_frame"])) : "absolute",
+            shell_psi_frame=haskey(HDF5.attributes(f["shell"]), "psi_frame") ? String(read(HDF5.attributes(f["shell"])["psi_frame"])) : "absolute",
             created=read(a["created"]))
     end
 end
@@ -317,4 +326,36 @@ function shell_qrel(t::ZoomTable; boxsize=nothing)
         haskey(t.cosmology, "box_size") ? Float64(t.cosmology["box_size"]) : error("shell_qrel: table has no box size")
     q = t.shell.q .- t.q_c
     return q .- L .* round.(q ./ L)
+end
+
+
+"""
+    table_mean_psi(t::ZoomTable) -> Union{Nothing,Matrix{Float64}}
+
+The frame's V-weighted mean ψ_n (3×order; `criterion["mean_psi"]` of nested tables, x_c(D) = q_c + Σ Dⁿ m_n), or `nothing` if the table does not record it.
+"""
+function table_mean_psi(t::ZoomTable)
+    haskey(t.criterion, "mean_psi") || return nothing
+    v = Float64.(t.criterion["mean_psi"])
+    length(v) == 3 * t.lpt_order || return nothing
+    return reshape(v, 3, t.lpt_order)
+end
+
+"x_c(D_k) − q_c (3×N_t, Float64), whatever the storage frame: the frame position relative to the target (ADR-0008 P6a; consumers never subtract big absolutes themselves)."
+table_xc_rel(t::ZoomTable) = t.x_c_frame == "relative" ? t.x_c : t.x_c .- t.q_c
+"Absolute x_c(D_k) (3×N_t), for output bookkeeping only (Float64: exact to ~level 35)."
+table_xc_abs(t::ZoomTable) = t.x_c_frame == "relative" ? t.x_c .+ t.q_c : t.x_c
+
+"""
+    shell_psi_rel(t::ZoomTable) -> Union{Nothing,Vector{Matrix{Float64}}}
+
+Zone-S displacements relative to the frame, ψ_n − m_n for n = 1..order (ψ1, ψ2, ψ_higher...), whatever the storage frame: as stored for `shell_psi_frame == "relative"`,
+else computed from the absolute ψ and `table_mean_psi` (`nothing` if the table has no recorded mean, e.g. the lattice generator's tables: use the absolute path there).
+"""
+function shell_psi_rel(t::ZoomTable)
+    ps = vcat([t.shell.psi1, t.shell.psi2], t.shell.psi_higher)[1:t.lpt_order]
+    t.shell_psi_frame == "relative" && return ps
+    m = table_mean_psi(t)
+    m === nothing && return nothing
+    return [ps[o] .- m[:, o] for o in 1:t.lpt_order]
 end

@@ -19,6 +19,11 @@
 #       x_c (particle positions are shifted by the integer cell vector).  This is the ZoomLPT reference's mode
 #       (parent-coordinate mode); it is the parity control that isolates the frame discretisation.
 # World coordinates: x = u·L + W(a)  (W = box corner, recorded in `hz.Wlog`), p = v·L (+ p_f in :frame mode).
+#
+# FRAME-RELATIVE COORDINATES (ADR-0008 P6a).  Everything the integrator touches is relative to the target q_c (`spec.q_c`, the table's Lagrangian centre) or to the frame
+# x_c(a): the window W_q(a) = x_c(a) − q_c − L/2, the shell offsets (ψ_rel, dq = 0 for frame-relative tables), and the particle IC through `x_rel` = x − x_c(a0),
+# `p_rel` = p − p_f(a0).  The absolute origin q_c enters only the OUTPUT bookkeeping (`hz.W`, `hz.xc`, `hybrid_positions`: world = q_c + relative, Float64).  The legacy
+# world-coordinate IC (`x`, `p`) is still accepted (x − q_c is formed once, in Float64) and tables with absolute ψ keep the old dq path.
 
 """
     zoom_spec(be, table; N, L, Ωm, ...) -> ZoomSpec
@@ -38,6 +43,9 @@ Base.@kwdef struct ZoomSpec{F1,F2,F3,F4,E,H,S}
     ext::E                # ExternalField
     hole::H               # ZoomHole
     shell::S              # ShellData or nothing
+    q_c::Vector{Float64} = zeros(3)   # absolute target (Float64, bookkeeping only); frame_rel / frame_state positions are relative to it when `frame_rel` is given
+    frame_rel::Any = nothing          # a -> (D, xc_rel::NTuple3, pf, gf, dq): x_c(a) − q_c.  `nothing`: derived from frame_state (xc − q_c)
+    origin::Any = nothing             # exact origin of q_c (ZoomLPT `lattice_origin`-like NamedTuple), bookkeeping only
 end
 
 mutable struct HybridZoom{H,P,S,I,V,A,B}
@@ -71,48 +79,74 @@ mutable struct HybridZoom{H,P,S,I,V,A,B}
     nstep::Int
     fine_idx::Any         # device Int32 indices of the particles that drive refinement (e.g. the finest mass tier) or nothing = all
     ldm::Int              # deepest level with a raw particle deposit; deeper levels inject the parent's dm
+    q_c::Vector{Float64}      # absolute target (bookkeeping): hz.W, hz.xc = q_c + (relative)
+    Wq::Vector{Float64}       # box corner relative to q_c
+    xcq::Vector{Float64}      # frame centre relative to q_c
+    x0q::Vector{Float64}      # frame centre at a_start relative to q_c
+    Wqlog::Vector{NTuple{4,Float64}}
+end
+
+# frame at scale factor a RELATIVE to the target: (D, xc − q_c, pf, gf, dq)
+function _frame(sp::ZoomSpec, a)
+    sp.frame_rel !== nothing && return sp.frame_rel(a)
+    D, xc, pf, gf, dq = sp.frame_state(a)
+    return (D, Tuple(collect(xc) .- sp.q_c), pf, gf, dq)
 end
 
 """
-    HybridZoom(hier, spec, iso; x, p, V, a0, mode = :frame, gradient = :native, amr_levels = 0, mg = (;))
+    HybridZoom(hier, spec, iso; x | x_rel, p | p_rel, V, a0, mode = :frame, gradient = :native, amr_levels = 0, mg = (;))
 
-DM-only hybrid zoom state.  `x`, `p` (3×n Float64, WORLD coordinates / canonical momentum p = a²dx/dt, H0 = 1),
-`V` (n, (h⁻¹Mpc)³ volumes) at scale factor `a0`.  `hier` is a (gas-free) `AMRHierarchy` with `box = 1`,
-`nbase = (N,N,N)` and level 0 built; the box edge is `spec.L`.
+DM-only hybrid zoom state.  Particles at scale factor `a0` are given EITHER
+* frame-relative (deep zooms): `x_rel` = x − x_c(a0) (3×n Float64, h⁻¹Mpc), `p_rel` = p − p_f(a0) (canonical momentum relative to the frame momentum); or
+* in WORLD coordinates (legacy): `x`, `p` (p = a²dx/dt, H0 = 1); x − q_c is formed once in Float64.
+`V` (n, (h⁻¹Mpc)³ volumes).  `hier` is a (gas-free) `AMRHierarchy` with `box = 1`, `nbase = (N,N,N)` and level 0 built; the box edge is `spec.L`.
 """
-function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x, p, V, a0,
+function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x = nothing, p = nothing, x_rel = nothing, p_rel = nothing, V, a0,
                     mode::Symbol = :frame, gradient::Symbol = :native, amr_levels::Int = 0, mg::NamedTuple = (;),
                     phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing)
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
     gradient in (:native, :fd4) || error("gradient must be :native or :fd4")
     N = hier.nbase[1]; L = spec.L; be = hier.be
-    n = size(x, 2)
+    (x === nothing) != (x_rel === nothing) && (p === nothing) != (p_rel === nothing) || error("HybridZoom: give x (world) or x_rel, and p (world) or p_rel")
+    (x === nothing) == (p === nothing) || error("HybridZoom: x and p must be given in the same form (world or relative)")
+    n = size(x_rel === nothing ? x : x_rel, 2)
     z = () -> device_zeros(be, Float32, (N^3,))
     hz = HybridZoom(hier, nothing, to_device(be, Float32.(V ./ L^3), Float32), spec, iso, N, L, mode, gradient,
                     z(), z(), z(), z(), z(), z(), z(),
                     device_zeros(be, Float32, (n,)), device_zeros(be, Float32, (n,)), device_zeros(be, Float32, (n,)),
                     device_zeros(be, Int32, (1,)), Float64(a0), zeros(3), zeros(3), zeros(3), 0.0, false, false,
-                    true, true, true, amr_levels, collect(Float64.(phase)), mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm)
-    D, xc, pf, gf, dq = spec.frame_state(a0)
-    W = _window(hz, xc)
-    u = [(x[c, j] - W[c]) / L for c in 1:3, j in 1:n]
-    v = [(p[c, j] - (mode === :frame ? pf[c] : 0.0)) / L for c in 1:3, j in 1:n]
+                    true, true, true, amr_levels, collect(Float64.(phase)), mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm,
+                    collect(Float64.(spec.q_c)), zeros(3), zeros(3), zeros(3), NTuple{4,Float64}[])
+    D, xcq, pf, gf, dq = _frame(spec, a0)
+    Wq = _window(hz, xcq)
+    xq0 = collect(Float64.(xcq))
+    # position relative to the target, then to the box corner: all Float64 differences of frame-sized numbers
+    xq = x_rel === nothing ? (x .- hz.q_c) : (x_rel .+ xq0)
+    u = [(xq[c, j] - Wq[c]) / L for c in 1:3, j in 1:n]
+    pr = p_rel === nothing ? (p .- (mode === :frame ? collect(pf) : zeros(3))) : (mode === :frame ? p_rel : p_rel .+ collect(pf))
+    v = pr ./ L
     dev(a) = to_device(be, Float32.(a), Float32)
     parts = (px = dev(u[1, :]), py = dev(u[2, :]), pz = dev(u[3, :]), vx = dev(v[1, :]), vy = dev(v[2, :]), vz = dev(v[3, :]))
-    hz.W .= W; hz.pf .= pf; hz.xc .= xc; hz.D = D; hz.started = true
+    hz.Wq .= Wq; hz.xcq .= xq0; hz.x0q .= xq0
+    hz.W .= hz.q_c .+ Wq; hz.pf .= pf; hz.xc .= hz.q_c .+ xq0; hz.D = D; hz.started = true
     return HybridZoom(hier, parts, hz.mass, spec, iso, N, L, mode, gradient, hz.rho, hz.rhos, hz.rhoext, hz.φ, hz.g1, hz.g2, hz.g3,
                       hz.ax, hz.ay, hz.az, hz.bad, hz.a, hz.W, hz.pf, hz.xc, hz.D, false, true, true, true, true,
-                      amr_levels, hz.phase, mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm)
+                      amr_levels, hz.phase, mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm,
+                      hz.q_c, hz.Wq, hz.xcq, hz.x0q, NTuple{4,Float64}[])
 end
 
-"Box corner W(a) in world coordinates for expansion centre `xc`."
-function _window(hz::HybridZoom, xc)
+"""
+Box corner relative to the target, W_q(a), for the frame centre `xcq` = x_c(a) − q_c.  `:frame`: xcq − L/2 (no absolute number is formed).  `:cells` (the parent-lattice reference
+mode): the whole-cell jumps are defined on the ABSOLUTE parent lattice, so q_c + xcq is formed in Float64 there (legacy, shallow parity runs only).
+"""
+function _window(hz::HybridZoom, xcq)
     h = hz.L / hz.N
     if hz.mode === :frame
-        return collect(xc) .- hz.L / 2
+        return collect(Float64.(xcq)) .- hz.L / 2
     else
-        On = round.(collect(xc) ./ h .- (hz.N - 1) / 2) .* h       # world position of node 0 (parent lattice)
-        return On .- h / 2 .+ hz.phase .* h                                          # cell i centre = On + i h
+        xc = hz.q_c .+ collect(Float64.(xcq))
+        On = round.(xc ./ h .- (hz.N - 1) / 2) .* h       # world position of node 0 (parent lattice)
+        return (On .- h / 2 .+ hz.phase .* h) .- hz.q_c   # cell i centre = On + i h
     end
 end
 
@@ -125,15 +159,17 @@ One force evaluation at scale factor `a`: frame update, topgrid source, isolated
 """
 function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier
-    D, xc, pf, gf, dq = sp.frame_state(a)
-    Wn = _window(hz, xc)
-    if hz.mode === :cells && any(Wn .!= hz.W)
-        sh = (hz.W .- Wn) ./ L
+    D, xcq, pf, gf, dq = _frame(sp, a)
+    Wn = _window(hz, xcq)
+    if hz.mode === :cells && any(Wn .!= hz.Wq)
+        sh = (hz.Wq .- Wn) ./ L
         shift_particles!(parts, sh)
     end
-    hz.W .= Wn; hz.pf .= pf; hz.xc .= xc; hz.D = D
-    push!(hz.Wlog, (Float64(a), Wn[1], Wn[2], Wn[3])); push!(hz.xclog, (Float64(a), xc[1], xc[2], xc[3]))
-    cb = ((xc[1] - Wn[1]) / L, (xc[2] - Wn[2]) / L, (xc[3] - Wn[3]) / L)
+    hz.Wq .= Wn; hz.xcq .= xcq; hz.pf .= pf; hz.D = D
+    hz.W .= hz.q_c .+ Wn; hz.xc .= hz.q_c .+ collect(Float64.(xcq))                     # absolute: bookkeeping only
+    push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
+    push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
+    cb = ((xcq[1] - Wn[1]) / L, (xcq[2] - Wn[2]) / L, (xcq[3] - Wn[3]) / L)
     # largest particle radius about the expansion centre (+4 cells): the Φ_ext evaluation ball
     pxx = parts.px; Rmax = sqrt(Float64(maximum((pxx .- Float32(cb[1])) .^ 2 .+ (parts.py .- Float32(cb[2])) .^ 2 .+
                                                    (parts.pz .- Float32(cb[3])) .^ 2)))
@@ -217,10 +253,26 @@ function hybrid_run!(hz::HybridZoom, a_list; callback = nothing)
     return hz
 end
 
-"World positions (3×n Float64) at the last force-evaluation scale factor."
+"""
+    hybrid_positions_rel(hz; to = :frame) -> 3×n Float64
+
+Positions at the last force-evaluation scale factor WITHOUT any absolute number: `to = :frame` relative to the current frame centre x_c(a); `:frame0` relative to x_c(a_start)
+(the frame of the `x_rel` IC); `:target` relative to q_c.  Exact to the Float32 box resolution (≈6e-8 of the domain edge), independent of the depth of the universe.
+"""
+function hybrid_positions_rel(hz::HybridZoom; to::Symbol = :frame)
+    u = (Float64.(to_host(hz.parts.px)), Float64.(to_host(hz.parts.py)), Float64.(to_host(hz.parts.pz)))
+    off = to === :frame ? hz.Wq .- hz.xcq : to === :frame0 ? hz.Wq .- hz.x0q : to === :target ? hz.Wq : error("to must be :frame, :frame0 or :target")
+    return [u[c][j] * hz.L + off[c] for c in 1:3, j in eachindex(u[1])]
+end
+"World positions (3×n Float64, q_c + relative: exact only to ~level 35) at the last force-evaluation scale factor."
 function hybrid_positions(hz::HybridZoom)
     u = (Float64.(to_host(hz.parts.px)), Float64.(to_host(hz.parts.py)), Float64.(to_host(hz.parts.pz)))
     return [u[c][j] * hz.L + hz.W[c] for c in 1:3, j in eachindex(u[1])]
+end
+"Canonical momenta p − p_f (the peculiar part; `:frame` mode) or p (`:cells`), 3×n Float64 — no absolute number."
+function hybrid_momenta_rel(hz::HybridZoom)
+    v = (Float64.(to_host(hz.parts.vx)), Float64.(to_host(hz.parts.vy)), Float64.(to_host(hz.parts.vz)))
+    return [v[c][j] * hz.L for c in 1:3, j in eachindex(v[1])]
 end
 "World canonical momenta p = a²dx/dt (3×n Float64)."
 function hybrid_momenta(hz::HybridZoom)

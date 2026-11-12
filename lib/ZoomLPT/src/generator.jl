@@ -937,7 +937,7 @@ end
 Chebyshev (in D) interpolation of the tabulated far field and frame at any D in `t.domain`.
 """
 function table_eval(t::ZoomTable, D::Real)
-    Y = vcat(t.alm, t.x_c, t.dx_c_dD, t.frame_accel)
+    Y = vcat(t.alm, table_xc_abs(t), t.dx_c_dD, t.frame_accel)      # absolute x_c (use table_xc_rel for the frame-relative form)
     tb = ChebTable(Y, t.domain[1], t.domain[2])
     v = tb(D); na = size(t.alm, 1)
     return v[1:na], v[na+1:na+3], v[na+4:na+6], v[na+7:na+9]
@@ -1063,7 +1063,7 @@ function nested_positions(NS::NestedSetup, idx::AbstractVector{Int}, D::Real)
         v = src.qrel[c, e]; Dn = 1.0
         for o in 1:src.order
             Dn *= D
-            v += Dn * ((src.psi[o][c, e] + src.bulk[c, o]) - NS.mean_psi[c, o])
+            v += Dn * (src.psi[o][c, e] + (src.bulk[c, o] - NS.mean_psi[c, o]))      # small difference first (P6a)
         end
         X[c, a] = v
     end
@@ -1137,7 +1137,7 @@ nested level, levelmin first); `criterion` carries the full hierarchy (`nest_lev
 """
 function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31, device::Symbol=:gpu, mesh=:auto,
                                store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
-                               filter_kc::Real=Inf, filter_n::Real=0.0, q_frame::String="relative",
+                               filter_kc::Real=Inf, filter_n::Real=0.0, q_frame::String="relative", rel_frame::Bool=false,
                                D_end=nothing, D_start::Real=0.02, valid_rho::Real=0.7, valid_margin::Real=0.9)
     src = NS.src
     vr = nothing
@@ -1154,7 +1154,7 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
     Dn = table_nodes(Drange[1], Drange[2], N_t)
     xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
     for (k, D) in enumerate(Dn)
-        xc[:, k], d1[:, k], d2[:, k] = nested_frame(NS, D)
+        xc[:, k], d1[:, k], d2[:, k] = rel_frame ? _frame_from_mean(zeros(3), NS.mean_psi, D) : nested_frame(NS, D)     # rel_frame: x_c − q_c, never adds the absolute q_ref
         lna[k] = _lna_of_D(D, Omega_m)
     end
     alm = zeros(nlm(NS.l_max), N_t); Rv = zeros(N_t); mesh_used = 0; Rp_used = 0.0
@@ -1180,9 +1180,12 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
         throw(ArgumentError("device must be :cpu or :gpu"))
     end
     order = src.order
+    # rel_frame: ψ_n − m_n = psi + (bulk − m_n), the small difference formed first (both are O(1) Mpc/h numbers that nearly cancel)
+    bm = src.bulk .- NS.mean_psi
     function shell(idx, V)
-        ShellData(q_frame == "relative" ? src.qrel[:, idx] : src.q_ref .+ src.qrel[:, idx], V, src.psi[1][:, idx] .+ src.bulk[:, 1],
-                  order >= 2 ? src.psi[2][:, idx] .+ src.bulk[:, 2] : zeros(3, length(idx)), Matrix{Float64}[])
+        c1 = rel_frame ? bm[:, 1] : src.bulk[:, 1]; c2 = order >= 2 ? (rel_frame ? bm[:, 2] : src.bulk[:, 2]) : zeros(3)
+        ShellData(q_frame == "relative" ? src.qrel[:, idx] : src.q_ref .+ src.qrel[:, idx], V, src.psi[1][:, idx] .+ c1,
+                  order >= 2 ? src.psi[2][:, idx] .+ c2 : zeros(3, length(idx)), Matrix{Float64}[])
     end
     sh = shell(NS.idxS, src.V[NS.idxS] .* NS.wS)
     inside = store_inside ? shell(NS.idxN, src.V[NS.idxN]) : nothing
@@ -1206,7 +1209,7 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
                      lpt_order=order, level_offsets=shell_off, level_sizes=NS.info.per_level_S, level_dx=copy(src.level_dx),
                      D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
                      x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside,
-                     shell_q_frame=q_frame)
+                     shell_q_frame=q_frame, x_c_frame=rel_frame ? "relative" : "absolute", shell_psi_frame=rel_frame ? "relative" : "absolute")
 end
 generate_table(NS::NestedSetup; kw...) = generate_table_nested(NS; kw...)
 

@@ -241,7 +241,21 @@ Base.length(s::NestedSources) = length(s.V)
 
 # piece = (level, n, start_true, child = nothing | (lo::NTuple{3,Int}, hi::NTuple{3,Int}) local 0-based [lo,hi) of the finer level's footprint,
 #          psi = Vector{Array{Float64,4}} (nx,ny,nz,3) per order)
-function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces; bulk=nothing)
+# q_ref in level-`lvl` cells as (integer cell Ic mod 2^lvl, fraction in [0,1)).  With an exact lattice `origin = (; level, idx2)` (axis a: q_ref = idx2[a]/2 cells of level `origin.level`,
+# Int128) this is exact integer arithmetic at ANY depth; without, it falls back to the Float64 q_ref (fraction good to ~1e-16·q/dx cells: 0.02 cell at level 48).
+function _qcells(origin, a::Int, qr_a::Float64, lvl::Int, dx::Float64)
+    if origin === nothing
+        Ic = floor(Int, qr_a / dx); return Ic, qr_a / dx - Ic
+    end
+    k = origin.level - lvl; nl = Int128(2)^lvl; i2 = Int128(origin.idx2[a])
+    if k >= 0
+        den = Int128(2)^(k + 1); q, r = fldmod(i2, den)
+        return Int(mod(q, nl)), Float64(r) / Float64(den)
+    else
+        return Int(mod(i2 * Int128(2)^(-k - 1), nl)), 0.0
+    end
+end
+function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces; bulk=nothing, origin=nothing)
     order = length(pieces[1].psi)
     qr = Float64[q_ref[1], q_ref[2], q_ref[3]]
     cnt = Int[]
@@ -259,8 +273,8 @@ function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces;
     for (ip, pc) in enumerate(pieces)
         push!(offs, e)
         dx = L / 2.0^pc.level; nl = 2^pc.level
-        Ic = ntuple(a -> floor(Int, qr[a] / dx), 3)
-        fc = ntuple(a -> qr[a] / dx - Ic[a], 3)
+        qc_ = ntuple(a -> _qcells(origin, a, qr[a], pc.level, dx), 3)
+        Ic = ntuple(a -> qc_[a][1], 3); fc = ntuple(a -> qc_[a][2], 3)
         n = pc.n; ch = pc.child
         Vc = dx^3
         for k in 0:n[3]-1, j in 0:n[2]-1, i in 0:n[1]-1
@@ -294,6 +308,8 @@ end
 Mass elements of a MUSIC2 nested run pair: `m1` = the 1LPT run, `m2` = the 2LPT run of the same config (or `nothing` for order 1); both read with
 `read_music_generic(...; boxlength, shift = music_domain_shift(log))` and the same layout.  `D` = MUSIC's D₊(zstart) (`music_dplus_start(log)`).
 `q_ref` = the target point in the TRUE box frame (Mpc/h); take it from `music_level_center(m1, m1.levelmax)` (MUSIC quantises its region).
+`origin` (P6a, optional) = `lattice_origin(m1, m1.levelmax)`: the EXACT integer lattice position of q_ref, so that qrel = (n + 1/2 − f)·dx has the exact fraction f at any depth
+(without it f comes from the Float64 q_ref: 0.02 cell at level 48).
 
 DISPLACEMENT PROVIDER (ADR-0008 P1b: MUSIC's own displacements are roundoff beyond level ~27):
   * `provider = :music`  ψ₁ = `music_psi1`, ψ₂ = `music_psi2` (conventions of T0_music_fields.md).  Allowed only if `m1.levelmax ≤ max_music_level` (25),
@@ -306,7 +322,7 @@ DISPLACEMENT PROVIDER (ADR-0008 P1b: MUSIC's own displacements are roundoff beyo
     `V1`, `V2` 3-vectors (Float64) = the level's own estimate of ψ at the target point `q_ref`.  A stateful (correction-form) solver keeps what it needs between calls.
     `V` of the finest level becomes `NestedSources.bulk`; coarser levels are shifted by V_ℓ − V_finest, so every stored array has the magnitude of the local modes.
 """
-function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D::Real, provider=:music, max_music_level::Int=25)
+function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D::Real, provider=:music, max_music_level::Int=25, origin=nothing)
     if m2 !== nothing
         (m1.levelmin == m2.levelmin && m1.levelmax == m2.levelmax) || error("1LPT and 2LPT runs have different level ranges")
         for (a, b) in zip(m1.levels, m2.levels)
@@ -352,7 +368,7 @@ function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, 
         d = Vs[ip][c, o] - Vfin[c, o]
         d == 0 || (pc.psi[o][:, :, :, c] .+= d)
     end
-    return _nested_assemble(L, m1.levelmin, q_ref, pieces; bulk=Vfin)
+    return _nested_assemble(L, m1.levelmin, q_ref, pieces; bulk=Vfin, origin)
 end
 
 """

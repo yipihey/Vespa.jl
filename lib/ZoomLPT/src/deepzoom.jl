@@ -7,7 +7,8 @@
 #                                     format of BlockAMR's HybridZoom, stored RELATIVE to the target;  write_deep_zoom_ics / read_deep_zoom_ics
 # Conventions as everywhere: x = q + Σ Dⁿψ_n (D-time, ψ₂ with −3/7 inside), p = a³E D′ Σ n Dⁿ⁻¹ψ_n, H0 = 1, V = cell volume (Mpc/h)³.
 
-export DeepZoomSpec, tophat_profile, crossing_radius, deep_zoom_levels, hybrid_particles, write_deep_zoom_ics, read_deep_zoom_ics
+export DeepZoomSpec, tophat_profile, crossing_radius, deep_zoom_levels, hybrid_particles, write_deep_zoom_ics, read_deep_zoom_ics,
+       deep_zoom_layout, music_patch_extents, lattice_origin, lattice_origin_position, lattice_absolute_position
 
 """
     DeepZoomSpec(; name, descriptor, boxlength=100, zstart=50, cosmology, transfer, wimp, levelmin=7, target, z_end=20, tau=0.4, shell_factor=2,
@@ -16,10 +17,17 @@ export DeepZoomSpec, tophat_profile, crossing_radius, deep_zoom_levels, hybrid_p
 * universe: PANPHASIA `descriptor` (e.g. `"[Panph1,L9,(53,81,107),S1,CH-999,NAME]"`), `boxlength` (Mpc/h), `zstart`, `cosmology` = NamedTuple
   `(; Omega_m, Omega_L, Omega_b, H0, sigma_8, n_s)` (default Planck-like; the driver uses `ZeroRadiation = yes`), `transfer` = `""` (Eisenstein–Hu table
   from MUSIC) or the path of a `camb_file` table (CLASS / `scripts/deep_ics/make_tf.jl` WIMP table), `wimp` free text for provenance.
-* target: `(; centre = (x,y,z))` in Mpc/h or `(; mass = M_☉/h, select = :peak)` = the highest top-hat(R_L) linear overdensity of the parent run
-  (a Lagrangian peak catalogue of one), `z_end`, `tau` (T4 local criterion; R_N = r_τ(τ, D(z_end))), `R_N` may be forced.
-* levels: R_T = `shell_factor`·R_N (merged shells 2³/4³ = the MUSIC levels inside R_T), zone-S width w = `w_factor`·R_T, `levelmax` = coarsest level with
-  `dx ≤ R_N/fine_per_RN` (unless given), `parent_level` = unigrid level of the parent run, `levelmin`.
+* target (P6a: three modes, all return the Lagrangian centre q_c; see `scripts/p6a/target_select.jl`):
+    (a) `(; centre = (x,y,z))` in Mpc/h (explicit Lagrangian centre);
+    (b) `(; halo = (; mass_bin = (Mlo, Mhi), z = z_target, pick = :most_massive | :most_isolated, ...))` a FoF halo of a parent PM run in the mass bin
+        (two-stage, `(; halo = ..., stage2 = (; ...))`: a sub-halo selected in the zoom output of stage 1);
+    (c) `(; mass = M_☉/h, select = :peak)` = the highest top-hat(R_L) linear overdensity of the parent run (a Lagrangian peak list of one);
+  `z_end`, `tau` (T4 local criterion; R_N = r_τ(τ, D(z_end))), `R_N` may be forced.
+  The pure ZoomLPT layer does not interpret `target`; `prepare_deep_zoom` resolves it to `qc0` before anything else.
+* levels: R_T = `shell_factor`·R_N (merged shells 2³/4³ = the MUSIC levels inside R_T), zone-S width w = `w_factor`·R_T (start value; the driver grows it until the table is
+  valid to D(z_end)), `levelmax` = coarsest level with `dx ≤ R_N/fine_per_RN` (unless given), `parent_level` = unigrid level of the parent run, `levelmin`.
+  `n_amr`: BlockAMR refinement levels of the zoom run; the topgrid spacing is h_top = dx(levelmax − n_amr) (the AMR level n_amr then has the fine particles' cell size).
+  MUSIC's fine region is sized from R_S (see `deep_zoom_layout`).
 * outside filter: super-Gaussian k_c = `filter_kc_fac`·k_Nyq(levelmin), order `filter_n`.
 * `psi_provider`: `:auto` (MUSIC displacements if levelmax ≤ 25, else error asking for a provider) or a function `f(ld) -> (psi1, psi2, V1, V2)`
   (see `nested_sources`).
@@ -46,6 +54,10 @@ Base.@kwdef struct DeepZoomSpec
     filter_n::Float64 = 6.0
     l_max::Int = 24
     psi_provider::Any = :auto
+    n_amr::Int = 3                  # P6a: AMR levels the zoom runs with; topgrid spacing h_top = dx(levelmax − n_amr), so level n_amr resolves the fine particles
+    fine_pad_cells::Float64 = 8.0   # fine-tier half-extent = R_N + fine_pad_cells·dx_fine
+    amr_footprint::Bool = true      # size the fine tier to cover the refined blocks' reach (see `deep_zoom_layout`); false for pure-geometry tests
+    zone_margin_cells::Float64 = 2.0  # extra coverage of zone S by cells ≤ h_top, in units of h_top (MUSIC alignment + patch-centre quantisation)
 end
 
 """
@@ -91,12 +103,119 @@ function deep_zoom_levels(spec::DeepZoomSpec, R_N::Real)
 end
 
 """
+    music_patch_extents(; E_f, lmax, levelmin, padding, L) -> Vector{Float64}
+
+GUARANTEED half-extent (h⁻¹Mpc) about the finest patch's centre of every MUSIC level `levelmin:lmax` (index 1 = levelmin) for a fine region of half-extent `E_f`
+(MUSIC2 `mesh.hh`, `refinement_hierarchy`: the finest patch contains the requested box, rounded outward to even cells; level ℓ−1 contains the child patch halved plus `padding`
+cells of its own on every side, again rounded outward).  Recursion in cells: g_lmax = E_f/dx − 1 (the patch centre, which becomes `q_ref`, is within one cell of the requested
+centre), g_{ℓ−1} = g_ℓ/2 + padding.  Used to size MUSIC's region so that zone S is covered by cells of spacing ≤ h_top (checked afterwards by `nested_setup`).
+"""
+function music_patch_extents(; E_f::Real, lmax::Int, levelmin::Int, padding::Real, L::Real)
+    G = zeros(lmax - levelmin + 1)
+    g = E_f / (L / 2.0^lmax) - 1
+    G[end] = g * L / 2.0^lmax
+    for l in lmax:-1:levelmin+1
+        g = g / 2 + padding
+        G[l-levelmin] = g * L / 2.0^(l - 1)
+    end
+    G[1] = Inf                      # levelmin covers the whole box
+    return G
+end
+
+"""
+    deep_zoom_layout(spec, R_N, w) -> NamedTuple
+
+Consistent geometry of one deep zoom, ADR-0008 P6a (replaces the P5 rule "finest patch = R_N + 8 dx").  Given the region radius `R_N` and the zone-S width `w` (chosen FIRST from the
+table-validity requirement), the topgrid, the MUSIC region and the AMR depth follow:
+* `lmax` (from `fine_per_RN`, or `spec.levelmax`), `dx_fine = L/2^lmax`;
+* topgrid spacing `h_top = dx(l_top)`, `l_top = lmax − n_amr`: AMR level n_amr has the cell size of the fine particles, so the fine particles are resolved by refined blocks;
+* `R_T = shell_factor·R_N`, `R_S = R_T + w`, taper `t = 4 h_top`, covered radius `Rcov = R_S + t/2 + zone_margin_cells·h_top`;
+* fine region half-extent `E_f = max(R_N + fine_pad_cells·dx_fine, E_amr)` (the fine tier; `E_amr` = the reach of the level-1 refined blocks, see the code), MUSIC `padding` = the smallest integer ≥ 8 such that the guaranteed half-extent of level `l_top`
+  (`music_patch_extents`) is ≥ Rcov: zone S, its taper and the margin are then covered by cells with dx ≤ h_top and `nested_setup` never sees a coarser cell there.  Only the coarse
+  levels grow with the padding (cheap); the finest patch stays at R_N;
+* topgrid size `NB` (multiple of 16) so that the isolated box L_dom = NB·h_top is 2.4 Rcov.
+"""
+function deep_zoom_layout(spec::DeepZoomSpec, R_N::Real, w::Real)
+    L = spec.boxlength
+    lmax = spec.levelmax !== nothing ? spec.levelmax : max(spec.levelmin + spec.n_amr + 1, ceil(Int, log2(L * spec.fine_per_RN / R_N)))
+    l_top = lmax - spec.n_amr
+    l_top > spec.levelmin || error("deep_zoom_layout: n_amr = $(spec.n_amr) puts the topgrid level $l_top at or below levelmin = $(spec.levelmin) (levelmax = $lmax)")
+    dx_f = L / 2.0^lmax; h_top = L / 2.0^l_top
+    R_T = spec.shell_factor * R_N; R_S = R_T + w; t = 4h_top
+    Rcov = R_S + t / 2 + spec.zone_margin_cells * h_top
+    E_f = R_N + spec.fine_pad_cells * dx_f
+    # AMR footprint (BlockAMR, B = 16): a level-1 block is 8 h_top wide and the nesting rim around the refinement-driving core (|q| < R_N/2) adds one whole block on each side,
+    # so the refined level-1 region reaches max(R_N/2, tile) + tile + 2 h_top from the centre (+ 0.1 R_N of infall).  The fine tier must cover it, or heavy particles end up in refined blocks.
+    tile1 = 8h_top
+    E_amr = spec.amr_footprint && spec.n_amr > 0 ? max(0.5R_N, tile1) + tile1 + 2h_top + 0.1R_N : 0.0
+    E_f = max(E_f, E_amr)
+    pad = 8
+    G = music_patch_extents(; E_f, lmax, levelmin=spec.levelmin, padding=pad, L)
+    while G[l_top-spec.levelmin+1] < Rcov
+        pad += 1
+        pad > 4096 && error("deep_zoom_layout: cannot cover R_cov = $Rcov")
+        G = music_patch_extents(; E_f, lmax, levelmin=spec.levelmin, padding=pad, L)
+    end
+    NB = 16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16)
+    nfine = (2E_f / dx_f)^3
+    return (; lmax, l_top, n_amr=spec.n_amr, dx_fine=dx_f, h_top, R_N=Float64(R_N), R_T, R_S, w=Float64(w), t, Rcov, E_f, padding=pad, G,
+            ref_extent=2E_f / L, NB, L_dom=NB * h_top, n_fine_cells=nfine)
+end
+
+"""
+    nested_synthetic(; L = 100.0, levelmin = 7, lmax = 48, centre = (0.3955, 0.335, 0.1631), E_f, padding = 8, order = 2, bulk = zeros(3, order),
+                       psi_local = nothing) -> (; src, origin, patches)
+
+A synthetic MUSIC-like nested hierarchy `levelmin:lmax` (any depth, Int128 lattice bookkeeping) for tests: the finest patch contains the box of half-extent `E_f` (h⁻¹Mpc) about the
+lattice point nearest `centre` (box fractions); level ℓ−1 contains the child patch halved plus `padding` cells, all rounded outward to even cells — MUSIC2's rule in `mesh.hh` —
+and `levelmin` is the full box.  ψ is zero everywhere except for the uniform `bulk` (3×order; the target's own displacement, kept in `NestedSources.bulk`) unless
+`psi_local(level, start, n, order) -> Vector{Array{Float64,4}}` supplies the stored local ψ of a patch.  `origin` is the exact `lattice_origin`-like NamedTuple of q_ref.
+"""
+function nested_synthetic(; L::Real=100.0, levelmin::Int=7, lmax::Int=48, centre=(0.3955, 0.335, 0.1631), E_f::Real, padding::Int=8, order::Int=2,
+                          bulk=zeros(3, order), psi_local=nothing)
+    dxf = L / 2.0^lmax
+    c = ntuple(a -> Int128(round(BigFloat(centre[a]) * BigFloat(2)^lmax)), 3)
+    ce = Int128(ceil(E_f / dxf))
+    il = [c[a] - ce for a in 1:3]; ir = [c[a] + ce for a in 1:3]
+    il .-= mod.(il, 2); ir .+= mod.(ir, 2)
+    starts = Dict{Int,NTuple{3,Int128}}(); sizes = Dict{Int,NTuple{3,Int128}}()
+    starts[lmax] = Tuple(il); sizes[lmax] = Tuple(ir .- il)
+    for l in lmax-1:-1:levelmin+1
+        il = [fld(il[a], 2) - padding for a in 1:3]; ir = [cld(ir[a], 2) + padding for a in 1:3]
+        il .-= mod.(il, 2); ir .+= mod.(ir, 2)
+        starts[l] = Tuple(il); sizes[l] = Tuple(ir .- il)
+        all(il .>= 0) && all(ir .<= Int128(2)^l) || error("nested_synthetic: level $l patch leaves the box (centre too close to the edge or padding too large)")
+    end
+    starts[levelmin] = (0, 0, 0); sizes[levelmin] = ntuple(_ -> Int128(2)^levelmin, 3)
+    pieces = Any[]
+    for l in levelmin:lmax
+        n = Int.(sizes[l]); st = starts[l]
+        child = nothing
+        if l < lmax
+            cs = starts[l+1]; cn = sizes[l+1]
+            lo = ntuple(a -> Int(cs[a] ÷ 2 - st[a]), 3); hi = ntuple(a -> lo[a] + Int(cn[a] ÷ 2), 3)
+            child = (lo, hi)
+        end
+        psi = psi_local === nothing ? [zeros(n[1], n[2], n[3], 3) for _ in 1:order] : psi_local(l, st, n, order)
+        push!(pieces, (; level=l, n=Tuple(n), start=Tuple(Int64.(st)), child, psi, delta=nothing))
+    end
+    idx2 = ntuple(a -> Int128(2) * (starts[lmax][a] + sizes[lmax][a] ÷ 2), 3)       # q_ref = patch centre
+    origin = (; level=lmax, idx2, boxlength=Float64(L))
+    q_ref = collect(lattice_origin_position(origin))
+    src = _nested_assemble(L, levelmin, q_ref, pieces; bulk, origin)
+    return (; src, origin, starts, sizes)
+end
+
+"""
     hybrid_particles(src::NestedSources, R_T; a0, Omega_m, order=src.order) -> NamedTuple
 
 The multi-mass N-body particle set of the hybrid zoom from the INSIDE nested sources: every own cell with centre distance s < R_T from the target is one particle of
-mass V = dx_ℓ³ (single / 2³ / 4³ ... = MUSIC levels ℓ_max, ℓ_max−1, ...), at x = q + Σ Dⁿψ_n, p = a³E D′ Σ n Dⁿ⁻¹ψ_n (D = D(a0) of `growth_D`).  Positions are returned
-RELATIVE to the frame centre `x_c0 = q_ref + Σ Dⁿ m_n` (m_n = V-weighted mean ψ_n of the set, = the table's frame when `mean_psi = nested_mean_psi(src, R_T)`):
-`xrel` (3×n Float64, exact to 1e-16 of the distance), `p` (absolute canonical momentum), `V`, `level`, `qrel`.
+mass V = dx_ℓ³ (single / 2³ / 4³ ... = MUSIC levels ℓ_max, ℓ_max−1, ...), at x = q + Σ Dⁿψ_n, p = a³E D′ Σ n Dⁿ⁻¹ψ_n (D = D(a0) of `growth_D`).
+
+FRAME-RELATIVE output (ADR-0008 P6a): the frame is x_c(a0) = q_ref + Σ D0ⁿ m_n (m_n = V-weighted mean ψ_n of the set).  `xrel` (3×n Float64) = x − x_c(a0) = qrel + Σ D0ⁿ(ψ_n − m_n)
+and `prel` = p − p_f(a0) = a³E D′ Σ n D0ⁿ⁻¹(ψ_n − m_n), both formed from the STORED local ψ (the bulk ψ of the target never enters, no big-number cancellation): exact to 1e-16 of the
+distance at any level.  Also returned: `x_c0_rel` = Σ D0ⁿ m_n (= x_c(a0) − q_ref, the frame offset the table's x_c is relative to), `x_c0` (absolute, Float64, bookkeeping only),
+`p` (absolute canonical momentum, legacy: p = p_f + prel in Float64), `V`, `level`, `qrel`, `mean_psi` (absolute, 3×order), `q_ref`.
 """
 function hybrid_particles(src::NestedSources, R_T::Real; a0::Real, Omega_m::Real, order::Int=src.order)
     D0 = growth_D(a0; Ωm=Omega_m); Dp = growth_dDda(a0; Ωm=Omega_m)
@@ -104,34 +223,99 @@ function hybrid_particles(src::NestedSources, R_T::Real; a0::Real, Omega_m::Real
     ids = [e for e in 1:length(src) if sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2) < R_T]
     isempty(ids) && error("hybrid_particles: no cell inside R_T = $R_T")
     n = length(ids)
-    m = nested_mean_psi(src, R_T)                                   # absolute, 3×order
-    xrel = Matrix{Float64}(undef, 3, n); p = zeros(3, n); qrel = src.qrel[:, ids]
+    mloc = _mean_psi_local(src, R_T)                           # the mean of the stored local ψ itself (no bulk added and removed)
+    m = mloc .+ src.bulk                                       # absolute, 3×order (= nested_mean_psi)
+    xrel = Matrix{Float64}(undef, 3, n); prel = zeros(3, n); qrel = src.qrel[:, ids]
     for (a, e) in enumerate(ids), c in 1:3
         v = src.qrel[c, e]; Dn = 1.0
         for o in 1:order
-            psi_abs = src.psi[o][c, e] + src.bulk[c, o]
-            p[c, a] += pref * o * Dn * psi_abs
+            dpsi = src.psi[o][c, e] - mloc[c, o]
+            prel[c, a] += pref * o * Dn * dpsi
             Dn *= D0
-            v += Dn * (psi_abs - m[c, o])
+            v += Dn * dpsi
         end
         xrel[c, a] = v
     end
-    xc0 = copy(src.q_ref); Dn = 1.0
+    xc0_rel = zeros(3); Dn = 1.0; pf = zeros(3); Dm = 1.0
     for o in 1:order
-        Dn *= D0; xc0 .+= Dn .* m[:, o]
+        pf .+= pref * o * Dm .* m[:, o]; Dm *= D0
+        Dn *= D0; xc0_rel .+= Dn .* m[:, o]
     end
+    p = prel .+ pf
     lev = [src.levels[Int(src.li[e])] for e in ids]
-    return (; xrel, p, V=src.V[ids], level=lev, qrel, x_c0=xc0, a_start=Float64(a0), D0, mean_psi=m, q_ref=copy(src.q_ref), R_T=Float64(R_T))
+    return (; xrel, prel, p, V=src.V[ids], level=lev, qrel, x_c0_rel=xc0_rel, x_c0=src.q_ref .+ xc0_rel, a_start=Float64(a0), D0, mean_psi=m, q_ref=copy(src.q_ref), R_T=Float64(R_T),
+            p_f0=pf)
 end
 
-"Write the hybrid IC file (`format = deepzoom-ics/1`): relative positions + frame centre; readable by `read_deep_zoom_ics` (and, via its `x`, by `HybridZoom`)."
-function write_deep_zoom_ics(path::AbstractString, ic; attrs=Dict{String,Any}())
+"V-weighted mean of the STORED local ψ_n (no bulk added) over the elements with |qrel| < R: the mean_psi of `nested_mean_psi` minus `src.bulk`, without the cancellation."
+function _mean_psi_local(s::NestedSources, R::Real)
+    m = zeros(3, s.order); Vt = 0.0
+    for e in 1:length(s)
+        r2 = s.qrel[1, e]^2 + s.qrel[2, e]^2 + s.qrel[3, e]^2
+        r2 < R^2 || continue
+        Vt += s.V[e]
+        for o in 1:s.order, c in 1:3
+            m[c, o] += s.V[e] * s.psi[o][c, e]
+        end
+    end
+    Vt > 0 || error("_mean_psi_local: no element within R = $R")
+    return m ./ Vt
+end
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# exact absolute origin: integer lattice index + fraction (kept for output bookkeeping; never enters the simulation)
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+"""
+    lattice_origin(m::MusicFields, l) -> (; level, idx2, boxlength)
+
+The centre of the interior block of level `l` (= `q_ref` of `music_level_center`) as an EXACT integer: `idx2 = 2·start + n` (Int128, in half-cells of level `l`, TRUE box frame, mod 2^l
+per axis), so that q_ref = idx2/2 · L/2^l.  Int128 is safe to level 120; Float64 positions are exact only to level ~35.
+"""
+function lattice_origin(m::MusicFields, l::Integer)
+    lev = music_level(m, l); st = music_true_start(m, l)
+    return (; level=Int(l), idx2=ntuple(a -> Int128(2) * Int128(st[a]) + Int128(lev.n[a]), 3), boxlength=m.boxlength)
+end
+"Float64 position (h⁻¹Mpc) of a `lattice_origin` (not unwrapped; ≈ 1e-16·L accurate)."
+lattice_origin_position(o) = ntuple(a -> Float64(o.idx2[a]) / 2.0 * (o.boxlength / 2.0^o.level), 3)
+"""
+    lattice_absolute_position(o, rel) -> (; cell, frac)
+
+Absolute position of the point at `rel` (3 Float64, h⁻¹Mpc, relative to the origin `o`) as an exact level-`o.level` cell index (Int128, floor) plus the fraction of a cell in [0,1)
+(Float64): the fraction carries `rel/dx` to full Float64 precision, so the result is exact to 1e-16 cell at any depth.
+"""
+function lattice_absolute_position(o, rel)
+    dx = o.boxlength / 2.0^o.level
+    cell = Vector{Int128}(undef, 3); frac = zeros(3)
+    for a in 1:3
+        r = rel[a] / dx                                           # cells, Float64 (|r| ≲ 10³·… so exact enough)
+        base = Int128(floor(r)); f = r - floor(r)
+        h2 = o.idx2[a]                                           # half-cell numerator: centre = h2/2 cells
+        c = h2 ÷ 2 + base; f += (h2 % 2) / 2
+        if f >= 1.0; f -= 1.0; c += 1; end
+        cell[a] = c; frac[a] = f
+    end
+    return (; cell=Tuple(cell), frac=Tuple(frac))
+end
+
+"""
+Write the hybrid IC file (`format = deepzoom-ics/1`): positions `xrel` and momenta `prel` RELATIVE to the frame at a_start (x_c0 = q_ref + `x_c0_rel`; p_f0), plus the exact
+lattice origin of q_ref (`origin = lattice_origin(...)`, stored as strings `q_ref_idx2`) and the legacy absolute `p`; readable by `read_deep_zoom_ics` (and, via its `x`, by the old
+`HybridZoom(x = ...)` path).
+"""
+function write_deep_zoom_ics(path::AbstractString, ic; attrs=Dict{String,Any}(), origin=nothing)
     HDF5.h5open(path, "w") do h
         a = HDF5.attributes(h)
         a["format"] = "deepzoom-ics/1"; a["a_start"] = ic.a_start; a["R_T"] = ic.R_T; a["q_ref"] = ic.q_ref; a["x_c0"] = ic.x_c0
-        a["x_frame"] = "relative to x_c0 (xrel); world x = x_c0 + xrel"
-        for (k, v) in attrs; HDF5.haskey(a, String(k)) || (a[String(k)] = v); end
+        a["x_frame"] = "xrel, prel relative to the frame at a_start: x = x_c0 + xrel, x_c0 = q_ref + x_c0_rel; p = p_f0 + prel"
+        if haskey(ic, :x_c0_rel)
+            a["x_c0_rel"] = ic.x_c0_rel; a["p_f0"] = ic.p_f0
+        end
+        if origin !== nothing
+            a["q_ref_level"] = origin.level; a["q_ref_idx2"] = join(string.(origin.idx2), ","); a["boxlength"] = origin.boxlength
+        end
+        for (k, v) in attrs; haskey(a, String(k)) || (a[String(k)] = v); end
         h["xrel"] = ic.xrel; h["p"] = ic.p; h["V"] = ic.V; h["level"] = Int64.(ic.level); h["qrel"] = ic.qrel; h["mean_psi"] = ic.mean_psi
+        haskey(ic, :prel) && (h["prel"] = ic.prel)
     end
     return path
 end
@@ -139,16 +323,20 @@ end
 """
     read_deep_zoom_ics(path) -> NamedTuple
 
-The MUSIC2-nested IC reader for `BlockAMR.HybridZoom` (replaces the `read_music2_nested_ics` stub): fields `x` (3×n Float64 WORLD = x_c0 + xrel), `p`, `V`, `level`,
-`q` (= qrel), `RT`, `a_start`, `q_c` (= q_ref), plus the exact relative `xrel` and `x_c0`.  Same names as `read_hybrid_ics` so the P3 run scripts take it unchanged.
-World `x` is a Float64 sum, so it is exact only to ~1e-14 h⁻¹Mpc: fine for levels ≲ 35 (the HybridZoom domain coordinates themselves are Float32 box fractions).
+The MUSIC2-nested IC reader for `BlockAMR.HybridZoom`: fields `x` (3×n Float64 WORLD = x_c0 + xrel; legacy), `p`, `V`, `level`, `q` (= qrel), `RT`, `a_start`, `q_c` (= q_ref),
+plus the FRAME-RELATIVE exact `xrel`, `prel` (`nothing` in files written before P6a), `x_c0_rel` (`nothing` in old files) and `origin` (`lattice_origin` NamedTuple, or `nothing`).
+Use `HybridZoom(...; x_rel = ic.xrel, p_rel = ic.prel)` for deep zooms: the world `x` is a Float64 sum, exact only to ~1e-14 h⁻¹Mpc (level ≲ 35).
 """
 function read_deep_zoom_ics(path::AbstractString)
     HDF5.h5open(path, "r") do h
         a = HDF5.attributes(h)
         read(a["format"]) == "deepzoom-ics/1" || error("read_deep_zoom_ics($path): not a deepzoom-ics/1 file")
         xrel = read(h["xrel"]); xc0 = read(a["x_c0"])
-        (; x=xrel .+ xc0, xrel, x_c0=xc0, p=read(h["p"]), V=read(h["V"]), level=Int.(read(h["level"])), q=read(h["qrel"]), RT=read(a["R_T"]),
+        origin = haskey(a, "q_ref_idx2") ?
+                 (; level=Int(read(a["q_ref_level"])), idx2=Tuple(parse.(Int128, split(read(a["q_ref_idx2"]), ','))), boxlength=Float64(read(a["boxlength"]))) : nothing
+        (; x=xrel .+ xc0, xrel, prel=haskey(h, "prel") ? read(h["prel"]) : nothing, x_c0=xc0, x_c0_rel=haskey(a, "x_c0_rel") ? read(a["x_c0_rel"]) : nothing,
+           p_f0=haskey(a, "p_f0") ? read(a["p_f0"]) : nothing, origin,
+           p=read(h["p"]), V=read(h["V"]), level=Int.(read(h["level"])), q=read(h["qrel"]), RT=read(a["R_T"]),
            RN=haskey(a, "R_N") ? read(a["R_N"]) : NaN, a_start=read(a["a_start"]), q_c=read(a["q_ref"]), target="deepzoom")
     end
 end

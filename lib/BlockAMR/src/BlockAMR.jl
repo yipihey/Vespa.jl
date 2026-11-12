@@ -62,7 +62,7 @@ export save_checkpoint, load_checkpoint
 # opt-in hybrid zoom (ADR-0008 P3)
 export zoom_spec, isolated_topgrid, isolated_solve!, IsolatedTopgrid, ExternalField, ZoomHole, ShellData, ZoomSpec, HybridZoom
 export add_external_potential!, set_external_coefficients!, add_hole_potential!, add_hole_density!, deposit_shell!, deposit_topgrid!
-export gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_step!, hybrid_run!, hybrid_positions, hybrid_momenta
+export gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_step!, hybrid_run!, hybrid_positions, hybrid_momenta, hybrid_positions_rel, hybrid_momenta_rel
 export memory_mode, set_memory_mode!, memory_report
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
