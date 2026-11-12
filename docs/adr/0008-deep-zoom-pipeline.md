@@ -377,6 +377,44 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 
 **P4b (the microhalo)** uses P7a with smooth baryons. Baryons are smooth below the Jeans mass (~1e4–1e5 M☉ at z ~ 30), so the streaming of a uniform baryon background exerts no force on a 1e-6 M☉ halo.
 
+### P7a result (2026-11-12, `docs/zoomlpt/reports/P7a_radiation_growth.md`)
+**`lincosmo.jl`:**
+- CLASS H(a), including photons, ν_ur, ν_ncdm and Λ. At z = 1000, E is 14 % above matter + Λ.
+- T_x and θ_x for x = c, b, γ, m, on k = 1e-5 … 1e4 h/Mpc at 100 redshifts (z = 1500 → 0).
+- CDM is extended to 1e7 h/Mpc by integrating the two smooth-baryon Mészáros modes on CLASS's E(a).
+- θ_c is in N-body gauge. θ_b and θ_γ are relative to the CDM, which gives v_bc.
+
+**Integrators:** opt-in radiation-aware E(a) and an Ω_c (smooth-baryon) source in the reference PM, GPU periodic PM, and BlockAMR's particle/frame path. Legacy behaviour is bit-identical.
+
+**PM growth (z = 1000 → 30), criterion ≤ 1e-3:**
+- Smooth-baryon mode against CLASS: 6–8e-4 at k = 1e4 h/Mpc (PM-HA, or CIC at ≥ 256 cells per wavelength).
+- At k ≲ 3e3 it fails, by 7e-3 to 4e-2. That is physics: baryons partly cluster there. **Smooth-baryon mode is valid for k ≳ 1e4 h/Mpc (microhalos) only.**
+- f = 1 initial velocities excite a 12 % decaying mode. θ_c-based velocities remove it.
+
+**Separable growth, minimum rank for 1e-3 / 1e-4 to z = 30:**
+
+| band | rank |
+|---|---|
+| CDM, microhalo band | 1 / 2 |
+| CDM, each decade 0.1–1e3 | 3 / 4 |
+| CDM, global | 6 / > 8 |
+| baryons, bands below 10 | ≥ 7 |
+
+- Baryons are therefore carried as tables (P7b), not as a law.
+- 2LPT (weight D_eff²) is used only where growth is scale-independent.
+
+**End to end:**
+- A 64³ periodic smooth-baryon box (PM-HA) is within 1e-3 of CLASS above k ≈ 6e3.
+- A shallow hybrid zoom (law rank 3) has ⟨p′⟩ ≈ 0 and C5 0.022 R_N.
+- **But ⟨g′⟩/|g_f| = 4.6e-2** (legacy 4e-3). The cause is a 1.8 % error in the global law's ∂g/∂ln a: the table's l = 1 and the frame force are taken from an inconsistently fitted law.
+
+**CICASS-comparison finding:** using matter + Λ-only E(a), linear δ growth over z = 1000 → 20 is over-predicted by 12 % (25 % in P(k)), and by 54 % in P(k) with f = 1 initial velocities. Part of the "DM under-growth" in `docs/cicass-multicode-larger-runs.md` is therefore the reference. **Action:** regenerate the CICASS linear reference with the radiation-aware tables. This is a linear all-matter estimate, still to be confirmed.
+
+**Open, to stage P8:**
+1. **Per-band growth laws:** one law per MUSIC level band, rank 3–4, with derivative-consistent fitting (fit c_i and dc_i/da jointly, or integrate c_i from the growth ODE). Target ⟨g′⟩ ≤ 4e-3.
+2. **The physical z = 1000 deep microhalo IC:** MUSIC2-deep with CLASS z = 1000 CDM transfer plus the WIMP cutoff (P1's table was the z = 100 shape).
+3. **Radiation for the gas side:** BlockAMR's gas cosmology and GPUZoom, needed for P7c.
+
 ### P7b result (2026-11-12, `docs/zoomlpt/reports/P7b_twofluid_ics.md`): two-fluid ICs with location-dependent streaming, validated
 **Route:** MUSIC2-deep runs on the same descriptor carry the CLASS Newtonian-gauge species transfers at z_start: δ_c and δ_b in one run, θ_c and θ_b in a second.
 - DeepDisp turns θ into frame-relative velocities. No growth-rate relation is used, and there is no depth limit.
