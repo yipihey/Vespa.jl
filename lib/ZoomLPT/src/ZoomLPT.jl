@@ -35,6 +35,8 @@ include("musicfields.jl")
 include("generator.jl")
 # P1c/P1d (ADR-0008): nested displacement solver (psi1, psi2, T per level from MUSIC delta) and its nested_sources provider
 include("deepdisp.jl")
+# P7b (ADR-0008): two-fluid deep ICs with location-dependent baryon-CDM streaming
+include("twofluid.jl")
 # P5 (ADR-0008): end-to-end deep-zoom driver core
 include("deepzoom.jl")
 # WP-E (zoom driver, oracle control, T1)
