@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1–P1d, P2, P3 and P5 done; P6a in progress; P6b (deep provider in driver + P4a demonstration) next.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1–P1d, P2, P3, P5, P6a done; P6b (lattice-subtraction fix, deep provider, P4a demonstration) next.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -182,6 +182,35 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 - **Displacements:** the `DeepDisp` provider is used for all levels beyond 20. The driver enforces this.
 
 **Open:** option (b), exact lattice-summed multipoles from the periodic root, is the route to 1e-4 if ever needed.
+
+### P6a result (2026-11-11, `docs/zoomlpt/reports/P6a_deep_integration.md`)
+**Region sizing:** `deep_zoom_layout` sizes MUSIC's fine region by R_S + t/2. The shell width w is chosen first, from the table's validity to D(z_end); MUSIC is then resized and rerun.
+
+**Frame-relative interfaces throughout:**
+- table attributes `x_c_frame` and `psi_frame`;
+- the q_ref origin as an exact Int128 lattice index;
+- IC `xrel` and `prel`;
+- `HybridZoom(...; x_rel, p_rel)`.
+
+**Tests at level 48** (finest cell 3.6e-13 h⁻¹Mpc):
+- IC → run → output round trip exact to 2.7e-18 h⁻¹Mpc;
+- the shell deposit with a 0.3 h⁻¹Mpc bulk flow matches the zero-bulk case to 6e-7;
+- a uniform lattice stays at rest (3.6e-4 finest cells after 8 steps).
+
+**Shallow AMR end-to-end:** z = 50 → 20 with 2 AMR levels, 55 s. Mass drift 5e-9, and 0 of 1788 coarse particles in refined blocks once the fine tier is sized to the refined blocks' reach.
+
+**Target selection:** an explicit centre, a FoF halo of a GPU periodic PM parent, or a linear peak. Hierarchical sub-target selection (`select_subtarget`) is unit-tested but not yet demonstrated. A 1e-6 M☉ target needs ~4–5 stages from a 100 Mpc/h parent.
+
+**MUSIC2 bug found and fixed (2026-11-11):**
+- `region_generator.cc` stripped blanks from `ref_center`/`ref_extent`/`ref_dims`/`ref_offset` triples with `std::remove_if` but no `erase`. With blanks, the last component was misread: "0.5, 0.5, 0.1631" became 0.163131.
+- MusicLib wrote triples with blanks, so **every MusicLib zoom configuration placed its refinement region slightly off in z.** That was P5's "patch offset".
+- **Fixed** with the erase-remove idiom on `music2` (8889e4e) and `music2-deep` (7ea8a6a). MusicLib now writes triples without blanks (Music.jl 4865057).
+- Both libraries were rebuilt: production `music/build` and the deep build in scratch.
+
+**Open → P6b:**
+1. **A uniform lattice yields a non-zero far field** (max |g| 2.8e-6): the discreteness of the mixed-resolution nested element lattice against the smooth analytic background. **Decision:** subtract the far field of the *unperturbed* element lattice (a_lm at Ψ = 0), so zero perturbation gives exactly zero outside force.
+2. The `DeepDisp` provider in the driver for levels > 20.
+3. The CUDA far-field kernel and the CPU reference `ZoomRun` still use absolute coordinates.
 
 ### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
 **API:**
