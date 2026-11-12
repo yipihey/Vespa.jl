@@ -81,3 +81,14 @@ const ZL = ZoomLPT
         end
     end
 end
+
+
+@testset "lincosmo P9: tier law selection" begin
+    using ZoomLPT: tier_dominant_k, tier_law_kind
+    @test tier_dominant_k(1.0) == 0.5 * pi
+    @test tier_law_kind(0.5 * pi / 2e4) == :ode          # k_dom = 2e4
+    @test tier_law_kind(0.5 * pi / 1e3) == :class        # k_dom = 1e3
+    @test tier_law_kind(0.5 * pi / 1e4) == :ode          # boundary: k_dom = 1e4
+    d = 1024.0 / 2.0^34 .* 2.0 .^ (0:12)                  # the P8 microhalo tiers: ODE law up to tier 11 (k_dom 1.3e4), CLASS for the outermost
+    @test [tier_law_kind(x) for x in d] == vcat(fill(:ode, 12), :class)
+end

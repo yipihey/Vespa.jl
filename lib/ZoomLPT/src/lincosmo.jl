@@ -31,7 +31,7 @@
 
 export LinBackground, LinTransfer, GrowthLaw, lin_E, lin_dlnE, src_omega, lin_T, lin_dlnT, lin_theta, lin_theta_rel,
        separable, ode_law, lin_c, lin_dc, lin_B, svd_rank_table, growth_law_D, lin_zrange, lin_kmax, LawTime, lt_weights, lt_dweights, lt_d2weights, lt_dWda, lt_dDda, lt_a, lt_D, lt_E,
-       order_weights, order_dweights, order_d2weights, lin_Bfun, lin_option
+       order_weights, order_dweights, order_d2weights, lin_Bfun, lin_option, tier_dominant_k, tier_law_kind, law_for_band
 
 # ----------------------------------------------------------------------------------------------------------------------
 # cubic spline with clamped ends (end derivatives from a 4-point cubic fit): value and first derivative
@@ -505,4 +505,43 @@ function LawTime(d::AbstractDict)
     aE = Float64.(d["aE"]); bg = LinBackground(Spl(log.(aE), log.(Float64.(d["E"]))), Float64(d["Omega_c"]), Float64(d["Omega_b"]), aE[1], 1.0, "table")
     return LawTime(nord, Int(d["ncomp"]), a, D, W, dW, [Spl(D, W[o, :]) for o in 1:nord], [Spl(D, dW[o, :]) for o in 1:nord], Spl(D, Float64.(d["dDda"])),
                    Spl(D, lna), Spl(lna, D), bg, Float64(d["kref"]), Int(d["order2"]) == 1, Float64(d["scale"]))
+end
+
+# ----------------------------------------------------------------------------------------------------------------------
+# P9: which growth law for which tier / k band (inside = smooth-baryon dynamics, outside = CLASS)
+# ----------------------------------------------------------------------------------------------------------------------
+"""
+    tier_dominant_k(d; kfac = 0.5) -> k [h/Mpc]
+
+Wavenumber that dominates the content of a tier of particle spacing `d` (h⁻¹Mpc): the tier resolves k up to its Nyquist π/d, and for the cut-off CDM spectrum (log-flat, n_eff → −3) its
+variance sits within a factor ~2 of Nyquist, so k_dom = `kfac`·π/d.
+"""
+tier_dominant_k(d::Real; kfac::Real=0.5) = kfac * π / d
+
+"""
+    tier_law_kind(d; k_ode = 1e4, kfac = 0.5) -> :ode | :class
+
+The inside growth law of a tier (ADR-0008 P9): `:ode` (the rank-2 ODE of the smooth-baryon Ω_c-source dynamics, ⟨g′⟩ = g_f by construction, 5.6e-4 against CLASS for k ≥ 1e4) for tiers whose
+dominant wavenumber is ≥ `k_ode`, else `:class` (a CLASS per-band SVD law: baryons cluster there, 4 % at 1e3–1e4, 12 % at 10–1e3, 14 % at 0.1–10).
+"""
+tier_law_kind(d::Real; k_ode::Real=1e4, kfac::Real=0.5) = tier_dominant_k(d; kfac) >= k_ode ? :ode : :class
+
+"""
+    law_for_band(lt, kband, arange; k_ode = 1e4, tol = 1e-3, rmax = 6) -> (; kind, law, err, err_dg)
+
+Growth law for one k band: the ODE law if `kband[1] ≥ k_ode` (its error against CLASS in the band is returned in `err`/`err_dg`), else the lowest-rank CLASS SVD law whose max relative error
+is ≤ `tol` (or the rank-`rmax` law and its error if none reaches it).  Used for the per-band outside table (CLASS laws) and for the inside tiers (`tier_law_kind`).
+"""
+function law_for_band(lt::LinTransfer, kband, arange=(exp(lt.lna[1]), 1.0); k_ode::Real=1e4, tol::Real=1e-3, rmax::Int=6)
+    if kband[1] >= k_ode
+        law = ode_law(lt, :c; kband, arange)
+        return (; kind=:ode, law, err=law.err, err_dg=law.err_dg)
+    end
+    best = nothing
+    for r in 1:rmax
+        law = separable(lt, :c; kband, arange, rank=r)
+        best = law
+        law.err <= tol && break
+    end
+    return (; kind=:class, law=best, err=best.err, err_dg=best.err_dg)
 end

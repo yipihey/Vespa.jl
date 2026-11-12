@@ -191,3 +191,36 @@ end
     @test t2.alm_lattice == ts.alm_lattice && t2.alm == ts.alm
     pth0 = joinpath(mktempdir(), "nolat.h5"); ZL.write_table(pth0, tr); @test ZL.read_table(pth0).alm_lattice === nothing
 end
+
+@testset "deepzoom P9: many_level_layout, tier_softening, merged_lattice_tiling" begin
+    ZL = ZoomLPT
+    # doubling tiers: R_T/R_f = 16 -> 5 tiers, constant particles per tier (7/8 of the fine count) for the exact-doubling case
+    lay = ZL.many_level_layout(; R_f=1.0, R_T=16.0, dx_f=1.0 / 32, L=100.0, mode=:geometric, growth=2.0)
+    @test lay.J == 5 && lay.lmax == 12 && isapprox(lay.growth, 2.0; rtol=1e-12)
+    @test all(t -> isapprox(t.d, (1 / 4096 * 100) * 2.0^t.j; rtol=1e-12), lay.tiers)
+    @test all(t -> isapprox(t.n_part, lay.tiers[2].n_part; rtol=1e-12), lay.tiers[2:end])
+    @test isapprox(lay.tiers[1].n_part / lay.tiers[2].n_part, 8 / 7; rtol=1e-12)
+    @test lay.tiers[end].r_out == 16.0 && lay.saving > 50
+    @test [t.level for t in lay.tiers] == collect(12:-1:8)
+    @test all(t -> t.used <= 0.7 + 1e-12, lay.tiers) && lay.padding >= 16
+    @test all(t -> isapprox(t.eps / t.d, 1 / 2.38; rtol=1e-12), lay.tiers)
+    # equal-count mode: every tier holds the fine count and the last one is clipped at R_T
+    le = ZL.many_level_layout(; R_f=1.0, R_T=15.0, dx_f=1.0 / 32, L=100.0, mode=:equal_count)
+    @test all(t -> isapprox(t.n_part, le.tiers[1].n_part; rtol=1e-9), le.tiers[1:end-1]) && le.tiers[end].r_out == 15.0 && le.tiers[end].n_part <= le.tiers[1].n_part * (1 + 1e-9)
+    @test_throws ErrorException ZL.many_level_layout(; R_f=1.0, R_T=1e5, dx_f=1.0 / 32, L=100.0, levelmin=7)   # too many tiers for the root
+    @test ZL.tier_of_radius(0.5, [1.0, 2.0]) == 1 && ZL.tier_of_radius(1.0, [1.0, 2.0]) == 2 && ZL.tier_of_radius(2.5, [1.0, 2.0]) == 3
+    # exact tiling of a small periodic lattice
+    N = 64; h = 1.0; qc = (32.3, 31.9, 32.4)
+    sf(i, j, k) = sqrt((i + 0.5 - qc[1])^2 + (j + 0.5 - qc[2])^2 + (k + 0.5 - qc[3])^2)
+    cf(x, y, z) = sqrt((x - qc[1])^2 + (y - qc[2])^2 + (z - qc[3])^2)
+    for (sizes, rin) in (([1, 4], [4.0]), ([1, 2, 4, 8], [4.0, 8.0, 12.0]))
+        bl = ZL.merged_lattice_tiling(N, h, sf, cf, sizes, rin, 4.0, 30.0)
+        cover = zeros(Int, N, N, N)
+        for (b, I0, J0, K0) in bl, k in 0:b-1, j in 0:b-1, i in 0:b-1; cover[I0+i+1, J0+j+1, K0+k+1] += 1; end
+        want = [sf(i, j, k) < 30.0 ? 1 : 0 for i in 0:N-1, j in 0:N-1, k in 0:N-1]
+        @test cover == want
+        @test all(((b, I0, J0, K0),) -> b == 1 || all(sf(I0 + i, J0 + j, K0 + k) >= 4.0 for i in 0:b-1, j in 0:b-1, k in 0:b-1), bl)   # fine never merged
+        @test length(bl) < 0.6 * count(>(0), want)
+        @test maximum(b[1] for b in bl) == sizes[end]
+    end
+end

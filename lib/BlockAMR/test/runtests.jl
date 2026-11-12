@@ -30,4 +30,5 @@ const BACKENDS = (:cpu,
     include("test_collapse.jl")
     include("test_particles.jl")
     include("test_gas_drag.jl")
+    include("test_tiers.jl")
 end

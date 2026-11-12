@@ -1,0 +1,43 @@
+# test_tiers.jl — ADR-0008 P9 particle tiers: cube-averaged sub-point deposit/gather (softening of coarse tiers), mass conservation, contamination bookkeeping (CPU, duck-typed state).
+const BA = BlockAMR
+
+@testset "P9 tiers: cube-averaged deposit and gather" begin
+    be = BA.backend(:cpu); N = 32
+    # three particles: one fine (not softened), one coarse with block = 2.5 cells (ns = 3 -> 27 sub-points) and one with block 1.6 cells (ns = 2)
+    px = Float32[0.50, 0.41, 0.62]; py = Float32[0.50, 0.48, 0.55]; pz = Float32[0.50, 0.52, 0.47]
+    mass = Float32[1e-4, 8e-4, 8e-4]
+    blk = [1.0, 2.5, 1.6] ./ N
+    parts = (px = px, py = py, pz = pz)
+    nsp = [1, 3, 2]
+    groups = BA.TierGroup[]
+    for ns in (3, 2)
+        ids = findall(==(ns), nsp)
+        c = ((0:ns-1) .+ 0.5) ./ ns .- 0.5
+        ox = Float32[]; oy = Float32[]; oz = Float32[]
+        for k in c, j in c, i in c; push!(ox, Float32(i)); push!(oy, Float32(j)); push!(oz, Float32(k)); end
+        push!(groups, BA.TierGroup(Int32.(ids), ns, ox, oy, oz, (Float32.(blk[ids]), Float32.(mass[ids] ./ ns^3))))
+    end
+    mm = copy(mass); mm[2:3] .= 0
+    tr = BA.ParticleTiers(Int8[0, 1, 1], blk .* N, true, groups, mm, 2, Dict(1 => 3))
+    hz = (parts = parts, N = N, rho = zeros(Float32, N^3), rhoext = zeros(Float32, N^3), bad = zeros(Int32, 1))
+    BA._tier_deposit!(hz, tr)
+    @test hz.bad[1] == 0
+    @test isapprox(sum(hz.rho) / Float32(N)^3, sum(mass); rtol = 1e-5)                    # mass conserved (density in rho-bar units: sum(rho)/N^3 = total code mass)
+    # the cube deposit is wider than the point CIC: the peak cell density of particle 2 is lower
+    pt = zeros(Float32, N^3); BA.deposit_topgrid!(pt, (px = px[2:2], py = py[2:2], pz = pz[2:2]), mass[2:2], N, zeros(Int32, 1))
+    own = zeros(Float32, N^3); BA.deposit_topgrid!(own, (px = px[[2]], py = py[[2]], pz = pz[[2]]), Float32[0], N, zeros(Int32, 1))
+    cube = zeros(Float32, N^3)
+    sp, ms = BA._group_points(hz, groups[1]); BA.deposit_topgrid!(cube, sp, ms, N, zeros(Int32, 1))
+    @test maximum(cube) < 0.7 * maximum(pt) && isapprox(sum(cube), sum(pt); rtol = 1e-5)
+    # sub-points are symmetric about the particle (mean offset zero) and span the block
+    @test abs(sum(sp.px) / length(sp.px) - px[2]) < 1e-6
+    @test isapprox(maximum(sp.px) - minimum(sp.px), blk[2] * (3 - 1) / 3; rtol = 1e-4)
+    # gather: for a LINEAR acceleration field (quadratic potential, exact FD4 gradient) the cube average equals the point value
+    h = 1 / N
+    phi = Float32[-0.5 * (((i + 0.5) * h - 0.5)^2 + 2 * ((j + 0.5) * h - 0.5)^2 + 3 * ((k + 0.5) * h - 0.5)^2) for i in 0:N-1, j in 0:N-1, k in 0:N-1]   # g = (x-.5, 2(y-.5), 3(z-.5))
+    hz2 = merge(hz, (φ = vec(phi), gradient = :fd4, g1 = zeros(Float32, N^3), g2 = zeros(Float32, N^3), g3 = zeros(Float32, N^3),
+                     ax = zeros(Float32, 3), ay = zeros(Float32, 3), az = zeros(Float32, 3), hier = nothing, amr_levels = 0))
+    BA._tier_gather!(hz2, tr, false)
+    @test isapprox(hz2.ax[2], px[2] - 0.5f0; atol = 2e-4) && isapprox(hz2.ay[2], 2 * (py[2] - 0.5f0); atol = 4e-4) && isapprox(hz2.az[3], 3 * (pz[3] - 0.5f0); atol = 6e-4)
+    @test hz2.ax[1] == 0 && hz2.ax[2] != 0           # the fine particle is untouched by the group gather
+end

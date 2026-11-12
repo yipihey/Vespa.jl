@@ -62,6 +62,7 @@ export save_checkpoint, load_checkpoint
 # opt-in hybrid zoom (ADR-0008 P3)
 export zoom_spec, isolated_topgrid, isolated_solve!, IsolatedTopgrid, ExternalField, ZoomHole, ShellData, ZoomSpec, HybridZoom
 export add_external_potential!, set_external_coefficients!, add_hole_potential!, add_hole_density!, deposit_shell!, deposit_topgrid!
+export set_tiers!, clear_tiers!, get_tiers, tier_contamination, tier_refined_overlap
 export gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_step!, hybrid_run!, hybrid_positions, hybrid_momenta, hybrid_positions_rel, hybrid_momenta_rel
 export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, gas_kms, gas_drag_rate, gas_drag_over_H, gas_hubble_s, gas_dadtau,
        gas_e_of_T, gas_T_of_e, match_chem_cosmology, set_gas_bc!, clear_gas_bc!, set_level0_gas!, level0_field, outside_chem_step!, gas_xe,
@@ -170,6 +171,7 @@ include("checkpoint.jl")   # root-boundary save/restore (topology+fields+scales+
 include("isolated_topgrid.jl") # OPT-IN (ADR-0008 P3): isolated Hockney topgrid solve
 include("zoom_external.jl")    # OPT-IN: Φ_ext, taper hole, zone-S shell, FD4 gather
 include("zoom_hybrid.jl")      # OPT-IN: DM-only hybrid-zoom driver (frame + KDK)
+include("zoom_tiers.jl")       # OPT-IN (ADR-0008 P9): particle tiers (refinement restriction, cube-averaged softening, contamination diagnostics)
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
 
 end # module BlockAMR

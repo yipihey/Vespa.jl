@@ -189,7 +189,12 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         Rev = max(Rev, Rb + 4 / N)
     end
     fill!(hz.bad, Int32(0))
-    deposit_topgrid!(hz.rho, parts, hz.mass, N, hz.bad)
+    tiers = get(_TIERS, hz, nothing)                     # ADR-0008 P9 (opt-in): cube-averaged force of the coarse tiers
+    if tiers !== nothing && tiers.nsoft > 0
+        _tier_deposit!(hz, tiers)
+    else
+        deposit_topgrid!(hz.rho, parts, hz.mass, N, hz.bad)
+    end
     if sp.shell !== nothing && hz.use_shell
         off = (dq[1] + cb[1] * L, dq[2] + cb[2] * L, dq[3] + cb[3] * L)
         deposit_shell!(hz.rhos, sp.shell, D, off, L, N, hz.bad)
@@ -230,6 +235,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     else
         gather_accel_particles!(hier, parts, hz.ax, hz.ay, hz.az; lmax_dm = amr ? hz.amr_levels : 0)
     end
+    tiers !== nothing && tiers.nsoft > 0 && _tier_gather!(hz, tiers, amr)
     if hz.mode === :frame
         hz.ax .+= Float32(gf[1] / L); hz.ay .+= Float32(gf[2] / L); hz.az .+= Float32(gf[3] / L)
     end

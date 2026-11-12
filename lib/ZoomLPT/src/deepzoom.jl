@@ -437,3 +437,143 @@ function nested_sources_law(m1, m2; q_ref, D, law, make_provider, origin=nothing
     return NestedSources(s0.L, s0.levelmin, s0.q_ref, size(bulk, 2), s0.levels, s0.level_dx, s0.level_n, s0.level_start, s0.level_offsets, s0.level_sizes, s0.li, s0.qrel, s0.V,
                          psi, bulk, s0.delta)
 end
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# P9: the many-nested-level hybrid.  Particle TIERS j = 0..J−1 (tier 0 = the fine region), spacing d_j = 2^j dx_f, mass 8^j m_f, each tier a MUSIC level
+# (ℓ_j = lmax − j) restricted to its own spherical Lagrangian shell r_in_j ≤ s < r_out_j; the LPT table starts at R_T = r_out_{J−1}.
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+export many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
+
+"""
+    tier_softening(d; soft_fac = 1/2.38, eps_min = 0.0) -> ε
+
+SOFTENING RULE of the many-level hybrid: a tier-j particle stands for a cube of side d_j (its own block), so its force must be that of a cube, not a point:
+the Plummer-equivalent softening of a uniform cube of side d is ε = d/2.38 (equal central potential).  Hence ε_j = max(eps_min, soft_fac·d_j) with `soft_fac = 1/2.38`
+for every tier: ε_j/d_j is the same on all levels (the same discreteness noise per tier), ε_j ∝ 2^j.  `eps_min` = the finest AMR cell size, which floors the fine tier.
+On a grid code the particle's effective softening is the grid cell h of the level where it is deposited/gathered: a tier with d_j/2.38 > h needs the cube-shaped
+(sub-point) deposit/gather of `BlockAMR.set_tier_softening!`, a tier with d_j/2.38 ≤ h is already smoothed enough by the grid.
+"""
+tier_softening(d::Real; soft_fac::Real=1 / 2.38, eps_min::Real=0.0) = max(Float64(eps_min), soft_fac * Float64(d))
+
+"Tier index (1-based, 1 = fine) of a Lagrangian radius `s` given the outer radii `r_out`; `s ≥ r_out[end]` returns `length(r_out)+1` (the table)."
+tier_of_radius(s::Real, r_out::AbstractVector) = searchsortedfirst(r_out, s; lt=(a, b) -> a <= b)
+
+
+"""
+    tier_radii(; R_f, R_T, dx_f, mode = :geometric, n_tiers = nothing, growth = 2.0, N_tier = nothing) -> Vector (outer radius of each tier, last = R_T)
+
+The radius rule of `many_level_layout` on its own (no MUSIC bookkeeping): see there.
+"""
+function tier_radii(; R_f::Real, R_T::Real, dx_f::Real, mode::Symbol=:geometric, n_tiers=nothing, growth::Real=2.0, N_tier=nothing)
+    R_T > R_f > 0 || error("tier_radii: need R_T > R_f > 0")
+    r_out = Float64[]
+    if mode === :geometric
+        g = Float64(growth); g > 1 || error("growth must be > 1")
+        J = n_tiers === nothing ? ceil(Int, log(R_T / R_f) / log(g) - 1e-9) + 1 : Int(n_tiers)
+        J >= 2 || error("need at least 2 tiers")
+        gg = (R_T / R_f)^(1 / (J - 1))
+        r_out = [R_f * gg^j for j in 0:J-1]; r_out[end] = R_T
+    elseif mode === :equal_count
+        N0 = 4π / 3 * R_f^3 / dx_f^3
+        Nt = N_tier === nothing ? N0 : Float64(N_tier)
+        push!(r_out, Float64(R_f)); j = 0
+        while r_out[end] < R_T
+            j += 1
+            push!(r_out, min(R_T, cbrt(r_out[end]^3 + 3Nt * (dx_f * 2.0^j)^3 / (4π))))
+            j > 60 && error("tier_radii: :equal_count did not reach R_T in 60 tiers")
+        end
+    else
+        error("mode must be :geometric or :equal_count")
+    end
+    return r_out
+end
+
+"""
+    many_level_layout(; R_f, R_T, dx_f, L, n_tiers = nothing, growth = 2.0, mode = :geometric, N_tier = nothing, levelmin = 7, deep_pad = 16, used_frac = 0.7,
+                        R_L = nothing, soft_fac = 1/2.38, eps_min = 0.0, margin_cells = 2) -> NamedTuple
+
+Tier layout of the many-level hybrid (ADR-0008 P9): `R_f` the fine radius, `R_T` the LPT-valid radius (= the table's R_N, tier boundary to the table), `dx_f` the requested fine
+spacing (snapped DOWN to `L/2^lmax`), `L` the box (h⁻¹Mpc).  Spacing doubles per tier (mass ×8).  Outer radii:
+* `mode = :geometric` (default): r_j = R_f·g^j, j = 0..J−1 with g = `growth` (2 = doubling) and J = `n_tiers`, or, when `n_tiers === nothing`, J = ⌈log_g(R_T/R_f)⌉ + 1;
+  g is then re-solved so that r_{J−1} = R_T exactly, g = (R_T/R_f)^{1/(J−1)} ≤ `growth` (so the last tier is not a sliver);
+* `mode = :equal_count`: the tier-j shell holds `N_tier` particles (default: the fine tier's count), r_j³ = r_{j−1}³ + 3 N_tier d_j³/4π, until R_T is reached (the last tier is clipped).
+Returns `tiers` (index j = 0.., `level` = MUSIC level, `d`, `mass_ratio`, `r_in`, `r_out`, `n_part` = shell volume/d³ (the CONTINUUM count: exact tiling adds the
+skin, see `merged_lattice_tiling`), `eps` softening, `n_cells_music` = (2G_ℓ/d)³ cells MUSIC generates on that level), the totals, and the MUSIC settings: `padding` = the smallest
+pad ≥ `deep_pad` such that every tier's used radius r_out is ≤ `used_frac` of the guaranteed half-extent of its level (P1d rules, `music_patch_extents`), `E_f` the fine patch half-extent,
+`ref_extent` (box fraction), `levelmax`, `lowest_tier_level` (must stay above `levelmin`).
+"""
+function many_level_layout(; R_f::Real, R_T::Real, dx_f::Real, L::Real, n_tiers::Union{Nothing,Integer}=nothing, growth::Real=2.0, mode::Symbol=:geometric,
+                           N_tier::Union{Nothing,Real}=nothing, levelmin::Int=7, deep_pad::Int=16, used_frac::Real=0.7, R_L=nothing,
+                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0)
+    lmax = ceil(Int, log2(L / dx_f) - 1e-9); dxf = L / 2.0^lmax
+    r_out = tier_radii(; R_f, R_T, dx_f=dxf, mode, n_tiers, growth, N_tier); J = length(r_out)
+    r_in = vcat(0.0, r_out[1:end-1])
+    # MUSIC nesting: the finest patch half-extent E_f must hold the fine sphere inside `used_frac` of its inscribed sphere; every coarser tier j sits on level lmax − j
+    E_f = R_f / used_frac + dxf
+    lowest = lmax - (J - 1)
+    lowest > levelmin || error("many_level_layout: the coarsest tier would sit on level $lowest ≤ levelmin = $levelmin (use fewer tiers or a finer root)")
+    pad = deep_pad; G = music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
+    okG(G) = all(j -> r_out[j+1] <= used_frac * G[lmax-j-levelmin+1], 0:J-1)
+    while !okG(G)
+        pad += 1; pad > 4096 && error("many_level_layout: cannot cover the tiers within the P1d rules")
+        G = music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
+        2 * G[2] > L / 2 && error("many_level_layout: padding $pad makes the level-$(levelmin + 1) patch exceed half the box")
+    end
+    tiers = map(0:J-1) do j
+        d = dxf * 2.0^j; l = lmax - j; Gl = G[l-levelmin+1]
+        (; j, level=l, d, mass_ratio=8^j, r_in=r_in[j+1], r_out=r_out[j+1],
+         n_part=4π / 3 * (r_out[j+1]^3 - r_in[j+1]^3) / d^3, eps=tier_softening(d; soft_fac, eps_min=(j == 0 ? eps_min : 0.0)),
+         n_cells_music=(2Gl / d)^3, G=Gl, used=r_out[j+1] / Gl)
+    end
+    n_tot = sum(t -> t.n_part, tiers); n_all = 4π / 3 * R_T^3 / dxf^3
+    return (; tiers, J, lmax, dx_f=dxf, R_f=Float64(R_f), R_T=Float64(R_T), R_L=R_L, n_total=n_tot, n_allfine=n_all, saving=n_all / n_tot,
+            padding=pad, E_f, ref_extent=2E_f / L, G, lowest_tier_level=lowest, growth=(R_T / R_f)^(1 / (J - 1)), mode,
+            n_cells_music_total=sum(t -> t.n_cells_music, tiers), mass_ratio_total=8^(J - 1))
+end
+
+"""
+    merged_lattice_tiling(N, h, sfun, cfun, sizes, r_in, R_f, R_T) -> Vector{NTuple{4,Int}} of (size, I0, J0, K0)
+
+EXACT tiling of the lattice points with s < R_T of an N³ periodic lattice by aligned cubic blocks of the side lengths `sizes` (ascending powers of two, `sizes[1] = 1`) — the merged-lattice
+tiers of the P9 validation (parent ICs merged 2³, 4³, 8³ …).  `sfun(i, j, k)` = Lagrangian radius (physical, spacing `h`) of the lattice point (0-based, wrapped), `cfun(x, y, z)` that of a point given in lattice units (block centres, same radius units).
+A block of side b = `sizes[m]` (m ≥ 2) is ONE particle iff (a) ALL its points have R_f ≤ s < R_T (fine particles are never merged, nothing crosses into the table) and (b) its centre has s ≥ `r_in[m-1]`
+(the inner boundary of that tier); otherwise it is split into the blocks of the next smaller size `sizes[m-1]`, down to single points (accepted iff s < R_T).  A cell straddling a tier boundary therefore
+goes to the finer tier, the interfaces are the 2:1-like refinement of an octree, the particle set tiles {s < R_T} exactly (table zone S starts at s ≥ R_T: no gap, no overlap), and the skin is hierarchical
+(a layer of 8-blocks, then 4-blocks, … then singles) instead of singles only, which is what keeps the skin cost bounded for many tiers (see the P9 report).
+"""
+function merged_lattice_tiling(N::Int, h::Real, sfun, cfun, sizes::AbstractVector{<:Integer}, r_in::AbstractVector, R_f::Real, R_T::Real)
+    sizes[1] == 1 || error("sizes[1] must be 1")
+    length(r_in) == length(sizes) - 1 || error("r_in needs one entry per merged size")
+    all(b -> b > 0 && ispow2(b), sizes) && issorted(sizes) || error("sizes must be ascending powers of two")
+    bmax = sizes[end]; N % bmax == 0 || error("N must be divisible by the largest block")
+    blocks = NTuple{4,Int}[]
+    function rec!(m, I0, J0, K0)
+        b = sizes[m]
+        cc = cfun(I0 + b / 2, J0 + b / 2, K0 + b / 2)
+        cc > R_T + b * h * 0.8660254 + 1e-9 && return                  # entire block beyond R_T (|point − centre| ≤ (√3/2) b h): nothing to do
+        if m == 1
+            sfun(I0, J0, K0) < R_T && push!(blocks, (1, I0, J0, K0))
+            return
+        end
+        ok = cc >= r_in[m-1]
+        if ok
+            @inbounds for k in 0:b-1, j in 0:b-1, i in 0:b-1
+                s = sfun(I0 + i, J0 + j, K0 + k)
+                (s >= R_f && s < R_T) || (ok = false; break)
+            end
+        end
+        if ok
+            push!(blocks, (b, I0, J0, K0))
+        else
+            bc = sizes[m-1]
+            for k in 0:b÷bc-1, j in 0:b÷bc-1, i in 0:b÷bc-1
+                rec!(m - 1, I0 + i * bc, J0 + j * bc, K0 + k * bc)
+            end
+        end
+    end
+    M = length(sizes)
+    for K in 0:bmax:N-1, J in 0:bmax:N-1, I in 0:bmax:N-1
+        rec!(M, I, J, K)
+    end
+    return blocks
+end
