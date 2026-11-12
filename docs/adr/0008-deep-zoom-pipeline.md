@@ -470,6 +470,24 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 2. A shallow two-fluid hybrid zoom with table and AMR end to end, with the P6c identity checks.
 3. A resolved minihalo streaming comparison at matched CDM environments, with its cost estimated before running.
 
+### P7d result (2026-11-12, `P7c_twofluid_blockamr.md` §7–9)
+**B3 now passes.** The 3–4 % gas–CDM velocity offset came from the reference: the drag law interpolated x_e linearly between output redshifts, although x_e falls ×4 in the first interval. With x_e recorded per step:
+- dv/|v₀| = 2e-5, 9e-4 and 5e-3 at z = 900, 500 and 100.
+- Ruled out as causes: the inflow boundary, gravity, Float32, and dVc_highk.
+- dVc_highk is a ~1 km/s frame error that matters for the frame-relative drag target at z ≲ 700. It should be evolved with linear theory.
+
+**Static-AMR check** (one active level, no table): agrees with the no-AMR run to 3e-4 in v_bc and 1.5 % in rms δ. Mass closure is 1.7e-3, against a 1e-3 gate; probably a first-order-estimator limit, not proven.
+
+**Not yet run:** the full two-fluid table path. It needs P8's z = 1000 radiation-aware table.
+
+**Suites:** not re-run since the `zoom_gas.jl` change; only `test_gas_drag.jl`. To be re-run.
+
+**Proposed** (not run, awaiting T. Abel): a resolved minihalo streaming comparison.
+- Targets: 10⁶ M☉, finest cell 0.06 kpc/h, in a ≥ 1 Gpc/h universe.
+- Pairs matched in ν and in D·δ̄, at |v_bc| ≈ 10 vs 40 km/s, each with a v_bc = 0 control.
+- Cost: 1–8 GPU-h per run, ~10 GPU-h best guess for all 4.
+- Staged: a 0.5 GPU-h coarse version, then one full-resolution pair to measure throughput.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
