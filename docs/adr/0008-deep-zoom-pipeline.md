@@ -99,6 +99,24 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 
 **Follow-up assigned (P1b):** 2LPT and the displacement check at depth.
 
+### P1b result and decision (2026-11-11): δ from MUSIC2-deep; displacements from our own nested solver in correction form
+**What P1b found:**
+- **δ is exact to level 48, but MUSIC2's displacements, velocities and ψ₂ become roundoff noise beyond level ~27–30.**
+  - MUSIC differentiates the *absolute* potential in double precision. The gradient error, ~eps·φ/h, grows as 2^ℓ, while the real short-mode ψ shrinks as 2^−ℓ.
+  - FD against spectral ψ₁ on the finest patch: 1 − C = 1e-6 at level 20, 0.12 at 27, 0.74 at 30, ~1 at 33.
+  - Tightening the multigrid tolerance helps 20× but does not fix it.
+- **Spectral ψ₁ formed from MUSIC's own deep δ** agrees with the independent sub-cube as well as δ does, at levels 33 and 48. δ is therefore the reliable product.
+- **The WIMP dress rehearsal** (100 Mpc/h universe, levelmax 31, finest cell 0.047 pc/h, 10 s): the per-octave variance falls from ~0.07 to 0.003 across levels 27–31, so the cutoff is resolved.
+
+**Decision:**
+1. MUSIC2-deep supplies **δ per level** only.
+2. Displacements (ψ₁, ψ₂) are computed by a new **nested solver in correction form**: ψ_ℓ = I[ψ_{ℓ−1}] + Δψ_ℓ, with Δψ_ℓ sourced by δ_ℓ − I[δ_{ℓ−1}]. That residual is a short-range source, solved on the padded level patch.
+3. ψ₂ is built the same way from the tidal tensor split I[T_{ℓ−1}] + ΔT_ℓ, so the long × short couplings are exact.
+4. **Everything is stored relative to the target,** with the uniform ψ(x_c) removed. Every per-level quantity therefore has the magnitude of that level's own modes.
+5. This applies to all levels beyond ~25. MUSIC's displacements are acceptable at ≤ 25, and P2's tests at ≤ 16 are unaffected.
+
+**Assigned:** P1c.
+
 ### P3 result (2026-11-11, `docs/zoomlpt/reports/P3_blockamr.md`)
 **Implemented in BlockAMR, all opt-in:**
 - `isolated_topgrid.jl`: a device Hockney solve with the matched kernel, which is the exact real-space form of BlockAMR's −1/k²;
