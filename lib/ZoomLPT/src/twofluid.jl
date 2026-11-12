@@ -11,7 +11,7 @@ module TwoFluid
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
 using ..DeepDisp: DLevel, DRes, solve_deep
 export CLIGHT_KMS, ClassTables, read_class_tables, load_species_levels, species_psi, ball_mean, abs_value,
-       linear_velocity_history, TwoFluidICs, build_twofluid_ics, vgamma_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
+       linear_velocity_history, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
 
 const CLIGHT_KMS = 299792.458
 const RHO_CRIT_H2 = 2.77536627e11              # Msun / Mpc^3 / h^2  (= (Msun/h)/(Mpc/h)^3)
@@ -188,6 +188,19 @@ function vgamma_of_a(ics::TwoFluidICs, a::Real)
     (a < A[1] - 1e-12 || a > A[end] + 1e-12) && error("a=$a outside the tabulated range $(A[1])..$(A[end])")
     j = clamp(searchsortedlast(A, a), 1, length(A) - 1); t = (a - A[j]) / (A[j+1] - A[j])
     Tuple(V[:, j] .* (1 - t) .+ V[:, j+1] .* t)
+end
+
+"""
+    drag_target_of_a(ics, a) -> NTuple{3}
+
+P7c: the Compton-drag target velocity in the CDM-centred frame [km/s] = `vgamma_of_a(ics, a)` - `frame.dVc_highk`.  `vgamma_of_a` is the photon velocity relative to the ROOT-level
+(k < Nyquist of the root) CDM velocity; the frame of the run is the nested region-mean CDM velocity V_c = v_c(root) + dVc_highk, so the frame-relative photon velocity subtracts the
+offset (checked: equals `frame.v_gamma_c` at a_start; the sign "+ dVc_highk" in the P7b design note is the opposite convention).  dVc_highk is held constant in a (it is the CDM velocity from
+modes above the root Nyquist; its growth with a is not modelled: the weak point of the target at z <~ 500, see the P7c report).
+"""
+function drag_target_of_a(ics::TwoFluidICs, a::Real)
+    v = vgamma_of_a(ics, a)
+    return ntuple(d -> v[d] - ics.frame.dVc_highk[d], 3)
 end
 
 """

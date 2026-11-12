@@ -526,21 +526,33 @@ end
 end
 
 """
-    compton_drag!(hier, f; scratch) -> nothing
+    compton_drag!(hier, f; scratch = nothing, target_velocity = nothing) -> nothing
 
-Apply Compton drag with factor `f = exp(−Γ/H·Δln a)` to every level: the global
-mass-weighted bulk velocity is computed from the level-0 composite (device
-gathers + reductions via `scratch`, a global nbase³ f32 array), then each
-level's cells damp toward it (KE-exact in Tau).
+Apply Compton drag with factor `f = exp(−Γ/H·Δln a)` to every level.
+
+* `target_velocity = nothing` (legacy, periodic boxes): the global mass-weighted bulk velocity is computed from
+  the level-0 composite (device gathers + reductions via `scratch`, a global nbase³ f32 array) and each level's
+  cells damp toward it (KE-exact in Tau).  Frame-agnostic: right for a periodic CICASS box, WRONG for an isolated
+  zoom domain with streaming inflow.
+* `target_velocity = (vx, vy, vz)` (ADR-0008 P7c): cells damp toward this FIXED velocity, in the code velocity
+  units of the hydro (the CDM-frame large-scale photon velocity v_γ(target, a), converted by `gas_code_velocity`).
+  No bulk reduction is formed, `scratch` is not needed.  This is pmf-glm's `apply_linear_drag!(; target_velocity)`
+  (exact for any Γ dt, kinetic energy removed from total energy, thermal energy unchanged); for the combined
+  gravity + drag update use [`drag_exponential!`](@ref).
 """
-function compton_drag!(hier::AMRHierarchy, f::Real; scratch)
+function compton_drag!(hier::AMRHierarchy, f::Real; scratch = nothing, target_velocity = nothing)
     lev0 = hier.levels[1]
     isempty(lev0.live) && return nothing
-    global_from_level0!(hier, scratch; f = :D);  M  = Float64(sum(scratch))
-    global_from_level0!(hier, scratch; f = :S1); p1 = Float64(sum(scratch))
-    global_from_level0!(hier, scratch; f = :S2); p2 = Float64(sum(scratch))
-    global_from_level0!(hier, scratch; f = :S3); p3 = Float64(sum(scratch))
-    vb = (Float32(p1 / M), Float32(p2 / M), Float32(p3 / M))
+    if target_velocity === nothing
+        scratch === nothing && error("compton_drag!: `scratch` is required when no target_velocity is given")
+        global_from_level0!(hier, scratch; f = :D);  M  = Float64(sum(scratch))
+        global_from_level0!(hier, scratch; f = :S1); p1 = Float64(sum(scratch))
+        global_from_level0!(hier, scratch; f = :S2); p2 = Float64(sum(scratch))
+        global_from_level0!(hier, scratch; f = :S3); p3 = Float64(sum(scratch))
+        vb = (Float32(p1 / M), Float32(p2 / M), Float32(p3 / M))
+    else
+        vb = (Float32(target_velocity[1]), Float32(target_velocity[2]), Float32(target_velocity[3]))
+    end
     # containment guard: a local nonfinite cell must NOT globalize through the
     # bulk (one NaN in the gathers poisons EVERY S/Tau on every level — the
     # bamr256L10 z=7 failure mode).  Skip the drag; the local fault stays
@@ -557,6 +569,117 @@ function compton_drag!(hier::AMRHierarchy, f::Real; scratch)
                                  lev.Dsc, lev.Ssc, lev.Esc, Float32(f), vb...,
                                  Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
                                  Int32(lev.stride); ndrange = n)
+    end
+    return nothing
+end
+
+# ── exact constant-force Compton drag (ADR-0008 P7c; port of pmf-glm) ──────────
+# Port of yipihey/pmf-glm `lib/MHDKernels/src/drag.jl` (`apply_exponential_drag_increment!`, `_drag_phi1`
+# in glm_physics.jl; commit cloned read-only at /zpool/nvme/data/tabel_scratch/deepzoom/p7b/pmfglm).  For
+#       dv/dt = a − Γ (v − v_t)
+# with the no-drag trial update supplying the constant-force impulse a·dt = v_trial − v_old, the exact result is
+#       v_new = v_t + e^{−q} (v_old − v_t) + φ₁(q) (v_trial − v_old),     q = ∫Γ dt,  φ₁(q) = (1 − e^{−q})/q.
+# The force is weighted by φ₁(q) instead of being erased by e^{−q} when q is large (operator splitting
+# "kick, then drag" loses the terminal-velocity offset a/Γ, which is what forces the baryon contrast at z ≳ 300).
+# Density and thermal energy are retained; the kinetic-energy change goes into Tau (Ge untouched).
+@inline _drag_phi1(q::T) where {T} = abs(q) < T(1e-4) ? one(T) - q / T(2) + q * q / T(6) : -expm1(-q) / q
+
+@kernel function _drag_snap_k!(V0x, V0y, V0z, @Const(S1), @Const(S2), @Const(S3), @Const(D),
+                               @Const(live_d), @Const(Dsc), @Const(Ssc),
+                               B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    B3 = B * B * B
+    bi = t0 ÷ B3; c = t0 % B3
+    @inbounds begin
+        slot = live_d[bi + Int32(1)]
+        base = (slot - Int32(1)) * stride
+        i = c % B + ng; j = (c ÷ B) % B + ng; k = c ÷ (B * B) + ng
+        idx = base + _lidx(i, j, k, nd)
+        ρ = max(Float32(D[idx]) * Dsc[slot], 1.0f-30)
+        ssc = Ssc[slot]
+        V0x[t] = Float32(S1[idx]) * ssc / ρ
+        V0y[t] = Float32(S2[idx]) * ssc / ρ
+        V0z[t] = Float32(S3[idx]) * ssc / ρ
+    end
+end
+
+@kernel function _drag_exp_k!(S1, S2, S3, Tau, @Const(D), @Const(V0x), @Const(V0y), @Const(V0z), hassnap::Bool,
+                              @Const(live_d), @Const(Dsc), @Const(Ssc), @Const(Esc),
+                              decay::Float32, phi1::Float32, vtx::Float32, vty::Float32, vtz::Float32,
+                              B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    B3 = B * B * B
+    bi = t0 ÷ B3; c = t0 % B3
+    @inbounds begin
+        slot = live_d[bi + Int32(1)]
+        base = (slot - Int32(1)) * stride
+        dsc = Dsc[slot]; ssc = Ssc[slot]; esc = Esc[slot]
+        i = c % B + ng; j = (c ÷ B) % B + ng; k = c ÷ (B * B) + ng
+        idx = base + _lidx(i, j, k, nd)
+        ρ  = max(Float32(D[idx]) * dsc, 1.0f-30)
+        s1 = Float32(S1[idx]) * ssc; s2 = Float32(S2[idx]) * ssc; s3 = Float32(S3[idx]) * ssc
+        vx = s1 / ρ; vy = s2 / ρ; vz = s3 / ρ                       # trial (no-drag) velocity
+        ox = hassnap ? V0x[t] : vx; oy = hassnap ? V0y[t] : vy; oz = hassnap ? V0z[t] : vz
+        nx = vtx + decay * (ox - vtx) + phi1 * (vx - ox)
+        ny = vty + decay * (oy - vty) + phi1 * (vy - oy)
+        nz = vtz + decay * (oz - vtz) + phi1 * (vz - oz)
+        ke0 = 0.5f0 * ρ * (vx*vx + vy*vy + vz*vz)
+        ke1 = 0.5f0 * ρ * (nx*nx + ny*ny + nz*nz)
+        S1[idx]  = _narrow(eltype(S1), ρ * nx / ssc)
+        S2[idx]  = _narrow(eltype(S2), ρ * ny / ssc)
+        S3[idx]  = _narrow(eltype(S3), ρ * nz / ssc)
+        Tau[idx] = _narrow(eltype(Tau), (Float32(Tau[idx]) * esc + (ke1 - ke0)) / esc)
+    end
+end
+
+"""
+    drag_snapshot!(hier) -> nothing
+
+Record every active cell's velocity (f32, code units) on every level in `lev.tabs[:vsnap]` — the "old state" of
+the exact constant-force drag update ([`drag_exponential!`](@ref)).  Call at the start of a root step, BEFORE
+the gravity half-kick and the hydro advance; regridding between snapshot and update invalidates a level's
+snapshot (detected by length; that level then falls back to plain damping toward the target).
+"""
+function drag_snapshot!(hier::AMRHierarchy)
+    for lev in hier.levels
+        isempty(lev.live) && continue
+        n = length(lev.live) * lev.B^3
+        v = get(lev.tabs, :vsnap, nothing)
+        if v === nothing || length(v[1]) != n
+            v = (device_zeros(lev.be, Float32, (n,)), device_zeros(lev.be, Float32, (n,)), device_zeros(lev.be, Float32, (n,)))
+            lev.tabs[:vsnap] = v
+        end
+        _drag_snap_k!(lev.be)(v[1], v[2], v[3], lev.S1, lev.S2, lev.S3, lev.D, lev.live_d, lev.Dsc, lev.Ssc,
+                              Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+        lev.tabs[:vsnap_live] = copy(lev.live)
+    end
+    return nothing
+end
+
+"""
+    drag_exponential!(hier, q; target_velocity) -> nothing
+
+pmf-glm's exact constant-force drag update over the interval whose drag impulse is `q = ∫Γ dt` (code time, 
+non-negative; stable for any q): `v_new = v_t + e^{-q}(v_old − v_t) + φ₁(q)(v_trial − v_old)` with `v_old` from
+[`drag_snapshot!`](@ref), `v_trial` the current (post gravity + hydro) velocity.  `q → 0` returns `v_trial`
+exactly; `q → ∞` returns `v_t + (v_trial − v_old)/q` (terminal velocity).  KE change goes into Tau only.
+"""
+function drag_exponential!(hier::AMRHierarchy, q::Real; target_velocity)
+    (isfinite(q) && q >= 0) || error("drag_exponential!: impulse must be finite and non-negative, got $q")
+    vt = (Float32(target_velocity[1]), Float32(target_velocity[2]), Float32(target_velocity[3]))
+    all(isfinite, vt) || (@warn "drag_exponential!: nonfinite target — drag skipped" vt maxlog = 10; return nothing)
+    qf = Float32(q); decay = Float32(exp(-Float64(q))); phi1 = _drag_phi1(qf)
+    for lev in hier.levels
+        isempty(lev.live) && continue
+        n = length(lev.live) * lev.B^3
+        v = get(lev.tabs, :vsnap, nothing)
+        ok = v !== nothing && length(v[1]) == n && get(lev.tabs, :vsnap_live, nothing) == lev.live
+        vv = ok ? v : (lev.D, lev.D, lev.D)            # dummies when no valid snapshot
+        _drag_exp_k!(lev.be)(lev.S1, lev.S2, lev.S3, lev.Tau, lev.D, vv[1], vv[2], vv[3], ok,
+                             lev.live_d, lev.Dsc, lev.Ssc, lev.Esc, decay, phi1, vt...,
+                             Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
     end
     return nothing
 end

@@ -199,6 +199,8 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     nb = Int(Array(hz.bad)[1])
     nb > 0 && error("HybridZoom: $nb particle/shell element(s) within 2 cells of the box edge at a = $a (enlarge the box)")
     hz.rhoext .= hz.rho .+ hz.rhos
+    gh = get(_GASHOOK, hz, nothing)                       # ADR-0008 P7c (opt-in): gas density + no-table background in the topgrid source
+    gh === nothing || _gas_topgrid_source!(hz, gh)
     isolated_solve!(hz.iso, hz.φ, hz.rhoext)
     hz.use_hole && add_hole_potential!(hz.φ, N, sp.hole, cb)
     if hz.use_ext
@@ -210,6 +212,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     if amr
         hz.rhoext .= hz.rhos
         hz.use_hole && add_hole_density!(hz.rhoext, N, sp.hole, cb)
+        gh === nothing || _gas_level_background!(hz, gh)
         for l in 1:min(hz.amr_levels, length(hier.levels) - 1)
             isempty(hier.levels[l+1].live) && continue
             refresh_phi_ghosts!(hier, l)

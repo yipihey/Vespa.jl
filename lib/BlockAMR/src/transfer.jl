@@ -535,6 +535,11 @@ function fill_ghosts!(hier::AMRHierarchy, l::Int; θ::Real = 0, buf::Symbol = :R
     for sd in (buf === :R ? lev.sp : lev.spo)
         _run_copy!(lev.be, sib, sd, sd, lev.nd, lev.stride)
     end
+    # ADR-0008 P7c (opt-in): isolated gas domain — overwrite the periodic-wrap ghosts on the domain faces of
+    # level 0 with the inflow state / zero-gradient outflow (`set_gas_bc!`, zoom_gas.jl).
+    if l == 0 && haskey(lev.tabs, :gasbc)
+        apply_gas_bc!(lev, buf)
+    end
     return nothing
 end
 

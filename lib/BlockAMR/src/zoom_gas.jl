@@ -1,0 +1,522 @@
+# zoom_gas.jl — two-fluid (CDM particles + baryon gas) hybrid-zoom driver on the BlockAMR hierarchy (ADR-0008 P7c).  OPT-IN:
+# nothing here is called by any existing BlockAMR path (the only hooks are the `:gasbc` ghost overwrite in `fill_ghosts!`
+# and the `_GASHOOK` lookup in `hybrid_compute_accel!`; both are inert unless this file's setters are called).
+#
+# 1. RADIATION-AWARE GAS COSMOLOGY.  The gas runs in RAMSES super-comoving variables, in which the hydro is PLAIN for ANY
+#    expansion history: with dτ = dt/a² (t in 1/H0), x comoving, ṽ = dx/dτ = a²dx/dt = a v_pec (so v_pec = 100 L ṽ / a km/s
+#    for x in box units of L Mpc/h), ρ̃ = a³ρ/ρ̄_m0 (a-independent for undisturbed matter) and a specific internal energy
+#    ẽ = a² e (T ∝ a⁻² adiabatically at constant ẽ), the equations are  ∂ρ̃/∂τ + ∇·(ρ̃ṽ) = 0,  ∂(ρ̃ṽ)/∂τ + ∇·(ρ̃ṽṽ + P̃) = −ρ̃∇φ̃,
+#    ∇²φ̃ = 1.5 Ω_m,clust a (ρ̃/ρ̄ − 1)  (Martel & Shapiro 1998; RAMSES).  Hubble drag, adiabatic cooling and the mean-field
+#    (ä) terms are absorbed by the transformation; radiation and Λ enter ONLY through the map da/dτ = a³E(a), the per-a unit
+#    scalings and Ω_m,clust = Ω_c + Ω_b (photons and massive-ν smooth: they set E(a) and nothing else).  `GasCosmo` therefore
+#    takes the CLASS-based E(a) of ZoomLPT's `lincosmo.jl` (as a closure; BlockAMR does not depend on ZoomLPT) together with its kick and
+#    drift factors.  The unit scalings are RAMSES' (cosmo_units): sd = Ω_m ρcrit h² / a³, sl = a L Mpc/h, st = a²/H0.
+# 2. COMPTON DRAG toward a TARGET velocity with pmf-glm's exact constant-force update (`drag_snapshot!`/`drag_exponential!`, gravity.jl).
+# 3. CHEMISTRY: ChemistryKernels' recombination network + the implicit CMB-Compton term through `chem_level!` (unchanged), plus a 0-D
+#    "outside" track with the SAME operator for the boundary state.
+# 4. GAS BOUNDARIES of the isolated domain (level 0 faces): upstream faces take the OUTSIDE baryon state (uniform ρ, the
+#    frame-relative streaming velocity, T and x_e of the unperturbed universe), downstream faces zero-gradient outflow.
+# 5. GRAVITY.  Inside the domain both species are live: CDM particles carry the fraction f_c = Ω_c/Ω_m of the matter, the gas f_b.  The
+#    outside table (Φ_ext, taper hole W(r), zone-S shell) is a TOTAL-matter field.  To avoid double counting, in the topgrid source
+#    the gas is weighted by the SAME taper W(r) as the hole/shell (W = 1 in the N-body zone, 0 outside the taper band) and the shell
+#    weights are multiplied by f_c by the caller; baryons beyond the taper band are represented only by the table (as total matter,
+#    baryons following the CDM there, valid for scales ≫ Jeans/streaming, ~tenths of a percent difference at z_start).  Refined levels
+#    (inside W = 1) take the gas D pool + CDM deposit natively and ρ_ext = f_c·shell − W.
+# Hydro time is the drift factor Δτ = ∫da/(a³E); the particle KDK is unchanged (kick = 1.5 Ω_m ∫da/(a²E)).
+
+import ChemistryKernels
+
+const _GASHOOK = IdDict{Any,Any}()
+
+# ── cosmology ────────────────────────────────────────────────────────────────────────────────────────────────────────
+"""
+    GasCosmo(; E, drift, kick, Ωb, Ωc, h, box, YHe = 0.245, Tcmb0 = 2.7255, Om_chem, OL_chem)
+
+Radiation-aware background for the gas.  `E(a)` = H/H0; `drift(a1,a2) = ∫da/(a³E)`, `kick(a1,a2) = ∫da/(a²E)` (the SAME E,
+e.g. ZoomLPT's `lin_E(bg, a)` / `drift_factor` / `kick_factor`); `Ωb, Ωc` density parameters; `h = H0/100`; `box` [Mpc/h].
+`Om_chem, OL_chem` are the (Om, OL) handed to ChemistryKernels, whose internal H(z) is `hubble_z_of` with Ω_r = 4.15e-5/h² and
+curvature closing the budget; choose them so that it reproduces E(a) (see `match_chem_cosmology`).
+"""
+Base.@kwdef struct GasCosmo{F1,F2,F3}
+    E::F1
+    drift::F2
+    kick::F3
+    Ωb::Float64
+    Ωc::Float64
+    h::Float64
+    box::Float64
+    YHe::Float64 = 0.245
+    Tcmb0::Float64 = 2.7255
+    Om_chem::Float64 = Ωb + Ωc
+    OL_chem::Float64 = 1 - (Ωb + Ωc)
+end
+
+const _G_MPC = 3.0856775807e24       # cm
+const _G_RHOC = 1.87847e-29          # g/cm³ per h² (ρcrit0 / h²)
+const _G_ARAD = 7.5657e-15
+const _G_SIGT = 6.6524e-25
+const _G_CL = 2.99792458e10
+
+gas_Ωm(gc::GasCosmo) = gc.Ωb + gc.Ωc
+gas_fh(gc::GasCosmo) = 1 - gc.YHe
+gas_H0_s(gc::GasCosmo) = 100 * gc.h * 1.0e5 / _G_MPC
+"Physical Hubble rate [1/s] from the radiation-aware E(a)."
+gas_hubble_s(gc::GasCosmo, a) = gas_H0_s(gc) * gc.E(a)
+"da/dτ = a³E(a) in super-conformal time (H0 = 1)."
+gas_dadtau(gc::GasCosmo, a) = a^3 * gc.E(a)
+
+"RAMSES super-comoving unit scalings at `a`: (d [g/cc], l [cm], t [s], v [cm/s], T2 = (l/t)² mH/kB)."
+function gas_units(gc::GasCosmo, a)
+    sd = gas_Ωm(gc) * _G_RHOC * gc.h^2 / a^3
+    st = a^2 / gas_H0_s(gc)
+    sl = a * gc.box * _G_MPC / gc.h
+    sv = sl / st
+    (d = sd, l = sl, t = st, v = sv, T2 = ChemistryKernels.MH / ChemistryKernels.KBOLTZ * sv^2)
+end
+
+"code (box-normalised, super-comoving) velocity ṽ of a frame-relative PROPER peculiar velocity `v_kms` [km/s] at `a`: ṽ = a v/(100 L)."
+gas_code_velocity(gc::GasCosmo, a, v_kms) = ntuple(i -> a * v_kms[i] / (100 * gc.box), 3)
+"inverse of [`gas_code_velocity`](@ref): km/s."
+gas_kms(gc::GasCosmo, a, vc) = ntuple(i -> 100 * gc.box * vc[i] / a, 3)
+
+"Compton drag rate Γ(a, x_e) [1/s] = (4/3) a_R T_cmb⁴ x_e f_H σ_T/(c m_H) (identical to `MultiCode.compton_drag_over_H`·H and pmf-glm `_compton_drag_rate_s`)."
+function gas_drag_rate(gc::GasCosmo, a, xe)
+    T = gc.Tcmb0 / a
+    (4 / 3) * _G_ARAD * T^4 * xe * gas_fh(gc) * _G_SIGT / (_G_CL * ChemistryKernels.MH)
+end
+"Γ/H at `a`."
+gas_drag_over_H(gc::GasCosmo, a, xe) = gas_drag_rate(gc, a, xe) / gas_hubble_s(gc, a)
+
+"Specific internal energy [erg/g] of gas at `T` with H ionisation `xe` (He neutral) — the inverse of ChemistryKernels.gas_temperature at γ = 5/3."
+function gas_e_of_T(gc::GasCosmo, T, xe; γ = 5 / 3)
+    fh = gas_fh(gc)
+    ntot_over_rho = (fh * (1 + xe) + (1 - fh) / 4) / ChemistryKernels.MH
+    return ChemistryKernels.KBOLTZ * T * ntot_over_rho / (γ - 1)
+end
+"Temperature [K] of the specific energy `e` [erg/g] (He neutral)."
+function gas_T_of_e(gc::GasCosmo, e, xe; γ = 5 / 3)
+    fh = gas_fh(gc)
+    ntot_over_rho = (fh * (1 + xe) + (1 - fh) / 4) / ChemistryKernels.MH
+    return (γ - 1) * e / (ChemistryKernels.KBOLTZ * ntot_over_rho)
+end
+
+"""
+    match_chem_cosmology(E, h, zs) -> (Om, OL)
+
+(Om, OL) such that ChemistryKernels' `hubble_z_of` (Ω_r = 4.15e-5/h², Ω_k closing) matches `E(a)` in a least-squares sense on the redshifts `zs`
+(the chemistry takes only (Om, OL), not a table).  Returns the pair and prints nothing.
+"""
+function match_chem_cosmology(E, h, zs)
+    Or = ChemistryKernels._OR_FAC / h^2
+    # H²/H0² = Or z⁴ + Om z³ + (1-Om-OL-Or) z² + OL, with zp = 1+z: linear in (Om, OL)
+    rows = Float64[]; rhs = Float64[]
+    A = zeros(0, 2)
+    for z in zs
+        zp = 1 + z
+        A = vcat(A, [(zp^3 - zp^2) (1 - zp^2)] ./ E(1 / zp)^2)
+        push!(rhs, (E(1 / zp)^2 - Or * zp^4 + Or * zp^2 - zp^2) / E(1 / zp)^2)
+    end
+    x = A \ rhs
+    return (Om = x[1], OL = x[2])
+end
+
+# ── boundary conditions ──────────────────────────────────────────────────────────────────────────────────────────────
+@kernel function _gasbc_k!(D, S1, S2, S3, Tau, Ge, sp1, sp2,
+                           @Const(live_d), @Const(gi0), @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc),
+                           @Const(bcv), @Const(bcsp), @Const(bcf),
+                           N1::Int32, N2::Int32, N3::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    nd3 = nd * nd * nd
+    bi = t0 ÷ nd3; c = t0 % nd3
+    @inbounds begin
+        i = c % nd; j = (c ÷ nd) % nd; k = c ÷ (nd * nd)
+        slot = live_d[bi + Int32(1)]
+        gx = gi0[3 * (slot - Int32(1)) + Int32(1)] + i - ng
+        gy = gi0[3 * (slot - Int32(1)) + Int32(2)] + j - ng
+        gz = gi0[3 * (slot - Int32(1)) + Int32(3)] + k - ng
+        lox = gx < Int32(0); hix = gx >= N1
+        loy = gy < Int32(0); hiy = gy >= N2
+        loz = gz < Int32(0); hiz = gz >= N3
+        if lox | hix | loy | hiy | loz | hiz
+            base = (slot - Int32(1)) * stride
+            idx = base + _lidx(i, j, k, nd)
+            inflow = (lox & (bcf[1] != Int32(0))) | (hix & (bcf[2] != Int32(0))) |
+                     (loy & (bcf[3] != Int32(0))) | (hiy & (bcf[4] != Int32(0))) |
+                     (loz & (bcf[5] != Int32(0))) | (hiz & (bcf[6] != Int32(0)))
+            if inflow
+                ρ = bcv[1]; vx = bcv[2]; vy = bcv[3]; vz = bcv[4]; e = bcv[5]
+                D[idx]   = _narrow(eltype(D),  ρ / Dsc[slot])
+                S1[idx]  = _narrow(eltype(S1), ρ * vx / Ssc[slot])
+                S2[idx]  = _narrow(eltype(S2), ρ * vy / Ssc[slot])
+                S3[idx]  = _narrow(eltype(S3), ρ * vz / Ssc[slot])
+                Ge[idx]  = _narrow(eltype(Ge), ρ * e / Gsc[slot])
+                Tau[idx] = _narrow(eltype(Tau), ρ * (e + 0.5f0 * (vx*vx + vy*vy + vz*vz)) / Esc[slot])
+                sp1[idx] = bcsp[1]; sp2[idx] = bcsp[2]
+            else
+                is = (lox | hix) ? (lox ? ng : ng + B - Int32(1)) : i
+                js = (loy | hiy) ? (loy ? ng : ng + B - Int32(1)) : j
+                ks = (loz | hiz) ? (loz ? ng : ng + B - Int32(1)) : k
+                src = base + _lidx(is, js, ks, nd)
+                D[idx] = D[src]; S1[idx] = S1[src]; S2[idx] = S2[src]; S3[idx] = S3[src]
+                Tau[idx] = Tau[src]; Ge[idx] = Ge[src]; sp1[idx] = sp1[src]; sp2[idx] = sp2[src]
+            end
+        end
+    end
+end
+
+"""
+    set_gas_bc!(hier; rho, v, e, sp, inflow = nothing)
+
+Install / update the isolated-domain gas boundary on level 0's 6 faces.  `rho` (code density), `v` (code velocity 3-tuple, frame-relative),
+`e` (code specific internal energy) and `sp = (code_HII, code_H2)` (UInt16 log₂ species codes) are the OUTSIDE baryon state.  `inflow`
+= 6 Bools (lo-x, hi-x, lo-y, hi-y, lo-z, hi-z) selecting the faces that impose that state; default: face-normal component of `v` pointing INTO the
+domain (|v_n| > 0).  All other faces are zero-gradient outflow.  Ghost cells outside several faces take the inflow state if ANY of their out-of-domain
+faces is an inflow face.  Takes effect through `fill_ghosts!` (level 0).  Remove with [`clear_gas_bc!`](@ref).
+"""
+function set_gas_bc!(hier::AMRHierarchy; rho, v, e, sp, inflow = nothing)
+    lev = hier.levels[1]
+    fl = inflow === nothing ? Bool[v[1] > 0, v[1] < 0, v[2] > 0, v[2] < 0, v[3] > 0, v[3] < 0] : collect(Bool, inflow)
+    lev.tabs[:gasbc] = (v = to_device(lev.be, Float32[rho, v[1], v[2], v[3], e], Float32),
+                        sp = to_device(lev.be, UInt16[sp[1], sp[2]], UInt16),
+                        f = to_device(lev.be, Int32.(fl), Int32), flags = fl)
+    return nothing
+end
+clear_gas_bc!(hier::AMRHierarchy) = (delete!(hier.levels[1].tabs, :gasbc); nothing)
+
+function apply_gas_bc!(lev::Level, buf::Symbol)
+    bc = lev.tabs[:gasbc]
+    isempty(lev.live) && return nothing
+    haskey(lev.tabs, :gi0) || sync_block_geometry!(lev)
+    f = buf === :R ? gasfields(lev) : gasfields_o(lev)
+    sp = buf === :R ? lev.sp : lev.spo
+    n = length(lev.live) * lev.nd^3
+    N = lev.P            # level-0 period = nbase
+    _gasbc_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], sp[1], sp[2], lev.live_d, _tabi(lev, :gi0),
+                      lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, bc.f,
+                      Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+    return nothing
+end
+
+# ── level-0 initialisation from global arrays ────────────────────────────────────────────────────────────────────────
+"""
+    set_level0_gas!(hier; D, vx, vy, vz, e, sp1, sp2)
+
+Fill level 0 from host `N³` arrays (index order i + N(j + N k), code units): density `D`, velocity (`vx,vy,vz`), specific internal energy `e`, and
+UInt16 species codes.  Total energy Tau = D(e + ½v²).  Builds the ghost shells (and the gas boundary if installed).
+"""
+function set_level0_gas!(hier::AMRHierarchy; D, vx, vy, vz, e, sp1, sp2)
+    lev = hier.levels[1]; N = hier.nbase; B = lev.B; ng = lev.ng; nd = lev.nd
+    n = lev.cap * lev.stride
+    hD = zeros(Float32, n); hS1 = zeros(Float32, n); hS2 = zeros(Float32, n); hS3 = zeros(Float32, n)
+    hT = zeros(Float32, n); hG = zeros(Float32, n)
+    h1 = zeros(UInt16, n); h2 = zeros(UInt16, n)
+    for s in lev.live
+        m = lev.meta[s]; base = (Int(s) - 1) * lev.stride
+        for ck in 0:B-1, cj in 0:B-1, ci in 0:B-1
+            gi = mod(Int(m.origin[1]) + ci, N[1]); gj = mod(Int(m.origin[2]) + cj, N[2]); gk = mod(Int(m.origin[3]) + ck, N[3])
+            g = gi + N[1] * (gj + N[2] * gk) + 1
+            idx = base + ((ck + ng) * nd + (cj + ng)) * nd + (ci + ng) + 1
+            ρ = Float32(D[g]); hD[idx] = ρ
+            hS1[idx] = ρ * Float32(vx[g]); hS2[idx] = ρ * Float32(vy[g]); hS3[idx] = ρ * Float32(vz[g])
+            hG[idx] = ρ * Float32(e[g])
+            hT[idx] = ρ * (Float32(e[g]) + 0.5f0 * (Float32(vx[g])^2 + Float32(vy[g])^2 + Float32(vz[g])^2))
+            h1[idx] = sp1[g]; h2[idx] = sp2[g]
+        end
+    end
+    encode_from_host!(lev, hD, hS1, hS2, hS3, hT, hG)
+    copyto!(lev.sp[1], h1); copyto!(lev.sp[2], h2)
+    isempty(lev.spo) || (copyto!(lev.spo[1], h1); copyto!(lev.spo[2], h2))
+    fill_ghosts!(hier, 0)
+    return nothing
+end
+
+"Level-0 composite (host) of a gas field: `:D`, `:S1`, `:S2`, `:S3`, `:Tau` as an N³ Float64 array (decoded, i + N(j + N k) order)."
+function level0_field(hier::AMRHierarchy, f::Symbol)
+    N = hier.nbase[1]
+    g = device_zeros(hier.be, Float32, (N^3,))
+    global_from_level0!(hier, g; f)
+    return Float64.(to_host(g))
+end
+
+# ── outside (unperturbed) baryon state: 0-D evolution with the SAME chemistry operator ───────────────────────────────────
+"""
+    GasOutside
+
+The undisturbed-universe baryon state used for the inflow boundary: code density (ρ̃_b·(1+δ_b)), code specific energy `e`, species codes, evolved by one call
+of ChemistryKernels per root step (same solver, same Δt, same unit scalings as the interior cells, so a uniform interior stays EXACTLY equal to it up to
+the f32 round-off of the solver on identical inputs).
+"""
+mutable struct GasOutside
+    rho::Float64          # code density (mean baryon fraction)
+    e::Float64            # code specific internal energy
+    X_HII::Float64        # HII mass fraction (= f_H x_e)
+    X_H2::Float64
+    a::Float64
+end
+
+"x_e of the outside state."
+gas_xe(gc::GasCosmo, o::GasOutside) = o.X_HII / gas_fh(gc)
+
+"""
+    outside_chem_step!(o, gc, a0, a1, dt; chem...) -> o
+
+Advance the outside state over `dt` (code time) from `a0` to `a1` with `ChemistryKernels.solve_chem_device!`, units evaluated at the geometric mid-point
+(same as the interior path).  `chem` = the keyword arguments shared with `chem_level!` (itcap, mode, rate_tables, ...).
+"""
+function outside_chem_step!(o::GasOutside, gc::GasCosmo, a0, a1, dt; itcap::Int = 5000, dtfrac::Real = 0.1, tcmb_floor::Real = 0.0,
+                            gamma::Real = 5 / 3, backend::Symbol = :cpu)
+    am = sqrt(a0 * a1); u = gas_units(gc, am)
+    fh = gas_fh(gc)
+    rho32 = Float32[o.rho]; e32 = Float32[o.e]
+    hf = Float32[o.X_HII * o.rho]; mf = Float32[o.X_H2 * o.rho]
+    ChemistryKernels.solve_chem_device!(rho32, e32, hf, mf; a_value = am, dt = dt, density_units = u.d, length_units = u.l, time_units = u.t,
+                                        hubble = 100 * gc.h, Om = gc.Om_chem, OL = gc.OL_chem, fh = fh, dtfrac = dtfrac, itcap = itcap,
+                                        rate_tables = nothing, cool_tables = nothing, backend = backend, precision = Float32)
+    en = Float64(e32[1])
+    if tcmb_floor > 0
+        T2 = u.T2
+        efl = tcmb_floor * gc.Tcmb0 / am / ((gamma - 1) * 1.22 * T2)
+        en = max(en, efl)
+    end
+    o.e = en; o.X_HII = Float64(hf[1]) / o.rho; o.X_H2 = Float64(mf[1]) / o.rho; o.a = a1
+    return o
+end
+
+# ── gas gravity helpers ──────────────────────────────────────────────────────────────────────────────────────────────
+@kernel function _uniform_kick_k!(S1, S2, S3, Tau, @Const(D), @Const(live_d), @Const(Dsc), @Const(Ssc), @Const(Esc),
+                                  gx::Float32, gy::Float32, gz::Float32, B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    B3 = B * B * B
+    bi = t0 ÷ B3; c = t0 % B3
+    @inbounds begin
+        slot = live_d[bi + Int32(1)]
+        base = (slot - Int32(1)) * stride
+        i = c % B + ng; j = (c ÷ B) % B + ng; k = c ÷ (B * B) + ng
+        idx = base + _lidx(i, j, k, nd)
+        dsc = Dsc[slot]; ssc = Ssc[slot]; esc = Esc[slot]
+        ρ = Float32(D[idx]) * dsc
+        s1 = Float32(S1[idx]) * ssc; s2 = Float32(S2[idx]) * ssc; s3 = Float32(S3[idx]) * ssc
+        d1 = ρ * gx; d2 = ρ * gy; d3 = ρ * gz
+        τ = Float32(Tau[idx]) * esc + (s1 * d1 + s2 * d2 + s3 * d3 + 0.5f0 * (d1*d1 + d2*d2 + d3*d3)) / max(ρ, 1f-30)
+        S1[idx] = _narrow(eltype(S1), (s1 + d1) / ssc)
+        S2[idx] = _narrow(eltype(S2), (s2 + d2) / ssc)
+        S3[idx] = _narrow(eltype(S3), (s3 + d3) / ssc)
+        Tau[idx] = _narrow(eltype(Tau), τ / esc)
+    end
+end
+
+"Uniform acceleration kick `Δṽ = g` (code velocity increment, e.g. the frame's fictitious force × kick factor) on every gas cell of every level."
+function gas_uniform_kick!(hier::AMRHierarchy, g)
+    (g[1] == 0 && g[2] == 0 && g[3] == 0) && return nothing
+    for lev in hier.levels
+        isempty(lev.live) && continue
+        n = length(lev.live) * lev.B^3
+        _uniform_kick_k!(lev.be)(lev.S1, lev.S2, lev.S3, lev.Tau, lev.D, lev.live_d, lev.Dsc, lev.Ssc, lev.Esc,
+                                 Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+    end
+    return nothing
+end
+
+"Gravity kick of the gas on every level from that level's φ pool with the combined factor `kfac = 1.5 Ω_m ∫da/(a²E)` over the half step."
+function gas_gravity_kick!(hier::AMRHierarchy, kfac::Real)
+    for l in 0:length(hier.levels)-1
+        grav_kick_level_pool!(hier, l, kfac)
+    end
+    return nothing
+end
+
+# ── topgrid source hook ──────────────────────────────────────────────────────────────────────────────────────────────
+"""
+    GasGravity(N, be; wmask = nothing, background = false)
+
+State of the gas ⇄ gravity coupling of a `HybridZoom` (installed with [`attach_gas!`](@ref)).  `wmask` (N³ Float32 device array or `nothing`): the taper weight
+W(r) multiplying the gas density in the topgrid source (derive it from the table's hole with [`hole_weight`](@ref); `nothing` = 1 everywhere).
+`background = true` (no-table mode) or an N³ device array (e.g. −W): the matter background is subtracted over the whole box / that array (topgrid source and refined-level `ρ_ext`)
+instead of the analytic hole; otherwise the hole of the spec does it.
+"""
+mutable struct GasGravity{A}
+    scratch::A
+    wmask::Any
+    bg::Any
+end
+function GasGravity(be, N::Int; wmask = nothing, background = false)
+    s = device_zeros(be, Float32, (N^3,))
+    bg = background === true ? (b = device_zeros(be, Float32, (N^3,)); fill!(b, -1.0f0); b) : (background === false ? nothing : background)
+    return GasGravity(s, wmask, bg)
+end
+
+"W(r) on the N³ topgrid from a `ZoomHole` (the hole is −W as a density)."
+function hole_weight(be, N::Int, hole::ZoomHole, c_box)
+    w = device_zeros(be, Float32, (N^3,))
+    add_hole_density!(w, N, hole, c_box)
+    w .*= -1.0f0
+    return w
+end
+
+attach_gas!(hz::HybridZoom, gg::GasGravity) = (_GASHOOK[hz] = gg; hz)
+detach_gas!(hz::HybridZoom) = (delete!(_GASHOOK, hz); hz)
+
+function _gas_topgrid_source!(hz::HybridZoom, gg::GasGravity)
+    global_from_level0!(hz.hier, gg.scratch; f = :D)           # composite gas density (units of ρ̄_m: mean = f_b)
+    if gg.wmask === nothing
+        hz.rhoext .+= gg.scratch
+    else
+        hz.rhoext .+= gg.scratch .* gg.wmask
+    end
+    gg.bg === nothing || (hz.rhoext .+= gg.bg)
+    return nothing
+end
+function _gas_level_background!(hz::HybridZoom, gg::GasGravity)
+    gg.bg === nothing || (hz.rhoext .+= gg.bg)
+    return nothing
+end
+
+# ── the driver ───────────────────────────────────────────────────────────────────────────────────────────────────────
+"""
+    GasZoom
+
+State of a two-fluid gas run.  Build with [`GasZoom`](@ref)`(; gc, hier, hz, outside, vbc, vtarget, ...)`:
+* `gc`  — [`GasCosmo`](@ref);   `hier` — the gas `AMRHierarchy` (nsp = 2, box = 1, level 0 built);
+* `hz`  — an optional `HybridZoom` on the same `hier` (CDM particles + gravity; attach the gas source with [`attach_gas!`](@ref)); `nothing` = gas only, no gravity;
+* `outside` — [`GasOutside`](@ref) (boundary state); `vbc(a)` — frame-relative upstream gas velocity [km/s] (3-tuple); `vtarget(a)` — drag target velocity [km/s];
+* `dlnamax`, `cfl_particle`: step controls; `chem` — NamedTuple of extra `chem_level!` keywords (`itcap` stays at its default); `drag = true`.
+"""
+mutable struct GasZoom{C,H,F1,F2,F3}
+    gc::C
+    hier::AMRHierarchy
+    hz::H
+    outside::GasOutside
+    vbc::F1
+    vtarget::F2
+    dlt_b::F3                    # outside baryon contrast δ_b(a) (scalar function; 0 = uniform)
+    a::Float64
+    dlnamax::Float64
+    drag::Bool
+    chem::Any                    # NamedTuple or nothing
+    inflow::Any
+    nstep::Int
+    log::Vector{NamedTuple}
+end
+
+function GasZoom(; gc, hier, hz = nothing, outside, vbc, vtarget, dlt_b = a -> 0.0, a0, dlnamax = 0.01, drag = true, chem = (;), inflow = nothing)
+    return GasZoom(gc, hier, hz, outside, vbc, vtarget, dlt_b, Float64(a0), Float64(dlnamax), drag, chem, inflow, 0, NamedTuple[])
+end
+
+function _chem_args(gs::GasZoom, am)
+    gc = gs.gc; u = gas_units(gc, am)
+    return (a_value = am, density_units = u.d, length_units = u.l, time_units = u.t, hubble = 100 * gc.h,
+            Om = gc.Om_chem, OL = gc.OL_chem, fh = gas_fh(gc), gs.chem...)
+end
+
+"""
+Install the boundary state for the step [a0, a1]: the outside state at the START of the step (density, species, energy AND velocity).  The drag is applied at
+the END of the step (operator-split from the hydro), so the hydro pass must see the start-of-step velocity at the boundary: a uniform stream then has zero
+gradient across the boundary and stays exactly uniform.
+"""
+function install_bc!(gs::GasZoom, a0, a1)
+    gc = gs.gc; o = gs.outside
+    vb = gas_code_velocity(gc, a0, gs.vbc(a0))
+    ρ = o.rho * (1 + gs.dlt_b(a0))
+    set_gas_bc!(gs.hier; rho = ρ, v = vb, e = o.e,
+                sp = (ChemistryKernels.encode_log2sp(Float32(max(o.X_HII, 1.0e-12))), ChemistryKernels.encode_log2sp(Float32(max(o.X_H2, 1.0e-12)))),
+                inflow = gs.inflow)
+    return nothing
+end
+
+"""
+    gas_timestep(gs) -> (a_next, dτ)
+
+Step size: the smaller of the expansion limit (Δln a ≤ `dlnamax`) and the hydro CFL (`compute_lambda!`) / particle CFL (0.3 dx0).
+"""
+function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
+    gc = gs.gc; hier = gs.hier; a = gs.a
+    dx0 = level_dx(hier, 0)
+    λ = compute_lambda!(hier)
+    dτ_cfl = Float64(λ) * dx0
+    if gs.hz !== nothing && !isempty(gs.hz.parts.vx)
+        vp = max(maximum(abs, gs.hz.parts.vx), maximum(abs, gs.hz.parts.vy), maximum(abs, gs.hz.parts.vz))
+        dτ_cfl = min(dτ_cfl, cfl_part * dx0 / max(Float64(vp), 1e-30))
+    end
+    a_exp = a * exp(gs.dlnamax)
+    # largest a_next with drift(a, a_next) <= dτ_cfl: fixed-point on the RK2 map, then exact drift
+    dτ_exp = gc.drift(a, a_exp)
+    if dτ_cfl >= dτ_exp
+        return a_exp, dτ_exp
+    end
+    k1 = gas_dadtau(gc, a); amid = a + 0.5 * k1 * dτ_cfl
+    an = a + gas_dadtau(gc, amid) * dτ_cfl
+    for _ in 1:3                                           # correct to the exact drift factor
+        d = gc.drift(a, an)
+        an += (dτ_cfl - d) * gas_dadtau(gc, 0.5 * (a + an))
+    end
+    return an, gc.drift(a, an)
+end
+
+"""
+    gaszoom_step!(gs, a_next; a_ref = nothing) -> dτ
+
+One root step a → a_next: [snapshot] → gravity half-kick (gas + CDM) → CDM drift → gas hydro + chemistry (W-cycle, no gravity inside) → new gravity →
+half-kick → exact exponential Compton drag over the whole step (impulse q = Γ(a_m) st(a_m) Δτ, force weighted by φ₁(q), target `vtarget(a_m)`).
+Without `hz` there is no gravity and no CDM.
+"""
+function gaszoom_step!(gs::GasZoom, a_next::Real)
+    gc = gs.gc; hier = gs.hier; hz = gs.hz; a = gs.a
+    a_next > a || error("gaszoom_step!: a_next must exceed a")
+    am = sqrt(a * a_next)
+    dτ = gc.drift(a, a_next); dx0 = level_dx(hier, 0)
+    hier.λ = Float32(dτ / dx0)
+    # outside state: evolve to a_next first (its mid-point value defines the drag), boundary installed with the START state
+    install_bc!(gs, a, a_next)
+    o = gs.outside
+    xe0 = gas_xe(gc, o)
+    gs.drag && drag_snapshot!(hier)
+    k = hz === nothing ? 0.0 : 1.5 * hz.spec.Ωm
+    kf1 = hz === nothing ? 0.0 : k * gc.kick(a, am)
+    kf2 = hz === nothing ? 0.0 : k * gc.kick(am, a_next)
+    if hz !== nothing
+        hz.acc_valid || hybrid_compute_accel!(hz, a)
+        gas_gravity_kick!(hier, kf1)
+        _, _, _, gf1, _ = _frame(hz.spec, a)
+        gas_uniform_kick!(hier, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
+        particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+        particles_drift!(hier, hz.parts, gc.drift(a, a_next))
+    end
+    advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
+    outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(gs.chem, :itcap, 5000), dtfrac = get(gs.chem, :dtfrac, 0.1))
+    if hz !== nothing
+        hybrid_compute_accel!(hz, a_next)
+        gas_gravity_kick!(hier, kf2)
+        _, _, _, gf2, _ = _frame(hz.spec, a_next)
+        gas_uniform_kick!(hier, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
+        particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+        hz.a = a_next
+    end
+    if gs.drag
+        xem = 0.5 * (xe0 + gas_xe(gc, o))
+        q = gas_drag_rate(gc, am, xem) * gas_units(gc, am).t * dτ
+        vt = gas_code_velocity(gc, am, gs.vtarget(am))
+        drag_exponential!(hier, q; target_velocity = vt)
+        push!(gs.log, (a = a_next, z = 1 / a_next - 1, q = q, gamma_over_H = gas_drag_over_H(gc, am, xem), dtau = dτ))
+    end
+    gs.a = a_next; gs.nstep += 1
+    return dτ
+end
+
+"""
+    gaszoom_run!(gs, a_end; callback = nothing, maxsteps = typemax(Int))
+
+Step until `a_end`; the last step is clipped to land on `a_end`.  `callback(gs)` after every step.
+"""
+function gaszoom_run!(gs::GasZoom, a_end::Real; callback = nothing, maxsteps::Int = typemax(Int))
+    n = 0
+    while gs.a < a_end * (1 - 1e-12) && n < maxsteps
+        an, _ = gas_timestep(gs)
+        an = min(an, a_end)
+        gaszoom_step!(gs, an)
+        n += 1
+        callback === nothing || callback(gs)
+    end
+    return gs
+end
