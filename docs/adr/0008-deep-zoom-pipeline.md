@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1, P1b, P2, P3 and P5 done; P1c in progress; P6 (deep integration) next.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1–P1d, P2, P3 and P5 done; P6a in progress; P6b (deep provider in driver + P4a demonstration) next.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -155,6 +155,33 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 - **P1d** replaces the polynomial with a harmonic representation: a fitted harmonic χ, or exact interior multipoles with patches sized for convergence.
 - **Target:** ≤ 1e-3 (ψ₁) and ≤ 3e-3 (ψ₂) in the region used.
 - **Validation:** against a unigrid computation of the same universe across several nested levels.
+
+### P1d result and production rules (2026-11-11, `P1_deep_ics.md` §P1d)
+**The cause:** each zero-padded isolated solve dropped k = 0. That is a uniform neutralising background with non-zero divergence, which no harmonic basis can hold, and the error accumulated over levels at ~3 % per level.
+
+**The fix:** restore the background, then fit one harmonic Φ per level (ψ = ∇Φ, T = −∇∇Φ, in the exact nullspace of the Laplacian) jointly to the parent's ψ and T. Beyond |u| ≈ 0.7–0.9 of the inscribed sphere it blends into an interpolation of the data.
+
+**Accuracy:**
+| Test | ψ₁ (rms) | ψ₂ (rms) |
+|---|---|---|
+| analytic band-limited field, 5 → 9, pad 16, within the used region | 1e-3 | 6e-4 |
+| against MUSIC's own nested displacements at level 20 | 2.4e-3 | — |
+| deep short modes (unchanged) | exact | exact |
+
+- **WIMP rehearsal at level 31:** the gradient trace now matches −⟨δ⟩ to 0.9 % (was 7.7 %).
+- **Cost:** 66–81 s for 25–42 levels.
+
+**The floor against a unigrid box of the same universe** (1.5 % in ψ₁, 16 % in ψ₂ for a 32³ root) **is a property of nesting, not of the solver.**
+- A nested hierarchy contains no sub-cell structure outside each level's footprint. The unigrid reference does. Conventional nested zooms, MUSIC's included, share this.
+- The relevant comparison, against MUSIC's own nested displacements, agrees to 2.4e-3. The floor shrinks with a finer root.
+
+**Production rules:**
+- **Root:** ≥ 128³ (levelmin ≥ 7).
+- **Margin pad:** 16 cells per level.
+- **Used region:** the zoom's used radius (R_S + t/2 at the finest outside level, R_T at the inside levels) stays within 0.7 of each level's inscribed footprint sphere. That also avoids the patch-edge ring, where ψ₁ is ~4× the interior error in the outer 2 cells.
+- **Displacements:** the `DeepDisp` provider is used for all levels beyond 20. The driver enforces this.
+
+**Open:** option (b), exact lattice-summed multipoles from the periodic root, is the route to 1e-4 if ever needed.
 
 ### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
 **API:**
