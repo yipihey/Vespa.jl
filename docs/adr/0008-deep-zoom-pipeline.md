@@ -629,6 +629,30 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 - (b) An internal consistency test: 5-tier against 2-tier of the same smaller microhalo, ~0.5 GPU-h.
 - (c) Proceed to the microhalo with self-consistency checks only.
 
+### GPU DeepDisp and StreamFFT (2026-11-12, `docs/zoomlpt/reports/GPU_deepdisp_streamfft.md`, commit d009d1ec)
+**`lib/StreamFFT`:** one operator, `spectral_apply!(eng, src, outs; P, off, h, filter)`, which does zero-embedding, FFT, a fused k-space multiplier, the 3/2-rule resize, inverse FFT and crop. Plain `rfft3/fft3/*_blocked` are also provided. `Engine(; budget, host_budget, path = :auto|:A|:B|:cpu)`.
+- **Path A:** in-core CUFFT.
+- **Path B:** pinned-host three-pass slab/pencil with on-device re-blocking. Transfers are contiguous single DMAs on 3 streams, pinned buffers are pooled per engine, the blocked spectrum passes between forward and inverse transforms with no host transpose, and zero-padding pruning saves 28–37 %.
+
+**Accuracy:** f32 3e-7 and f64 5e-16 against FFTW, for 64³ … 1024³, on both paths. A and B are bit-identical in f32.
+
+**Out-of-core throughput:** 2048³ c2c (64 GiB) takes **7.6 s forward and 9.5 s inverse** (was 66.6 s and 48.1 s), ≈ 18 GB/s per direction concurrently.
+- Measured PCIe gen4 ×16 ceiling: 24–27 GB/s one way, 37–42 GB/s both ways.
+- **Pinned memory must be on the GPU's NUMA node 6** (numactl). Interleaved memory gives 17–21 GB/s.
+- Host peak 266 GiB. First-call pinning takes 40–55 s, once per engine.
+
+**DeepDisp GPU against the CPU reference** (L20, L33, L48, WIMP L31, P8): ≤ 1.6e-6 relative rms, against a 1e-5 target. Forced Path B agrees to the same level.
+
+**End-to-end:** ~5× on the P8 hierarchy (CPU 385–431 s against GPU 74–82 s, of which 30 s is first-call setup). On the finest level the FFTs went from 184 s to 4 s; the harmonic fit now dominates. The fit was sped up with a cached per-size factorisation (TSQR plus a pivoted small QR, agreeing to 1e-13) and threading.
+
+**Correctness fix (behaviour change):**
+- FFTW's Nyquist plane on the non-half axes made ψ₁ and the off-diagonal T depend on which axis was the half axis: 15–35 % on white noise, 0.4–4 % on MUSIC data.
+- **`DeepDisp.NYQUIST = :zero`** is now the default on CPU and GPU. CPU output changes only on the Nyquist planes; `:legacy` restores the old behaviour.
+
+**Notes:**
+- ZoomLPT now depends on StreamFFT, which must be added to every environment using ZoomLPT.
+- NUMA binding to node 6/7 helps out-of-core transfers but slows the BLAS-heavy fit on a loaded box. Use it only for out-of-core runs.
+
 ### P10. Depth validation: (a) an out-of-core-capable parent, then (b) an internal consistency test (decided 2026-11-12, T. Abel: "A then B. Feel free to use the full GPU.")
 **GPU budget:** the full A6000 (~44 GiB cap) for these runs, one job at a time with exclusive use.
 
