@@ -33,6 +33,8 @@ include("pm.jl")
 include("musicfields.jl")
 # WP-D (table generator; nLPT via the DiscoDJNative package extension)
 include("generator.jl")
+# P5 (ADR-0008): end-to-end deep-zoom driver core
+include("deepzoom.jl")
 # WP-E (zoom driver, oracle control, T1)
 include("zoom.jl")
 

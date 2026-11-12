@@ -80,6 +80,10 @@ Base.@kwdef struct ZoomTable
     # shell
     shell::ShellData
     inside_lpt::Union{Nothing,ShellData} = nothing
+    shell_q_frame::String = "absolute"   # "absolute": /shell/q = Lagrangian position in the box frame (adequate to level ~30);
+                                         # "relative": /shell/q = q − q_c (Float64, = (n + ½ − f)·dx from exact integer lattice offsets n and
+                                         # the fraction f of q_c/dx: exact to 1e-16 of the DISTANCE, i.e. ≥ 1e-3 of a cell at ANY level up to 48
+                                         # because |q − q_c| ≲ 10³ cells); /shell attr `q_frame`.  Old files (no attr) read as "absolute".
     created::String = string(Dates_now_string())
 end
 
@@ -185,8 +189,9 @@ function _setattrs!(g, d::AbstractDict)
     end
 end
 
-function _write_shell!(f, name, s::ShellData)
+function _write_shell!(f, name, s::ShellData, q_frame::AbstractString="absolute")
     g = HDF5.create_group(f, name)
+    HDF5.attributes(g)["q_frame"] = String(q_frame)
     g["q"] = s.q; g["V"] = s.V; g["psi1"] = s.psi1; g["psi2"] = s.psi2
     for (i, P) in enumerate(s.psi_higher)
         g["psi$(i + 2)"] = P
@@ -238,8 +243,8 @@ function write_table(path::AbstractString, t::ZoomTable)
         g["x_c"] = t.x_c; g["dx_c_dD"] = t.dx_c_dD; g["frame_accel"] = t.frame_accel
         g = HDF5.create_group(f, "far")
         g["alm"] = t.alm; g["R_valid"] = t.R_valid; HDF5.attributes(g)["l_max"] = t.l_max
-        _write_shell!(f, "shell", t.shell)
-        t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt)
+        _write_shell!(f, "shell", t.shell, t.shell_q_frame)
+        t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt, t.shell_q_frame)
     end
     # checksum from the file contents
     HDF5.h5open(path, "r+") do f
@@ -294,6 +299,22 @@ function read_table(path::AbstractString; verify::Bool=true)
             alm=read(gfar["alm"]), l_max=Int(read(HDF5.attributes(gfar)["l_max"])), R_valid=read(gfar["R_valid"]),
             shell=_read_shell(f["shell"]),
             inside_lpt=haskey(f, "inside_lpt") ? _read_shell(f["inside_lpt"]) : nothing,
+            shell_q_frame=haskey(HDF5.attributes(f["shell"]), "q_frame") ? String(read(HDF5.attributes(f["shell"])["q_frame"])) : "absolute",
             created=read(a["created"]))
     end
+end
+
+
+"""
+    shell_qrel(t::ZoomTable; boxsize=nothing) -> 3×N_S Float64
+
+Zone-S Lagrangian positions RELATIVE to the target q_c, whatever the storage frame: stored as is for `shell_q_frame == "relative"`, else the minimum image of
+`q − q_c` in the box (`boxsize`, default `t.cosmology["boxsize"|"box_size"]`).  Consumers (BlockAMR `zoom_spec`) must use this instead of `shell.q − q_c`.
+"""
+function shell_qrel(t::ZoomTable; boxsize=nothing)
+    t.shell_q_frame == "relative" && return t.shell.q
+    L = boxsize !== nothing ? Float64(boxsize) : haskey(t.cosmology, "boxsize") ? Float64(t.cosmology["boxsize"]) :
+        haskey(t.cosmology, "box_size") ? Float64(t.cosmology["box_size"]) : error("shell_qrel: table has no box size")
+    q = t.shell.q .- t.q_c
+    return q .- L .* round.(q ./ L)
 end

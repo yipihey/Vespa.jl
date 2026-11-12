@@ -1610,8 +1610,8 @@ function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, 
     q = Matrix{Float64}(undef, n, 3); A = similar(q); B = zeros(n, 3)
     @inbounds for (a, e) in enumerate(ids), c in 1:3
         q[a, c] = src.qrel[c, e]
-        A[a, c] = src.psi[1][c, e] - NS.mean_psi[c, 1]
-        src.order >= 2 && (B[a, c] = src.psi[2][c, e] - NS.mean_psi[c, 2])
+        A[a, c] = (src.psi[1][c, e] + src.bulk[c, 1]) - NS.mean_psi[c, 1]
+        src.order >= 2 && (B[a, c] = (src.psi[2][c, e] + src.bulk[c, 2]) - NS.mean_psi[c, 2])
     end
     src.order <= 2 || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂)")
     Qh = Float32.(q); Ql = Float32.(q .- Float64.(Qh))

@@ -233,13 +233,15 @@ struct NestedSources
     li::Vector{UInt8}
     qrel::Matrix{Float64}
     V::Vector{Float64}
-    psi::Vector{Matrix{Float64}}
+    psi::Vector{Matrix{Float64}}          # stored displacement; absolute ψ_n(e) = psi[n][:, e] + bulk[:, n]
+    bulk::Matrix{Float64}                 # 3×order: ψ_n of the target point (finest level), kept apart so `psi` has the magnitude of the local modes
+    delta::Vector{Float64}                # linear δ at D = 1 of the cell (empty if not provided)
 end
 Base.length(s::NestedSources) = length(s.V)
 
 # piece = (level, n, start_true, child = nothing | (lo::NTuple{3,Int}, hi::NTuple{3,Int}) local 0-based [lo,hi) of the finer level's footprint,
 #          psi = Vector{Array{Float64,4}} (nx,ny,nz,3) per order)
-function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces)
+function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces; bulk=nothing)
     order = length(pieces[1].psi)
     qr = Float64[q_ref[1], q_ref[2], q_ref[3]]
     cnt = Int[]
@@ -250,6 +252,8 @@ function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces)
     end
     N = sum(cnt)
     qrel = Matrix{Float64}(undef, 3, N); V = Vector{Float64}(undef, N); li = Vector{UInt8}(undef, N)
+    hasdelta = all(pc -> hasproperty(pc, :delta) && pc.delta !== nothing, pieces)
+    dlt = hasdelta ? Vector{Float64}(undef, N) : Float64[]
     psi = [Matrix{Float64}(undef, 3, N) for _ in 1:order]
     offs = Int[]; e = 0
     for (ip, pc) in enumerate(pieces)
@@ -272,6 +276,7 @@ function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces)
                 qrel[a, e] = (nr + 0.5 - fc[a]) * dx
             end
             V[e] = Vc; li[e] = UInt8(ip)
+            hasdelta && (dlt[e] = pc.delta[i+1, j+1, k+1])
             for o in 1:order, c in 1:3
                 psi[o][c, e] = pc.psi[o][i+1, j+1, k+1, c]
             end
@@ -280,29 +285,57 @@ function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces)
     @assert e == N
     return NestedSources(Float64(L), levelmin, qr, order, [pc.level for pc in pieces], [L / 2.0^pc.level for pc in pieces],
                          [pc.n for pc in pieces], [ntuple(a -> mod(pc.start[a], 2^pc.level), 3) for pc in pieces],
-                         offs, cnt, li, qrel, V, psi)
+                         offs, cnt, li, qrel, V, psi, bulk === nothing ? zeros(3, order) : Matrix{Float64}(bulk), dlt)
 end
 
 """
-    nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D) -> NestedSources
+    nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D, provider = :music, max_music_level = 25) -> NestedSources
 
 Mass elements of a MUSIC2 nested run pair: `m1` = the 1LPT run, `m2` = the 2LPT run of the same config (or `nothing` for order 1); both read with
 `read_music_generic(...; boxlength, shift = music_domain_shift(log))` and the same layout.  `D` = MUSIC's D₊(zstart) (`music_dplus_start(log)`).
-ψ₁ = `music_psi1`, ψ₂ = `music_psi2` (conventions of T0_music_fields.md), per level.  `q_ref` = the target point in the TRUE box frame (Mpc/h).
+`q_ref` = the target point in the TRUE box frame (Mpc/h); take it from `music_level_center(m1, m1.levelmax)` (MUSIC quantises its region).
+
+DISPLACEMENT PROVIDER (ADR-0008 P1b: MUSIC's own displacements are roundoff beyond level ~27):
+  * `provider = :music`  ψ₁ = `music_psi1`, ψ₂ = `music_psi2` (conventions of T0_music_fields.md).  Allowed only if `m1.levelmax ≤ max_music_level` (25),
+    otherwise it errors and tells you to use a function provider.
+  * `provider = f`  a function called once per level in increasing level order (levelmin first) as
+        `f(ld) -> (psi1, psi2, V1, V2)`
+    with `ld = (; level, dx, n, start, shift, boxlength, delta, q_ref, D, order, first)`:  `n` interior cells, `start` the TRUE-frame lattice start (Int64, mod 2^level),
+    `delta` the (nx,ny,nz) linear overdensity extrapolated to D = 1 (`rho/D`; exact to level 48), `dx` = boxlength/2^level.  It returns `psi1`, `psi2` as (nx,ny,nz,3)
+    arrays in Mpc/h at D = 1 (our sign convention, x = q + Dψ₁ + D²ψ₂; `psi2` may be `nothing` for order 1) in FRAME-RELATIVE form, ψ_abs(x) = psi(x) + V with
+    `V1`, `V2` 3-vectors (Float64) = the level's own estimate of ψ at the target point `q_ref`.  A stateful (correction-form) solver keeps what it needs between calls.
+    `V` of the finest level becomes `NestedSources.bulk`; coarser levels are shifted by V_ℓ − V_finest, so every stored array has the magnitude of the local modes.
 """
-function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D::Real)
+function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D::Real, provider=:music, max_music_level::Int=25)
     if m2 !== nothing
         (m1.levelmin == m2.levelmin && m1.levelmax == m2.levelmax) || error("1LPT and 2LPT runs have different level ranges")
         for (a, b) in zip(m1.levels, m2.levels)
             (a.start == b.start && a.n == b.n) || error("1LPT and 2LPT runs have different level $(a.level) layouts")
         end
     end
+    if provider === :music && m1.levelmax > max_music_level
+        error("nested_sources: provider = :music is only allowed for levels ≤ $max_music_level (MUSIC2's displacements are roundoff beyond level ~27, ADR-0008 P1b); " *
+              "this hierarchy reaches level $(m1.levelmax). Pass a function provider (P1c nested correction-form solver): provider = psi_provider(ld) -> (psi1, psi2, V1, V2).")
+    end
+    provider === :music || provider isa Function || error("provider must be :music or a function")
     L = m1.boxlength
-    pieces = Any[]
+    order = m2 === nothing ? 1 : 2
+    pieces = Any[]; Vs = Vector{Any}()
     nlev = length(m1.levels)
     for (il, lev) in enumerate(m1.levels)
-        psi = Array{Float64,4}[music_psi1(lev, L, D)]
-        m2 === nothing || push!(psi, music_psi2(m2.levels[il], lev, L, D))
+        dlt = haskey(lev.fields, :delta) ? music_delta(lev, D) : nothing
+        if provider === :music
+            psi = Array{Float64,4}[music_psi1(lev, L, D)]
+            m2 === nothing || push!(psi, music_psi2(m2.levels[il], lev, L, D))
+            push!(Vs, zeros(3, order))
+        else
+            ld = (; level=lev.level, dx=L / 2.0^lev.level, n=lev.n, start=Int64.(music_true_start(m1, lev.level)), shift=m1.shift, boxlength=L,
+                  delta=dlt, q_ref=Float64.(q_ref), D=Float64(D), order, first=il == 1)
+            r = provider(ld)
+            psi = Array{Float64,4}[r[1]]
+            order >= 2 && push!(psi, r[2] === nothing ? error("provider returned no ψ₂ for an order-2 request") : r[2])
+            push!(Vs, hcat(Float64.(r[3]), order >= 2 ? Float64.(r[4]) : zeros(3))[:, 1:order])
+        end
         child = nothing
         if il < nlev
             c = m1.levels[il+1]
@@ -312,9 +345,14 @@ function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, 
             (all(lo .>= 0) && all(hi .<= lev.n)) || error("level $(c.level) footprint [$lo,$hi) outside parent level (n = $(lev.n))")
             child = (lo, hi)
         end
-        push!(pieces, (; level=lev.level, n=lev.n, start=music_true_start(m1, lev.level), child, psi))
+        push!(pieces, (; level=lev.level, n=lev.n, start=music_true_start(m1, lev.level), child, psi, delta=dlt))
     end
-    return _nested_assemble(L, m1.levelmin, q_ref, pieces)
+    Vfin = Vs[end]
+    for (ip, pc) in enumerate(pieces), o in 1:order, c in 1:3
+        d = Vs[ip][c, o] - Vfin[c, o]
+        d == 0 || (pc.psi[o][:, :, :, c] .+= d)
+    end
+    return _nested_assemble(L, m1.levelmin, q_ref, pieces; bulk=Vfin)
 end
 
 """
@@ -345,7 +383,7 @@ function nested_from_unigrid(psi::Vector{<:AbstractArray{Float64,4}}, L::Real; q
             (all(clo .% 2 .== 0) && all(chi .% 2 .== 0) && all(c_hi .<= n)) || error("patch $(j+1) not nested in patch $j (even-aligned, inside)")
             child = (c_lo, c_hi)
         end
-        push!(pieces, (; level=lev, n=Tuple(n), start=Tuple(lo), child, psi=[Array(a[ids..., 1:3]) for a in avg]))
+        push!(pieces, (; level=lev, n=Tuple(n), start=Tuple(lo), child, psi=[Array(a[ids..., 1:3]) for a in avg], delta=nothing))
     end
     return _nested_assemble(L, pieces[1].level, q_ref, pieces)
 end
@@ -384,5 +422,5 @@ function nested_mean_psi(s::NestedSources, R::Real)
         end
     end
     Vt > 0 || error("nested_mean_psi: no element within R = $R")
-    return m ./ Vt
+    return m ./ Vt .+ s.bulk
 end

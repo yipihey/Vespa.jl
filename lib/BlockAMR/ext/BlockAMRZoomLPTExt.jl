@@ -63,15 +63,13 @@ function BlockAMR.zoom_spec(be, table; N::Int, L::Real, Ωm::Real, rho0::Real = 
     sh = table.shell; nS = length(sh.V)
     psis = vcat([sh.psi1, sh.psi2], sh.psi_higher)
     nord = length(psis); nord <= 4 || error("at most 4 LPT orders")
-    qrel = Matrix{Float32}(undef, 3, nS)
-    for j in 1:nS, c in 1:3
-        qrel[c, j] = Float32(ZL._zl_minimg(sh.q[c, j] - qc[c], Lb))
-    end
+    qr64 = ZL.shell_qrel(table; boxsize = Lb)          # q − q_c, whatever the table's storage frame (absolute or relative)
+    qrel = Float32.(qr64)
     psi = Array{Float32}(undef, 3, nS, nord)
     for (o, ps) in enumerate(psis); psi[:, :, o] = Float32.(ps); end
     tt = table.taper_t > 0 ? table.taper_t : error("table has no taper width")
     sw = haskey(table.provenance, "generator")
-    W = sw ? ones(nS) : [ZL.taper_weight(sqrt(sum(c -> ZL._zl_minimg(sh.q[c, j] - qc[c], Lb)^2, 1:3)); R = table.R_S, t = tt) for j in 1:nS]
+    W = sw ? ones(nS) : [ZL.taper_weight(sqrt(sum(c -> qr64[c, j]^2, 1:3)); R = table.R_S, t = tt) for j in 1:nS]
     dv(x) = BlockAMR.to_device(be, x, Float32)
     shell = BlockAMR.ShellData(dv(qrel), BlockAMR.to_device(be, psi, Float32), dv(Float32.(sh.V .* W)), nS, nord)
     # hole

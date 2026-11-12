@@ -958,7 +958,7 @@ end
 #       NORMALISED TO THE DISCRETE WEIGHT SUM by default, the ADR-0007 production rule, so the hole is exactly mass-neutral).
 # Zone S must be covered by cells with dx ≤ h_top (the zoom's topgrid spacing): `nested_setup` errors otherwise (fix the MUSIC refinement region).
 
-export NestedSetup, nested_setup, generate_table_nested, far_field_nested, nested_positions
+export NestedSetup, nested_setup, nested_valid_range, generate_table_nested, far_field_nested, nested_positions
 
 """
     NestedSetup
@@ -1063,7 +1063,7 @@ function nested_positions(NS::NestedSetup, idx::AbstractVector{Int}, D::Real)
         v = src.qrel[c, e]; Dn = 1.0
         for o in 1:src.order
             Dn *= D
-            v += Dn * (src.psi[o][c, e] - NS.mean_psi[c, o])
+            v += Dn * ((src.psi[o][c, e] + src.bulk[c, o]) - NS.mean_psi[c, o])
         end
         X[c, a] = v
     end
@@ -1137,8 +1137,21 @@ nested level, levelmin first); `criterion` carries the full hierarchy (`nest_lev
 """
 function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31, device::Symbol=:gpu, mesh=:auto,
                                store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
-                               filter_kc::Real=Inf, filter_n::Real=0.0)
-    src = NS.src; Dn = table_nodes(Drange[1], Drange[2], N_t)
+                               filter_kc::Real=Inf, filter_n::Real=0.0, q_frame::String="relative",
+                               D_end=nothing, D_start::Real=0.02, valid_rho::Real=0.7, valid_margin::Real=0.9)
+    src = NS.src
+    vr = nothing
+    if Drange === :auto || D_end !== nothing
+        vr = nested_valid_range(NS; rho=valid_rho)
+        isnan(vr.Dmax) && error("generate_table_nested: the expansion is invalid already at D = $(vr.D[1]) (R_valid < r_N/$valid_rho): enlarge the shell/zone S")
+        if D_end !== nothing && D_end > vr.Dmax
+            error("generate_table_nested: requested end time D_end = $D_end is beyond the validity range Dmax = $(round(vr.Dmax, sigdigits=4)) (R_valid(D) < r_N(D)/$valid_rho; " *
+                  "r_N = $(round(vr.r_N[findlast(<=(D_end), vr.D)], sigdigits=4)), R_valid = $(round(vr.R_valid[findlast(<=(D_end), vr.D)], sigdigits=4)) there): widen zone S or stop earlier")
+        end
+        Dhi = D_end !== nothing ? D_end : valid_margin * vr.Dmax
+        Drange === :auto && (Drange = (D_start, max(Dhi, 1.5 * D_start)))
+    end
+    Dn = table_nodes(Drange[1], Drange[2], N_t)
     xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
     for (k, D) in enumerate(Dn)
         xc[:, k], d1[:, k], d2[:, k] = nested_frame(NS, D)
@@ -1168,8 +1181,8 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
     end
     order = src.order
     function shell(idx, V)
-        ShellData(src.q_ref .+ src.qrel[:, idx], V, src.psi[1][:, idx],
-                  order >= 2 ? src.psi[2][:, idx] : zeros(3, length(idx)), Matrix{Float64}[])
+        ShellData(q_frame == "relative" ? src.qrel[:, idx] : src.q_ref .+ src.qrel[:, idx], V, src.psi[1][:, idx] .+ src.bulk[:, 1],
+                  order >= 2 ? src.psi[2][:, idx] .+ src.bulk[:, 2] : zeros(3, length(idx)), Matrix{Float64}[])
     end
     sh = shell(NS.idxS, src.V[NS.idxS] .* NS.wS)
     inside = store_inside ? shell(NS.idxN, src.V[NS.idxN]) : nothing
@@ -1182,7 +1195,7 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
     dQ_F = sum(src.V[NS.idxF] .* NS.wF) - (NS.L^3 - Qb)
     crit = Dict{String,Any}("dQ_F" => dQ_F, "R_out" => NS.R_out, "t_out" => NS.t_out, "l_max" => NS.l_max, "mesh_factor" => mesh_used / 2^src.levelmin,
                             "mesh_M" => mesh_used, "image_correction" => 1, "deconv" => 0, "assign_order" => 4, "R_proj_fixed" => Rp_used,
-                            "nested" => 1, "normalize_profile" => Int(NS.normalize_profile), "h_top" => NS.h_top, "device" => String(device),
+                            "nested" => 1, "D_valid_max" => (vr === nothing ? -1.0 : vr.Dmax), "normalize_profile" => Int(NS.normalize_profile), "h_top" => NS.h_top, "device" => String(device),
                             "nest_levels" => collect(src.levels), "nest_dx" => src.level_dx, "nest_own" => src.level_sizes,
                             "nest_shell" => NS.info.per_level_S, "nest_inner" => NS.info.per_level_inner, "nest_rem" => NS.info.per_level_rem,
                             "nest_n" => collect(Iterators.flatten(src.level_n)), "nest_start" => collect(Iterators.flatten(src.level_start)),
@@ -1192,9 +1205,32 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
                      taper_t=NS.t, filter_kind="supergauss", filter_n=Float64(filter_n), filter_kc=Float64(filter_kc),
                      lpt_order=order, level_offsets=shell_off, level_sizes=NS.info.per_level_S, level_dx=copy(src.level_dx),
                      D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
-                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside)
+                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside,
+                     shell_q_frame=q_frame)
 end
 generate_table(NS::NestedSetup; kw...) = generate_table_nested(NS; kw...)
+
+"""
+    nested_valid_range(NS; rho=0.7, Dgrid=range(0.01, 1.0; length=100)) -> (; Dmax, D, R_valid, r_N)
+
+Validity of the interior multipole expansion in D (ADR-0008 P5): `r_N(D)` = largest |x − x_c| over the zone-N elements (s < R_N) and `R_valid(D)` = smallest |x − x_c|
+over the F elements with weight 1 − W_S > 1e-3 (the definition of the table's `R_valid`).  The table is valid while `R_valid(D) ≥ r_N(D)/rho` (the T2a/auto_shell_width rule,
+rho = 0.7).  `Dmax` = the largest D of the grid up to which this holds at every smaller grid D (NaN if already violated at the first D).
+"""
+function nested_valid_range(NS::NestedSetup; rho::Real=0.7, Dgrid=range(0.01, 1.0; length=100))
+    Ds = collect(Float64, Dgrid); nD = length(Ds)
+    idF = NS.idxF[NS.wF .> 1e-3]; idN = NS.idxN
+    rN = zeros(nD); Rv = zeros(nD)
+    Threads.@threads for k in 1:nD
+        XN = nested_positions(NS, idN, Ds[k]); XF = nested_positions(NS, idF, Ds[k])
+        rN[k] = sqrt(maximum(sum(abs2, XN; dims=1)))
+        Rv[k] = sqrt(minimum(sum(abs2, XF; dims=1)))
+    end
+    ok = Rv .>= rN ./ rho
+    kf = findfirst(!, ok)
+    Dmax = kf === nothing ? Ds[end] : (kf == 1 ? NaN : Ds[kf-1])
+    return (; Dmax, D=Ds, R_valid=Rv, r_N=rN)
+end
 
 """
     nested_mask(NS::NestedSetup; s_lo=-Inf, s_hi=Inf, keep_rem=false) -> NestedSetup

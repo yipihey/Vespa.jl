@@ -57,9 +57,9 @@ srcB = ZL.nested_from_unigrid([psi1, psi2], P2_BOX; q_ref, nlev=length(src.level
 @assert srcB.qrel == src.qrel "layout mismatch: A and B must share element positions" 
 NSB = mk(srcB; norm=false)
 psi1 = nothing; psi2 = nothing; delta = nothing; GC.gc()
-tabA = ZL.generate_table_nested(NSA; N_t=16, device=:gpu)
-tabAn = ZL.generate_table_nested(NSAn; N_t=16, device=:gpu)
-tabB = ZL.generate_table_nested(NSB; N_t=16, device=:gpu)
+tabA = ZL.generate_table_nested(NSA; N_t=16, device=:gpu, q_frame="absolute")
+tabAn = ZL.generate_table_nested(NSAn; N_t=16, device=:gpu, q_frame="absolute")
+tabB = ZL.generate_table_nested(NSB; N_t=16, device=:gpu, q_frame="absolute")
 @printf("mesh M: U %d A %d B %d ; R_proj U %.3f A %.3f\n", tabU.criterion["mesh_M"], tabA.criterion["mesh_M"], tabB.criterion["mesh_M"], tabU.criterion["R_proj_fixed"], tabA.criterion["R_proj_fixed"])
 # ---------------- evaluation ----------------
 rng_pts = 1:max(1, length(idxN) ÷ 20000):length(idxN)      # <= 20000 points
