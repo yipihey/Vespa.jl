@@ -56,7 +56,7 @@ function rN_nested(src0)
     return ZL.crossing_radius(radii, y, tau; rstart=radii[1]), radii, y
 end
 R_guess = parse(Float64, get(ENV, "RGUESS", "6e-6")); rt = NaN; radii0 = Float64[]; y0 = Float64[]
-for it in 1:4
+for it in (haskey(ENV, "RN_FORCE") ? (1:0) : (1:4))
     dxf = L / 2.0^lmax; E0 = 1.8 * R_guess + 8 * dxf
     m0 = music_job("rtau", tf_in, s8_in; lmax_=lmax, ext=2 * E0 / L, padding=12)
     q0 = collect(ZL.music_level_center(m0, m0.levelmax; near=qc0))
@@ -68,6 +68,7 @@ for it in 1:4
     global R_guess = isnan(rt) ? 1.5 * R_guess : 1.4 * rt
     (it == 4) && error("r_tau pre-pass did not converge")
 end
+if haskey(ENV, "RN_FORCE"); global rt = parse(Float64, ENV["RN_FORCE"]) * RL; lg(@sprintf("RN_FORCE: R_N = %.1f R_L = %.4e (the tau = 0.4 region is ~1e4 R_L: see report)", rt / RL, rt)); end
 R_N = rt; R_T = shell_factor * R_N; w = w_factor * R_T
 lg(@sprintf("region: tau = %.2f at z_end = %g -> r_tau = %.4e h^-1Mpc = %.2f R_L = %.2f pc/h ; R_N = %.4e, R_T = %.4e", tau, z_end, rt, rt / RL, rt * 1e6, R_N, R_T))
 # ---------------- layout + zone-S width loop (as the P6a driver)
