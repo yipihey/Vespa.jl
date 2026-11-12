@@ -247,6 +247,26 @@ It must NOT be used against a discrete-particle reference: ADR-0007's T1 Ewald c
 
 **Cost:** preparation 1405 s (MUSIC 300 s; DeepDisp 1017 s on CPU, a candidate for a GPU port; table 77 s). Runs 2 min each; ~12 GPU-minutes in total.
 
+### P6c result (2026-11-12, `P6b_P4a.md` §P6c): C5 cause found and fixed; P4a validated
+**The cause:** `hybrid_compute_accel!` evaluated Φ_ext only out to the particles' radius + 4 cells. The refined levels take their Dirichlet rings from the topgrid φ, and the refined union extends beyond the particles. After the first regrid, every particle gathered on a refined level lost the whole l ≥ 1 outside force, while the frame force remained.
+
+**The fix:** evaluate Φ_ext to the farthest corner of the level-1 union (`zoom_hybrid.jl`).
+
+**Identity checks at a_start:**
+- ⟨p′⟩/|p_f| = 3e-15.
+- Mean acceleration: the outside l = 1 plus the zone-S net force balances the frame force to 0.4 %. **The LPT identity holds.**
+- Regression test: `scripts/p6c/regression.jl`.
+
+**P4a rerun:** all sanity checks pass; C5 max 0.014 R_N (was 0.92).
+
+**P4a result, validated within the pipeline checks:** embedding T4's halo B1 in a 128 h⁻¹Mpc PANPHASIA universe (long-mode D·Δδ̄ = +0.15) makes it, against the periodic 1 h⁻¹Mpc box:
+- ×2.4 (z = 25) and ×1.9 (z = 20) more massive;
+- earlier by ~2 redshift units (first ≥ 32-particle group at z ≈ 28.8);
+- 14–32 % denser over r = 4–28 kpc/h;
+- with 1.12–1.17× the mass within 57 kpc, matching the prediction from linear theory.
+
+Caveat: the halo is resolution-sensitive (one AMR level fewer delays its formation by ~3.7 in z).
+
 ### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
 **API:**
 - `DeepZoomSpec` and `prepare_deep_zoom(spec; workdir)` (`src/deepzoom.jl`, plus `scripts/p5_driver/`).
