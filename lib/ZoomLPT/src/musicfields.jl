@@ -22,7 +22,8 @@
 
 export MusicLevel, MusicFields, read_music_generic, music_level, music_displacement,
        music_delta, music_psi1, music_psi2, lcdm_growth_ratio, music_cell_origin,
-       music_true_start, music_unshift, music_domain_shift, music_dplus_start
+       music_true_start, music_unshift, music_domain_shift, music_dplus_start,
+       NestedSources, nested_sources, nested_from_unigrid, nested_mean_psi, nested_check_tiling, music_level_center
 
 """One MUSIC refinement level: interior (ghost-stripped) fields on lattice cells
 `offset .. offset+n-1` of the global `2^level` lattice, cell size `boxlength/2^level`."""
@@ -194,4 +195,194 @@ function music_dplus_start(logfile::AbstractString)
         m === nothing || return parse(Float64, m[1])
     end
     error("no D+_start line in $logfile")
+end
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# Nested hierarchy -> LPT mass elements (ADR-0008 P2).
+#
+# MUSIC2 nested run: level ℓ (levelmin..levelmax) has `n` interior cells (cell size dx_ℓ = L/2^ℓ) starting at the lattice index
+# `start` (stored, shifted frame); level ℓ+1 sits inside it at parent cells [start_{ℓ+1}/2 , (start_{ℓ+1}+n_{ℓ+1})/2) (stored frame).  The cells
+# of level ℓ under that footprint are REPRESENTED by level ℓ+1 (MUSIC's coarse values there are restrictions of the fine field), so the mass
+# elements of level ℓ are its OWN cells = interior minus the child footprint.  The own cells of all levels tile the periodic box exactly
+# (Σ V = L³, `nested_check_tiling`).  An element is the cell (volume dx³) at the cell centre q, with the level's ψ₁, ψ₂ at that cell.
+#
+# PRECISION.  Positions are stored RELATIVE TO THE TARGET `q_ref` in Float64: with the exact integer lattice difference n = (true index −
+# floor(q_ref/dx)) wrapped to the minimum image and the fraction f = q_ref/dx − floor(q_ref/dx):  qrel = (n + ½ − f)·dx.  No absolute coordinate
+# is ever formed, so the only absolute quantity left is q_ref itself (Float64: 1.4e-14 h⁻¹Mpc at 100 h⁻¹Mpc).
+"""
+    NestedSources
+
+Own-cell mass elements of a nested level hierarchy, in the (Float64) frame relative to the target `q_ref`:
+`qrel` (3×N, minimum image about `q_ref`), `V` (N), `psi[n]` (3×N, absolute displacement fields ψ_n at D = 1 in Mpc/h; x = q + Σ Dⁿψ_n),
+`li` (level index 1..nlev of each element).  Elements are stored level by level (levelmin first); level `li` owns
+`level_offsets[li]+1 : level_offsets[li]+level_sizes[li]`.  `level_dx`, `level_n` (interior cells per axis of the MUSIC level),
+`level_start` (true-frame lattice start of the level's first interior cell, mod 2^ℓ) record the layout.
+"""
+struct NestedSources
+    L::Float64
+    levelmin::Int
+    q_ref::Vector{Float64}
+    order::Int
+    levels::Vector{Int}
+    level_dx::Vector{Float64}
+    level_n::Vector{NTuple{3,Int}}
+    level_start::Vector{NTuple{3,Int}}
+    level_offsets::Vector{Int}
+    level_sizes::Vector{Int}
+    li::Vector{UInt8}
+    qrel::Matrix{Float64}
+    V::Vector{Float64}
+    psi::Vector{Matrix{Float64}}
+end
+Base.length(s::NestedSources) = length(s.V)
+
+# piece = (level, n, start_true, child = nothing | (lo::NTuple{3,Int}, hi::NTuple{3,Int}) local 0-based [lo,hi) of the finer level's footprint,
+#          psi = Vector{Array{Float64,4}} (nx,ny,nz,3) per order)
+function _nested_assemble(L::Real, levelmin::Int, q_ref::AbstractVector, pieces)
+    order = length(pieces[1].psi)
+    qr = Float64[q_ref[1], q_ref[2], q_ref[3]]
+    cnt = Int[]
+    for pc in pieces
+        tot = prod(pc.n)
+        cov = pc.child === nothing ? 0 : prod(pc.child[2] .- pc.child[1])
+        push!(cnt, tot - cov)
+    end
+    N = sum(cnt)
+    qrel = Matrix{Float64}(undef, 3, N); V = Vector{Float64}(undef, N); li = Vector{UInt8}(undef, N)
+    psi = [Matrix{Float64}(undef, 3, N) for _ in 1:order]
+    offs = Int[]; e = 0
+    for (ip, pc) in enumerate(pieces)
+        push!(offs, e)
+        dx = L / 2.0^pc.level; nl = 2^pc.level
+        Ic = ntuple(a -> floor(Int, qr[a] / dx), 3)
+        fc = ntuple(a -> qr[a] / dx - Ic[a], 3)
+        n = pc.n; ch = pc.child
+        Vc = dx^3
+        for k in 0:n[3]-1, j in 0:n[2]-1, i in 0:n[1]-1
+            if ch !== nothing && ch[1][1] <= i < ch[2][1] && ch[1][2] <= j < ch[2][2] && ch[1][3] <= k < ch[2][3]
+                continue
+            end
+            e += 1
+            ii = (i, j, k)
+            for a in 1:3
+                tt = mod(pc.start[a] + ii[a], nl)
+                nr = tt - Ic[a]
+                nr -= nl * round(Int, (nr + 0.5 - fc[a]) / nl)
+                qrel[a, e] = (nr + 0.5 - fc[a]) * dx
+            end
+            V[e] = Vc; li[e] = UInt8(ip)
+            for o in 1:order, c in 1:3
+                psi[o][c, e] = pc.psi[o][i+1, j+1, k+1, c]
+            end
+        end
+    end
+    @assert e == N
+    return NestedSources(Float64(L), levelmin, qr, order, [pc.level for pc in pieces], [L / 2.0^pc.level for pc in pieces],
+                         [pc.n for pc in pieces], [ntuple(a -> mod(pc.start[a], 2^pc.level), 3) for pc in pieces],
+                         offs, cnt, li, qrel, V, psi)
+end
+
+"""
+    nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D) -> NestedSources
+
+Mass elements of a MUSIC2 nested run pair: `m1` = the 1LPT run, `m2` = the 2LPT run of the same config (or `nothing` for order 1); both read with
+`read_music_generic(...; boxlength, shift = music_domain_shift(log))` and the same layout.  `D` = MUSIC's D₊(zstart) (`music_dplus_start(log)`).
+ψ₁ = `music_psi1`, ψ₂ = `music_psi2` (conventions of T0_music_fields.md), per level.  `q_ref` = the target point in the TRUE box frame (Mpc/h).
+"""
+function nested_sources(m1::MusicFields, m2::Union{MusicFields,Nothing}; q_ref, D::Real)
+    if m2 !== nothing
+        (m1.levelmin == m2.levelmin && m1.levelmax == m2.levelmax) || error("1LPT and 2LPT runs have different level ranges")
+        for (a, b) in zip(m1.levels, m2.levels)
+            (a.start == b.start && a.n == b.n) || error("1LPT and 2LPT runs have different level $(a.level) layouts")
+        end
+    end
+    L = m1.boxlength
+    pieces = Any[]
+    nlev = length(m1.levels)
+    for (il, lev) in enumerate(m1.levels)
+        psi = Array{Float64,4}[music_psi1(lev, L, D)]
+        m2 === nothing || push!(psi, music_psi2(m2.levels[il], lev, L, D))
+        child = nothing
+        if il < nlev
+            c = m1.levels[il+1]
+            lo = ntuple(a -> (c.start[a] ÷ 2) - lev.start[a], 3)
+            hi = ntuple(a -> lo[a] + c.n[a] ÷ 2, 3)
+            (all(c.start .% 2 .== 0) && all(c.n .% 2 .== 0)) || error("level $(c.level): odd start/size")
+            (all(lo .>= 0) && all(hi .<= lev.n)) || error("level $(c.level) footprint [$lo,$hi) outside parent level (n = $(lev.n))")
+            child = (lo, hi)
+        end
+        push!(pieces, (; level=lev.level, n=lev.n, start=music_true_start(m1, lev.level), child, psi))
+    end
+    return _nested_assemble(L, m1.levelmin, q_ref, pieces)
+end
+
+"""
+    nested_from_unigrid(psi::Vector{Array{Float64,4}}, L; q_ref, nlev, patches) -> NestedSources
+
+Synthetic nested hierarchy by RESTRICTION of a unigrid field (bookkeeping tests without MUSIC): `psi[n]` = Np³×3 shapes (Np a power of two), level
+j = 1..nlev has 2^(ℓ_j) cells per side, ℓ_nlev = log2 Np, ℓ_j = ℓ_nlev − (nlev − j); ψ of a level = block average of the fine ψ (centre-of-mass preserving:
+mean(q + Σ Dⁿψ_n) is exactly the coarse cell's mass-weighted mean position).  `patches[j]` for j = 2..nlev: `(lo, hi)` 0-based half-open cell range
+(tuples of 3) of level j in ITS OWN cell indices, nested in 2× the previous one.  Level 1 is the full periodic box.
+"""
+function nested_from_unigrid(psi::Vector{<:AbstractArray{Float64,4}}, L::Real; q_ref, nlev::Int, patches, root_start::NTuple{3,Int}=(0, 0, 0))
+    Np = size(psi[1], 1); lfine = round(Int, log2(Np)); 2^lfine == Np || error("Np must be a power of two")
+    length(patches) == nlev - 1 || error("need nlev−1 patches")
+    pieces = Any[]
+    for j in 1:nlev
+        lev = lfine - (nlev - j); nl = 2^lev; b = Np ÷ nl
+        avg = [reshape(sum(reshape(P, b, nl, b, nl, b, nl, 3); dims=(1, 3, 5)), nl, nl, nl, 3) ./ b^3 for P in psi]
+        if j == 1
+            lo = root_start; n = (nl, nl, nl)
+        else
+            lo, hi = patches[j-1]; n = hi .- lo
+        end
+        ids = ntuple(a -> mod.(lo[a] .+ (0:n[a]-1), nl) .+ 1, 3)      # true-frame cell indices (wrapping allowed)
+        child = nothing
+        if j < nlev
+            clo, chi = patches[j]
+            c_lo = ntuple(a -> mod(clo[a] ÷ 2 - lo[a], nl), 3); c_hi = ntuple(a -> c_lo[a] + (chi[a] - clo[a]) ÷ 2, 3)
+            (all(clo .% 2 .== 0) && all(chi .% 2 .== 0) && all(c_hi .<= n)) || error("patch $(j+1) not nested in patch $j (even-aligned, inside)")
+            child = (c_lo, c_hi)
+        end
+        push!(pieces, (; level=lev, n=Tuple(n), start=Tuple(lo), child, psi=[Array(a[ids..., 1:3]) for a in avg]))
+    end
+    return _nested_assemble(L, pieces[1].level, q_ref, pieces)
+end
+
+"""
+    music_level_center(m, l; near) -> NTuple{3,Float64}
+
+Centre (Mpc/h, true box frame) of the interior block of level `l`, unwrapped to the periodic image nearest to `near` (default: the box centre).  MUSIC quantises its refinement
+region to coarse cells, so the finest patch is NOT centred exactly on `ref_center` (up to ~a levelmin cell in some axes): take the target `q_ref` from here
+(or check that zone S still fits) before `nested_sources`.
+"""
+function music_level_center(m::MusicFields, l::Integer; near=nothing)
+    lev = music_level(m, l); dx = m.boxlength / 2^l; st = music_true_start(m, l)
+    c = ntuple(a -> (st[a] + lev.n[a] / 2) * dx, 3)
+    nr = near === nothing ? ntuple(_ -> m.boxlength / 2, 3) : Tuple(near)
+    return ntuple(a -> c[a] - m.boxlength * round((c[a] - nr[a]) / m.boxlength), 3)
+end
+
+"Tiling check: Σ V = L³ to rounding (own cells of all levels partition the periodic box); returns the relative error."
+nested_check_tiling(s::NestedSources) = abs(sum(s.V) / s.L^3 - 1)
+
+"""
+    nested_mean_psi(s::NestedSources, R) -> 3×order
+
+Volume-weighted mean of ψ_n over the elements with centre distance |qrel| < R (the frame x_c(D) = q_ref + Σ Dⁿ m_n of the V-weighted LPT centre of mass
+of the region).  Use it on the INSIDE run's sources (finest levels) to take the frame from the inside, or on the outside run for the filtered frame.
+"""
+function nested_mean_psi(s::NestedSources, R::Real)
+    m = zeros(3, s.order); Vt = 0.0
+    for e in 1:length(s)
+        r2 = s.qrel[1, e]^2 + s.qrel[2, e]^2 + s.qrel[3, e]^2
+        r2 < R^2 || continue
+        Vt += s.V[e]
+        for o in 1:s.order, c in 1:3
+            m[c, o] += s.V[e] * s.psi[o][c, e]
+        end
+    end
+    Vt > 0 || error("nested_mean_psi: no element within R = $R")
+    return m ./ Vt
 end

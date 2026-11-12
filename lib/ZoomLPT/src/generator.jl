@@ -707,6 +707,9 @@ properties `zs, L, l_max, R_out, t_out, R_proj, mesh_factor, deconv, assign_orde
 inner_idx, inner_w, rem_idx, rem_w, Np`.  Used by `far_field` (LPT positions) and by the oracle zoom (parent
 N-body positions).
 """
+# `profile_norm` property (nested sources): normalise the analytic profile to the discrete weight sum; ZoomSetup has none (unchanged behaviour)
+_profile_norm(S) = hasproperty(S, :profile_norm) ? S.profile_norm : false
+
 function far_field_core(S, Xrel::AbstractMatrix, xc::AbstractVector)
     zs = S.zs; L = S.L; V = zs.V
     # R_valid
@@ -734,6 +737,7 @@ function far_field_core(S, Xrel::AbstractMatrix, xc::AbstractVector)
     Xabs .-= L .* floor.(Xabs ./ L)
     rho = _assign_periodic(mod.(Xr .+ xc, L), S.rem_w, L, M, V, S.assign_order)
     prof = _profile_mesh(M, L, xc, S.R_out, S.t_out; R_S=zs.R_S, t=zs.t, order=S.assign_order)
+    _profile_norm(S) && (prof .*= sum(rho) / sum(prof))      # ADR-0007 production rule: analytic profile normalised to the discrete weight sum
     Φ = _poisson_periodic(rho, prof, L; deconv=S.deconv, order=S.assign_order)
     vals = _interp6(Φ, Xabs, L)
     a_rem = project_sphere(reshape(vals, nθ, nφ), R_proj; lmax=S.l_max)
@@ -764,6 +768,7 @@ function _image_correction(S, Xrel, xc, Xs, R_proj, nθ, nφ)
     c3 = xc .+ L
     prof = _profile_smooth(M3, 3L, c3, r -> _inner_profile(r, S.R_out, S.t_out, S.zs.R_S, S.zs.t),
                            ((S.R_out, S.t_out), (S.zs.R_S, S.zs.t)), S.assign_order)
+    _profile_norm(S) && (prof .*= sum(rho) / sum(prof))
     Φ3 = _poisson_periodic(rho, prof, 3L; deconv=false, order=S.assign_order)
     rhoL = zeros(M, M, M); profL = zeros(M, M, M)
     for k in 1:M3, j in 1:M3, i in 1:M3
@@ -936,4 +941,271 @@ function table_eval(t::ZoomTable, D::Real)
     tb = ChebTable(Y, t.domain[1], t.domain[2])
     v = tb(D); na = size(t.alm, 1)
     return v[1:na], v[na+1:na+3], v[na+4:na+6], v[na+7:na+9]
+end
+
+
+# ===========================================================================================================================
+# P2 (ADR-0008): hierarchical outside table — sources on MUSIC2's NESTED levels
+# ===========================================================================================================================
+# Inputs: `NestedSources` (musicfields.jl) of the OUTSIDE realisation (filtered transfer T·W, 1LPT + 2LPT runs), same descriptor/box as the inside.
+# Elements: the own cells of every level (cell volume V = dx_ℓ³, position q + Dψ₁ + D²ψ₂ at the cell centre), in Float64 coordinates RELATIVE to the
+# target q_ref.  Zones (Lagrangian distance s of the cell centre to q_ref, as for the lattice generator):
+#   N : s < R_N (= R_T of the hybrid; particles come from the inside run; no element in the table; its mean ψ_n give the frame),
+#   S : R_N ≤ s < R_S + t/2, weight W_S(s) → `/shell` (V·W_S, level by level),
+#   F : s > R_S − t/2, weight 1 − W_S.  Far field: direct interior multipole sum over all F elements with s < R_out (weights (1−W_S)·T_out, ALL levels),
+#       + mesh remainder of the F elements with weight (1−W_S)(1−T_out) (root level in practice; any level that reaches R_out − t_out/2 is deposited
+#       too and counted in `info.n_rem_nonroot`) and the image correction of the inner part, both on the periodic box L (PCS mesh, analytic profile
+#       NORMALISED TO THE DISCRETE WEIGHT SUM by default, the ADR-0007 production rule, so the hole is exactly mass-neutral).
+# Zone S must be covered by cells with dx ≤ h_top (the zoom's topgrid spacing): `nested_setup` errors otherwise (fix the MUSIC refinement region).
+
+export NestedSetup, nested_setup, generate_table_nested, far_field_nested, nested_positions
+
+"""
+    NestedSetup
+
+Everything needed to evaluate the nested far field at any D (the analogue of `ZoomSetup` for `NestedSources`).  Build with `nested_setup(src; ...)`.
+"""
+struct NestedSetup
+    src::NestedSources
+    L::Float64
+    h_top::Float64
+    R_N::Float64
+    R_S::Float64
+    t::Float64
+    R_out::Float64
+    t_out::Float64
+    l_max::Int
+    R_proj::Float64                    # 0 → chosen at generation (needs the mesh)
+    image_mesh::Int
+    normalize_profile::Bool
+    mean_psi::Matrix{Float64}          # 3×order
+    s::Vector{Float64}                 # Lagrangian distance of every element centre
+    idxN::Vector{Int}
+    idxS::Vector{Int}
+    wS::Vector{Float64}
+    idxF::Vector{Int}                  # elements with 1 − W_S > 0
+    wF::Vector{Float64}
+    inner_idx::Vector{Int}             # positions into idxF with (1−W_S) T_out > 0
+    inner_w::Vector{Float64}           # V-free weights (1−W_S) T_out
+    rem_idx::Vector{Int}
+    rem_w::Vector{Float64}             # (1−W_S)(1−T_out)
+    info::NamedTuple
+end
+
+# smallest distance from the target to the cube of side dx about `q` (per-axis clamp)
+@inline function _cell_dmin(q1, q2, q3, dx)
+    h = dx / 2
+    a = max(abs(q1) - h, 0.0); b = max(abs(q2) - h, 0.0); c = max(abs(q3) - h, 0.0)
+    return sqrt(a * a + b * b + c * c)
+end
+
+"""
+    nested_setup(src::NestedSources; R_N, w=nothing, R_S=nothing, h_top, t=4h_top, R_out=0.4L, t_out=0.05L, l_max=24, R_proj=0.0,
+                 image_mesh=48, mean_psi=nothing, normalize_profile=true) -> NestedSetup
+
+`R_S = R_N + w` (give either).  `h_top` = the zoom's topgrid spacing: every cell that touches zone S (distance to the target < R_S + t/2) must have
+dx ≤ h_top, else this throws with the offending level and distance (extend the finest MUSIC region).  `mean_psi` (3×order) overrides the frame
+(`nested_mean_psi` of the inside run); default = V-weighted mean over s < R_N of THIS (filtered) source.
+"""
+function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_top::Real, t=nothing, R_out=nothing, t_out=nothing,
+                      l_max::Int=24, R_proj::Real=0.0, image_mesh::Int=48, mean_psi=nothing, normalize_profile::Bool=true)
+    L = src.L
+    RS = R_S === nothing ? (w === nothing ? throw(ArgumentError("give w or R_S")) : R_N + w) : Float64(R_S)
+    tt = t === nothing ? 4 * Float64(h_top) : Float64(t)
+    Ro = R_out === nothing ? 0.4L : Float64(R_out)
+    to = t_out === nothing ? 0.05L : Float64(t_out)
+    R_N <= RS - tt / 2 + 1e-12 || throw(ArgumentError("need R_N ≤ R_S − t/2"))
+    Ro + to / 2 < L / 2 || throw(ArgumentError("R_out + t_out/2 must be < L/2"))
+    RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2: the inner part is empty/thin" RS tt Ro to
+    N = length(src)
+    s = Vector{Float64}(undef, N)
+    @inbounds for e in 1:N
+        s[e] = sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2)
+    end
+    # ---- zone S coverage by cells of spacing ≤ h_top
+    Rcov = RS + tt / 2
+    for (il, dx) in enumerate(src.level_dx)
+        dx <= h_top * (1 + 1e-9) && continue
+        o = src.level_offsets[il]
+        for e in o+1:o+src.level_sizes[il]
+            d = _cell_dmin(src.qrel[1, e], src.qrel[2, e], src.qrel[3, e], dx)
+            d < Rcov && error("nested_setup: level $(src.levels[il]) (dx = $(round(dx, sigdigits=4)) > h_top = $(round(h_top, sigdigits=4))) has an own cell " *
+                              "at distance $(round(d, sigdigits=4)) < R_S + t/2 = $(round(Rcov, sigdigits=4)) from the target: the finest outside level must cover zone S " *
+                              "(extend the MUSIC refinement region or lower the zone-S radius)")
+        end
+    end
+    idxN = findall(<(R_N), s)
+    isempty(idxN) && error("nested_setup: no element inside R_N = $R_N (the finest level does not resolve zone N)")
+    idxS = findall(x -> x >= R_N && x < RS + tt / 2, s)
+    wS = [taper_weight(s[e]; R=RS, t=tt) for e in idxS]
+    idxF0 = findall(>(RS - tt / 2), s)
+    wF0 = [1 - taper_weight(s[e]; R=RS, t=tt) for e in idxF0]
+    keep = wF0 .> 0
+    idxF = idxF0[keep]; wF = wF0[keep]
+    Tout = [taper_weight(s[e]; R=Ro, t=to) for e in idxF]
+    win = wF .* Tout; wrm = wF .* (1 .- Tout)
+    ii = findall(>(0), win); ir = findall(>(0), wrm)
+    mp = mean_psi === nothing ? nested_mean_psi(src, R_N) : Matrix{Float64}(mean_psi)
+    size(mp) == (3, src.order) || throw(ArgumentError("mean_psi must be 3×$(src.order)"))
+    nlev = length(src.levels)
+    cnt(idx) = [count(e -> src.li[e] == il, idx) for il in 1:nlev]
+    info = (; n_total=N, n_N=length(idxN), n_S=length(idxS), n_inner=length(ii), n_rem=length(ir),
+            per_level_own=copy(src.level_sizes), per_level_S=cnt(idxS), per_level_inner=cnt(idxF[ii]), per_level_rem=cnt(idxF[ir]),
+            n_rem_nonroot=count(e -> src.li[e] != 1, idxF[ir]), tiling_err=nested_check_tiling(src))
+    return NestedSetup(src, L, Float64(h_top), Float64(R_N), RS, tt, Ro, to, l_max, Float64(R_proj), image_mesh, normalize_profile, mp, s,
+                       idxN, idxS, wS, idxF, wF, ii, win[ii], ir, wrm[ir], info)
+end
+
+"Positions x_e(D) − x_c(D) (3×m, Float64) of the elements `idx`: qrel + Σ Dⁿ(ψ_n − m_n)."
+function nested_positions(NS::NestedSetup, idx::AbstractVector{Int}, D::Real)
+    src = NS.src; X = Matrix{Float64}(undef, 3, length(idx))
+    @inbounds for (a, e) in enumerate(idx), c in 1:3
+        v = src.qrel[c, e]; Dn = 1.0
+        for o in 1:src.order
+            Dn *= D
+            v += Dn * (src.psi[o][c, e] - NS.mean_psi[c, o])
+        end
+        X[c, a] = v
+    end
+    return X
+end
+
+# frame x_c(D), dx_c/dD, d²x_c/dD² (x_c = q_ref + Σ Dⁿ m_n)
+nested_frame(NS::NestedSetup, D::Real) = _frame_from_mean(NS.src.q_ref, NS.mean_psi, D)
+
+# nearest remainder element over a set of D (Float64): rmin for the R_zero / mesh rule
+function _nested_rmin(NS::NestedSetup, Ds)
+    rmin = NS.R_out - NS.t_out / 2
+    isempty(NS.rem_idx) && return rmin
+    ids = NS.idxF[NS.rem_idx]
+    for D in Ds
+        X = nested_positions(NS, ids, D)
+        rmin = min(rmin, sqrt(minimum(sum(abs2, X; dims=1))))
+    end
+    return rmin
+end
+_default_rproj_nested(Rz, R_S, R_N) = min(0.5 * (R_S + Rz), Rz - 0.25 * (Rz - R_N))
+
+# view of a NestedSetup with the property names `far_field_core` expects (zs.V = 1: the cell volumes are folded into the weights)
+struct _NestedCoreView
+    zs::NamedTuple
+    L::Float64; l_max::Int; R_out::Float64; t_out::Float64; R_proj::Float64
+    mesh_factor::Int; Np::Int
+    deconv::Bool; assign_order::Int; image_correction::Bool; image_mesh::Int
+    inner_idx::Vector{Int}; inner_w::Vector{Float64}; rem_idx::Vector{Int}; rem_w::Vector{Float64}
+    profile_norm::Bool
+end
+function _core_view(NS::NestedSetup, M::Int, R_proj::Real)
+    V = NS.src.V[NS.idxF]
+    zs = (; V=1.0, wF=NS.wF, R_S=NS.R_S, t=NS.t)
+    _NestedCoreView(zs, NS.L, NS.l_max, NS.R_out, NS.t_out, Float64(R_proj), M, 1, false, 4, true, NS.image_mesh,
+                    NS.inner_idx, V[NS.inner_idx] .* NS.inner_w, NS.rem_idx, V[NS.rem_idx] .* NS.rem_w, NS.normalize_profile)
+end
+
+"""
+    far_field_nested(NS::NestedSetup, D; M, R_proj=0) -> (alm, R_valid, info)
+
+CPU (Float64) far field of the nested sources at D, through `far_field_core` (same algorithm as the lattice generator): `M` = remainder-mesh nodes per side,
+`R_proj` = 0 → default from R_zero.  Small validation problems only.
+"""
+function far_field_nested(NS::NestedSetup, D::Real; M::Int, R_proj::Real=NS.R_proj)
+    hm = NS.L / M
+    Rp = Float64(R_proj)
+    if Rp <= 0
+        Rz = _nested_rmin(NS, (0.5, 1.0, D)) - sqrt(3.0) * 2 * hm
+        Rp = _default_rproj_nested(Rz, NS.R_S, NS.R_N)
+    end
+    cv = _core_view(NS, M, Rp)
+    Xrel = nested_positions(NS, NS.idxF, D)
+    xc = nested_frame(NS, D)[1]
+    return far_field_core(cv, Xrel, xc)
+end
+
+# GPU engine: implemented by ZoomLPTCUDAExt (`using CUDA`).  gpu_far_fields_nested(NS, Dn; mesh) -> (alm, Rv, info)
+function gpu_far_fields_nested end
+
+"""
+    generate_table_nested(NS::NestedSetup; N_t=16, Drange=(0.02, 1.0), Omega_m=0.31, device=:gpu, mesh=:auto, store_inside=false,
+                          cosmology=Dict(), provenance=Dict()) -> ZoomTable
+    generate_table(NS::NestedSetup; ...)    (same)
+
+The `zoomlpt-table/1` table of nested sources.  `/lpt` records the level layout of the shell (`level_offsets`, `level_sizes`, `level_dx` of zone-S elements per
+nested level, levelmin first); `criterion` carries the full hierarchy (`nest_levels`, `nest_dx`, `nest_own`, `nest_inner`, `nest_rem`, ... as vectors).
+`/shell/q` = q_ref + qrel (absolute, Float64); the Float64 relative positions are qrel = q − q_c, exact to ~1e-14 h⁻¹Mpc.
+`device = :gpu` (Float32, compensated sums; needs `using CUDA`) is the production path; `:cpu` is Float64 and for small validation problems only
+(mesh = M nodes per side, default 3·2^levelmin).
+"""
+function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31, device::Symbol=:gpu, mesh=:auto,
+                               store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
+                               filter_kc::Real=Inf, filter_n::Real=0.0)
+    src = NS.src; Dn = table_nodes(Drange[1], Drange[2], N_t)
+    xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
+    for (k, D) in enumerate(Dn)
+        xc[:, k], d1[:, k], d2[:, k] = nested_frame(NS, D)
+        lna[k] = _lna_of_D(D, Omega_m)
+    end
+    alm = zeros(nlm(NS.l_max), N_t); Rv = zeros(N_t); mesh_used = 0; Rp_used = 0.0
+    if device === :gpu
+        hasmethod(gpu_far_fields_nested, Tuple{NestedSetup,Vector{Float64}}) ||
+            error("ZoomLPT.gpu_far_fields_nested has no method: `using CUDA` to load the ZoomLPTCUDAExt extension")
+        alm, Rv, ginfo = gpu_far_fields_nested(NS, Dn; mesh)
+        mesh_used = ginfo.M; Rp_used = ginfo.R_proj
+    elseif device === :cpu
+        M = mesh === :auto ? 3 * 2^src.levelmin : Int(mesh)
+        hm = NS.L / M
+        Rp = NS.R_proj
+        if Rp <= 0
+            Rz = _nested_rmin(NS, (Dn[1], Dn[cld(N_t, 2)], Dn[end])) - sqrt(3.0) * 2 * hm
+            Rp = _default_rproj_nested(Rz, NS.R_S, NS.R_N)
+        end
+        for (k, D) in enumerate(Dn)
+            a, r, _ = far_field_nested(NS, D; M, R_proj=Rp)
+            alm[:, k] = a; Rv[k] = r
+        end
+        mesh_used = M; Rp_used = Rp
+    else
+        throw(ArgumentError("device must be :cpu or :gpu"))
+    end
+    order = src.order
+    function shell(idx, V)
+        ShellData(src.q_ref .+ src.qrel[:, idx], V, src.psi[1][:, idx],
+                  order >= 2 ? src.psi[2][:, idx] : zeros(3, length(idx)), Matrix{Float64}[])
+    end
+    sh = shell(NS.idxS, src.V[NS.idxS] .* NS.wS)
+    inside = store_inside ? shell(NS.idxN, src.V[NS.idxN]) : nothing
+    cosmo = Dict{String,Any}("Omega_m" => Float64(Omega_m), "boxsize" => NS.L, "Np" => 2^src.levelmin)
+    merge!(cosmo, Dict{String,Any}(string(k) => v for (k, v) in cosmology))
+    prov = Dict{String,Any}("generator" => "ZoomLPT.generate_table_nested (P2, ADR-0008)", "lpt" => "MUSIC2 nested levels, D-time",
+                            "device" => String(device))
+    merge!(prov, Dict{String,Any}(string(k) => v for (k, v) in provenance))
+    Qb = 4π * TaperProfile(NS.R_S, NS.t).Q
+    dQ_F = sum(src.V[NS.idxF] .* NS.wF) - (NS.L^3 - Qb)
+    crit = Dict{String,Any}("dQ_F" => dQ_F, "R_out" => NS.R_out, "t_out" => NS.t_out, "l_max" => NS.l_max, "mesh_factor" => mesh_used / 2^src.levelmin,
+                            "mesh_M" => mesh_used, "image_correction" => 1, "deconv" => 0, "assign_order" => 4, "R_proj_fixed" => Rp_used,
+                            "nested" => 1, "normalize_profile" => Int(NS.normalize_profile), "h_top" => NS.h_top, "device" => String(device),
+                            "nest_levels" => collect(src.levels), "nest_dx" => src.level_dx, "nest_own" => src.level_sizes,
+                            "nest_shell" => NS.info.per_level_S, "nest_inner" => NS.info.per_level_inner, "nest_rem" => NS.info.per_level_rem,
+                            "nest_n" => collect(Iterators.flatten(src.level_n)), "nest_start" => collect(Iterators.flatten(src.level_start)),
+                            "n_rem_nonroot" => NS.info.n_rem_nonroot, "mean_psi" => vec(NS.mean_psi))
+    shell_off = [0; cumsum(NS.info.per_level_S)[1:end-1]]
+    return ZoomTable(; cosmology=cosmo, provenance=prov, q_c=copy(src.q_ref), R_N=NS.R_N, R_S=NS.R_S, criterion=crit,
+                     taper_t=NS.t, filter_kind="supergauss", filter_n=Float64(filter_n), filter_kc=Float64(filter_kc),
+                     lpt_order=order, level_offsets=shell_off, level_sizes=NS.info.per_level_S, level_dx=copy(src.level_dx),
+                     D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
+                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside)
+end
+generate_table(NS::NestedSetup; kw...) = generate_table_nested(NS; kw...)
+
+"""
+    nested_mask(NS::NestedSetup; s_lo=-Inf, s_hi=Inf, keep_rem=false) -> NestedSetup
+
+Diagnostic copy of `NS` whose inner (direct-sum) set is restricted to elements with Lagrangian distance s_lo ≤ s < s_hi and whose remainder set is dropped
+unless `keep_rem`.  The direct part `a_direct` of the far field is linear in the inner weights, so the table of a masked setup splits the far field by the
+Lagrangian distance of its sources (near/far budget of the nested-vs-unigrid difference).
+"""
+function nested_mask(NS::NestedSetup; s_lo::Real=-Inf, s_hi::Real=Inf, keep_rem::Bool=false)
+    keep = [s_lo <= NS.s[NS.idxF[ia]] < s_hi for ia in NS.inner_idx]
+    return NestedSetup(NS.src, NS.L, NS.h_top, NS.R_N, NS.R_S, NS.t, NS.R_out, NS.t_out, NS.l_max, NS.R_proj, NS.image_mesh, NS.normalize_profile,
+                       NS.mean_psi, NS.s, NS.idxN, NS.idxS, NS.wS, NS.idxF, NS.wF, NS.inner_idx[keep], NS.inner_w[keep],
+                       keep_rem ? NS.rem_idx : Int[], keep_rem ? NS.rem_w : Float64[], NS.info)
 end

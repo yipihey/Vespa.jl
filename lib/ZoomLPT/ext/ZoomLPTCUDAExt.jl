@@ -1585,4 +1585,266 @@ function ZL.gpu_generate_table(f::ZL.LinearField; N_t::Int = 16, Drange = (0.02,
     return tab
 end
 
+# ================================================================================================
+# NESTED-SOURCE TABLE GENERATOR (P2, ADR-0008):  generate_table_nested(NS; device = :gpu)
+# ================================================================================================
+# Same far field as the lattice generator (direct interior sum, PCS remainder, image correction), but the sources are the own cells of MUSIC's nested levels,
+# i.e. an explicit element list with per-element volume weights instead of a lattice rebuilt from indices.
+#   host (Float64, exact):  tapers of the Lagrangian distance s  → weights  w_in = V (1−W_S) T_out,  w_rem = V (1−W_S)(1−T_out)  (V = dx_ℓ³ folded in),
+#                            positions relative to the target qrel (exact lattice integers) and the displacements relative to the frame, ψ_n − m_n.
+#   device (Float32):       per D node  x_e − x_c = (Qhi + (D A + D² B)) + Qlo,  Q = hi + lo split of the Float64 qrel (so the only rounding is the final one,
+#                            relative 6e-8 of the DISTANCE to the target, which is what the multipole sum needs at every depth);
+#                            direct sum → warp-per-chunk Kahan kernel (x̃ = x/ρ0);  PCS deposits of the remainder and of the inner set (image mesh) with atomics;
+#                            analytic profile on the mesh, optionally NORMALISED to the discrete weight sum (device Float64 reductions of the Float32 meshes);
+#                            CUFFT Poisson;  6-point Lagrange sphere sampling; the l ≤ l_max projection and the Chebyshev table stay on the host in Float64.
+struct NestSet
+    n::Int
+    Qh::CuMatrix{Float32}; Ql::CuMatrix{Float32}; A::CuMatrix{Float32}; B::CuMatrix{Float32}   # n×3
+    W::CuVector{Float32}        # V·w (this set's weight)
+    wF::CuVector{Float32}       # 1 − W_S (for R_valid)
+    X::CuMatrix{Float32}        # scratch: positions at the current D
+end
+
+function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, wF::Vector{Float64})
+    src = NS.src; n = length(ids)
+    q = Matrix{Float64}(undef, n, 3); A = similar(q); B = zeros(n, 3)
+    @inbounds for (a, e) in enumerate(ids), c in 1:3
+        q[a, c] = src.qrel[c, e]
+        A[a, c] = src.psi[1][c, e] - NS.mean_psi[c, 1]
+        src.order >= 2 && (B[a, c] = src.psi[2][c, e] - NS.mean_psi[c, 2])
+    end
+    src.order <= 2 || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂)")
+    Qh = Float32.(q); Ql = Float32.(q .- Float64.(Qh))
+    W = Float32.(src.V[ids] .* wvec)
+    return NestSet(n, CuArray(Qh), CuArray(Ql), CuArray(Float32.(A)), CuArray(Float32.(B)), CuArray(W), CuArray(Float32.(wF)), CUDA.zeros(Float32, n, 3))
+end
+_nest_free!(s::NestSet) = (for a in (s.Qh, s.Ql, s.A, s.B, s.W, s.wF, s.X); CUDA.unsafe_free!(a); end)
+
+function _nest_positions!(s::NestSet, D::Float64)
+    s.n == 0 && return s
+    d1 = Float32(D); d2 = Float32(D * D)
+    s.X .= (s.Qh .+ (d1 .* s.A .+ d2 .* s.B)) .+ s.Ql
+    return s
+end
+
+# (r_min over wF > 1e-3, r_min over all) for a positioned set
+function _nest_rmins(s::NestSet)
+    s.n == 0 && return Inf, Inf
+    r = sqrt.(s.X[:, 1] .^ 2 .+ s.X[:, 2] .^ 2 .+ s.X[:, 3] .^ 2)
+    rv = minimum(ifelse.(s.wF .> 1f-3, r, Inf32))
+    return Float64(rv), Float64(minimum(r))
+end
+
+# direct interior sum over an explicit element list (X: n×3 relative to x_c, W: volume-folded weights)
+function k_nest_direct!(partial, n, chunk, X, W, invrho, lmax, stride, ca, cb, fm, km)
+    lane = threadIdx().x - 1                 # = m
+    blk = blockIdx().x
+    accC = CuStaticSharedArray(Float32, 33 * 32)
+    accS = CuStaticSharedArray(Float32, 33 * 32)
+    cmpC = CuStaticSharedArray(Float32, 33 * 32)
+    cmpS = CuStaticSharedArray(Float32, 33 * 32)
+    sx = CuStaticSharedArray(Float32, 32); sy = CuStaticSharedArray(Float32, 32)
+    sz = CuStaticSharedArray(Float32, 32); sw = CuStaticSharedArray(Float32, 32)
+    base = lane * stride
+    @inbounds for l in 0:lmax
+        accC[base+l+1] = 0f0; accS[base+l+1] = 0f0; cmpC[base+l+1] = 0f0; cmpS[base+l+1] = 0f0
+    end
+    m = lane
+    start = (blk - 1) * chunk
+    stop = min(n, start + chunk)
+    ntile = cld(max(stop - start, 0), 32)
+    for tile in 0:ntile-1
+        idx = start + tile * 32 + lane + 1
+        @inbounds if idx <= stop
+            sx[lane+1] = X[idx, 1] * invrho; sy[lane+1] = X[idx, 2] * invrho; sz[lane+1] = X[idx, 3] * invrho; sw[lane+1] = W[idx]
+        else
+            sx[lane+1] = 1f0; sy[lane+1] = 0f0; sz[lane+1] = 0f0; sw[lane+1] = 0f0
+        end
+        sync_warp()
+        if m <= lmax
+            for q in 1:32
+                @inbounds begin
+                    w = sw[q]
+                    w == 0f0 && continue
+                    x = sx[q]; y = sy[q]; z = sz[q]
+                    r2 = x * x + y * y + z * z
+                    sinv = 1f0 / r2
+                    c = sqrt(sinv); sn = 0f0
+                    for mm in 1:m
+                        f = fm[mm+1] * sinv
+                        c0 = c; s0 = sn
+                        c = f * (x * c0 - y * s0)
+                        sn = f * (x * s0 + y * c0)
+                    end
+                    _kahan!(accC, cmpC, base + m + 1, w * c)
+                    m > 0 && _kahan!(accS, cmpS, base + m + 1, w * sn)
+                    if m < lmax
+                        k_ = km[m+1] * sinv * z
+                        v1c = k_ * c; v1s = k_ * sn
+                        _kahan!(accC, cmpC, base + m + 2, w * v1c)
+                        m > 0 && _kahan!(accS, cmpS, base + m + 2, w * v1s)
+                        pc2 = c; ps2 = sn; pc1 = v1c; ps1 = v1s
+                        for l in m+2:lmax
+                            i = li(l, m)
+                            a_ = ca[i] * sinv; b_ = cb[i] * sinv
+                            nc = a_ * z * pc1 - b_ * pc2
+                            _kahan!(accC, cmpC, base + l + 1, w * nc)
+                            pc2 = pc1; pc1 = nc
+                            if m > 0
+                                ns = a_ * z * ps1 - b_ * ps2
+                                _kahan!(accS, cmpS, base + l + 1, w * ns)
+                                ps2 = ps1; ps1 = ns
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        sync_warp()
+    end
+    if m <= lmax
+        @inbounds for l in m:lmax
+            partial[li(l, m), blk] = accC[base+l+1]
+            m > 0 && (partial[li(l, -m), blk] = accS[base+l+1])
+        end
+    end
+    return nothing
+end
+
+# PCS deposit of an explicit element list; mesh coordinate of element j = (i0 + u), u = X ihm + f0   (x_c/hm = i0 + f0)
+function k_nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    j = _tid()
+    j > n && return nothing
+    @inbounds begin
+        u1 = X[j, 1] * ihm + f01; u2 = X[j, 2] * ihm + f02; u3 = X[j, 3] * ihm + f03
+        _pcs3!(rho, M, i01, i02, i03, u1, u2, u3, W[j] * fac)
+    end
+    return nothing
+end
+
+_sum64(a) = Float64(mapreduce(Float64, +, a))
+
+# rho .+= c·(−profile) with c = Σρ/Σprofile  (profile normalised to the discrete weight sum) or c = 1
+function _nest_profile!(rho, M, hm, ic, fc, mode, edges, t, to, normalize::Bool)
+    pf = CUDA.zeros(Float32, M, M, M)
+    @cuda threads = 256 blocks = cld(M^3, 256) k_gen_profile!(pf, M, Float32(hm), ic[1], ic[2], ic[3], fc[1], fc[2], fc[3], mode, edges, t, to)
+    c = 1.0
+    if normalize
+        sp = -_sum64(pf); c = sp > 0 ? _sum64(rho) / sp : 1.0
+    end
+    rho .+= Float32(c) .* pf
+    CUDA.unsafe_free!(pf)
+    return c
+end
+
+"""
+    gpu_far_fields_nested(NS::NestedSetup, Dn; mesh = :auto) -> (alm, R_valid, info)
+
+Float32 device far field of nested sources at the D nodes `Dn` (see the section header).  `mesh` = `:auto` (the margin rule of the lattice generator, ≥ 8 cells
+between R_proj and the nearest remainder element, root level node-alignment avoided) or an Int M.
+"""
+function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh = :auto)
+    src = NS.src; L = NS.L; lmax = NS.l_max; V1 = 1.0
+    lmax <= 31 || error("GPU generator: l_max ≤ 31")
+    idF = NS.idxF
+    ii = NS.inner_idx; ir = NS.rem_idx
+    tm0 = time()
+    SI = _nest_set(NS, idF[ii], NS.inner_w, NS.wF[ii])
+    SR = _nest_set(NS, idF[ir], NS.rem_w, NS.wF[ir])
+    timers = Dict{Symbol,Float64}(:upload => time() - tm0)
+    tm(f, key) = (t0 = time(); r = f(); CUDA.synchronize(); timers[key] = get(timers, key, 0.0) + time() - t0; r)
+    # ---- mesh and projection radius (Float64 host statistics of the remainder over the D range)
+    rmin = ZL._nested_rmin(NS, (minimum(Dn), Dn[cld(length(Dn), 2)], maximum(Dn)))
+    Np0 = 2^src.levelmin
+    Rpfun = NS.R_proj > 0 ? NS.R_proj : (Rz -> ZL._default_rproj_nested(Rz, NS.R_S, NS.R_N))
+    M = mesh === :auto ? mesh_rule(rmin, Rpfun, L; R_out = NS.R_out, t_out = NS.t_out, Np = Np0, offset = 1.0) : Int(mesh)
+    hm = L / M
+    Rz0 = min(NS.R_out - NS.t_out / 2, rmin) - 2 * sqrt(3.0) * hm
+    R_proj = NS.R_proj > 0 ? NS.R_proj : ZL._default_rproj_nested(Rz0, NS.R_S, NS.R_N)
+    tab = ZL.harm_table(lmax)
+    ca = CuArray(Float32.(tab.ca)); cb = CuArray(Float32.(tab.cb)); fm = CuArray(Float32.(tab.fm)); km = CuArray(Float32.(tab.km))
+    nθ = 2lmax + 2; nφ = 4lmax + 4
+    Xs, _ = ZL.sphere_quadrature(R_proj, nθ, nφ)
+    Xs32 = CuArray(Float32.(Xs)); ns = nθ * nφ
+    vals = CUDA.zeros(Float32, ns)
+    solvers = Dict{Tuple{Int,Float64},Any}()
+    getsolver(M_, Lb) = get!(() -> _periodic_solver_dev(M_, Lb), solvers, (M_, Lb))
+    nD = length(Dn)
+    alm = zeros(ZL.nlm(lmax), nD); Rv = zeros(nD); infos = Any[]
+    rho0 = exp2(floor(log2(NS.R_S - NS.t / 2)))
+    edgesM = _edges(hm, NS.R_S, NS.t, NS.R_out, NS.t_out)
+    t32 = Float32(NS.t); to32 = Float32(NS.t_out)
+    for (kD, D) in enumerate(Dn)
+        xc = ZL.nested_frame(NS, D)[1]                  # absolute, Float64: only enters through its fractional mesh coordinate
+        _nest_positions!(SI, D); _nest_positions!(SR, D)
+        rvI, _ = _nest_rmins(SI); rvR, rminR = _nest_rmins(SR)
+        Rv[kD] = min(rvI, rvR)
+        R_zero = min(NS.R_out - NS.t_out / 2, rminR) - 2 * sqrt(3.0) * hm
+        R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero at D = $D (remainder mesh M = $M too coarse)")
+        # (i) direct sum
+        a_dir = zeros(ZL.nlm(lmax))
+        if SI.n > 0
+            chunk = 2048; nblk = cld(SI.n, chunk)
+            partial = CUDA.zeros(Float32, ZL.nlm(lmax), nblk)
+            stride = iseven(lmax + 1) ? lmax + 2 : lmax + 1
+            tm(:direct) do
+                @cuda threads = 32 blocks = nblk k_nest_direct!(partial, SI.n, chunk, SI.X, SI.W, Float32(1 / rho0), lmax, stride, ca, cb, fm, km)
+            end
+            raw = vec(sum(Float64.(Array(partial)); dims = 2)); CUDA.unsafe_free!(partial)
+            for l in 0:lmax, m in -l:l
+                sc = (m == 0 ? 1.0 : sqrt(2.0)) * rho0^(-(l + 1))
+                a_dir[ZL.lm_index(l, m)] = -V1 / (4π) * sc * raw[ZL.lm_index(l, m)]
+            end
+        end
+        # (ii) remainder
+        ic = floor.(Int, xc ./ hm); fc = Float32.(xc ./ hm .- ic)
+        ihm = Float32(1 / hm)
+        rho = CUDA.zeros(Float32, M, M, M)
+        tm(:dep_rem) do
+            SR.n > 0 && @cuda threads = 256 blocks = cld(SR.n, 256) k_nest_dep!(rho, M, SR.n, SR.X, SR.W, ihm, fc[1], fc[2], fc[3], ic[1], ic[2], ic[3], Float32(1 / hm^3))
+        end
+        tm(:profile_rem) do
+            _nest_profile!(rho, M, hm, ic, fc, 1, edgesM, t32, to32, NS.normalize_profile)
+        end
+        sol = getsolver(M, L)
+        tm(:fft_rem) do; solve_periodic!(rho, sol, rho); end
+        tm(:sample_rem) do
+            @cuda threads = 128 blocks = cld(ns, 128) k_sphere1!(vals, rho, Xs32, ns, ic[1], ic[2], ic[3], fc[1], fc[2], fc[3], ihm, M)
+        end
+        a_rem = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), R_proj; lmax)
+        CUDA.unsafe_free!(rho)
+        # (iii) image correction of the inner part
+        a_img = zeros(ZL.nlm(lmax))
+        if SI.n > 0
+            Mi = NS.image_mesh; M3 = 3Mi; hmi = L / Mi; ihmi = Float32(1 / hmi)
+            c3 = xc .+ L
+            i3 = floor.(Int, c3 ./ hmi); f3 = Float32.(c3 ./ hmi .- i3)
+            rho3 = CUDA.zeros(Float32, M3, M3, M3)
+            tm(:img) do
+                @cuda threads = 256 blocks = cld(SI.n, 256) k_nest_dep!(rho3, M3, SI.n, SI.X, SI.W, ihmi, f3[1], f3[2], f3[3], i3[1], i3[2], i3[3], Float32(1 / hmi^3))
+                _nest_profile!(rho3, M3, hmi, i3, f3, 2, _edges(hmi, NS.R_S, NS.t, NS.R_out, NS.t_out), t32, to32, NS.normalize_profile)
+                s3 = getsolver(M3, 3L); sL = getsolver(Mi, L)
+                rhoL = CUDA.zeros(Float32, Mi, Mi, Mi)
+                rhoL .= dropdims(sum(reshape(rho3, Mi, 3, Mi, 3, Mi, 3); dims = (2, 4, 6)); dims = (2, 4, 6))
+                solve_periodic!(rho3, s3, rho3)
+                solve_periodic!(rhoL, sL, rhoL)
+                icc = floor.(Int, xc ./ hmi); fcc = Float32.(xc ./ hmi .- icc)
+                @cuda threads = 128 blocks = cld(ns, 128) k_sphere!(vals, rho3, rhoL, Xs32, ns, icc[1], icc[2], icc[3], fcc[1], fcc[2], fcc[3], ihmi, Mi)
+                CUDA.unsafe_free!(rho3); CUDA.unsafe_free!(rhoL)
+            end
+            a_img = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), R_proj; lmax)
+            if ZL.IMAGE_DIPOLE_FIX[]
+                pdip = [Float64(mapreduce((w, x) -> Float64(w) * Float64(x), +, SI.W, @view(SI.X[:, c]))) for c in 1:3]
+                ZL._add_image_dipole!(a_img, pdip, L)
+            end
+        end
+        alm[:, kD] = a_dir .+ a_rem .+ a_img
+        push!(infos, (; a_direct = a_dir, a_rem, a_img, R_zero))
+    end
+    CUDA.unsafe_free!(Xs32); CUDA.unsafe_free!(vals)
+    _nest_free!(SI); _nest_free!(SR); empty!(solvers)
+    timers[:total] = time() - tm0
+    return alm, Rv, (; M, R_proj, rmin, timers, infos, ninner = SI.n, nrem = SR.n)
+end
+
 end # module

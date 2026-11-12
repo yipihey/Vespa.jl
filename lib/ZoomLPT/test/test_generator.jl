@@ -270,6 +270,94 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
         end
         GEN_REPORT && println("table file bytes: ", filesize(path), "  shell elements: ", length(tab.shell.V))
     end
+    @testset "nested sources (P2, ADR-0008): bookkeeping without MUSIC" begin
+        # --- a fake two-level MUSIC hierarchy (levelmin 3, patch at level 4, domain shift, wrap-around) with analytic fields
+        L8 = 8.0; D0 = 0.1
+        mk(l, n, st, shift) = begin
+            fld = Dict{Symbol,Array{Float64,3}}()
+            nl = 2^l; dxl = L8 / nl
+            ix = [mod(st[1] + i - 1 - shift[1] * 2^(l - 3), nl) for i in 1:n[1]]    # true index
+            fld[:dx] = [(ix[i] + 0.5) * dxl / L8 * 1e-2 * D0 for i in 1:n[1], j in 1:n[2], k in 1:n[3]]
+            fld[:dy] = zeros(n...); fld[:dz] = zeros(n...); fld[:delta] = zeros(n...)
+            ZL.MusicLevel(l, (0, 0, 0), st, n, fld)
+        end
+        shift = (2, 0, 1)
+        lv3 = mk(3, (8, 8, 8), (0, 0, 0), shift)
+        lv4 = mk(4, (8, 6, 6), (6, 6, 6), shift)     # parent cells [3,7)×[3,6)×[3,6) (stored frame)
+        m = ZL.MusicFields(3, 4, L8, 4, shift, [lv3, lv4])
+        q_ref = [4.2, 4.0, 3.9]
+        src = ZL.nested_sources(m, nothing; q_ref, D=D0)
+        @test ZL.nested_check_tiling(src) < 1e-13
+        @test src.level_sizes == [8^3 - 4 * 3 * 3, 8 * 6 * 6]
+        # every element's true cell centre is recovered exactly from qrel (minimum image about q_ref)
+        for e in (1, 100, 400, length(src))
+            il = Int(src.li[e]); l = src.levels[il]; dxl = L8 / 2^l
+            x = src.q_ref .+ src.qrel[:, e]
+            @test all(abs.(src.qrel[:, e]) .<= L8 / 2 + 1e-12)
+            @test all(isapprox.(mod.(x ./ dxl .- 0.5, 1), 0; atol=1e-9) .| isapprox.(mod.(x ./ dxl .- 0.5, 1), 1; atol=1e-9))
+            # psi1 = L·dx/D0 evaluated at the TRUE x index: dx = (ix+½)dxl/L8·1e-2·D0  →  ψ1_x = (ix+½) dxl · 1e-2
+            ixt = mod(round(Int, (x[1] / dxl - 0.5)), 2^l)
+            @test src.psi[1][1, e] ≈ (ixt + 0.5) * dxl * 1e-2
+        end
+        # no element of level 3 lies under the level-4 patch; the patch cells are all present
+        lvl4 = findall(==(0x02), src.li)
+        @test length(lvl4) == 8 * 6 * 6
+        # --- restriction hierarchies of a unigrid field
+        sh2 = ZL.lpt_shapes(f; order=2)
+        src1 = ZL.nested_from_unigrid(sh2.psi, L; q_ref=q_c, nlev=1, patches=[])
+        src2 = ZL.nested_from_unigrid(sh2.psi, L; q_ref=q_c, nlev=2, patches=[((6, 6, 6), (26, 26, 26))])
+        src3 = ZL.nested_from_unigrid(sh2.psi, L; q_ref=q_c, nlev=3, patches=[((2, 2, 2), (14, 14, 14)), ((6, 6, 6), (26, 26, 26))])
+        @test ZL.nested_check_tiling(src3) < 1e-13 && ZL.nested_check_tiling(src2) < 1e-13
+        # volume-weighted ψ is conserved by the restriction (mass and CoM of the whole box)
+        for sr in (src2, src3), o in 1:2
+            @test isapprox(vec(sum(sr.psi[o] .* sr.V'; dims=2)), vec(sum(sh2.psi[o]; dims=(1, 2, 3))) .* h^3; atol=1e-9)
+        end
+        Sx = ZL.ZoomSetup(f; q_c, R_N=6.0, w=8.0, order=2, l_max=16, shapes=sh2)
+        zsx = Sx.zs
+        mkns(src) = ZL.nested_setup(src; R_N=6.0, w=8.0, h_top=h, R_out=Sx.R_out, t_out=Sx.t_out, t=zsx.t, l_max=16,
+                                    normalize_profile=false, mean_psi=Sx.mean_psi)
+        # zone-S coverage check: the coarse level may not reach into zone S
+        @test_throws ErrorException ZL.nested_setup(ZL.nested_from_unigrid(sh2.psi, L; q_ref=q_c, nlev=2, patches=[((10, 10, 10), (22, 22, 22))]);
+                                                    R_N=6.0, w=8.0, h_top=h, t=zsx.t, l_max=16)
+        NS1 = mkns(src1); NS2 = mkns(src2); NS3 = mkns(src3)
+        @test NS3.info.n_rem_nonroot >= 0 && NS3.info.n_N == length(zsx.idxN) && NS3.info.n_S == length(zsx.idxS)
+        @test NS3.mean_psi ≈ Sx.mean_psi
+        res = Dict{Int,Float64}()
+        for D in (0.04, 1.0)
+            alm_u, Rv_u, info_u = ZL.far_field(Sx, D)
+            xc, = ZL.frame_center(Sx, D)
+            pts = (zsx.q[:, zsx.idxN] .+ ZL.displacement(Sx.shapes, zsx.idxN, D)) .- xc
+            g_u = ZL.eval_accel(alm_u, pts); rg(g) = sqrt(mean(sum(abs2, g; dims=1)))
+            # (b) a one-level hierarchy IS the unigrid field: same table to rounding
+            alm1, Rv1, _ = ZL.far_field_nested(NS1, D; M=3Np, R_proj=info_u.R_proj)
+            @test maximum(abs, alm1 .- alm_u) < 1e-9 * maximum(abs, alm_u) && Rv1 ≈ Rv_u
+            # (c) restriction error ~ (cell size)²: dx_root = 4 within 5e-3, ratio dx 8/4 in [2.5, 5]
+            e = Float64[]
+            for NS in (NS2, NS3)
+                alm, = ZL.far_field_nested(NS, D; M=3Np, R_proj=info_u.R_proj)
+                push!(e, rg(ZL.eval_accel(alm, pts) .- g_u) / rg(g_u))
+            end
+            GEN_REPORT && println("nested vs unigrid D=$D: dx_root=4 → $(e[1]), dx_root=8 → $(e[2])")
+            @test e[1] < 5e-3 && 2.5 < e[2] / e[1] < 5
+            # mass-neutral profile normalisation changes the table only by the (small) discrete-vs-analytic mismatch
+            NS2n = ZL.nested_setup(src2; R_N=6.0, w=8.0, h_top=h, R_out=Sx.R_out, t_out=Sx.t_out, t=zsx.t, l_max=16, normalize_profile=true, mean_psi=Sx.mean_psi)
+            almn, = ZL.far_field_nested(NS2n, D; M=3Np, R_proj=info_u.R_proj)
+            @test rg(ZL.eval_accel(almn, pts) .- ZL.eval_accel(ZL.far_field_nested(NS2, D; M=3Np, R_proj=info_u.R_proj)[1], pts)) / rg(g_u) < 5e-2
+        end
+        # linearity of the direct part in the inner set (near/far budget masks)
+        nm1 = ZL.nested_mask(NS3; s_hi=14.0); nm2 = ZL.nested_mask(NS3; s_lo=14.0)
+        _, _, ia = ZL.far_field_nested(NS3, 0.5; M=3Np, R_proj=10.0)
+        a1 = ZL.far_field_nested(nm1, 0.5; M=3Np, R_proj=10.0)[3].a_direct; a2 = ZL.far_field_nested(nm2, 0.5; M=3Np, R_proj=10.0)[3].a_direct
+        @test a1 .+ a2 ≈ ia.a_direct
+        # table assembly and the level layout in /lpt
+        tabn = ZL.generate_table_nested(NS3; N_t=6, Drange=(0.05, 1.0), device=:cpu, mesh=3Np, store_inside=true)
+        @test tabn.level_sizes == NS3.info.per_level_S && sum(tabn.level_sizes) == length(tabn.shell.V) && tabn.level_offsets == [0; cumsum(tabn.level_sizes)[1:end-1]]
+        @test tabn.level_dx ≈ [8.0, 4.0, 2.0] && tabn.criterion["nested"] == 1
+        @test tabn.shell.V ≈ src3.V[NS3.idxS] .* NS3.wS
+        pth = joinpath(mktempdir(), "nest.h5"); ZL.write_table(pth, tabn); t2 = ZL.read_table(pth)
+        @test t2.level_sizes == tabn.level_sizes && t2.level_dx == tabn.level_dx && t2.alm == tabn.alm && t2.shell.q == tabn.shell.q
+        @test Dict(t2.criterion)["nest_own"] == src3.level_sizes
+    end
     GEN_REPORT && (open(get(ENV, "ZOOMLPT_GEN_REPORT_FILE", "/tmp/gen_report.txt"), "w") do io
         for k in sort(collect(keys(rep))); println(io, k, " = ", rep[k]); end
     end)

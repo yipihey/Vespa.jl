@@ -21,5 +21,11 @@ using Test
             proc = run(ignorestatus(cmd))
             proc.exitcode == 77 ? (@info "no functional GPU: skipped"; @test_skip false) : @test proc.exitcode == 0
         end
+        # P2: nested-source generator, GPU vs CPU
+        cmdn = `$(Base.julia_cmd()) -t 4 --project=$envdir $(joinpath(envdir, "..", "p2_nested", "test_gpu_nested.jl"))`
+        withenv("JULIA_CUDA_HARD_MEMORY_LIMIT" => "4GiB") do
+            proc = run(ignorestatus(cmdn))
+            proc.exitcode == 77 ? (@info "no functional GPU: skipped"; @test_skip false) : @test proc.exitcode == 0
+        end
     end
 end
