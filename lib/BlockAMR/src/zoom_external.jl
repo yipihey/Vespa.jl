@@ -1,0 +1,333 @@
+# zoom_external.jl — kernels for the ZoomLPT "outside" in an isolated BlockAMR domain (ADR-0007/0008 P3).
+# OPT-IN: no existing BlockAMR path calls anything here.
+#
+# Everything lives on the cell-centred N³ topgrid in BOX-NORMALISED CODE UNITS (box = 1, h = 1/N,
+# hier.box = 1): code length = physical / L, φ_code = Φ̂/L², a_code = g/L, v_code = p/L.
+#   * Φ_ext   = Σ_{l≥lmin} a_lm R_lm(x − x_c): interior multipole expansion of the outside LPT potential
+#               (harmonic inside the region ⇒ refined levels inherit it through their Dirichlet rings);
+#               coefficients are passed pre-scaled  ã_lm = a_lm L^{l−2} ρ0^l  so that R_lm(x̃), x̃ = x_code/ρ0,
+#               stays in Float32 range at l = 24 (the ZoomLPT GPU kernel does the same).
+#   * hole    = analytic potential/density of the taper profile δ = −W(r) (ZoomLPT `TaperProfile`), the
+#               −1 background of the isolated region; tabulated on the taper band, closed form inside/outside.
+#   * shell   = zone-S LPT elements x = q + Σ Dⁿψₙ (relative to x_c) with weights V·W_S, CIC-deposited.
+# R_lm: real solid harmonics, Racah normalisation (ZoomLPT multipoles.jl): flat index l²+l+m+1.
+
+@inline _li(l, m) = l * l + l + m + 1
+
+# ── CIC onto the cell-centred N³ grid (non-periodic; counts nodes closer than 2 cells to the edge) ──
+@inline function _cic_add!(rho, ux::Float32, uy::Float32, uz::Float32, w::Float32, N::Int32, bad)
+    gx = ux * N - 0.5f0; gy = uy * N - 0.5f0; gz = uz * N - 0.5f0
+    i0 = unsafe_trunc(Int32, floor(gx)); j0 = unsafe_trunc(Int32, floor(gy)); k0 = unsafe_trunc(Int32, floor(gz))
+    if i0 < Int32(2) || j0 < Int32(2) || k0 < Int32(2) || i0 > N - Int32(4) || j0 > N - Int32(4) || k0 > N - Int32(4) ||
+       !(isfinite(gx) & isfinite(gy) & isfinite(gz))
+        KA.@atomic bad[1] += Int32(1)
+        return nothing
+    end
+    fx = gx - Float32(i0); fy = gy - Float32(j0); fz = gz - Float32(k0)
+    for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
+        wt = w * (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
+        KA.@atomic rho[(i0 + c1) + N * ((j0 + c2) + N * (k0 + c3)) + Int32(1)] += wt
+    end
+    return nothing
+end
+
+@kernel function _cic_top_k!(rho, @Const(px), @Const(py), @Const(pz), @Const(m), fac::Float32, N::Int32, bad)
+    p = @index(Global)
+    @inbounds _cic_add!(rho, px[p], py[p], pz[p], m[p] * fac, N, bad)
+end
+
+"""
+    deposit_topgrid!(rho, parts, mass_code, N, bad) -> rho
+
+Non-periodic CIC deposit of the SoA `parts` (box-normalised positions) with per-particle code mass
+`mass_code` (= V/L³) onto the flat cell-centred `N³` grid; density in units of ρ̄ (weight mass·N³).
+`bad[1]` counts particles within 2 cells of the box edge (an isolated run must keep all mass inside).
+"""
+function deposit_topgrid!(rho, parts, mass_code, N::Int, bad)
+    fill!(rho, 0.0f0)
+    for r in ptile_ranges(length(parts.px))
+        _cic_top_k!(get_backend(rho))(rho, view(parts.px, r), view(parts.py, r), view(parts.pz, r),
+                                      view(mass_code, r), Float32(N)^3, Int32(N), bad; ndrange = length(r))
+    end
+    return rho
+end
+
+# ── zone-S shell: positions x_rel = qrel + dq + Σ_n D^n ψ_n (physical, rel. to x_c), u = (x_rel + cb·L)/L ──
+@kernel function _shell_dep_k!(rho, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32,
+                               pw1::Float32, pw2::Float32, pw3::Float32, pw4::Float32,
+                               o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad)
+    j = @index(Global)
+    @inbounds begin
+        v1 = qrel[1, j]; v2 = qrel[2, j]; v3 = qrel[3, j]
+        for o in Int32(1):nord
+            pw = o == 1 ? pw1 : o == 2 ? pw2 : o == 3 ? pw3 : pw4
+            v1 += pw * psi[1, j, o]; v2 += pw * psi[2, j, o]; v3 += pw * psi[3, j, o]
+        end
+        _cic_add!(rho, (v1 + o1) * invL, (v2 + o2) * invL, (v3 + o3) * invL, wv[j] * fac, N, bad)
+    end
+end
+
+"""
+    ShellData(qrel, psi, vw)
+
+Device zone-S elements: `qrel` (3×nS Float32, Lagrangian offset from q_c, physical), `psi` (3×nS×nord
+Float32, the Dⁿ displacement fields, nord ≤ 4), `vw` (nS Float32, volume × taper weight, physical (h⁻¹Mpc)³).
+"""
+struct ShellData{A2,A3,A1}
+    qrel::A2
+    psi::A3
+    vw::A1
+    nS::Int
+    nord::Int
+end
+
+"""
+    deposit_shell!(rho, sh, D, offset_phys, L, N, bad)
+
+CIC-deposit the zone-S elements at x = q + Σ Dⁿψₙ − x_c + `offset_phys` (the box-coordinate offset
+`dq + c_b·L`, host Float64 → Float32) with weights V·W_S, density in ρ̄ units (weight V W N³/L³).
+"""
+function deposit_shell!(rho, sh::ShellData, D::Real, offset_phys, L::Real, N::Int, bad)
+    fill!(rho, 0.0f0)
+    sh.nS == 0 && return rho
+    pw = ntuple(o -> Float32(D^o), 4)
+    _shell_dep_k!(get_backend(rho))(rho, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pw...,
+                                    Float32(offset_phys[1]), Float32(offset_phys[2]), Float32(offset_phys[3]),
+                                    Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad; ndrange = sh.nS)
+    return rho
+end
+
+# ── real solid harmonics, per-node accumulation Σ a_lm R_lm (no scratch: recurrence in l at fixed m) ──
+@kernel function _ext_pot_k!(φ, @Const(atil), @Const(ca), @Const(cb), @Const(fm), @Const(km),
+                             N::Int32, h::Float32, c1::Float32, c2::Float32, c3::Float32,
+                             invrho::Float32, Rev2::Float32, lmin::Int32, lmax::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    i = t0 % N; j = (t0 ÷ N) % N; k = t0 ÷ (N * N)
+    @inbounds begin
+        px = (Float32(i) + 0.5f0) * h - c1; py = (Float32(j) + 0.5f0) * h - c2; pz = (Float32(k) + 0.5f0) * h - c3
+        if px * px + py * py + pz * pz <= Rev2
+            x = px * invrho; y = py * invrho; z = pz * invrho
+            r2 = x * x + y * y + z * z
+            s = 0.0f0
+            cpc = 1.0f0; cps = 0.0f0          # R_{m-1,m-1}, R_{m-1,-(m-1)} (unnormalised recursion values)
+            for m in Int32(0):lmax
+                if m == Int32(0)
+                    rc = 1.0f0; rs = 0.0f0
+                else
+                    f = fm[m+1]
+                    s0 = m > Int32(1) ? cps : 0.0f0
+                    rc = f * (x * cpc - y * s0)
+                    rs = f * (x * s0 + y * cpc)
+                    if m == Int32(1); rc = f * x; rs = f * y; end
+                end
+                cpc = rc; cps = rs
+                # l = m, m+1, then three-term recurrence
+                lm1c = 0.0f0; lm1s = 0.0f0     # R_{l-2,m}
+                curc = rc; curs = rs           # R_{l-1... start at l = m
+                s2 = m == Int32(0) ? 1.0f0 : sqrt(2.0f0)
+                # l = m
+                if m >= lmin
+                    s += s2 * (atil[_li(m, m)] * curc + (m > Int32(0) ? atil[_li(m, -m)] * curs : 0.0f0))
+                end
+                if m < lmax
+                    kk = km[m+1]
+                    nc = kk * z * curc; ns = kk * z * curs      # l = m+1
+                    lm1c = curc; lm1s = curs; curc = nc; curs = ns
+                    l1 = m + Int32(1)
+                    if l1 >= lmin
+                        s += s2 * (atil[_li(l1, m)] * curc + (m > Int32(0) ? atil[_li(l1, -m)] * curs : 0.0f0))
+                    end
+                    for l in (m+Int32(2)):lmax
+                        idx = _li(l, m)
+                        nc = ca[idx] * z * curc - cb[idx] * r2 * lm1c
+                        ns = ca[idx] * z * curs - cb[idx] * r2 * lm1s
+                        lm1c = curc; lm1s = curs; curc = nc; curs = ns
+                        if l >= lmin
+                            s += s2 * (atil[idx] * curc + (m > Int32(0) ? atil[_li(l, -m)] * curs : 0.0f0))
+                        end
+                    end
+                end
+            end
+            φ[t] += s
+        end
+    end
+end
+
+"""
+    ExternalField(lmax, lmin, rho0, L)
+
+Device tables for [`add_external_potential!`](@ref): recurrence coefficients (from `ZoomLPT.harm_table`),
+the pre-scaled coefficient buffer and the scaling radius `rho0` (physical).
+"""
+mutable struct ExternalField{V}
+    lmax::Int
+    lmin::Int
+    rho0::Float64          # physical scaling radius
+    L::Float64
+    ca::V; cb::V; fm::V; km::V
+    atil::V
+end
+function ExternalField(be, tab, L::Real, rho0::Real; lmin::Int = 1)
+    lmax = tab.lmax
+    dv(x) = to_device(be, Float32.(x), Float32)
+    return ExternalField(lmax, lmin, Float64(rho0), Float64(L), dv(tab.ca), dv(tab.cb), dv(tab.fm), dv(tab.km),
+                         device_zeros(be, Float32, ((lmax + 1)^2,)))
+end
+
+"Upload physical coefficients `alm` (length (lmax+1)²) as ã_lm = a_lm L^{l−2} ρ0_code^l, ρ0_code = ρ0/L."
+function set_external_coefficients!(ef::ExternalField, alm::AbstractVector{<:Real})
+    nl = (ef.lmax + 1)^2
+    at = zeros(Float32, nl)
+    r0c = ef.rho0 / ef.L
+    for l in 0:ef.lmax, m in -l:l
+        i = _li(l, m)
+        i <= length(alm) && (at[i] = Float32(alm[i] * ef.L^(l - 2) * r0c^l))
+    end
+    copyto!(ef.atil, at)
+    return ef
+end
+
+"""
+    add_external_potential!(φ, N, ef, c_box, Rev)
+
+φ_code += Σ_{l=lmin}^{lmax} ã_lm R_lm((x − c)/ρ0) at the cell centres within code radius `Rev` of `c_box`
+(box-unit centre).  Nodes outside are untouched (the series diverges beyond the table's R_valid).
+"""
+function add_external_potential!(φ, N::Int, ef::ExternalField, c_box, Rev::Real)
+    _ext_pot_k!(get_backend(φ))(φ, ef.atil, ef.ca, ef.cb, ef.fm, ef.km, Int32(N), Float32(1 / N),
+                                Float32(c_box[1]), Float32(c_box[2]), Float32(c_box[3]),
+                                Float32(ef.L / ef.rho0), Float32(Rev^2), Int32(ef.lmin), Int32(ef.lmax); ndrange = N^3)
+    return φ
+end
+
+# ── taper-profile hole: potential (tabulated on the band, closed form inside/outside) and density ──
+"""
+    ZoomHole
+
+Radial profile of the hole δ = −W(r): code radii `rl`, `ru` (taper band), `Q` (Φ = Q/r outside), Φ(rl), and a
+uniform table of (Φ, dΦ/dr) on [rl, ru] (cubic Hermite).  All in code units (φ_code = Φ̂/L²).
+"""
+struct ZoomHole{V}
+    rl::Float32; ru::Float32; Q::Float32; Phil::Float32
+    tabP::V; tabD::V
+    n::Int
+end
+function ZoomHole(be, rl, ru, Q, Phil, P::AbstractVector, Dv::AbstractVector)
+    return ZoomHole(Float32(rl), Float32(ru), Float32(Q), Float32(Phil), to_device(be, Float32.(P), Float32),
+                    to_device(be, Float32.(Dv), Float32), length(P))
+end
+
+@inline function _hole_phi(r::Float32, rl::Float32, ru::Float32, Q::Float32, Phil::Float32, tabP, tabD, n::Int32)
+    if r >= ru
+        return Q / r
+    elseif r <= rl
+        return Phil + (rl * rl - r * r) / 6.0f0
+    else
+        Δ = (ru - rl) / Float32(n - Int32(1))
+        s = (r - rl) / Δ
+        i = min(unsafe_trunc(Int32, floor(s)), n - Int32(2))
+        τ = s - Float32(i)
+        τ2 = τ * τ; τ3 = τ2 * τ
+        @inbounds begin
+            y0 = tabP[i+Int32(1)]; y1 = tabP[i+Int32(2)]; d0 = tabD[i+Int32(1)]; d1 = tabD[i+Int32(2)]
+        end
+        return (2τ3 - 3τ2 + 1.0f0) * y0 + (τ3 - 2τ2 + τ) * Δ * d0 + (-2τ3 + 3τ2) * y1 + (τ3 - τ2) * Δ * d1
+    end
+end
+@inline function _smootherstep32(x::Float32)
+    x <= 0.0f0 ? 0.0f0 : x >= 1.0f0 ? 1.0f0 : x * x * x * (x * (6.0f0 * x - 15.0f0) + 10.0f0)
+end
+
+@kernel function _hole_k!(φ, ρ, @Const(tabP), @Const(tabD), N::Int32, h::Float32, c1::Float32, c2::Float32, c3::Float32,
+                          rl::Float32, ru::Float32, Q::Float32, Phil::Float32, n::Int32, dopot::Bool, doden::Bool)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    i = t0 % N; j = (t0 ÷ N) % N; k = t0 ÷ (N * N)
+    @inbounds begin
+        px = (Float32(i) + 0.5f0) * h - c1; py = (Float32(j) + 0.5f0) * h - c2; pz = (Float32(k) + 0.5f0) * h - c3
+        r = sqrt(px * px + py * py + pz * pz)
+        if dopot
+            φ[t] += _hole_phi(max(r, 1.0f-12), rl, ru, Q, Phil, tabP, tabD, n)
+        end
+        if doden
+            w = 1.0f0 - _smootherstep32((r - rl) / (ru - rl))      # taper weight, band [rl, ru]
+            ρ[t] += -w
+        end
+    end
+end
+
+"φ_code += Φ_hole(|x − c|) at every cell centre (the analytic −1 background of the isolated region)."
+function add_hole_potential!(φ, N::Int, hole::ZoomHole, c_box)
+    _hole_k!(get_backend(φ))(φ, φ, hole.tabP, hole.tabD, Int32(N), Float32(1 / N), Float32(c_box[1]), Float32(c_box[2]),
+                             Float32(c_box[3]), hole.rl, hole.ru, hole.Q, hole.Phil, Int32(hole.n), true, false; ndrange = N^3)
+    return φ
+end
+"ρ += −W(|x − c|): the hole as a density (for the refined-level source `rho_ext`)."
+function add_hole_density!(ρ, N::Int, hole::ZoomHole, c_box)
+    _hole_k!(get_backend(ρ))(ρ, ρ, hole.tabP, hole.tabD, Int32(N), Float32(1 / N), Float32(c_box[1]), Float32(c_box[2]),
+                             Float32(c_box[3]), hole.rl, hole.ru, hole.Q, hole.Phil, Int32(hole.n), false, true; ndrange = N^3)
+    return ρ
+end
+
+# ── FD4 gradient + CIC gather on the topgrid (opt-in alternative to the native 2nd-order pool gather) ──
+@kernel function _fd4_k!(g1, g2, g3, @Const(φ), N::Int32, c::Float32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    i = t0 % N; j = (t0 ÷ N) % N; k = t0 ÷ (N * N)
+    @inbounds begin
+        ix(a) = clamp(a, Int32(0), N - Int32(1))
+        f(a, b, cc) = φ[ix(a) + N * (ix(b) + N * ix(cc)) + Int32(1)]
+        g1[t] = -c * (8.0f0 * (f(i + 1, j, k) - f(i - 1, j, k)) - (f(i + 2, j, k) - f(i - 2, j, k)))
+        g2[t] = -c * (8.0f0 * (f(i, j + 1, k) - f(i, j - 1, k)) - (f(i, j + 2, k) - f(i, j - 2, k)))
+        g3[t] = -c * (8.0f0 * (f(i, j, k + 1) - f(i, j, k - 1)) - (f(i, j, k + 2) - f(i, j, k - 2)))
+    end
+end
+@kernel function _cic_gather_k!(ax, ay, az, @Const(g1), @Const(g2), @Const(g3), @Const(px), @Const(py), @Const(pz), N::Int32)
+    p = @index(Global)
+    @inbounds begin
+        gx = px[p] * N - 0.5f0; gy = py[p] * N - 0.5f0; gz = pz[p] * N - 0.5f0
+        i0 = clamp(unsafe_trunc(Int32, floor(gx)), Int32(0), N - Int32(2))
+        j0 = clamp(unsafe_trunc(Int32, floor(gy)), Int32(0), N - Int32(2))
+        k0 = clamp(unsafe_trunc(Int32, floor(gz)), Int32(0), N - Int32(2))
+        fx = gx - Float32(i0); fy = gy - Float32(j0); fz = gz - Float32(k0)
+        sx = 0.0f0; sy = 0.0f0; sz = 0.0f0
+        for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
+            w = (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
+            idx = (i0 + c1) + N * ((j0 + c2) + N * (k0 + c3)) + Int32(1)
+            sx += w * g1[idx]; sy += w * g2[idx]; sz += w * g3[idx]
+        end
+        ax[p] = sx; ay[p] = sy; az[p] = sz
+    end
+end
+
+"""
+    gather_topgrid_fd4!(ax, ay, az, parts, φ, N, g1, g2, g3)
+
+a = −∇φ by the 4th-order centred difference on the flat `N³` topgrid, CIC-interpolated to the particles
+(the operator of the ZoomLPT reference PM; the native BlockAMR gather is the 2nd-order trilinear one).
+"""
+function gather_topgrid_fd4!(ax, ay, az, parts, φ, N::Int, g1, g2, g3)
+    be = get_backend(φ)
+    _fd4_k!(be)(g1, g2, g3, φ, Int32(N), Float32(N / 12); ndrange = N^3)
+    for r in ptile_ranges(length(parts.px))
+        _cic_gather_k!(be)(view(ax, r), view(ay, r), view(az, r), g1, g2, g3,
+                           view(parts.px, r), view(parts.py, r), view(parts.pz, r), Int32(N); ndrange = length(r))
+    end
+    return nothing
+end
+
+# shift all particle positions by a (box-unit) vector, wrapping into [0,1) (cells-mode recentring)
+@kernel function _pshift_k!(px, py, pz, s1::Float32, s2::Float32, s3::Float32)
+    p = @index(Global)
+    @inbounds begin
+        px[p] = px[p] + s1; py[p] = py[p] + s2; pz[p] = pz[p] + s3
+    end
+end
+function shift_particles!(parts, s)
+    for r in ptile_ranges(length(parts.px))
+        _pshift_k!(get_backend(parts.px))(view(parts.px, r), view(parts.py, r), view(parts.pz, r),
+                                          Float32(s[1]), Float32(s[2]), Float32(s[3]); ndrange = length(r))
+    end
+    return nothing
+end

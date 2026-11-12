@@ -18,10 +18,12 @@ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 [weakdeps]
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
+ZoomLPT = "1a2b3c4d-0015-4000-8000-000000000015"
 
 [extensions]
 BlockAMRCUDAExt = "CUDA"
 BlockAMRMetalExt = "Metal"
+BlockAMRZoomLPTExt = "ZoomLPT"
 
 [compat]
 KernelAbstractions = "0.9"

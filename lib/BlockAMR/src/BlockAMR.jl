@@ -59,6 +59,10 @@ export deposit_particles_level!, dm_from_parent!, gather_accel_particles!, parti
 export set_particle_tile!, particle_tile, ptile_ranges
 export global_from_level0!, compton_drag!
 export save_checkpoint, load_checkpoint
+# opt-in hybrid zoom (ADR-0008 P3)
+export zoom_spec, isolated_topgrid, isolated_solve!, IsolatedTopgrid, ExternalField, ZoomHole, ShellData, ZoomSpec, HybridZoom
+export add_external_potential!, set_external_coefficients!, add_hole_potential!, add_hole_density!, deposit_shell!, deposit_topgrid!
+export gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_step!, hybrid_run!, hybrid_positions, hybrid_momenta
 export memory_mode, set_memory_mode!, memory_report
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
@@ -160,5 +164,8 @@ include("gravity.jl")      # KDK half-kicks from the topgrid potential
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
 include("particles.jl")    # DM particles: per-level deposit + finest-level accel gather
 include("checkpoint.jl")   # root-boundary save/restore (topology+fields+scales+phi)
+include("isolated_topgrid.jl") # OPT-IN (ADR-0008 P3): isolated Hockney topgrid solve
+include("zoom_external.jl")    # OPT-IN: Φ_ext, taper hole, zone-S shell, FD4 gather
+include("zoom_hybrid.jl")      # OPT-IN: DM-only hybrid-zoom driver (frame + KDK)
 
 end # module BlockAMR
