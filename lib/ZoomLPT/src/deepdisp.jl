@@ -11,7 +11,41 @@
 # Frame-relative storage psi' = psi - V_l with V_l = psi_l at the cell containing the target (Float64, accumulated).  Lengths Mpc/h, delta at the level's D.
 module DeepDisp
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
-export harmfit_eval, harm_basis, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
+using StreamFFT
+export use_engine!, with_engine, harmfit_eval, harm_basis, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
+
+# ---- GPU / out-of-core FFT backend (StreamFFT).  `ENGINE[] === nothing` = the original FFTW reference path (unchanged).
+const ENGINE = Ref{Any}(nothing)
+"Nyquist convention of the solves: :zero (default, odd k-factors vanish on Nyquist planes; independent of the FFT half-axis, identical on CPU and GPU) or :legacy (original FFTW kx=+N/2 convention, CPU only)."
+const NYQUIST = Ref(:zero)
+"Route every FFT of the solver through a `StreamFFT.Engine` (or back to FFTW with `nothing`)."
+use_engine!(e) = (ENGINE[] = e; e)
+const PROF = Dict{String,Float64}()
+"Accumulate wall time of `expr` under `name` in `DeepDisp.PROF` (reset with `empty!(DeepDisp.PROF)`)."
+macro prof(name, ex)
+    quote
+        local t0 = time_ns(); local r = $(esc(ex)); PROF[$(esc(name))] = get(PROF, $(esc(name)), 0.0) + (time_ns() - t0) * 1e-9; r
+    end
+end
+function with_engine(f, e)
+    old = ENGINE[]; ENGINE[] = e
+    try; return f(); finally; ENGINE[] = old; end
+end
+
+function _poisson_stream(eng, s, n, pad, h, want, scale, filter)
+    N = n .+ 2pad; off = (pad, pad, pad)
+    ψ = zeros(n..., 3)
+    outs = Any[StreamFFT.Out(view(ψ, :, :, :, a); mult=StreamFFT.Mult(:grad, a; coef=scale, zeronyq=NYQUIST[] === :zero), off) for a in 1:3]
+    T = nothing
+    if want != :psi
+        T = zeros(n..., 6)
+        for (q, (a, b)) in enumerate(((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3)))
+            push!(outs, StreamFFT.Out(view(T, :, :, :, q); mult=StreamFFT.Mult(:tide, a, b; zeronyq=NYQUIST[] === :zero), off))
+        end
+    end
+    StreamFFT.spectral_apply!(eng, s, outs; P=N, off, h, filter)
+    return want == :psi ? (ψ,) : (ψ, T)
+end
 
 struct DLevel
     l::Int; start::NTuple{3,Int64}; n::NTuple{3,Int}; δ::Array{Float64,3}
@@ -68,7 +102,38 @@ function interp_mat(nf, nc, fstart, cstart, m)
     return W
 end
 interp_mats(fine, coarse, m) = ntuple(d -> interp_mat(fine.n[d], coarse.n[d], fine.start[d], coarse.start[d], m), 3)
+"Threaded, banded application of the three 1-D interpolation matrices (each row of W has m nonzeros): identical to the dense `apply3_dense` up to round-off, O(m) instead of O(nc) per output."
 function apply3(W, F)
+    FASTFIT[] || return apply3_dense(W, F)
+    function band(M)
+        nf = size(M, 1); lo = zeros(Int, nf); hi = zeros(Int, nf)
+        for i in 1:nf; nz = findall(!iszero, view(M, i, :)); lo[i] = first(nz); hi[i] = last(nz); end
+        return (lo, maximum(hi .- lo) + 1)
+    end
+    (l1, m1), (l2, m2), (l3, m3) = band(W[1]), band(W[2]), band(W[3])
+    nc1, nc2, nc3 = size(F); nf1, nf2, nf3 = size(W[1], 1), size(W[2], 1), size(W[3], 1)
+    A = Array{Float64}(undef, nf1, nc2, nc3)
+    Threads.@threads for k in 1:nc3
+        @inbounds for j in 1:nc2, i in 1:nf1
+            s = 0.0; for a in 0:m1-1; l = l1[i] + a; l <= nc1 && (s += W[1][i, l] * F[l, j, k]); end
+            A[i, j, k] = s
+        end
+    end
+    B = Array{Float64}(undef, nf1, nf2, nc3)
+    Threads.@threads for k in 1:nc3
+        @inbounds for j in 1:nf2
+            for i in 1:nf1; B[i, j, k] = 0.0; end
+            for a in 0:m2-1; l = l2[j] + a; l <= nc2 || continue; w = W[2][j, l]; @simd for i in 1:nf1; B[i, j, k] += w * A[i, l, k]; end; end
+        end
+    end
+    C = Array{Float64}(undef, nf1, nf2, nf3)
+    Threads.@threads for k in 1:nf3
+        Ck = view(C, :, :, k); fill!(Ck, 0.0)
+        @inbounds for a in 0:m3-1; l = l3[k] + a; l <= nc3 || continue; w = W[3][k, l]; @simd for q in 1:nf1*nf2; C[q + (k-1)*nf1*nf2] += w * B[q + (l-1)*nf1*nf2]; end; end
+    end
+    return C
+end
+function apply3_dense(W, F)
     nc1, nc2, nc3 = size(F); nf1, nf2, nf3 = size(W[1], 1), size(W[2], 1), size(W[3], 1)
     A = reshape(W[1] * reshape(F, nc1, :), nf1, nc2, nc3)
     B = permutedims(A, (2, 1, 3)); B = reshape(W[2] * reshape(B, nc2, :), nf2, nf1, nc3)
@@ -83,7 +148,8 @@ Zero-padded (isolated-like) spectral solve of lap phi = src on a patch with cell
 (psi (n,3), T (n,6)) for :psiT or (psi,) for :psi, where psi_k = i k src_k/k^2, T_ij,k = k_i k_j src_k/k^2.
 pad=0 with a periodic full box is the root solve.  `filter` (P7a) = function k -> B(k) multiplying the solution in Fourier space (scale-dependent growth components); nothing = unchanged.
 """
-function poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0, filter=nothing)
+poisson_all(args...; kw...) = @prof "fft_poisson" _poisson_all(args...; kw...)
+function _poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0, filter=nothing)
     n = size(src); N = n .+ 2pad
     s = copy(src)
     if taper > 0
@@ -94,6 +160,7 @@ function poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0, filter=nothi
             s .*= reshape(w, ntuple(k -> k == d ? n[d] : 1, 3))
         end
     end
+    ENGINE[] === nothing || return _poisson_stream(ENGINE[], s, n, pad, h, want, scale, filter)
     P = zeros(N...); P[pad+1:pad+n[1], pad+1:pad+n[2], pad+1:pad+n[3]] .= s
     F = rfft(P, [3, 1, 2])
     kx = 2π .* [i <= N[1] ÷ 2 + 1 ? i - 1 : i - 1 - N[1] for i in 1:N[1]] ./ (N[1] * h)
@@ -102,15 +169,17 @@ function poisson_all(src, h; pad=0, taper=0, want=:psiT, scale=1.0, filter=nothi
     crop(X) = X[pad+1:pad+n[1], pad+1:pad+n[2], pad+1:pad+n[3]]
     KX = reshape(kx, :, 1, 1); KY = reshape(ky, 1, :, 1); KZ = reshape(kz, 1, 1, :)
     K2 = KX .^ 2 .+ KY .^ 2 .+ KZ .^ 2
+    zq(k, Nd) = (v = copy(k); NYQUIST[] === :zero && iseven(Nd) && (v[Nd÷2+1] = 0.0); v)       # odd factors vanish on Nyquist planes (see NYQUIST)
+    KXo = reshape(zq(kx, N[1]), :, 1, 1); KYo = reshape(zq(ky, N[2]), 1, :, 1); KZo = reshape(zq(collect(kz), N[3]), 1, 1, :)
     G0 = F ./ ifelse.(K2 .== 0, Inf, K2)                       # F/k^2 with the k=0 mode removed
     filter === nothing || (G0 = G0 .* filter.(sqrt.(K2)))      # P7a: multiply by the growth-component filter B_i(k) (k = 0 is already removed)
     back(G) = crop(irfft(G, N[3], [3, 1, 2]))
     ψ = zeros(n..., 3)
-    ψ[:, :, :, 1] .= scale .* back(im .* KX .* G0); ψ[:, :, :, 2] .= scale .* back(im .* KY .* G0); ψ[:, :, :, 3] .= scale .* back(im .* KZ .* G0)
+    ψ[:, :, :, 1] .= scale .* back(im .* KXo .* G0); ψ[:, :, :, 2] .= scale .* back(im .* KYo .* G0); ψ[:, :, :, 3] .= scale .* back(im .* KZo .* G0)
     want == :psi && return (ψ,)
     T = zeros(n..., 6)
     T[:, :, :, 1] .= back(KX .* KX .* G0); T[:, :, :, 2] .= back(KY .* KY .* G0); T[:, :, :, 3] .= back(KZ .* KZ .* G0)
-    T[:, :, :, 4] .= back(KX .* KY .* G0); T[:, :, :, 5] .= back(KX .* KZ .* G0); T[:, :, :, 6] .= back(KY .* KZ .* G0)
+    T[:, :, :, 4] .= back(KXo .* KYo .* G0); T[:, :, :, 5] .= back(KXo .* KZo .* G0); T[:, :, :, 6] .= back(KYo .* KZo .* G0)
     return (ψ, T)
 end
 
@@ -130,8 +199,27 @@ Sfun(T) = (t = trT(T); t .^ 2 .- (T[:, :, :, 1] .^ 2 .+ T[:, :, :, 2] .^ 2 .+ T[
 """
 S = (tr T)^2 - tr T^2 on a periodic grid with the 3/2 rule (exact product of band-limited fields; matches DiscoDJNative).
 """
-function S_dealiased(T)
+S_dealiased(T) = @prof "fft_S32" _S_dealiased(T)
+function _S_dealiased(T)
     N = size(T, 1); M = 3N ÷ 2
+    if ENGINE[] !== nothing
+        eng = ENGINE[]; ET = typeof(eng).parameters[1]; Mg = (M, M, M)
+        U = [Array{ET}(undef, M, M, M) for _ in 1:6]
+        for q in 1:6
+            StreamFFT.spectral_apply!(eng, T[:, :, :, q], [StreamFFT.Out(U[q]; Q=Mg)]; P=(N, N, N))
+        end
+        S = similar(U[1])
+        Threads.@threads for k in 1:M
+            @inbounds for j in 1:M, i in 1:M
+                t = U[1][i, j, k] + U[2][i, j, k] + U[3][i, j, k]
+                S[i, j, k] = t * t - (U[1][i, j, k]^2 + U[2][i, j, k]^2 + U[3][i, j, k]^2 + 2 * (U[4][i, j, k]^2 + U[5][i, j, k]^2 + U[6][i, j, k]^2))
+            end
+        end
+        U = nothing
+        out = zeros(N, N, N)
+        StreamFFT.spectral_apply!(eng, S, [StreamFFT.Out(out; Q=(N, N, N))]; P=Mg)
+        return out
+    end
     function up(A)                                   # real N^3 -> real M^3 by spectral zero padding
         F = fft(A); G = zeros(ComplexF64, M, M, M)
         idx = [i <= N ÷ 2 ? i : M - (N - i)  for i in 1:N]    # positive freqs 0..N/2-1 first, negatives after
@@ -199,12 +287,24 @@ function harm_basis(D)
 end
 phimat(u, D) = (P = legmat(u, D); P .* sqrt.((2 .* (0:D) .+ 1) ./ 2)')       # orthonormal Legendre values (n_points x D+1)
 
+function tperm(A::Array{Float64,3}, perm)
+    FASTFIT[] || return permutedims(A, perm)
+    sz = size(A); dsz = (sz[perm[1]], sz[perm[2]], sz[perm[3]]); out = Array{Float64}(undef, dsz...)
+    st = (1, sz[1], sz[1] * sz[2]); sp = (st[perm[1]], st[perm[2]], st[perm[3]])
+    Threads.@threads for k in 1:dsz[3]
+        @inbounds for j in 1:dsz[2]
+            base = (k - 1) * sp[3] + (j - 1) * sp[2]; o = (k - 1) * dsz[1] * dsz[2] + (j - 1) * dsz[1]
+            for i in 1:dsz[1]; out[o + i] = A[base + (i - 1) * sp[1] + 1]; end
+        end
+    end
+    return out
+end
 function _evalcoef(C::AbstractArray{Float64,3}, Fx, Fy, Fz)                  # separable evaluation of a coefficient tensor on a grid
     D1 = size(C, 1)
     A = reshape(Fx * reshape(C, D1, :), size(Fx, 1), D1, D1)
-    A = permutedims(A, (2, 1, 3)); A = reshape(Fy * reshape(A, D1, :), size(Fy, 1), size(Fx, 1), D1); A = permutedims(A, (3, 2, 1))
+    A = tperm(A, (2, 1, 3)); A = reshape(Fy * reshape(A, D1, :), size(Fy, 1), size(Fx, 1), D1); A = tperm(A, (3, 2, 1))
     A = reshape(Fz * reshape(A, D1, :), size(Fz, 1), size(Fx, 1), size(Fy, 1))
-    return permutedims(A, (2, 3, 1))
+    return tperm(A, (2, 3, 1))
 end
 function _tensor(hb, c::AbstractVector)
     D = hb.D; C = zeros(D + 1, D + 1, D + 1)
@@ -212,6 +312,39 @@ function _tensor(hb, c::AbstractVector)
     return C
 end
 
+function _blend(wb, a, b)
+    out = similar(a); n = length(a); nt = Threads.nthreads(); ch = cld(n, 4nt)
+    Threads.@threads for c in 1:cld(n, ch)
+        @inbounds @simd for i in (c-1)*ch+1:min(n, c*ch); out[i] = wb[i] * a[i] + (1 - wb[i]) * b[i]; end
+    end
+    return out
+end
+"Use the batched design evaluation + cached design blocks + TSQR least squares (identical formulation, round-off differences only); false = the original per-column loop and pivoted QR."
+const FASTFIT = Ref(true)
+const DEBUG_FIT = Ref{Any}(nothing)
+const _DESIGN_CACHE = Dict{Any,Matrix{Float64}}()
+const _QR_CACHE = Dict{Any,Any}()
+"Evaluate, for every column k of the operator matrix Dm0 (coefficients in hb.idx order), the polynomial on the tensor grid Fg; returns (ngrid x nz), grid order x fastest."
+function _design_grid(hb, Dm0, Fg)
+    D1 = hb.D + 1; nz = size(Dm0, 2); nx, ny, nzz = size(Fg[1], 1), size(Fg[2], 1), size(Fg[3], 1)
+    C = zeros(D1, D1, D1, nz)
+    for (j, t) in enumerate(hb.idx); @views C[t[1]+1, t[2]+1, t[3]+1, :] .= Dm0[j, :]; end
+    X = reshape(Fg[1] * reshape(C, D1, :), nx, D1, D1, nz); C = nothing
+    X = permutedims(X, (2, 1, 3, 4)); X = reshape(Fg[2] * reshape(X, D1, :), ny, nx, D1, nz)
+    X = permutedims(X, (3, 2, 1, 4)); X = reshape(Fg[3] * reshape(X, D1, :), nzz, nx, ny, nz)
+    return reshape(permutedims(X, (2, 3, 1, 4)), nx * ny * nzz, nz)
+end
+"""
+Least squares for the harmonic fit.  Tall systems: unpivoted blocked Householder QR of [A y] (BLAS-3, multithreaded), then the column-pivoted, rank-revealing QR on the small n x n R factor only.
+Orthogonal transformations preserve all column norms and inner products, so this is the same pivoted-QR solution as qr(A, ColumnNorm()) \\ y (same pivot order and rank decision, to round-off) but ~10x faster.
+Normal equations (A'A + Cholesky) were rejected: cond(A) of the Legendre harmonic design is large and would be squared.
+"""
+function _lsq(A, y)
+    m, n = size(A)
+    (FASTFIT[] && m >= 2n) || return qr(A, ColumnNorm()) \ y
+    R = qr!(hcat(A, y)).R
+    return qr(R[1:n, 1:n], ColumnNorm()) \ R[1:n, n+1]
+end
 """
     harmfit_eval(Bpsi, BT, fpn, cstart, fstart, fn; D, rfit, r1, r2, nfit)
 Fit one harmonic Phi to the outside-field data on the footprint grid (`Bpsi` 3 arrays, `BT` 6 arrays (T11 T22 T33 T12 T13 T23) or `nothing`), restricted to the ball
@@ -245,27 +378,68 @@ function harmfit_eval(Bpsi, BT, fpn, cstart, fstart, fn, hc; D=16, rfit=0.9, r1=
     npt = count(mask); data = Vector{Vector{Float64}}()
     wpsi = 1 / (sqrt(mean(sum(abs2, B[cells...][mask]) for B in Bpsi)) + 1e-300)
     wT = BT === nothing ? 0.0 : 1 / (sqrt(mean(sum(abs2, B[cells...][mask]) for B in BT)) + 1e-300)
-    for (kind, q) in comps
-        Dm = kind == :psi ? ops(q, 0) * Z ./ sigma : -(ops(tpairs[q][1], 0) * ops(tpairs[q][2], 0) * Z) ./ sigma^2
-        w = kind == :psi ? wpsi : wT
-        G = Matrix{Float64}(undef, npt, nz)
-        for k in 1:nz
-            V = _evalcoef(_tensor(hb, view(Dm, :, k)), Fg[1], Fg[2], Fg[3])
-            G[:, k] = V[mask] .* w
+    ckey = (D, fpn, st)
+    midx = findall(vec(mask))
+    c = if FASTFIT[] && 3 * npt >= nz
+        # The design matrix (hence its QR factorisation) depends only on (D, fit grid, mask), NOT on the level's data or scale: the unit-scaled psi block G1 and T block G2 are factorised once and cached
+        # (most levels share one footprint size).  LSQ of [w1 G1; w2 G2] c = [w1 y1; w2 y2] with w1 = wpsi/sigma, w2 = wT/sigma^2 reduces to the (2n x n) system [w1 R1; w2 R2] c = [wpsi Q1'y1; wT Q2'y2] (the data weights carry no 1/sigma)
+        # (exact: the dropped components of Q'y do not depend on c), solved by the pivoted rank-revealing QR as before.
+        ent = get!(_QR_CACHE, (ckey, rfit, BT === nothing)) do
+            @prof "fit_design" begin
+                blk(kind, q) = begin
+                    Gf = get!(_DESIGN_CACHE, (ckey, kind, q)) do
+                        Dm0 = kind == :psi ? ops(q, 0) * Z : -(ops(tpairs[q][1], 0) * ops(tpairs[q][2], 0) * Z)
+                        _design_grid(hb, Dm0, Fg)
+                    end
+                    Gf[midx, :]
+                end
+                F1 = qr!(vcat([blk(:psi, q) for q in 1:3]...))
+                F2 = BT === nothing ? nothing : qr!(vcat([blk(:T, q) for q in 1:6]...))
+                empty!(_DESIGN_CACHE)
+                (; F1, R1 = F1.R, F2, R2 = F2 === nothing ? nothing : F2.R)
+            end
         end
-        push!(blocks, G)
-        push!(data, vec((kind == :psi ? Bpsi[q] : BT[q])[cells...][mask]) .* w)
+        length(_QR_CACHE) > 40 && (empty!(_QR_CACHE))
+        @prof "fit_lsq" begin
+            n = nz
+            y1 = vcat([vec(Bpsi[q][cells...][mask]) for q in 1:3]...)
+            z1 = (lmul!(ent.F1.Q', y1); y1[1:n])
+            w1 = wpsi / sigma
+            if BT === nothing
+                qr(w1 .* ent.R1, ColumnNorm()) \ (wpsi .* z1)
+            else
+                y2 = vcat([vec(BT[q][cells...][mask]) for q in 1:6]...)
+                z2 = (lmul!(ent.F2.Q', y2); y2[1:n])
+                w2 = wT / sigma^2
+                qr(vcat(w1 .* ent.R1, w2 .* ent.R2), ColumnNorm()) \ vcat(wpsi .* z1, wT .* z2)
+            end
+        end
+    else
+        @prof "fit_design" for (kind, q) in comps
+            Dm = kind == :psi ? ops(q, 0) * Z ./ sigma : -(ops(tpairs[q][1], 0) * ops(tpairs[q][2], 0) * Z) ./ sigma^2
+            w = kind == :psi ? wpsi : wT
+            Gl = Matrix{Float64}(undef, npt, nz)
+            for k in 1:nz
+                V = _evalcoef(_tensor(hb, view(Dm, :, k)), Fg[1], Fg[2], Fg[3])
+                Gl[:, k] = V[mask] .* w
+            end
+            push!(blocks, Gl)
+            push!(data, vec((kind == :psi ? Bpsi[q] : BT[q])[cells...][mask]) .* w)
+        end
+        A = vcat(blocks...); y = vcat(data...)
+        DEBUG_FIT[] === nothing || (DEBUG_FIT[] = (A, y))
+        @prof "fit_lsq" _lsq(A, y)
     end
-    A = vcat(blocks...); y = vcat(data...)
-    c = qr(A, ColumnNorm()) \ y
     q = Z * c
     # evaluate on the fine grid
+    PROF_t = time_ns()
     uf = ntuple(d -> [(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) / s for i in 0:fn[d]-1], 3)
     Ff = ntuple(d -> phimat(uf[d], D + 1), 3)
     rr = [sqrt(uf[1][i]^2 + uf[2][j]^2 + uf[3][k]^2) for i in 1:fn[1], j in 1:fn[2], k in 1:fn[3]]
     wb = [r <= r1 ? 1.0 : r >= r2 ? 0.0 : cos(π / 2 * (r - r1) / (r2 - r1))^2 for r in rr]
     psiH = [_evalcoef(_tensor(hb, hb.Dx * q ./ sigma), Ff...) , _evalcoef(_tensor(hb, hb.Dy * q ./ sigma), Ff...), _evalcoef(_tensor(hb, hb.Dz * q ./ sigma), Ff...)]
     TH = BT === nothing ? nothing : [_evalcoef(_tensor(hb, -(ops(tpairs[qq][1], 0) * ops(tpairs[qq][2], 0) * q) ./ sigma^2), Ff...) for qq in 1:6]
+    PROF["fit_evalfine"] = get(PROF, "fit_evalfine", 0.0) + (time_ns() - PROF_t) * 1e-9; PROF_t = time_ns()
     # data interpolation (order 4) of the footprint arrays for the outer cells
     fpl = DLevel(0, ntuple(d -> cstart[d], 3), fpn, zeros(fpn...)); fl = DLevel(0, fstart, fn, zeros(fn...))
     W = interp_mats(fl, fpl, 4)
@@ -274,8 +448,9 @@ function harmfit_eval(Bpsi, BT, fpn, cstart, fstart, fn, hc; D=16, rfit=0.9, r1=
         for d in 1:3; psiH[d] = psiH[d] .- af * hc .* reshape([(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) for i in 0:fn[d]-1], ntuple(k -> k == d ? fn[d] : 1, 3)); end
         TH === nothing || for q in 1:3; TH[q] = TH[q] .+ af; end
     end
-    psi = [wb .* psiH[j] .+ (1 .- wb) .* psiI[j] for j in 1:3]
-    T = BT === nothing ? nothing : [wb .* TH[j] .+ (1 .- wb) .* TI[j] for j in 1:6]
+    PROF["fit_interp"] = get(PROF, "fit_interp", 0.0) + (time_ns() - PROF_t) * 1e-9
+    psi = [_blend(wb, psiH[j], psiI[j]) for j in 1:3]
+    T = BT === nothing ? nothing : [_blend(wb, TH[j], TI[j]) for j in 1:6]
     return psi, T
 end
 
@@ -297,7 +472,8 @@ function deep_root(r::DLevel, L, c; filter=nothing)
     return DRes(r.l, r.start, r.n, ψ, V, T, ψ2, V2, S)
 end
 
-function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter=nothing, filter_B0=1.0)  # iso pad = padfrac*n
+deep_step(pr::DRes, args...; kw...) = @prof "deep_step_total" _deep_step(pr, args...; kw...)
+function _deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter=nothing, filter_B0=1.0)  # iso pad = padfrac*n
     h = L / 2.0^lv.l; p = pad === nothing ? round(Int, padfrac * maximum(lv.n)) : pad
     lo = ntuple(d -> Int(lv.start[d] ÷ 2 - plv.start[d]), 3); hi = ntuple(d -> lo[d] + lv.n[d] ÷ 2, 3)
     (all(lo .>= 0) && all(hi .<= plv.n) && all(iseven.(lv.start)) && all(iseven.(lv.n))) || error("level $(lv.l): footprint outside parent or odd start/size")
@@ -356,9 +532,10 @@ psi1, psi2 (nx,ny,nz,3), Mpc/h at D=1, frame-relative with psi_abs = psi + V, V 
 kw are passed to `deep_step` (hdeg, rfit, r1, r2, padfrac, sring_max, taper).
 `filter` (P7a, default nothing = unchanged) = k -> B_i(k): every solve multiplies by B_i, i.e. the provider returns the displacement of the scale-dependent growth component ψ^(i) (δ̂ B_i); use with `order=1`.
 """
-function deepdisp_provider(; order=2, filter=nothing, kw...)
+function deepdisp_provider(; order=2, filter=nothing, engine=nothing, kw...)
     state = Ref{Any}(nothing); lmin = Ref(0)
     return function (ld)
+      with_engine(engine === nothing ? ENGINE[] : engine) do
         # P6b: the solver works in MUSIC's STORED (domain-shifted) frame, in which every nested patch is contiguous (no wrap at the periodic boundary of the true frame, which a target within
         # a few tens of h^-1Mpc of the box edge does cross at the coarse levels).  stored start = true start + shift * 2^(level - levelmin) (mod 2^level); the root is already stored-layout with start 0
         # (the box is periodic and the root solve is translation invariant), so the results need no rolling back.
@@ -377,6 +554,7 @@ function deepdisp_provider(; order=2, filter=nothing, kw...)
         end
         state[] = (lv, res)
         return (res.ψ, order >= 2 ? res.ψ2 : nothing, copy(res.V), copy(res.V2))
+      end
     end
 end
 end # module

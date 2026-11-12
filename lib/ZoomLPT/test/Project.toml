@@ -5,6 +5,7 @@ HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+StreamFFT = "1a2b3c4d-0016-4000-8000-000000000016"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 ZoomLPT = "1a2b3c4d-0015-4000-8000-000000000015"
@@ -12,3 +13,4 @@ ZoomLPT = "1a2b3c4d-0015-4000-8000-000000000015"
 [sources]
 DiscoDJNative = {path = "../../../../DiscoDJ.jl/native/DiscoDJNative"}
 ZoomLPT = {path = ".."}
+StreamFFT = {path = "../../StreamFFT"}

@@ -1,0 +1,43 @@
+# StreamFFT tests.  CPU-reference semantics always; GPU paths A and B when CUDA is functional.
+#   julia --project=lib/ZoomLPT/scripts/gpufft -t 8 lib/StreamFFT/test/runtests.jl      (that environment has CUDA + StreamFFT)
+using Test, Random, LinearAlgebra, FFTW
+using StreamFFT
+const HAVE_GPU = try; @eval using CUDA; CUDA.functional(); catch; false; end
+relerr(a, b) = norm(a .- b) / norm(b)
+
+@testset "StreamFFT" begin
+    @testset "kept_pairs" begin
+        @test StreamFFT.kept_pairs(8, 12, false) == [(1:4, 1:4), (6:8, 10:12)]
+        @test StreamFFT.kept_pairs(8, 8, true) == [(1:5, 1:5)]
+        @test StreamFFT.kept_pairs(12, 8, true) == [(1:4, 1:4)]
+    end
+    @testset "cpu engine = FFTW" begin
+        Random.seed!(1); A = randn(16, 12, 10); e = StreamFFT.Engine(Float64; path=:cpu)
+        @test relerr(rfft3(e, A), rfft(A)) < 1e-14
+        @test relerr(irfft3(e, rfft3(e, A), 16), A) < 1e-14
+    end
+    HAVE_GPU || (@info "no functional GPU: GPU StreamFFT tests skipped"; return)
+    mkouts(m, off) = [Out(zeros(m...); mult=Mult(:grad, 1; coef=0.7), off), Out(zeros(m...); mult=Mult(:tide, 1, 3), off),
+                      Out(zeros(m...); mult=Mult(:id), Q=(60, 72, 54), off=(15, 18, 13))]
+    for T in (Float64, Float32), path in (:A, :B)
+        tol = T == Float64 ? 1e-13 : 5e-6
+        @testset "$T path $path" begin
+            Random.seed!(2); N = 32; A = randn(N, N + 8, N - 4)
+            e = StreamFFT.Engine(T; budget=2^26, path, chunk=path == :B ? 5 : 0)
+            X = rfft3(e, A); @test relerr(X, rfft(A)) < tol; @test StreamFFT.last_path(e) == path
+            @test relerr(irfft3(e, X, N), A) < tol
+            C = randn(ComplexF64, N, N, N - 4); @test relerr(fft3(e, C), fft(C)) < tol; @test relerr(ifft3(e, fft3(e, C)), C) < tol
+            n = (20, 24, 18); P = (40, 48, 36); off = (10, 12, 9); src = randn(n...)
+            ref = mkouts(n, off); spectral_apply!(StreamFFT.Engine(Float64; path=:cpu), src, ref; P, off, h=0.37)
+            for prune in (true, false)
+                o = mkouts(n, off); e2 = StreamFFT.Engine(T; budget=2^27, path, prune, chunk=path == :B ? 7 : 0)
+                spectral_apply!(e2, src, o; P, off, h=0.37)
+                for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < tol; end
+            end
+        end
+    end
+    @testset "host-memory error" begin
+        e = StreamFFT.Engine(Float32; path=:B, host_budget=1000)
+        @test_throws ErrorException spectral_apply!(e, randn(Float32, 16, 16, 16), [Out(zeros(Float32, 16, 16, 16))])
+    end
+end

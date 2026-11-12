@@ -1,5 +1,5 @@
 # P1c/P1d (ADR-0008): nested displacement solver pieces.  No MUSIC, CPU, seconds.
-using Test, LinearAlgebra, Statistics, Random, FFTW
+using Test, LinearAlgebra, Statistics, Random, FFTW, StreamFFT
 import ZoomLPT
 const DD = ZoomLPT.DeepDisp
 
@@ -48,3 +48,27 @@ const DD = ZoomLPT.DeepDisp
     end
     @test sqrt(e / v) < 5e-3
 end
+
+# --- StreamFFT backend (P8 GPU port).  CPU semantics here; GPU paths A (in-core) and B (forced out-of-core) in a subprocess with the GPU environment (skipped without a GPU).
+@testset "deepdisp StreamFFT backend" begin
+    Random.seed!(5); N = 12; s = randn(N, N, N)
+    a = DD.poisson_all(s, 0.7; pad=4, taper=2)
+    b = DD.with_engine(StreamFFT.Engine(Float64; path=:cpu)) do; DD.poisson_all(s, 0.7; pad=4, taper=2); end
+    @test maximum(abs.(a[1] .- b[1])) / maximum(abs.(a[1])) < 1e-12 && maximum(abs.(a[2] .- b[2])) / maximum(abs.(a[2])) < 1e-12
+    T6 = randn(N, N, N, 6)
+    @test maximum(abs.(DD.S_dealiased(T6) .- DD.with_engine(() -> DD.S_dealiased(T6), StreamFFT.Engine(Float64; path=:cpu)))) < 1e-10
+    envdir = joinpath(@__DIR__, "..", "scripts", "gpufft"); script = joinpath(envdir, "test_gpu_deepdisp.jl")
+    smi = Sys.which("nvidia-smi"); free_mib = 0
+    if smi !== nothing
+        try; free_mib = parse(Int, strip(split(read(`$smi --query-gpu=memory.free --format=csv,noheader,nounits`, String), '\n')[1])); catch; end
+    end
+    if free_mib < 4096 || !isfile(joinpath(envdir, "Manifest.toml"))
+        @info "skipping GPU DeepDisp test" free_mib
+        @test_skip false
+    else
+        withenv("JULIA_CUDA_HARD_MEMORY_LIMIT" => "4GiB") do
+            @test success(pipeline(`$(Base.julia_cmd()) -t 4 --project=$envdir $script`; stdout=stdout, stderr=stderr))
+        end
+    end
+end
+
