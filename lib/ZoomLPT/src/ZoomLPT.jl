@@ -43,5 +43,7 @@ include("twofluid.jl")
 include("deepzoom.jl")
 # WP-E (zoom driver, oracle control, T1)
 include("zoom.jl")
+# P10 (ADR-0008): GPU periodic parent PM, in-core or chunked from pinned host memory
+include("pm_stream.jl")
 
 end # module

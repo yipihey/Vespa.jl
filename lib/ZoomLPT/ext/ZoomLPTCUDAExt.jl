@@ -1885,4 +1885,6 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     return alm, Rv, (; M, R_proj, rmin, timers, infos, ninner = SI.n, nrem = SR.n, alm_lattice = alm_lat)
 end
 
+include("pm_stream.jl")
+
 end # module
