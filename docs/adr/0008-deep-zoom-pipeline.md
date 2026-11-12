@@ -137,6 +137,25 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 3. **Choose `Drange` automatically from R_valid(D),** with zone-F sources kept outside the Eulerian zone-N radius.
 4. **At depth > ~25, the sources' ψ must come from the P1c nested correction solver,** not from MUSIC's displacements. `nested_sources` must accept ψ per level directly.
 
+### P1c result (2026-11-11, `P1_deep_ics.md` §P1c): the nested displacement solver is exact on short modes to level 48; the smooth tidal part is 3–25 % off
+**The solver (`DeepDisp`, P5 provider):** domain decomposition.
+- The root is spectral and periodic.
+- Each level adds an isolated zero-padded spectral solve of its own δ, plus a smooth "outside-source" field, the difference between the parent's field and the parent's own-footprint isolated solve, fitted by a degree-10 Legendre polynomial.
+- ψ₂ is built from the full tide on every level.
+- Everything is frame-relative.
+
+**Accuracy:**
+- **Root:** equals DiscoDJNative to 1e-15.
+- **Level 20, against MUSIC:** short modes to 1e-7–2e-6.
+- **Levels 33 and 48, against independent sub-cube boxes:** ψ₁ and the tide match as well as δ does.
+- **Roundoff:** none. 42 levels run in 45 s.
+
+**Open:** the smooth part, i.e. the tide-induced deformation from sources outside each patch, is good only to **3–8 % in ψ₁ and 10–25 % in ψ₂**. At depth it dominates ψ′, about 11 cells across the patch at L48.
+- **Not acceptable for production.**
+- **P1d** replaces the polynomial with a harmonic representation: a fitted harmonic χ, or exact interior multipoles with patches sized for convergence.
+- **Target:** ≤ 1e-3 (ψ₁) and ≤ 3e-3 (ψ₂) in the region used.
+- **Validation:** against a unigrid computation of the same universe across several nested levels.
+
 ### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
 **API:**
 - `DeepZoomSpec` and `prepare_deep_zoom(spec; workdir)` (`src/deepzoom.jl`, plus `scripts/p5_driver/`).
