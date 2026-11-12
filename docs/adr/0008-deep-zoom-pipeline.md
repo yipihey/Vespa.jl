@@ -629,7 +629,19 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 - (b) An internal consistency test: 5-tier against 2-tier of the same smaller microhalo, ~0.5 GPU-h.
 - (c) Proceed to the microhalo with self-consistency checks only.
 
+### P10. Depth validation: (a) an out-of-core-capable parent, then (b) an internal consistency test (decided 2026-11-12, T. Abel: "A then B. Feel free to use the full GPU.")
+**GPU budget:** the full A6000 (~44 GiB cap) for these runs, one job at a time with exclusive use.
+
+**(a) Parent:**
+- 1024³ periodic PANPHASIA box at L ≈ 0.5 h⁻¹Mpc, giving R_f ≥ 60 cells for a resolved target.
+- Same cosmology and physics as T4 (CLASS, ZeroRadiation = yes), z = 200 → 20.
+- A GPU PM built on StreamFFT: in-core where it fits (the 1024³ state of ~37 GB fits the full card), and chunked particle streaming from host memory otherwise. That is the general path, needed for 2048³.
+- Initial conditions and tables for 1024³ use StreamFFT Path B where device memory does not suffice.
+- **Comparison:** 3-tier hybrid (plus 2-tier and all-fine) in BlockAMR, against the parent, with criteria frozen before the runs.
+
+**(b) Internal consistency:** 5-tier against 2-tier hybrid of the same smaller microhalo, after (a).
+
 ## Constraints (standing)
-- Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
+- Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
 - Pass criteria are frozen before results, and only quantities the resolution can measure are frozen.
