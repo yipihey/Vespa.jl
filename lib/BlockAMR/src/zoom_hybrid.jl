@@ -66,6 +66,11 @@ mutable struct HybridZoom{H,P,S,I,V,A,B}
     mg::NamedTuple
     Wlog::Vector{NTuple{4,Float64}}   # (a, Wx, Wy, Wz) at every force evaluation
     xclog::Vector{NTuple{4,Float64}}
+    policy::Any           # BlockRefinementPolicy (dynamic regrid on the particle density) or nothing
+    regrid_every::Int
+    nstep::Int
+    fine_idx::Any         # device Int32 indices of the particles that drive refinement (e.g. the finest mass tier) or nothing = all
+    ldm::Int              # deepest level with a raw particle deposit; deeper levels inject the parent's dm
 end
 
 """
@@ -77,7 +82,7 @@ DM-only hybrid zoom state.  `x`, `p` (3×n Float64, WORLD coordinates / canonica
 """
 function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x, p, V, a0,
                     mode::Symbol = :frame, gradient::Symbol = :native, amr_levels::Int = 0, mg::NamedTuple = (;),
-                    phase = (0.0, 0.0, 0.0))
+                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing)
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
     gradient in (:native, :fd4) || error("gradient must be :native or :fd4")
     N = hier.nbase[1]; L = spec.L; be = hier.be
@@ -87,7 +92,7 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x,
                     z(), z(), z(), z(), z(), z(), z(),
                     device_zeros(be, Float32, (n,)), device_zeros(be, Float32, (n,)), device_zeros(be, Float32, (n,)),
                     device_zeros(be, Int32, (1,)), Float64(a0), zeros(3), zeros(3), zeros(3), 0.0, false, false,
-                    true, true, true, amr_levels, collect(Float64.(phase)), mg, NTuple{4,Float64}[], NTuple{4,Float64}[])
+                    true, true, true, amr_levels, collect(Float64.(phase)), mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm)
     D, xc, pf, gf, dq = spec.frame_state(a0)
     W = _window(hz, xc)
     u = [(x[c, j] - W[c]) / L for c in 1:3, j in 1:n]
@@ -97,7 +102,7 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x,
     hz.W .= W; hz.pf .= pf; hz.xc .= xc; hz.D = D; hz.started = true
     return HybridZoom(hier, parts, hz.mass, spec, iso, N, L, mode, gradient, hz.rho, hz.rhos, hz.rhoext, hz.φ, hz.g1, hz.g2, hz.g3,
                       hz.ax, hz.ay, hz.az, hz.bad, hz.a, hz.W, hz.pf, hz.xc, hz.D, false, true, true, true, true,
-                      amr_levels, hz.phase, mg, NTuple{4,Float64}[], NTuple{4,Float64}[])
+                      amr_levels, hz.phase, mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm)
 end
 
 "Box corner W(a) in world coordinates for expansion centre `xc`."
@@ -158,9 +163,13 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         for l in 1:min(hz.amr_levels, length(hier.levels) - 1)
             isempty(hier.levels[l+1].live) && continue
             refresh_phi_ghosts!(hier, l)
-            deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
+            if l <= hz.ldm
+                deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
+            else
+                dm_from_parent!(hier, l)
+            end
             solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
-                                    init = :warm, hz.mg...)
+                                    init = :parent, hz.mg...)
         end
     end
     if hz.gradient === :fd4
@@ -180,6 +189,16 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     a = hz.a; sp = hz.spec
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
+    if hz.policy !== nothing && hz.nstep % hz.regrid_every == 0
+        if hz.fine_idx === nothing
+            regrid!(hz.hier, hz.policy; parts = hz.parts, mass_code = hz.mass)
+        else
+            ix = hz.fine_idx; pt = hz.parts
+            fp = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix])
+            regrid!(hz.hier, hz.policy; parts = fp, mass_code = hz.mass[ix])
+        end
+    end
+    hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
     particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, k * sp.kick_factor(a, am))
     particles_drift!(hz.hier, hz.parts, sp.drift_factor(a, a_next))
