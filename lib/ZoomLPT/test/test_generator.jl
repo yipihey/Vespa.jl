@@ -234,7 +234,7 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
         for i in 1:30; v = randn(rng, 3); pts[:, i] = zs.R_N .* v ./ norm(v); end
         for D in (0.137, 0.52, 0.93)
             a_t, xc_t, d1_t, d2_t = ZL.table_eval(tab, D)
-            a_d, _, _ = ZL.far_field(S, D)
+            a_d = ZL.far_field(S, D)[1] .- ZL.far_field_lattice(S, D)[1]       # the table is lattice-subtracted (P6b)
             xc, d1, d2 = ZL.frame_center(S, D)
             g_d = ZL.eval_accel(a_d, pts); g_t = ZL.eval_accel(a_t, pts)
             e = maximum(norm.(eachcol(g_t .- g_d))) / sqrt(mean(sum(abs2, g_d; dims=1)))
@@ -361,4 +361,19 @@ const GEN_REPORT = get(ENV, "ZOOMLPT_GEN_REPORT", "0") == "1"
     GEN_REPORT && (open(get(ENV, "ZOOMLPT_GEN_REPORT_FILE", "/tmp/gen_report.txt"), "w") do io
         for k in sort(collect(keys(rep))); println(io, k, " = ", rep[k]); end
     end)
+end
+
+@testset "P6b lattice subtraction, unigrid generator (CPU)" begin
+    Np = 16; L = 16.0; h = L / Np
+    f = ZL.linear_field_from_seed(Np, L, k -> 20.0 * (k / 0.5)^(-1.5) * exp(-(k / 3.0)^2); seed=2)
+    q_c = fill(L / 2, 3)
+    S = ZL.ZoomSetup(f; q_c, R_N=3.0, w=2.0, t=4h, order=2, l_max=6, mesh_factor=3, image_correction=true, image_mesh=24)
+    t0 = ZL.generate_table(S; N_t=3, Drange=(0.05, 0.3), lattice_subtract=false)
+    t1 = ZL.generate_table(S; N_t=3, Drange=(0.05, 0.3))
+    @test t0.alm_lattice === nothing && size(t1.alm_lattice) == size(t1.alm)
+    @test t1.alm .+ t1.alm_lattice ≈ t0.alm
+    @test length(ZL.far_field_lattice(S, 0.2)[1]) == (6 + 1)^2
+    # a field with zero perturbation (D -> 0) has zero subtracted far field at every node
+    ts = ZL.generate_table(S; N_t=3, Drange=(1e-9, 2e-9))
+    @test maximum(abs, ts.alm) <= 1e-6 * maximum(abs, ts.alm_lattice)
 end

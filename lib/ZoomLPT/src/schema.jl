@@ -77,6 +77,8 @@ Base.@kwdef struct ZoomTable
     alm::Matrix{Float64}
     l_max::Int
     R_valid::Vector{Float64}
+    alm_lattice::Union{Nothing,Matrix{Float64}} = nothing   # ADR-0008 P6b: a_lm of the UNPERTURBED element lattice (Ψ = 0: same elements, weights, taper, evaluated at the same frame position/mesh alignment x_c(D)
+                                                            # and projection as `alm`), ALREADY SUBTRACTED from `alm` ((l_max+1)² × N_t; `alm + alm_lattice` is the raw far field).  `nothing` = not subtracted (old files).
     # shell
     shell::ShellData
     inside_lpt::Union{Nothing,ShellData} = nothing
@@ -250,6 +252,7 @@ function write_table(path::AbstractString, t::ZoomTable)
         t.x_c_frame == "absolute" || (HDF5.attributes(g)["x_c_frame"] = String(t.x_c_frame))
         g = HDF5.create_group(f, "far")
         g["alm"] = t.alm; g["R_valid"] = t.R_valid; HDF5.attributes(g)["l_max"] = t.l_max
+        t.alm_lattice === nothing || (g["alm_lattice"] = t.alm_lattice)
         _write_shell!(f, "shell", t.shell, t.shell_q_frame, t.shell_psi_frame)
         t.inside_lpt === nothing || _write_shell!(f, "inside_lpt", t.inside_lpt, t.shell_q_frame, t.shell_psi_frame)
     end
@@ -303,7 +306,7 @@ function read_table(path::AbstractString; verify::Bool=true)
             domain=read(at["domain"]),
             x_c=read(f["frame"]["x_c"]), dx_c_dD=read(f["frame"]["dx_c_dD"]),
             frame_accel=read(f["frame"]["frame_accel"]),
-            alm=read(gfar["alm"]), l_max=Int(read(HDF5.attributes(gfar)["l_max"])), R_valid=read(gfar["R_valid"]),
+            alm=read(gfar["alm"]), alm_lattice=haskey(gfar, "alm_lattice") ? read(gfar["alm_lattice"]) : nothing, l_max=Int(read(HDF5.attributes(gfar)["l_max"])), R_valid=read(gfar["R_valid"]),
             shell=_read_shell(f["shell"]),
             inside_lpt=haskey(f, "inside_lpt") ? _read_shell(f["inside_lpt"]) : nothing,
             shell_q_frame=haskey(HDF5.attributes(f["shell"]), "q_frame") ? String(read(HDF5.attributes(f["shell"])["q_frame"])) : "absolute",

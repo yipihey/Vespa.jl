@@ -71,7 +71,7 @@ end
 # ---------------------------------------------------------------------------------------------------------------------------------------------
 @testset "deepzoom P6a: layout, relative interfaces, deep hierarchy (levels to 48)" begin
     L = 100.0; lmax = 48; dxf = L / 2.0^lmax
-    spec = ZL.DeepZoomSpec(; name="synthetic48", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=3, amr_footprint=false)
+    spec = ZL.DeepZoomSpec(; name="synthetic48", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, deepdisp_above=100, n_amr=3, amr_footprint=false)
     R_N = 30 * dxf; R_T = 2R_N; w = 1.1 * R_T
     lay = ZL.deep_zoom_layout(spec, R_N, w)
     @test lay.lmax == 48 && lay.l_top == 45 && lay.h_top ≈ 8dxf && lay.NB % 16 == 0 && lay.NB * lay.h_top ≥ 2.4 * lay.Rcov * (1 - 1e-12)
@@ -153,4 +153,41 @@ end
     @test ta2.x_c_frame == "absolute" && ta2.shell_psi_frame == "absolute"            # attrs absent in old-format files
     D = 0.04
     @test ZL.table_eval(tR, D)[2] ≈ ZL.table_eval(tA, D)[2] atol = 1e-12                # table_eval keeps returning the ABSOLUTE x_c
+end
+
+@testset "deepzoom P6b: P1d production rules and the lattice-subtracted table" begin
+    # --- P1d rules: root >= 128^3, pad >= 16, used radius <= 0.7 of the inscribed spheres (errors carry the numbers)
+    L = 100.0; lmax = 30; dxf = L / 2.0^lmax; R_N = 40dxf; R_T = 2R_N
+    sp = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lmax, n_amr=10, amr_footprint=false)
+    @test ZL.is_deep(sp, 30) && !ZL.is_deep(sp, 20)
+    lay = ZL.deep_zoom_layout(sp, R_N, 1.1R_T)
+    rc = ZL.deep_rules_check(sp, lmax; padding=lay.padding, G=lay.G, l_top=lay.l_top, Rcov=lay.Rcov, R_T=lay.R_T)
+    @test rc.ok && lay.padding >= 16 && rc.r_top <= 0.7 + 1e-12 && rc.r_in <= 0.7 + 1e-12
+    bad = ZL.deep_rules_check(sp, lmax; padding=8, G=lay.G, l_top=lay.l_top, Rcov=lay.Rcov, R_T=lay.R_T, throw_on_fail=false)
+    @test !bad.ok && any(occursin("padding 8 < margin pad 16", m) for m in bad.msgs)
+    G2 = copy(lay.G); G2[lay.l_top-sp.levelmin+1] = 1.1 * lay.Rcov
+    err = try; ZL.deep_rules_check(sp, lmax; padding=lay.padding, G=G2, l_top=lay.l_top, Rcov=lay.Rcov, R_T=lay.R_T); ""; catch e; sprint(showerror, e); end
+    @test occursin("P1d production rules violated", err) && occursin("finest outside level $(lay.l_top)", err) && occursin("> 0.7", err)
+    sp6 = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(1.0, 1.0, 1.0)), levelmin=6, levelmax=lmax, n_amr=3, amr_footprint=false)
+    err6 = try; ZL.deep_zoom_layout(sp6, R_N, R_T); ""; catch e; sprint(showerror, e); end
+    @test occursin("root level", err6) && occursin("levelmin = 6", err6)
+    # shallow hierarchies keep the old rule (no pad 16 / 0.7)
+    sps = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(1.0, 1.0, 1.0)), levelmax=18, n_amr=3, amr_footprint=false)
+    @test ZL.deep_zoom_layout(sps, 100 * L / 2.0^18, 300 * L / 2.0^18).padding >= 8
+    # --- lattice subtraction (CPU Float64: the unperturbed reference is the same arithmetic => exactly zero for the uniform lattice)
+    lm = 20; dxl = L / 2.0^lm; RN = 50dxl; RT = 2RN
+    spl = ZL.DeepZoomSpec(; name="s", descriptor="x", target=(; centre=(39.55, 33.5, 16.31)), levelmax=lm, n_amr=3, amr_footprint=false)
+    layl = ZL.deep_zoom_layout(spl, RN, RT)
+    ns = ZL.nested_synthetic(; L, lmax=lm, levelmin=7, E_f=layl.E_f, padding=layl.padding, order=2, bulk=[0.4 0.03; -0.2 0.0; 0.1 0.0])
+    NS = ZL.nested_setup(ns.src; R_N=RT, w=RT, h_top=layl.h_top, t=layl.t, mean_psi=ZL.nested_mean_psi(ns.src, RT), l_max=6, R_out=0.3L, t_out=0.05L)
+    kw = (; N_t=3, Drange=(0.03, 0.05), Omega_m=0.31, device=:cpu, mesh=24, rel_frame=true)
+    tr = ZL.generate_table_nested(NS; kw..., lattice_subtract=false)
+    ts = ZL.generate_table_nested(NS; kw...)
+    @test tr.alm_lattice === nothing && ts.alm_lattice !== nothing && size(ts.alm_lattice) == size(ts.alm)
+    @test maximum(abs, ts.alm) <= 1e-12 * maximum(abs, ts.alm_lattice)                  # zero perturbation gives zero outside force
+    @test ts.alm .+ ts.alm_lattice ≈ tr.alm                                              # the raw far field is recoverable
+    @test maximum(abs, tr.alm[2:4, :]) > 0
+    pth = joinpath(mktempdir(), "lat.h5"); ZL.write_table(pth, ts); t2 = ZL.read_table(pth)
+    @test t2.alm_lattice == ts.alm_lattice && t2.alm == ts.alm
+    pth0 = joinpath(mktempdir(), "nolat.h5"); ZL.write_table(pth0, tr); @test ZL.read_table(pth0).alm_lattice === nothing
 end

@@ -355,22 +355,26 @@ psi1, psi2 (nx,ny,nz,3), Mpc/h at D=1, frame-relative with psi_abs = psi + V, V 
 kw are passed to `deep_step` (hdeg, rfit, r1, r2, padfrac, sring_max, taper).
 """
 function deepdisp_provider(; order=2, kw...)
-    state = Ref{Any}(nothing)
+    state = Ref{Any}(nothing); lmin = Ref(0)
     return function (ld)
-        lv_true = ld.first ? DLevel(ld.level, (0, 0, 0), ld.n, circshift(Array{Float64,3}(ld.delta), Tuple(Int.(ld.start)))) :
-                             DLevel(ld.level, Tuple(Int64.(ld.start)), ld.n, Array{Float64,3}(ld.delta))
-        nl = Int64(2)^ld.level
-        g = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)           # lattice cell containing q_ref
-        c = ntuple(d -> Int(mod(g[d] - lv_true.start[d], nl)) + 1, 3)
+        # P6b: the solver works in MUSIC's STORED (domain-shifted) frame, in which every nested patch is contiguous (no wrap at the periodic boundary of the true frame, which a target within
+        # a few tens of h^-1Mpc of the box edge does cross at the coarse levels).  stored start = true start + shift * 2^(level - levelmin) (mod 2^level); the root is already stored-layout with start 0
+        # (the box is periodic and the root solve is translation invariant), so the results need no rolling back.
+        ld.first && (lmin[] = ld.level)
+        nl = Int64(2)^ld.level; f = Int64(2)^(ld.level - lmin[])
+        st = ld.first ? (0, 0, 0) : ntuple(d -> Int64(mod(Int64(ld.start[d]) + Int64(ld.shift[d]) * f, nl)), 3)
+        lv = DLevel(ld.level, st, ld.n, Array{Float64,3}(ld.delta))
+        gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)           # lattice cell containing q_ref (true frame)
+        gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)               # ... in the stored frame
+        c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
         if ld.first
-            res = deep_root(lv_true, ld.boxlength, c)
+            res = deep_root(lv, ld.boxlength, c)
         else
             plv, pr = state[]
-            res = deep_step(pr, plv, lv_true, ld.boxlength, c; kw...)
+            res = deep_step(pr, plv, lv, ld.boxlength, c; kw...)
         end
-        state[] = (lv_true, res)
-        back(A) = ld.first ? circshift(A, (-Int(ld.start[1]), -Int(ld.start[2]), -Int(ld.start[3]), 0)) : A
-        return (back(res.ψ), order >= 2 ? back(res.ψ2) : nothing, copy(res.V), copy(res.V2))
+        state[] = (lv, res)
+        return (res.ψ, order >= 2 ? res.ψ2 : nothing, copy(res.V), copy(res.V2))
     end
 end
 end # module

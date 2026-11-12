@@ -187,19 +187,23 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
     sig_out = filter_camb_table(tf_in, tf_out, kc, spec.filter_n; nspec=c.n_s, sigma8=c.sigma_8)
     log_(@sprintf("transfer: inside %s (σ8 %.4f); outside T·W k_c = %.4f h/Mpc (%.2f k_Nyq(%d)), n = %g, σ8_f = %.8f", tf_in, c.sigma_8, kc, spec.filter_kc_fac, spec.levelmin, spec.filter_n, sig_out))
     # --- parent run, target, local criterion
+    nested_rtau = spec.rtau_source === :nested           # P6b: r_τ on the embedded field's own nested δ (the parent run is then not needed)
     dp = joinpath(workdir, "music_parent"); lp = spec.parent_level
-    run_music_job(dp; spec, levelmin=lp, levelmax=lp, lpt2=false, ref_center=(0.5, 0.5, 0.5), ref_extent=(0.2, 0.2, 0.2), transfer_file=tf_in, sigma_8=c.sigma_8, force)
-    # parent is unigrid: levelmin := lp; MUSIC wants levelmin ≤ levelmax, so the job above used spec.levelmin..lp unless lp == levelmin: read the top level (unigrid-like) below
-    mp = ZL.read_music_generic(joinpath(dp, "ic.hdf5"); boxlength=L, shift=ZL.music_domain_shift(joinpath(dp, "music.conf_log.txt")), fields=(:delta,))
-    Dm = ZL.music_dplus_start(joinpath(dp, "music.conf_log.txt"))
-    log_(@sprintf("parent run: levels %d..%d, D+_start(MUSIC) = %.7f vs growth_D = %.7f (rel %.1e)", mp.levelmin, mp.levelmax, Dm, D_start, Dm / D_start - 1))
-    lev = ZL.music_level(mp, lp); lev.n == (2^lp, 2^lp, 2^lp) || error("parent level $lp is not full-box; use parent_level = levelmax of a unigrid parent")
-    δp = ZL.music_unshift(mp, lp, ZL.music_delta(lev, Dm))
+    local δp = nothing
+    if !nested_rtau
+        run_music_job(dp; spec, levelmin=lp, levelmax=lp, lpt2=false, ref_center=(0.5, 0.5, 0.5), ref_extent=(0.2, 0.2, 0.2), transfer_file=tf_in, sigma_8=c.sigma_8, force)
+        # parent is unigrid: levelmin := lp; MUSIC wants levelmin ≤ levelmax, so the job above used spec.levelmin..lp unless lp == levelmin: read the top level (unigrid-like) below
+        mp = ZL.read_music_generic(joinpath(dp, "ic.hdf5"); boxlength=L, shift=ZL.music_domain_shift(joinpath(dp, "music.conf_log.txt")), fields=(:delta,))
+        Dm = ZL.music_dplus_start(joinpath(dp, "music.conf_log.txt"))
+        log_(@sprintf("parent run: levels %d..%d, D+_start(MUSIC) = %.7f vs growth_D = %.7f (rel %.1e)", mp.levelmin, mp.levelmax, Dm, D_start, Dm / D_start - 1))
+        lev = ZL.music_level(mp, lp); lev.n == (2^lp, 2^lp, 2^lp) || error("parent level $lp is not full-box; use parent_level = levelmax of a unigrid parent")
+        δp = ZL.music_unshift(mp, lp, ZL.music_delta(lev, Dm))
+    end
     if haskey(spec.target, :halo)
         sel = resolve_halo_target(spec, workdir, tf_in, a0, log_; force)
         qc0 = collect(sel.qc); RL = sel.R_L
     elseif haskey(spec.target, :centre)
-        qc0 = collect(Float64.(spec.target.centre)); RL = haskey(spec.target, :mass) ? Rlag(spec.target.mass, Ωm) : NaN
+        qc0 = collect(Float64.(spec.target.centre)); RL = haskey(spec.target, :R_L) ? Float64(spec.target.R_L) : haskey(spec.target, :mass) ? Rlag(spec.target.mass, Ωm) : NaN
         log_("target: centre ", qc0)
     else
         RL = Rlag(spec.target.mass, Ωm); Rsel = max(RL, 2 * L / 2^lp)
@@ -207,7 +211,39 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
         qc0 = collect(q0)
         log_(@sprintf("target: M = %.3g Msun/h, R_L = %.4f Mpc/h, top-hat(%.3f) peak δ_lin(z=0) = %.3f at %s", spec.target.mass, RL, Rsel, dmax, string(round.(qc0, digits=4))))
     end
+    "r_τ from the nested cells of a MUSIC hierarchy (every level's own cells tile space exactly): the embedded field's own top-hat profile about the patch centre (P6b)."
+    function rN_nested_src(src0)
+        radii = exp.(range(log(2 * src0.level_dx[end]), log(0.25 * src0.L), length=240))
+        y = D_end .* ZL.tophat_profile(src0.qrel, src0.delta, src0.V, radii)
+        return ZL.crossing_radius(radii, y, spec.tau; rstart=radii[1]), radii, y
+    end
+    function rN_prepass(R_guess)
+        local rt0, radii0, y0, src0, lay0
+        for it in 1:4
+            # the pre-pass only needs δ about the target: a finest patch of half-extent 1.8 R_guess + 8 dx, MUSIC padding 12 (no zone-S layout, no P1d padding rule)
+            lmax0 = spec.levelmax !== nothing ? spec.levelmax : max(spec.levelmin + 2, ceil(Int, log2(L * spec.fine_per_RN / R_guess)))
+            E0 = 1.8 * R_guess + 8 * L / 2.0^lmax0
+            lay0 = (; lmax=lmax0, ref_extent=2 * E0 / L, padding=12, E_f=E0)
+            ctr = Tuple(qc0 ./ L); ex = (lay0.ref_extent, lay0.ref_extent, lay0.ref_extent)
+            d = joinpath(workdir, "music_rtau"); fp = joinpath(d, "layout.txt")
+            finger = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s 1lpt", lay0.padding, lay0.lmax, lay0.ref_extent, string(ctr))
+            stale = !(isfile(fp) && read(fp, String) == finger)
+            run_music_job(d; spec, levelmax=lay0.lmax, lpt2=false, ref_center=ctr, ref_extent=ex, transfer_file=tf_in, sigma_8=c.sigma_8, padding=lay0.padding, force=force || stale)
+            write(fp, finger)
+            m0 = ZL.read_music_generic(joinpath(d, "ic.hdf5"); boxlength=L, shift=ZL.music_domain_shift(joinpath(d, "music.conf_log.txt")), fields=(:delta,))
+            Dm0 = ZL.music_dplus_start(joinpath(d, "music.conf_log.txt"))
+            q0 = collect(ZL.music_level_center(m0, m0.levelmax; near=qc0))
+            dummy = ld -> (zeros(ld.n..., 3), nothing, zeros(3), zeros(3))
+            src0 = ZL.nested_sources(m0, nothing; q_ref=q0, D=Dm0, provider=dummy, origin=ZL.lattice_origin(m0, m0.levelmax))
+            rt0, radii0, y0 = rN_nested_src(src0)
+            log_(@sprintf("r_τ pre-pass %d: R_guess = %.4f, finest patch half-extent E_f = %.4f -> r_τ = %.4f (nested cells, levels %d..%d)", it, R_guess, lay0.E_f, rt0, m0.levelmin, m0.levelmax))
+            (isnan(rt0) || rt0 > 0.8 * lay0.E_f) || break
+            R_guess = isnan(rt0) ? 1.5 * R_guess : 1.4 * rt0
+        end
+        return rt0, radii0, y0
+    end
     function rN_of(qc)
+        nested_rtau && return (NaN, Float64[], Float64[])
         rmax = min(0.3L, 25.0)
         qr, dd, VV = cells_near(δp, L, qc, rmax)
         radii = exp.(range(log(max(0.5 * (isnan(RL) ? 0.5 : RL), 3 * L / 2^lp)), log(rmax * 0.95), length=200))
@@ -215,20 +251,27 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
         rt = ZL.crossing_radius(radii, y, spec.tau; rstart=radii[1])
         return rt, radii, y
     end
-    rt, radii, y = rN_of(qc0)
+    if nested_rtau
+        rt, radii, y = rN_prepass(spec.R_N !== nothing ? spec.R_N : spec.R_N_guess)
+        h5open(joinpath(workdir, "rtau_profile.h5"), "w") do h; h["r"] = radii; h["Ddelta_bar"] = y; HDF5.attributes(h)["r_tau"] = rt; HDF5.attributes(h)["tau"] = spec.tau; HDF5.attributes(h)["D_end"] = D_end; end
+    else
+        rt, radii, y = rN_of(qc0)
+    end
     R_N = spec.R_N !== nothing ? spec.R_N : rt
     isnan(R_N) && error("r_τ not found: D(z_end)·δ̄(<r) never crosses τ = $(spec.tau) (profile at first radius $(y[1]); the target does not collapse by z_end?)")
     log_(@sprintf("region: τ = %.2f, D(z_end = %g) = %.5f -> r_τ = %.4f Mpc/h (%.2f R_L); R_N = %.4f, R_T = %.4f", spec.tau, spec.z_end, D_end, rt, rt / RL, R_N, spec.shell_factor * R_N))
     # --- zone-S width w FIRST (table validity), the MUSIC region follows (P6a).  Iterate: layout(w) -> MUSIC (4 jobs) -> sources -> the w the validity needs; stop when w is not larger.
     #     MUSIC puts the finest patch (half-extent E_f ~ R_N) at the centre; its padding is sized so that the level of the topgrid spacing covers R_S + t/2 + margin.
     dry_run && error("dry_run is not supported by the P6a driver (use the P5 history for the dry33 case)")
-    provider = spec.psi_provider === :auto ? :music : spec.psi_provider
     R_T = spec.shell_factor * R_N
     w = spec.w_factor * R_T
-    local lay, in1, in2, out1, out2, sh, Din, Dout, q_ref, origin, src_in, src_out, mpsi, ic, NS, vr, paths, center
+    local lay, in1, in2, out1, out2, sh, Din, Dout, q_ref, origin, src_in, src_out, mpsi, ic, NS, vr, paths, center, provider
     paths = Dict{String,String}()
     for itw in 1:6
         lay = ZL.deep_zoom_layout(spec, R_N, w)
+        # P6b: the displacement provider.  :auto = MUSIC's own displacements up to level `deepdisp_above`, beyond that the DeepDisp provider (a fresh stateful instance per hierarchy)
+        provider = spec.psi_provider === :auto ? (ZL.is_deep(spec, lay.lmax) ? :deepdisp : :music) : spec.psi_provider
+        mkprov() = provider === :deepdisp ? ZL.DeepDisp.deepdisp_provider(order=2) : provider
         log_(@sprintf("layout %d: w = %.4g (R_S = %.4g), l_max %d, l_top %d (h_top %.4e = %g dx_fine), n_amr %d, E_f = %.4g, MUSIC padding %d, NB %d (L_dom %.4g), fine cells %.3g",
                       itw, w, lay.R_S, lay.lmax, lay.l_top, lay.h_top, lay.h_top / lay.dx_fine, lay.n_amr, lay.E_f, lay.padding, lay.NB, lay.L_dom, lay.n_fine_cells))
         lay.n_fine_cells > 3e8 && error("the fine region would have $(lay.n_fine_cells) cells: reduce fine_per_RN or enlarge the topgrid spacing (n_amr)")
@@ -246,7 +289,7 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
             d = joinpath(workdir, "music_" * nm)
             sh = ZL.music_domain_shift(joinpath(d, "music.conf_log.txt"))
             # δ always; displacements only if the MUSIC provider is going to be used (levelmax ≤ 25: the dx/dy/dz datasets of deep runs are noise but harmless to skip)
-            fl = provider === :music && lay.lmax <= 25 ? (:delta, :dx, :dy, :dz) : (:delta,)
+            fl = provider === :music ? (:delta, :dx, :dy, :dz) : (:delta,)
             ZL.read_music_generic(joinpath(d, "ic.hdf5"); boxlength=L, shift=sh, fields=fl), sh, ZL.music_dplus_start(joinpath(d, "music.conf_log.txt"))
         end
         in1, sh, Din = rd("inside_1lpt"); out1, sh2, Dout = rd("outside_1lpt")
@@ -259,20 +302,29 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
         # the MUSIC patches against the layout's guarantee, and the target against the patch centre (must be within a few finest cells: the P6a bug fix of the blank-in-triple parse)
         off = q_ref .- qc0
         log_(@sprintf("finest patch centre offset from the target: %s h^-1Mpc = %.2f finest cells; domain shift %s", string(round.(off, sigdigits=3)), maximum(abs, off) / lay.dx_fine, string(sh)))
+        Gact = fill(Inf, length(in1.levels))
         for (il, lev) in enumerate(in1.levels)
             lev.level == in1.levelmin && continue
             st = ZL.music_true_start(in1, lev.level); dxl = L / 2.0^lev.level
             cl = [Float64(origin.idx2[a]) / 2.0^(origin.level - lev.level + 1) for a in 1:3]
             half = minimum(min(cl[a] - st[a], st[a] + lev.n[a] - cl[a]) for a in 1:3) * dxl
+            Gact[il] = half
             half >= lay.G[il] * (1 - 1e-9) || @warn "MUSIC level $(lev.level) patch half-extent $half is below the layout's guarantee $(lay.G[il])"
+        end
+        if ZL.is_deep(spec, lay.lmax)       # P1d production rules, on the ACTUAL MUSIC patches (error with the numbers)
+            rc = ZL.deep_rules_check(spec, lay.lmax; padding=lay.padding, G=Gact, l_top=lay.l_top, Rcov=lay.Rcov, R_T)
+            log_(@sprintf("P1d rules: root %d^3, padding %d (>= %d), used/inscribed: outside level %d %.3f, inside level %d %.3f (limit %.2f)", 2^spec.levelmin, lay.padding, spec.deep_pad, lay.l_top, rc.r_top, rc.l_in, rc.r_in, spec.used_frac))
         end
         if provider === :music && lay.lmax > 25
             msg = try; ZL.nested_sources(in1, nothing; q_ref, D=Din, provider=:music); "no error?!"; catch e; sprint(showerror, e); end
             log_("provider check: ", msg); error(msg)
         end
         in2, _, _ = rd("inside_2lpt"); out2, _, _ = rd("outside_2lpt")
-        src_in = ZL.nested_sources(in1, in2; q_ref, D=Din, provider, origin)
-        src_out = ZL.nested_sources(out1, out2; q_ref, D=Dout, provider, origin)
+        tprov = @elapsed begin
+            src_in = ZL.nested_sources(in1, in2; q_ref, D=Din, provider=mkprov(), origin)
+            src_out = ZL.nested_sources(out1, out2; q_ref, D=Dout, provider=mkprov(), origin)
+        end
+        log_(@sprintf("displacement provider %s: %.1f s (inside + outside)", string(provider), tprov))
         log_(@sprintf("sources: inside %d cells, outside %d cells, tiling err %.1e / %.1e; levels %s", length(src_in), length(src_out), ZL.nested_check_tiling(src_in), ZL.nested_check_tiling(src_out), string(src_in.levels)))
         mpsi = ZL.nested_mean_psi(src_in, R_T)
         # the w the validity needs (zone-S coverage not enforced here: h_top = huge); grows x1.2 like the P5 loop
@@ -294,7 +346,7 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
         itw == 6 && error("w did not converge")
     end
     vr = ZL.nested_valid_range(NS)
-    r_tau2, _, _ = rN_of(q_ref)
+    r_tau2 = nested_rtau ? rN_nested_src(src_in)[1] : rN_of(q_ref)[1]
     log_(@sprintf("r_τ at the actual q_ref: %.4f Mpc/h (planned %.4f; ratio %.3f)", r_tau2, R_N, r_tau2 / R_N))
     (isnan(r_tau2) || r_tau2 <= R_N * 1.15) || @warn "r_τ at q_ref exceeds the planned R_N by >15% — the criterion region is larger than planned" r_tau2 R_N
     h_top = lay.h_top; tt = lay.t
@@ -334,7 +386,7 @@ function prepare_deep_zoom(spec::DeepZoomSpec; workdir::AbstractString, dry_run:
                                            "D_plus_start_inside" => Din, "D_plus_start_outside" => Dout, "growth_D_start" => D_start, "D_end" => D_end, "D_run_end" => D_run, "D_max_valid" => vr.Dmax,
                                            "filter_kc" => kc, "sigma8_outside" => sig_out, "h_top" => h_top, "t" => tt, "mean_psi" => vec(mpsi)),
                           "table" => Dict("path" => table_path, "checksum" => chk), "ics" => Dict("path" => ic_path, "n" => length(ic.V), "sumV" => sum(ic.V)),
-                          "run_config" => run_cfg, "psi_provider" => provider === :music ? "music" : "function", "workdir" => workdir, "elapsed_s" => time() - t00)
+                          "run_config" => run_cfg, "psi_provider" => string(provider), "workdir" => workdir, "elapsed_s" => time() - t00)
     for nm in keys(paths)
         d = joinpath(workdir, "music_" * nm)
         pv["music_" * nm] = Dict("conf" => slurp(joinpath(d, "music.conf")), "log_head" => join(first(split(slurp(joinpath(d, "music.conf_log.txt")), '\n'), 60), "\n"),

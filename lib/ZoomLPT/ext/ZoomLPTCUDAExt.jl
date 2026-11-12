@@ -1278,9 +1278,12 @@ end
 
 One D node on the device with a remainder mesh of M³ nodes.
 """
-function gpu_far_field!(G::GenGPU, D::Float64, M::Int)
+function gpu_far_field!(G::GenGPU, D::Float64, M::Int; lattice::Bool = false)
     L = G.L; V = G.V; lmax = G.l_max; Np = G.Np; n = Np^3
     p, xc = _gen_params(G, D)
+    if lattice          # P6b: unperturbed lattice at the SAME frame position: no displacement (D^n -> 0) and no frame shift in the element positions; xc (mesh alignment) kept
+        p = GenP(p.Np, p.hf, p.Ic1, p.Ic2, p.Ic3, p.g1, p.g2, p.g3, 0f0, 0f0, 0f0, 0f0, 0f0, 0f0, p.S2hi, p.S2lo, p.Sc, p.O2hi, p.O2lo, p.Oc)
+    end
     P1 = G.P[1]; P2 = G.order >= 2 ? G.P[2] : P1; P3 = G.order >= 3 ? G.P[3] : P1
     RS = Float32(G.R_S); t = Float32(G.t); Ro = Float32(G.R_out); to = Float32(G.t_out)
     tm(f, key) = (t0 = time(); r = f(); CUDA.synchronize(); G.timers[key] = get(G.timers, key, 0.0) + time() - t0; r)
@@ -1439,16 +1442,19 @@ function _resolve_mesh(G::GenGPU, mesh, Dn)
     error("mesh must be :auto, :cpu or an Int M")
 end
 
-function ZL.gpu_far_fields(S::ZL.ZoomSetup, Dn::Vector{Float64}; mesh = :auto)
+function ZL.gpu_far_fields(S::ZL.ZoomSetup, Dn::Vector{Float64}; mesh = :auto, lattice::Bool = false)
     G = ZL.gpu_generator(S)
     M = mesh === :cpu ? round(Int, S.mesh_factor * S.Np) : _resolve_mesh(G, mesh, Dn)
     nD = length(Dn)
     alm = zeros(ZL.nlm(S.l_max), nD); Rv = zeros(nD); infos = Any[]
+    alm_lat = lattice ? zeros(ZL.nlm(S.l_max), nD) : nothing
     for (k, D) in enumerate(Dn)
         a, r, info = gpu_far_field!(G, D, M)
         alm[:, k] = a; Rv[k] = r; push!(infos, info)
+        lattice && (alm_lat[:, k] = gpu_far_field!(G, D, M; lattice = true)[1])
     end
-    return alm, Rv, (; M, timers = copy(G.timers), infos)
+    # raw alm returned; the caller (generate_table) subtracts `info.alm_lattice`
+    return alm, Rv, (; M, timers = copy(G.timers), infos, alm_lattice = alm_lat)
 end
 
 # ---- device-resident table generator (no O(Np³) host arrays) -----------------------------------------------------------------
@@ -1479,7 +1485,7 @@ function ZL.gpu_generate_table(f::ZL.LinearField; N_t::Int = 16, Drange = (0.02,
                                q_c, R_N::Real, w = nothing, R_S = nothing, t = nothing, order::Int = 3, k_c::Real = Inf, n::Real = 4.0,
                                l_max::Int = 24, R_out = nothing, t_out = nothing, R_proj::Real = 0.0, image_mesh::Int = 48,
                                shapes = nothing, ext = nothing, assign::Symbol = :pcs, deconv::Bool = false, image_correction::Bool = true,
-                               auto_shell_width::Bool = false, mesh_factor = nothing, nlpt_mode::Symbol = :auto)
+                               auto_shell_width::Bool = false, mesh_factor = nothing, nlpt_mode::Symbol = :auto, lattice_subtract::Bool = true)
     auto_shell_width && error("GPU lean path: auto_shell_width is not implemented (use the host ZoomSetup path)")
     assign === :pcs || error("GPU generator: PCS assignment only")
     deconv && error("GPU generator: deconv not implemented")
@@ -1556,6 +1562,14 @@ function ZL.gpu_generate_table(f::ZL.LinearField; N_t::Int = 16, Drange = (0.02,
         xc[:, k], d1[:, k], d2[:, k] = ZL._frame_from_mean(q_c, mean_psi, D)
         lna[k] = ZL._lna_of_D(D, Omega_m)
     end
+    alm_lat = nothing
+    if lattice_subtract                       # P6b: far field of the unperturbed lattice (Ψ = 0) at the same frame position x_c(D), mesh and projection
+        alm_lat = zeros(ZL.nlm(l_max), N_t)
+        for (k, D) in enumerate(Dn)
+            alm_lat[:, k] = gpu_far_field!(G, D, Mmesh; lattice = true)[1]
+        end
+        alm .-= alm_lat
+    end
     # ---- shell data
     function shell(idx, q, V)
         P1 = gather(idx, 1)
@@ -1574,7 +1588,7 @@ function ZL.gpu_generate_table(f::ZL.LinearField; N_t::Int = 16, Drange = (0.02,
                        taper_t = tt, filter_kind = "supergauss", filter_n = Float64(n), filter_kc = Float64(k_c),
                        lpt_order = order, level_offsets = [0], level_sizes = [nS], level_dx = [h],
                        D = Dn, lna = lna, interp = "chebyshev", time_var = "D", domain = [Drange[1], Drange[2]],
-                       x_c = xc, dx_c_dD = d1, frame_accel = d2, alm = alm, l_max = l_max, R_valid = Rv,
+                       x_c = xc, dx_c_dD = d1, frame_accel = d2, alm = alm, alm_lattice = alm_lat, l_max = l_max, R_valid = Rv,
                        shell = sh, inside_lpt = inside)
     G.timers[:shapes] = t_shapes; G.timers[:total] = time() - tm0
     ZL.GPU_LAST[] = (; M = Mmesh, nN, nS, nU = length(Ulist), rmin, R_proj = G.R_proj, ninner = length(G.lst), timers = copy(G.timers))
@@ -1608,10 +1622,11 @@ end
 function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, wF::Vector{Float64})
     src = NS.src; n = length(ids)
     q = Matrix{Float64}(undef, n, 3); A = similar(q); B = zeros(n, 3)
+    bm = src.bulk .- NS.mean_psi                  # P6b: the small difference (target bulk ψ − frame mean) is formed first, never (ψ + bulk) − mean
     @inbounds for (a, e) in enumerate(ids), c in 1:3
         q[a, c] = src.qrel[c, e]
-        A[a, c] = (src.psi[1][c, e] + src.bulk[c, 1]) - NS.mean_psi[c, 1]
-        src.order >= 2 && (B[a, c] = (src.psi[2][c, e] + src.bulk[c, 2]) - NS.mean_psi[c, 2])
+        A[a, c] = src.psi[1][c, e] + bm[c, 1]
+        src.order >= 2 && (B[a, c] = src.psi[2][c, e] + bm[c, 2])
     end
     src.order <= 2 || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂)")
     Qh = Float32.(q); Ql = Float32.(q .- Float64.(Qh))
@@ -1743,7 +1758,7 @@ end
 Float32 device far field of nested sources at the D nodes `Dn` (see the section header).  `mesh` = `:auto` (the margin rule of the lattice generator, ≥ 8 cells
 between R_proj and the nearest remainder element, root level node-alignment avoided) or an Int M.
 """
-function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh = :auto)
+function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh = :auto, lattice::Bool = false)
     src = NS.src; L = NS.L; lmax = NS.l_max; V1 = 1.0
     lmax <= 31 || error("GPU generator: l_max ≤ 31")
     idF = NS.idxF
@@ -1755,6 +1770,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     tm(f, key) = (t0 = time(); r = f(); CUDA.synchronize(); timers[key] = get(timers, key, 0.0) + time() - t0; r)
     # ---- mesh and projection radius (Float64 host statistics of the remainder over the D range)
     rmin = ZL._nested_rmin(NS, (minimum(Dn), Dn[cld(length(Dn), 2)], maximum(Dn)))
+    lattice && (rmin = min(rmin, ZL._nested_rmin(NS, (0.0,))))
     Np0 = 2^src.levelmin
     Rpfun = NS.R_proj > 0 ? NS.R_proj : (Rz -> ZL._default_rproj_nested(Rz, NS.R_S, NS.R_N))
     M = mesh === :auto ? mesh_rule(rmin, Rpfun, L; R_out = NS.R_out, t_out = NS.t_out, Np = Np0, offset = 1.0) : Int(mesh)
@@ -1774,13 +1790,12 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     rho0 = exp2(floor(log2(NS.R_S - NS.t / 2)))
     edgesM = _edges(hm, NS.R_S, NS.t, NS.R_out, NS.t_out)
     t32 = Float32(NS.t); to32 = Float32(NS.t_out)
-    for (kD, D) in enumerate(Dn)
-        xc = ZL.nested_frame(NS, D)[1]                  # absolute, Float64: only enters through its fractional mesh coordinate
-        _nest_positions!(SI, D); _nest_positions!(SR, D)
+    alm_lat = lattice ? zeros(ZL.nlm(lmax), nD) : nothing
+    # one node: far field of the sources currently positioned in SI/SR (X relative to the frame) with the frame at xc
+    function node_alm(xc)
         rvI, _ = _nest_rmins(SI); rvR, rminR = _nest_rmins(SR)
-        Rv[kD] = min(rvI, rvR)
         R_zero = min(NS.R_out - NS.t_out / 2, rminR) - 2 * sqrt(3.0) * hm
-        R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero at D = $D (remainder mesh M = $M too coarse)")
+        R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero (remainder mesh M = $M too coarse)")
         # (i) direct sum
         a_dir = zeros(ZL.nlm(lmax))
         if SI.n > 0
@@ -1838,13 +1853,23 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
                 ZL._add_image_dipole!(a_img, pdip, L)
             end
         end
-        alm[:, kD] = a_dir .+ a_rem .+ a_img
-        push!(infos, (; a_direct = a_dir, a_rem, a_img, R_zero))
+        alm_k = a_dir .+ a_rem .+ a_img
+        return alm_k, min(rvI, rvR), (; a_direct = a_dir, a_rem, a_img, R_zero)
+    end
+    for (kD, D) in enumerate(Dn)
+        xc = ZL.nested_frame(NS, D)[1]                  # absolute, Float64: only enters through its fractional mesh coordinate
+        _nest_positions!(SI, D); _nest_positions!(SR, D)
+        a_k, rv_k, inf_k = node_alm(xc)
+        alm[:, kD] = a_k; Rv[kD] = rv_k; push!(infos, inf_k)
+        if lattice            # P6b: the unperturbed lattice (Ψ = 0: X = qrel) at the SAME frame position, mesh and projection
+            _nest_positions!(SI, 0.0); _nest_positions!(SR, 0.0)
+            alm_lat[:, kD] = node_alm(xc)[1]
+        end
     end
     CUDA.unsafe_free!(Xs32); CUDA.unsafe_free!(vals)
     _nest_free!(SI); _nest_free!(SR); empty!(solvers)
     timers[:total] = time() - tm0
-    return alm, Rv, (; M, R_proj, rmin, timers, infos, ninner = SI.n, nrem = SR.n)
+    return alm, Rv, (; M, R_proj, rmin, timers, infos, ninner = SI.n, nrem = SR.n, alm_lattice = alm_lat)
 end
 
 end # module

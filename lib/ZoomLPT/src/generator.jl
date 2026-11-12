@@ -689,14 +689,17 @@ potential of (zone-F elements − their uniform profile), plus R_valid(D) = min 
 elements with weight > 1e-3.  `info` (NamedTuple): `R_zero` (radius inside which the remainder source
 vanishes), `R_proj`, `a_direct`, `a_rem`, `a_img` (the three contributions).
 """
-function far_field(S::ZoomSetup, D::Real)
+function far_field(S::ZoomSetup, D::Real; lattice::Bool=false)
     zs = S.zs
     xc, _, _ = frame_center(S, D)
     shift = xc .- zs.q_c                               # x_c − q_c
     Ψ = _displacement(S.P, zs.idxF, D)
     Xrel = zs.q[:, zs.idxF] .- zs.q_c .+ Ψ .- shift    # x_j − x_c (unwrapped frame)
+    lattice && (Xrel = zs.q[:, zs.idxF] .- zs.q_c)       # P6b: the unperturbed lattice (Ψ = 0) at the same frame position x_c(D) (same mesh alignment)
     return far_field_core(S, Xrel, xc)
 end
+"far field of the unperturbed lattice (Ψ = 0) at the frame position x_c(D) of `far_field(S, D)` (ADR-0008 P6b)"
+far_field_lattice(S::ZoomSetup, D::Real) = far_field(S, D; lattice=true)
 
 """
     far_field_core(S, Xrel, xc) -> (alm, R_valid, info)
@@ -819,16 +822,18 @@ deliberately NOT in the table (it cancels against the equal and opposite N∪S t
 """
 function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
                         store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
-                        device::Symbol=:cpu, mesh=:auto)
+                        device::Symbol=:cpu, mesh=:auto, lattice_subtract::Bool=true)
     zs = S.zs; Dn = table_nodes(Drange[1], Drange[2], N_t)
-    alm = zeros(nlm(S.l_max), N_t); Rv = zeros(N_t)
+    alm = zeros(nlm(S.l_max), N_t); Rv = zeros(N_t); alm_lat = nothing
     xc = zeros(3, N_t); d1 = zeros(3, N_t); d2 = zeros(3, N_t); lna = zeros(N_t)
     mesh_used = 0
     if device === :gpu
         hasmethod(gpu_far_fields, Tuple{ZoomSetup,Vector{Float64}}) ||
             error("ZoomLPT.gpu_far_fields has no method: `using CUDA` to load the ZoomLPTCUDAExt extension")
-        alm, Rv, ginfo = gpu_far_fields(S, Dn; mesh)
+        # P6b: at every node the unperturbed lattice (Ψ = 0, same elements/weights/taper, same frame position on the same mesh) is evaluated and subtracted
+        alm, Rv, ginfo = gpu_far_fields(S, Dn; mesh, lattice=lattice_subtract)
         mesh_used = ginfo.M
+        lattice_subtract && (alm_lat = ginfo.alm_lattice)
         for (k, D) in enumerate(Dn)
             xc[:, k], d1[:, k], d2[:, k] = frame_center(S, D)
             lna[k] = _lna_of_D(D, Omega_m)
@@ -840,9 +845,14 @@ function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::
             xc[:, k], d1[:, k], d2[:, k] = frame_center(S, D)
             lna[k] = _lna_of_D(D, Omega_m)
         end
+        if lattice_subtract
+            alm_lat = zeros(nlm(S.l_max), N_t)
+            for (k, D) in enumerate(Dn); alm_lat[:, k] = far_field_lattice(S, D)[1]; end
+        end
     else
         throw(ArgumentError("device must be :cpu or :gpu"))
     end
+    alm_lat === nothing || (alm = alm .- alm_lat)
     order = S.shapes.order
     function shell(idx, V)
         P = S.P
@@ -868,21 +878,21 @@ function generate_table(S::ZoomSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::
                      taper_t=zs.t, filter_kind="supergauss", filter_n=S.shapes.n, filter_kc=S.shapes.k_c,
                      lpt_order=order, level_offsets=[0], level_sizes=[length(zs.idxS)], level_dx=[zs.h],
                      D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
-                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=S.l_max, R_valid=Rv,
+                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, alm_lattice=alm_lat, l_max=S.l_max, R_valid=Rv,
                      shell=sh, inside_lpt=inside)
 end
 
 function generate_table(f::LinearField; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31,
                         store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
-                        device::Symbol=:cpu, mesh=:auto, kw...)
+                        device::Symbol=:cpu, mesh=:auto, lattice_subtract::Bool=true, kw...)
     if device === :gpu && get(kw, :lean, false) == true
         # device-resident path: LPT shapes, zone split and far field on the GPU, no O(Np³) host arrays (Np = 512 / T4)
         hasmethod(gpu_generate_table, Tuple{LinearField}) ||
             error("ZoomLPT.gpu_generate_table has no method: `using CUDA` (and DiscoDJNative) to load the extensions")
         kw2 = Dict{Symbol,Any}(kw); delete!(kw2, :lean)
-        return gpu_generate_table(f; N_t, Drange, Omega_m, store_inside, cosmology, provenance, mesh, kw2...)
+        return gpu_generate_table(f; N_t, Drange, Omega_m, store_inside, cosmology, provenance, mesh, lattice_subtract, kw2...)
     end
-    generate_table(ZoomSetup(f; kw...); N_t, Drange, Omega_m, store_inside, cosmology, provenance, device, mesh)
+    generate_table(ZoomSetup(f; kw...); N_t, Drange, Omega_m, store_inside, cosmology, provenance, device, mesh, lattice_subtract)
 end
 
 
@@ -1108,7 +1118,7 @@ end
 CPU (Float64) far field of the nested sources at D, through `far_field_core` (same algorithm as the lattice generator): `M` = remainder-mesh nodes per side,
 `R_proj` = 0 → default from R_zero.  Small validation problems only.
 """
-function far_field_nested(NS::NestedSetup, D::Real; M::Int, R_proj::Real=NS.R_proj)
+function far_field_nested(NS::NestedSetup, D::Real; M::Int, R_proj::Real=NS.R_proj, lattice::Bool=false)
     hm = NS.L / M
     Rp = Float64(R_proj)
     if Rp <= 0
@@ -1116,7 +1126,7 @@ function far_field_nested(NS::NestedSetup, D::Real; M::Int, R_proj::Real=NS.R_pr
         Rp = _default_rproj_nested(Rz, NS.R_S, NS.R_N)
     end
     cv = _core_view(NS, M, Rp)
-    Xrel = nested_positions(NS, NS.idxF, D)
+    Xrel = lattice ? Matrix{Float64}(NS.src.qrel[:, NS.idxF]) : nested_positions(NS, NS.idxF, D)       # lattice: Ψ = 0 at the same x_c(D) (P6b)
     xc = nested_frame(NS, D)[1]
     return far_field_core(cv, Xrel, xc)
 end
@@ -1138,7 +1148,7 @@ nested level, levelmin first); `criterion` carries the full hierarchy (`nest_lev
 function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0), Omega_m::Real=0.31, device::Symbol=:gpu, mesh=:auto,
                                store_inside::Bool=false, cosmology=Dict{String,Any}(), provenance=Dict{String,Any}(),
                                filter_kc::Real=Inf, filter_n::Real=0.0, q_frame::String="relative", rel_frame::Bool=false,
-                               D_end=nothing, D_start::Real=0.02, valid_rho::Real=0.7, valid_margin::Real=0.9)
+                               D_end=nothing, D_start::Real=0.02, valid_rho::Real=0.7, valid_margin::Real=0.9, lattice_subtract::Bool=true)
     src = NS.src
     vr = nothing
     if Drange === :auto || D_end !== nothing
@@ -1157,12 +1167,14 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
         xc[:, k], d1[:, k], d2[:, k] = rel_frame ? _frame_from_mean(zeros(3), NS.mean_psi, D) : nested_frame(NS, D)     # rel_frame: x_c − q_c, never adds the absolute q_ref
         lna[k] = _lna_of_D(D, Omega_m)
     end
-    alm = zeros(nlm(NS.l_max), N_t); Rv = zeros(N_t); mesh_used = 0; Rp_used = 0.0
+    alm = zeros(nlm(NS.l_max), N_t); Rv = zeros(N_t); mesh_used = 0; Rp_used = 0.0; alm_lat = nothing
     if device === :gpu
         hasmethod(gpu_far_fields_nested, Tuple{NestedSetup,Vector{Float64}}) ||
             error("ZoomLPT.gpu_far_fields_nested has no method: `using CUDA` to load the ZoomLPTCUDAExt extension")
-        alm, Rv, ginfo = gpu_far_fields_nested(NS, Dn; mesh)
+        # P6b: at every node the unperturbed element lattice (Ψ = 0: positions qrel, the same frame position x_c(D) on the same mesh/projection) is evaluated and subtracted
+        alm, Rv, ginfo = gpu_far_fields_nested(NS, Dn; mesh, lattice=lattice_subtract)
         mesh_used = ginfo.M; Rp_used = ginfo.R_proj
+        lattice_subtract && (alm_lat = ginfo.alm_lattice)
     elseif device === :cpu
         M = mesh === :auto ? 3 * 2^src.levelmin : Int(mesh)
         hm = NS.L / M
@@ -1175,10 +1187,15 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
             a, r, _ = far_field_nested(NS, D; M, R_proj=Rp)
             alm[:, k] = a; Rv[k] = r
         end
+        if lattice_subtract
+            alm_lat = zeros(nlm(NS.l_max), N_t)
+            for (k, D) in enumerate(Dn); alm_lat[:, k] = far_field_nested(NS, D; M, R_proj=Rp, lattice=true)[1]; end
+        end
         mesh_used = M; Rp_used = Rp
     else
         throw(ArgumentError("device must be :cpu or :gpu"))
     end
+    alm_lat === nothing || (alm = alm .- alm_lat)
     order = src.order
     # rel_frame: ψ_n − m_n = psi + (bulk − m_n), the small difference formed first (both are O(1) Mpc/h numbers that nearly cancel)
     bm = src.bulk .- NS.mean_psi
@@ -1208,7 +1225,7 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
                      taper_t=NS.t, filter_kind="supergauss", filter_n=Float64(filter_n), filter_kc=Float64(filter_kc),
                      lpt_order=order, level_offsets=shell_off, level_sizes=NS.info.per_level_S, level_dx=copy(src.level_dx),
                      D=Dn, lna=lna, interp="chebyshev", time_var="D", domain=[Drange[1], Drange[2]],
-                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside,
+                     x_c=xc, dx_c_dD=d1, frame_accel=d2, alm=alm, alm_lattice=alm_lat, l_max=NS.l_max, R_valid=Rv, shell=sh, inside_lpt=inside,
                      shell_q_frame=q_frame, x_c_frame=rel_frame ? "relative" : "absolute", shell_psi_frame=rel_frame ? "relative" : "absolute")
 end
 generate_table(NS::NestedSetup; kw...) = generate_table_nested(NS; kw...)

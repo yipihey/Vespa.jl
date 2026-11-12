@@ -7,7 +7,7 @@
 #                                     format of BlockAMR's HybridZoom, stored RELATIVE to the target;  write_deep_zoom_ics / read_deep_zoom_ics
 # Conventions as everywhere: x = q + Σ Dⁿψ_n (D-time, ψ₂ with −3/7 inside), p = a³E D′ Σ n Dⁿ⁻¹ψ_n, H0 = 1, V = cell volume (Mpc/h)³.
 
-export DeepZoomSpec, tophat_profile, crossing_radius, deep_zoom_levels, hybrid_particles, write_deep_zoom_ics, read_deep_zoom_ics,
+export DeepZoomSpec, is_deep, deep_rules_check, tophat_profile, crossing_radius, deep_zoom_levels, hybrid_particles, write_deep_zoom_ics, read_deep_zoom_ics,
        deep_zoom_layout, music_patch_extents, lattice_origin, lattice_origin_position, lattice_absolute_position
 
 """
@@ -53,11 +53,43 @@ Base.@kwdef struct DeepZoomSpec
     filter_kc_fac::Float64 = 0.5
     filter_n::Float64 = 6.0
     l_max::Int = 24
-    psi_provider::Any = :auto
+    psi_provider::Any = :auto       # :auto = MUSIC up to `deepdisp_above`, beyond it the DeepDisp provider (P6b); or :music | :deepdisp | a function f(ld)
+    rtau_source::Symbol = :parent   # :parent = top-hat profile of the level-`parent_level` unigrid parent (P5);  :nested = the embedded field's own nested δ (P6b, needs target.centre)
+    R_N_guess::Float64 = 0.1        # starting R_N (h⁻¹Mpc) of the nested r_τ pre-pass (the pre-pass iterates until the finest patch covers r_τ)
     n_amr::Int = 3                  # P6a: AMR levels the zoom runs with; topgrid spacing h_top = dx(levelmax − n_amr), so level n_amr resolves the fine particles
     fine_pad_cells::Float64 = 8.0   # fine-tier half-extent = R_N + fine_pad_cells·dx_fine
     amr_footprint::Bool = true      # size the fine tier to cover the refined blocks' reach (see `deep_zoom_layout`); false for pure-geometry tests
     zone_margin_cells::Float64 = 2.0  # extra coverage of zone S by cells ≤ h_top, in units of h_top (MUSIC alignment + patch-centre quantisation)
+    # ADR-0008 P1d production rules, enforced by the layout/driver for hierarchies deeper than `deepdisp_above` (where `psi_provider = :auto` selects the DeepDisp provider)
+    deepdisp_above::Int = 20          # hierarchies with levelmax > this use `ZoomLPT.DeepDisp.deepdisp_provider()` (MUSIC's own displacements are accurate to ~level 20-25)
+    deep_pad::Int = 16                # margin pad (MUSIC `padding`, cells per level) for DeepDisp hierarchies
+    used_frac::Float64 = 0.7          # the used radius stays within this fraction of each level's inscribed footprint sphere
+    deep_root_min::Int = 7            # root level ≥ 7 (128³)
+end
+
+"Does a hierarchy with `lmax` levels fall under the P1d DeepDisp production rules of `spec`?"
+is_deep(spec::DeepZoomSpec, lmax::Integer) = lmax > spec.deepdisp_above
+
+"""
+    deep_rules_check(spec, lmax; padding, G, l_top, Rcov, R_T, throw_on_fail=true) -> NamedTuple
+
+The P1d production rules for a DeepDisp hierarchy (ADR-0008): root ≥ 128³ (`levelmin ≥ deep_root_min`), MUSIC margin `padding ≥ deep_pad`, and the used radius ≤ `used_frac` of each level's inscribed
+footprint sphere `G[ℓ − levelmin + 1]` (half-extent about the target): at the finest outside level `l_top` the used radius is `Rcov = R_S + t/2 + margin`, and at the inside levels it is `R_T`
+(checked on the coarsest inside level, i.e. the finest level whose patch reaches R_T).  Returns the ratios; throws with the numbers when a rule is violated.
+"""
+function deep_rules_check(spec::DeepZoomSpec, lmax::Integer; padding::Real, G::AbstractVector, l_top::Integer, Rcov::Real, R_T::Real, throw_on_fail::Bool=true)
+    msgs = String[]
+    spec.levelmin >= spec.deep_root_min || push!(msgs, "root level $(spec.levelmin) < $(spec.deep_root_min) (root must be ≥ $(2^spec.deep_root_min)³)")
+    padding >= spec.deep_pad || push!(msgs, "MUSIC padding $padding < margin pad $(spec.deep_pad)")
+    iG(l) = G[l-spec.levelmin+1]
+    r_top = Rcov / iG(l_top)
+    r_top <= spec.used_frac || push!(msgs, "finest outside level $l_top: used radius R_S + t/2 + margin = $(round(Rcov, sigdigits=4)) is $(round(r_top, digits=3)) of its inscribed sphere $(round(iG(l_top), sigdigits=4)) (> $(spec.used_frac))")
+    l_in = lmax
+    while l_in > spec.levelmin + 1 && iG(l_in) < R_T; l_in -= 1; end
+    r_in = R_T / iG(l_in)
+    r_in <= spec.used_frac || push!(msgs, "coarsest inside level $l_in: R_T = $(round(R_T, sigdigits=4)) is $(round(r_in, digits=3)) of its inscribed sphere $(round(iG(l_in), sigdigits=4)) (> $(spec.used_frac))")
+    (isempty(msgs) || !throw_on_fail) || error("P1d production rules violated for the DeepDisp hierarchy: " * join(msgs, "; "))
+    return (; ok=isempty(msgs), msgs, r_top, r_in, l_in)
 end
 
 """
@@ -149,12 +181,20 @@ function deep_zoom_layout(spec::DeepZoomSpec, R_N::Real, w::Real)
     tile1 = 8h_top
     E_amr = spec.amr_footprint && spec.n_amr > 0 ? max(0.5R_N, tile1) + tile1 + 2h_top + 0.1R_N : 0.0
     E_f = max(E_f, E_amr)
-    pad = 8
+    # P1d: if the finest level itself reaches R_T (no coarse inside shell), its used radius R_T must stay within `used_frac` of its inscribed sphere: padding cannot help, so widen the fine patch
+    is_deep(spec, lmax) && E_f > R_T && (E_f = max(E_f, R_T / spec.used_frac + dx_f))
+    deep = is_deep(spec, lmax)
+    deep && spec.levelmin < spec.deep_root_min && error("deep_zoom_layout: DeepDisp hierarchy (levelmax $lmax > $(spec.deepdisp_above)) needs a root level ≥ $(spec.deep_root_min) (128³, P1d), got levelmin = $(spec.levelmin)")
+    pad = deep ? max(8, spec.deep_pad) : 8
     G = music_patch_extents(; E_f, lmax, levelmin=spec.levelmin, padding=pad, L)
-    while G[l_top-spec.levelmin+1] < Rcov
+    ok_(G) = deep ? deep_rules_check(spec, lmax; padding=pad, G, l_top, Rcov, R_T, throw_on_fail=false).ok : G[l_top-spec.levelmin+1] >= Rcov
+    while !ok_(G)
         pad += 1
-        pad > 4096 && error("deep_zoom_layout: cannot cover R_cov = $Rcov")
+        pad > 4096 && error("deep_zoom_layout: cannot cover R_cov = $Rcov" * (deep ? " within $(spec.used_frac) of the inscribed spheres (P1d rules)" : ""))
         G = music_patch_extents(; E_f, lmax, levelmin=spec.levelmin, padding=pad, L)
+        # MUSIC refuses a patch of more than half the box ("subgrid larger than half box") at level levelmin+1: the padding cannot grow beyond that
+        2 * G[2] > L / 2 && error("deep_zoom_layout: covering R_cov = $(round(Rcov, sigdigits=4))" * (deep ? " within $(spec.used_frac) of the inscribed sphere of level $l_top (P1d)" : "") *
+                                  " needs padding $pad, whose level-$(spec.levelmin + 1) patch (half-extent $(round(G[2], sigdigits=4))) exceeds half the box: use more AMR levels (coarser l_top), a smaller zone S, or a larger fine tier")
     end
     NB = 16 * cld(ceil(Int, 2.4 * Rcov / h_top), 16)
     nfine = (2E_f / dx_f)^3
@@ -163,7 +203,7 @@ function deep_zoom_layout(spec::DeepZoomSpec, R_N::Real, w::Real)
 end
 
 """
-    nested_synthetic(; L = 100.0, levelmin = 7, lmax = 48, centre = (0.3955, 0.335, 0.1631), E_f, padding = 8, order = 2, bulk = zeros(3, order),
+    nested_synthetic(; L = 100.0, levelmin = 7, lmax = 48, centre = (0.5, 0.5, 0.5), E_f, padding = 8, order = 2, bulk = zeros(3, order),
                        psi_local = nothing) -> (; src, origin, patches)
 
 A synthetic MUSIC-like nested hierarchy `levelmin:lmax` (any depth, Int128 lattice bookkeeping) for tests: the finest patch contains the box of half-extent `E_f` (h⁻¹Mpc) about the
@@ -171,7 +211,7 @@ lattice point nearest `centre` (box fractions); level ℓ−1 contains the child
 and `levelmin` is the full box.  ψ is zero everywhere except for the uniform `bulk` (3×order; the target's own displacement, kept in `NestedSources.bulk`) unless
 `psi_local(level, start, n, order) -> Vector{Array{Float64,4}}` supplies the stored local ψ of a patch.  `origin` is the exact `lattice_origin`-like NamedTuple of q_ref.
 """
-function nested_synthetic(; L::Real=100.0, levelmin::Int=7, lmax::Int=48, centre=(0.3955, 0.335, 0.1631), E_f::Real, padding::Int=8, order::Int=2,
+function nested_synthetic(; L::Real=100.0, levelmin::Int=7, lmax::Int=48, centre=(0.5, 0.5, 0.5), E_f::Real, padding::Int=8, order::Int=2,
                           bulk=zeros(3, order), psi_local=nothing)
     dxf = L / 2.0^lmax
     c = ntuple(a -> Int128(round(BigFloat(centre[a]) * BigFloat(2)^lmax)), 3)

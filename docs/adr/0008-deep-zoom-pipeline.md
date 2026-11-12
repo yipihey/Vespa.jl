@@ -1,6 +1,6 @@
 # ADR-0008: A production pipeline for deep zooms embedded in a PANPHASIA universe (BlockAMR)
 
-- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1–P1d, P2, P3, P5, P6a done; P6b (lattice-subtraction fix, deep provider, P4a demonstration) next.
+- **Status:** Accepted for implementation (2026-11-11, T. Abel: implement it; many extreme AMR runs are planned). P0 written; P1–P1d, P2, P3, P5, P6a, P6b done (P4a ran but its frame check fails; see below); the frame/bulk-flow closure is next.
 - **Deciders:** T. Abel
 - **Builds on:**
   - ADR-0007, whose decided design is a hybrid: nested N-body levels out to R_T = 2 R_N, with LPT-table isolated boundary conditions beyond;
@@ -211,6 +211,15 @@ Extend `generate_table` to sources on MUSIC2's nested levels:
 1. **A uniform lattice yields a non-zero far field** (max |g| 2.8e-6): the discreteness of the mixed-resolution nested element lattice against the smooth analytic background. **Decision:** subtract the far field of the *unperturbed* element lattice (a_lm at Ψ = 0), so zero perturbation gives exactly zero outside force.
 2. The `DeepDisp` provider in the driver for levels > 20.
 3. The CUDA far-field kernel and the CPU reference `ZoomRun` still use absolute coordinates.
+
+
+### P6b result (2026-11-12, `docs/zoomlpt/reports/P6b_P4a.md`)
+**Lattice subtraction.** The far field of the unperturbed element lattice (same elements, weights, taper, frame position and mesh) is subtracted per table node and stored as `/far/alm_lattice` (nested, unigrid, CPU and GPU). Uniform level-7..48 lattice: the l >= 2 part falls from 7.9e-5 to 7e-9 g_ball, the Float32 l = 1 remainder by 50-110x to mesh roundoff.
+It must NOT be used against a discrete-particle reference: ADR-0007's T1 Ewald check shows the unperturbed discrete lattice has a real far field (3.4e-4 g_N) that the parent contains; against (Ewald perturbed - Ewald unperturbed) the subtracted table agrees to 3e-6 max / 1.4e-6 rms g_N.
+**Driver.** DeepDisp is selected automatically above `deepdisp_above`; P1d rules enforced (root 128^3, pad >= 16, used <= 0.7 of the inscribed spheres, with numbers in the error); DeepDisp now works in MUSIC's stored frame (patches no longer wrap at the periodic boundary); `rtau_source = :nested` computes r_τ on the embedded field.
+**PANPHASIA:** `[Panph1,L2,(1,2,3),...]` is invalid (valid coordinates 0..2^L-2); the T4 box sits at offset (19,27,111) in `[Panph1,L3,(3,5,5),S2,...]` (128 h^-1Mpc); verified (zero-shift correlation 0.9995, 1-C 1e-4..1e-9, amplitude 1.0003). `CH-999` = no checksum verification.
+**P4a** (B1 of T4 in the 128 h^-1Mpc universe, levels 7-16, z 200 -> 20): r_τ 57.4 -> 81.1 kpc/h; at matched resolution the halo is ~2x as massive and appears ~2 redshift units earlier than in the periodic parent, long-mode density +0.15 at z = 20 is reproduced. **But the frame check C5 fails (CoM of the particles lags the LPT frame by 0.9-1.15 R_N, the particles carry only 36 % of the bulk flow), independent of AMR depth and weakly dependent on the outside filter; P4a is therefore not a validated result.**
+**Constraints found:** table validity to z = 20 needs R_S ~ 0.5-0.7 h^-1Mpc, and with the 0.7 rule and MUSIC's half-box limit only a coarser zone-S level (n_amr = 3 layout) or a 0.37 h^-1Mpc fine patch fits; no coarse inside shell results.
 
 ### P5 result (2026-11-11, `docs/zoomlpt/reports/P5_driver.md`): the end-to-end driver works on a shallow case
 **API:**
