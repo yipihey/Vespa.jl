@@ -1,6 +1,6 @@
 # Unit tests of DeepDisp: interpolation order, root solve vs DiscoDJNative (psi1, psi2), padding/edge error of the isolated solve.
 #   julia --project=.. -t 8 deepdisp_tests.jl
-include(joinpath(@__DIR__, "deepdisp.jl")); using .DeepDisp, DiscoDJNative, FFTW, Statistics, Printf
+include(joinpath(@__DIR__, "..", "..", "src", "deepdisp.jl")); using .DeepDisp, DiscoDJNative, FFTW, Statistics, Printf
 const DJ = DiscoDJNative
 println("== 1. Lagrange interpolation to fine cell centres (smooth test function, coarse k = 0.5 and 0.75 Nyquist)")
 for order in (4, 8, 12, 16), frac in (0.25, 0.5, 0.75)

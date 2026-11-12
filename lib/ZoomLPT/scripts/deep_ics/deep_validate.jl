@@ -18,9 +18,9 @@ function descriptor(lev, org, side, name)
     @sprintf("[Panph1,L%d,(%d,%d,%d),S%d,CH%d,%s]", lev, org..., side, ch, name)
 end
 
-function write_conf(path; lmin, lmax, box, desc, tf, filename="ic.hdf5", center="0.3,0.5,0.6", dims="96,96,96", zstart=100, lpt2=false, acc="1e-5", extra="")
+function write_conf(path; lmin, lmax, box, desc, tf, filename="ic.hdf5", center="0.3,0.5,0.6", dims="96,96,96", zstart=100, lpt2=false, acc="1e-5", extra="", padding=8)
     open(path, "w") do io
-        println(io, "[setup]\nboxlength = $box\nzstart = $zstart\nlevelmin = $lmin\nlevelmax = $lmax\npadding = 8")
+        println(io, "[setup]\nboxlength = $box\nzstart = $zstart\nlevelmin = $lmin\nlevelmax = $lmax\npadding = $padding")
         lmax > lmin && println(io, "ref_center = $center\nref_dims = $dims")
         println(io, "align_top = no\nbaryons = no\nuse_2LPT = $(lpt2 ? "yes" : "no")\n")
         println(io, "[cosmology]\nOmega_m = 0.3099\nOmega_L = 0.6901\nOmega_b = 0.0489\nH0 = 67.7\nsigma_8 = 0.8159\nn_s = 0.9665")

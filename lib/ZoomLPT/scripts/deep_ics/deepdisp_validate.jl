@@ -3,7 +3,7 @@
 #   MODE = music  RUNDIR_1LPT [RUNDIR_2LPT]  -- finest-level psi1 (psi2) vs MUSIC's displacement (levels where MUSIC is reliable)
 #   MODE = cube   LMAX                       -- finest-level psi1/psi2 vs the independent periodic sub-cube (b) (P1b layout p1/p1b/L<lmax>/{a1,b1})
 #   MODE = scale  RUNDIR                     -- per-level rms of psi', padding/order/taper sweep
-include(joinpath(@__DIR__, "deep_validate.jl")); include(joinpath(@__DIR__, "deepdisp.jl")); using .DeepDisp; FFTW.set_num_threads(1)  # FFTW.jl spawn_apply segfaults intermittently with threaded plans (see memory: FFTW threading crash); LinearAlgebra.BLAS.set_num_threads(8)
+include(joinpath(@__DIR__, "deep_validate.jl")); include(joinpath(@__DIR__, "..", "..", "src", "deepdisp.jl")); using .DeepDisp; FFTW.set_num_threads(1)  # FFTW.jl spawn_apply segfaults intermittently with threaded plans (see memory: FFTW threading crash); LinearAlgebra.BLAS.set_num_threads(8)
 function rdd(h5, lev, name; nb=4)
     h5open(h5) do f
         a = permutedims(read(f[@sprintf("level_%03d_DM_%s", lev, name)]), (3, 2, 1)); a[nb+1:end-nb, nb+1:end-nb, nb+1:end-nb]

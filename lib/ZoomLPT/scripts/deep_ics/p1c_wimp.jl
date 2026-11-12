@@ -1,6 +1,6 @@
 # P1c item 4: WIMP microhalo rehearsal with the nested solver. Needs p1b/wimp_L31_cut (p1b_wimp.jl).
 #   julia --project=.. -t 8 p1c_wimp.jl [RUNDIR]
-include(joinpath(@__DIR__, "deep_validate.jl")); include(joinpath(@__DIR__, "deepdisp.jl")); using .DeepDisp; FFTW.set_num_threads(1)  # FFTW.jl spawn_apply segfaults intermittently with threaded plans (see memory: FFTW threading crash); LinearAlgebra.BLAS.set_num_threads(8)
+include(joinpath(@__DIR__, "deep_validate.jl")); include(joinpath(@__DIR__, "..", "..", "src", "deepdisp.jl")); using .DeepDisp; FFTW.set_num_threads(1)  # FFTW.jl spawn_apply segfaults intermittently with threaded plans (see memory: FFTW threading crash); LinearAlgebra.BLAS.set_num_threads(8)
 dir = length(ARGS) >= 1 ? ARGS[1] : "/zpool/nvme/data/tabel_scratch/deepzoom/p1/p1b/wimp_L31_cut"
 lg = parse_log(dir); lv = read_deep(joinpath(dir, "ic.hdf5"), lg.shift, 7); f = lv[end]; xs = Int64.(f.start) .+ f.n .÷ 2
 t = @elapsed res = solve_deep(lv, BOX, xs); @printf("solve: %.1f s for %d levels (finest %s cells)\n", t, length(lv), f.n)

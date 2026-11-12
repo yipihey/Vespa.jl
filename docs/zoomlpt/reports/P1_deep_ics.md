@@ -342,3 +342,61 @@ psi2 frame-relative 13 % rms (9-21 % per level) and bulk 4.5 % - limited by MUSI
 3. MUSIC `:music` psi2 comparison is limited by MUSIC's own FD source error on unfiltered spectra; with filtered tables (P2/P5) 3 % is expected.
 4. Cost: 1 s/level (1 FFT thread, 96-128^3 patches); the polynomial fit dominates (QR of 40^3 x 286); can be moved to a GPU or reduced by fitting on a 24^3 subsample.
 5. Integration: `deepdisp.jl` can be moved to `src/` and included after `musicfields.jl` once the P2/P5 edits are committed (adds `FFTW` as a dependency); nothing in ZoomLPT was changed.
+
+---
+
+# P1d: harmonic representation of the outside-source field (the smooth tidal part)
+
+`DeepDisp` now lives in `lib/ZoomLPT/src/deepdisp.jl` (`ZoomLPT.DeepDisp`, included in `ZoomLPT.jl` after `generator.jl`; the other uncommitted edits in `musicfields.jl`/`generator.jl`/`deepzoom.jl`
+in the working tree are not mine and were not touched); the provider API is unchanged: `ZoomLPT.nested_sources(m1, m2; q_ref, D, provider = ZoomLPT.DeepDisp.deepdisp_provider())`.
+Unit tests: `lib/ZoomLPT/test/test_deepdisp.jl` (4 pass, 20 s, in `runtests.jl`). Scripts: `harm_tests.jl`, `p1d_smooth.jl`, `p1d_unigrid.jl` (+ the P1c ones, now including `src/deepdisp.jl`; `p1c_sweep.jl` removed, superseded).
+
+## P1d.1 What changed
+1. **Harmonic fit instead of the Legendre polynomial (option (a)).** The outside-source field is harmonic inside the footprint; `ψ = ∇Φ`, `T = −∇∇Φ` with ONE harmonic polynomial Φ of total degree D+1, represented in the orthonormal-Legendre tensor basis restricted to the exact nullspace of the Laplacian ((D+2)² functions, computed once per D),
+   fitted jointly to the ψ and T data of the coarse level on the ball |u| < 0.9 of the inscribed sphere, evaluated on the fine cell centres; beyond |u| = 0.7..0.9 blended into the order-4 interpolation of the data themselves (patch-edge cells). Option (b) (exact multipole sums of the previous level's ring) was NOT implemented: the root is periodic (it would need lattice/image sums) and (a) is already converged
+   (degree-independent from 12 to 20, below).
+2. **The real culprit of the 5-8 % smooth-part error was not the polynomial but the uniform neutralising background** that the k=0 removal of each padded `iso` solve adds. Its field `Q = a (x−x0)`, `a = scale·mean(source over the padded domain)/3`, has divergence ≠ 0, so it is not harmonic; the fine `iso_f` carries `+Q_f` and the coarse subtraction `−Q_c`, which cancel only if they are also kept out of the fit. Now: fit `B_data + Q_c`, evaluate, subtract `Q_f` (≈ the isotropic tide was off by 3 % per level; errors accumulated 0.7 % → 5 % over 4 levels before the fix, now they do not accumulate).
+
+## P1d.2 Validation (criteria stated first: ≤ 1e-3 relative error in total ψ₁ and ≤ 3e-3 in ψ₂ within the used region |u| ≤ 0.7 of the inscribed sphere of the finest patch; edge ring quantified separately)
+**a. Harmonic representation alone** (`harm_tests.jl`: 400 point sources outside a 34³ footprint, down to 0.6 cells from the faces; relative rms error of ψ / T on the fine grid, 2× finer than the data):
+
+| D | r<0.3 | 0.3-0.5 | 0.5-0.7 | 0.7-0.9 | >0.9 (data interpolation) |
+|---|---|---|---|---|---|
+| 8 | 7e-5 / 6e-4 | 1e-4 / 2e-3 | 1.7e-3 / 2.8e-2 | 4.6e-3 / 4.5e-2 | 3.1e-3 / 2.3e-2 |
+| 12 | 3e-5 / 3e-4 | 5e-5 / 3.5e-4 | 1.7e-4 / 3.2e-3 | 7e-4 / 1e-2 | 3.1e-3 / 2.3e-2 |
+| 16 | **6e-6 / 6e-5** | **1.2e-5 / 1e-4** | **3.4e-5 / 3.8e-4** | 1.5e-4 / 2.1e-3 | 3.1e-3 / 2.3e-2 |
+(Legendre degree 10 was ~1e-2.) D = 16 is the default; 12-20 give identical nested results.
+
+**b. Solver alone on an analytic band-limited field** (`p1d_smooth.jl`: 100 Mpc/h, modes |n_i| ≤ K, δ rms 0.15, root level 5 (32³) nested to level 9 around a point, finest patch 48³; exact point samples at every level and exact ψ₁, ψ₂ (analytic, 3/2-exact S); MUSIC's coarsen convention: coarse δ in the footprint = block mean of the fine one). Relative rms error of the frame-relative ψ in radial bins (r < 0.25, 0.5, 0.7, 0.9, rest of the half patch):
+
+| case (level 9) | ψ₁ r<0.25 / 0.5 / 0.7 / 0.9 / rest | ψ₂ r<0.25 / 0.5 / 0.7 / 0.9 / rest |
+|---|---|---|
+| K=5, margin pad 8 cells | 2.8e-3 / 1.5e-3 / **1.3e-3** / 1.8e-3 / 5.3e-3 | 1.0e-3 / 1.0e-3 / **1.0e-3** / 1.5e-3 / 3.0e-3 |
+| K=5, pad 16 | 2.7e-3 / 1.3e-3 / **9.8e-4** / 1.6e-3 / 5.3e-3 | 6.2e-4 / 6.0e-4 / **6.0e-4** / 1.3e-3 / 3.1e-3 |
+| K=5, pad 4 | 3.1e-3 / 2.0e-3 / 1.8e-3 / 2.3e-3 / 6.2e-3 | 7.0e-3 / 6.5e-3 / 6.2e-3 / 5.9e-3 / 6.5e-3 |
+| K=5 hdeg 12 / 20 (pad 8) | same as hdeg 16 to 2 digits | same |
+| K=5, iso padding n/4 / n (default n/2) | 1.1e-3 / 1.3e-3 (r<0.7) | 8.5e-4 / 1.1e-3 |
+| unigrid-restricted (block means of L9 samples) K=3 / 10 / 16, pad 8 | 2.3e-3 / 2.4e-3 / 1.9e-3 (r<0.7) | 3.7e-3 / 1.9e-3 / 3.3e-3 |
+| restricted K=10, pad 16 | 9.9e-4 (r<0.7) | 7.0e-4 |
+Before the background fix the same K=5 case gave 5.2e-2 / 7.8e-2 (ψ₁ / ψ₂, accumulating from 0.8 % at level 6). **Result: ψ₂ ≤ 3e-3 everywhere in the used region (pad ≥ 8); ψ₁ ≈ 1.0-1.3e-3 for r < 0.7 with margin pad 8-16 (criterion 1e-3 reached at pad 16 with point samples; 1.3-2.4e-3 at pad 8 and for block-mean inputs); at the target itself (r<0.25) the absolute error is the same but the denominator small (2.7e-3).**
+Per level the error is 0.3-0.6 % at level 6 (first step, the root's coarse lattice representation of the footprint edge) and does not grow with depth.
+
+**c. Real MUSIC unigrid δ (512³, level 9, 100 Mpc/h) restricted to root 5 → 9 (`p1d_unigrid.jl`; reference: spectral ψ₁, ψ₂ with the 3/2 rule of the unigrid δ, 397 s, = DiscoDJNative to 1e-16):** finest level (48³), relative error of the frame-relative ψ per radial bin:
+ψ₁: 2.9e-2 / 1.8e-2 / **1.5e-2** / 1.8e-2 / 3.8e-2; ψ₂: 2.9e-1 / 2.0e-1 / 1.6e-1 / 1.7e-1 / 2.5e-1 (identical for margin pad 8 and 16; before the background fix 3.5e-2 / 3.5e-2 …). The same run with MUSIC's own nested δ (levelmin 6 → 9, 64³ finest, end to end): ψ₁ 2.8e-2 … 4.9e-2, ψ₂ 1.8e-1 … 2.7e-1.
+This is NOT the solver (b: 1e-3) and does not depend on the padding, so it is not the nearest-ring (h/d)² error: the real δ has 4 octaves of power between the root Nyquist (K = 16) and the level-9 Nyquist (K = 256) which the 32³/64³ root cells cannot carry. Inference from b (K=3 → 16 all give ~2e-3): the missing sub-cell structure (random cell dipoles/quadrupoles of the coarse cells; for ψ₂ also the sub-cell contribution to S, which is not predictable from the coarse fields) is irreducible for ANY nested representation of this universe at these level ratios;
+it is of the same nature as the nested-vs-unigrid far-field mismatch measured in P2 (Δg 1.7e-3 of g_N for the table, where only the monopole-dominated acceleration enters). The actionable consequence: the achievable far-field accuracy is set by the root/coarse-level resolution relative to the power spectrum, not by padding; widen padding only for the smooth-part accuracy (b), and put the root at ≥ 128³ for ≤ 1 % ψ₁.
+
+## P1d.3 Patch-edge cells (new scheme)
+Error versus distance from the nearest patch face (cells), finest levels, smooth K=5 restricted case (ψ₁ | ψ₂), pad 8: 0-1: 7.5e-3 | 4.2e-3; 2-3: 3.7e-3 | 2.7e-3; 4-7: 2.2e-3 | 2.9e-3; ≥ 8: 1.9e-3 | 2.9e-3. With pad 16: 7.4e-3 | 3.9e-3, 3.6e-3 | 2.0e-3, 1.7e-3 | 1.9e-3, 1.2e-3 | 1.3e-3. So the edge ring is 3-4× the interior only in the outer 2 cells (7e-3), 1.5-2× in cells 2-3, and no longer special beyond 4 cells
+(before: the outer 4 cells were garbage, 8 % at the outer 2 cells at L10-14 in the MUSIC comparison). On the real field (c) the ring is 5.1e-2 (0-1), 2.7e-2 (2-3), 1.9e-2 (4-7), 1.6e-2 (8-15) against 1.5e-2 in the interior (ψ₁): same picture, dominated by the representation floor. Cause of the residual: beyond |u| = 0.9 the field is the order-4 interpolation of the coarse data, which cannot resolve the near field of the coarse cells adjacent to the face.
+
+## P1d.4 The P1c checks repeated with the final code
+* Level 20 vs MUSIC dx (96³ finest patch, short-mode 1−C unchanged: 2e-7, 2e-8, 1.6e-7, 2.1e-6, 2.2e-7, 1.1e-6, 1.3e-4 for dx): the **full field (smooth part included) now agrees to 2.4e-3 rms (x and z)**, was 3.2 % / 4.9 %; ψ₂ vs MUSIC (2LPT−1LPT): full field 8.0 % (was 14 %), shells 7e-6, 1.1e-5, 1e-4, 5e-4 (k ≤ 12) with the usual MUSIC-FD droop beyond.
+* Provider vs `:music` (level-20 hierarchy, 14 levels, 70 s): bulk ψ₁ at the target 0.40 % (was 1.1 %), bulk ψ₂ 2.6 % (was 4.5 %); frame-relative ψ₁ over all 4.1M elements 2.5 % (levels' own cells: 2.5, 2.6, 2.2, 1.2, **0.31 %** for L7, 10, 14, 17, 20; coarse levels differ because MUSIC's coarse ψ is the restriction of the finer ones), ψ₂ 12.8 % (own cells 12.8, 12.8, 7.5, 4.0, 1.6 %). 5/5 test assertions pass.
+* Depth (L33, L48, sub-cube (b)): ψ₁ short modes identical to P1c (L33 7.8e-3 … 1.7e-6; L48 4.6e-3 … 2.8e-6), ψ₂ + tide prediction unchanged (L48 2e-3 … 1e-2); solve 66 s (27 levels), 79 s (42 levels); per-level rms ψ′ still monotone (6.5e-2 → 4.1e-12 Mpc/h, 0.08 → 11.5 cells), |V| constant.
+* WIMP rehearsal (level 31, 128³ finest, 25 levels, 81 s): the trace of the linear gradient of ψ′ over the central half is now **0.3253 vs −⟨δ⟩ = 0.3223 (0.9 %; was 0.2974, 7.7 % off)**; T trace = δ exactly.
+
+## P1d.5 Open items
+1. ψ₁ target 1e-3 holds only for smooth/resolved fields with margin pad ≥ 16 (1.0e-3 at r < 0.7); real fields are limited by the root resolution (1.5 % ψ₁, 16-30 % ψ₂ at root 32³, margin-independent). A way to reduce it: carry the first moments of the sub-cell structure of the coarse cells (cell centre-of-mass offsets) from the finer level that MUSIC restricts, or start the hierarchy at root ≥ 128³.
+2. The hierarchy's first step (root → level 6) has a 0.3-0.6 % floor from the root lattice's representation of the footprint edge; padding the first patch wider (≥ 32 root cells) lowers it only slowly.
+3. Option (b) (exact multipole recursion about the target) is the natural next step if 1e-4 is ever needed; it needs the periodic root field as a harmonic expansion (lattice sums).

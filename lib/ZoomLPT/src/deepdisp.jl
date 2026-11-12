@@ -1,19 +1,17 @@
-# DeepDisp: nested displacement solver in CORRECTION form for MUSIC2-deep generic output (P1c, ADR-0008).
+# DeepDisp: nested displacement solver for MUSIC2-deep generic output (P1c/P1d, ADR-0008; report docs/zoomlpt/reports/P1_deep_ics.md).
 #
-# MUSIC2's own displacement is differentiated from the absolute potential and is roundoff beyond level ~27 (P1b).
-# Here only delta per level is taken from MUSIC (exact to level 48) and the displacement is built level by level:
-#
-#   root (periodic FFT):          psi_1 = i k delta_k / k^2,   T_ij = k_i k_j delta_k / k^2   (T = d_i d_j phi, lap phi = delta, psi_1 = -grad phi)
-#   level l > lmin:               dd_l = delta_l - I[delta_{l-1}]                      (short-range)
-#                                 (dpsi, dT)_l = zero-padded FFT Poisson solve of dd_l on the patch
-#                                 psi_l = I[psi_{l-1}] + dpsi,   T_l = I[T_{l-1}] + dT        (I = Lagrange interpolation of order `order`)
-#   2LPT (DiscoDJ convention  div psi_2 = -(3/14) S,  S = (tr T)^2 - tr T^2):
-#                                 S_l from the FULL T_l,  dS = S_l - I[S_{l-1}],  psi_2,l = I[psi_2,l-1] + (3/14) i k dS_k / k^2
-# Frame-relative storage: psi_l' = psi_l - V_l with V_l = psi_l(cell containing x*); V_l kept in Float64 (V_l = V_{l-1} + increment).
-# All lengths in Mpc/h; delta at z_start, so psi is the z_start displacement (= MUSIC dx * boxlength).
+# MUSIC2's own displacement is differentiated from the absolute potential and is roundoff beyond level ~27 (P1b); only delta per level is taken from MUSIC
+# (exact to level 48), psi1, psi2 and the tidal tensor T_ij are built level by level:
+#   root (periodic FFT, 3/2 rule for S):   psi1_k = i k delta_k/k^2,  T_ij,k = k_i k_j delta_k/k^2,  div psi2 = -(3/14) S,  S = (tr T)^2 - tr T^2
+#   level l > lmin:   psi_l = iso_l(delta_l) + H_l,   H_l = harmonic representation of the field of all sources OUTSIDE the footprint of the patch:
+#                     H_l = Fit_harm[ psi_{l-1} - iso_{l-1}(delta_{l-1} 1_fp) + Q_c ] - Q_f   (same for T, and for psi2 with the tapered source S)
+#                     iso = zero-padded spectral solve on physically identical padded domains (images / k=0 background cancel; Q = uniform-background field)
+#                     Fit_harm = least-squares fit of ONE harmonic polynomial Phi (psi = grad Phi, T = -grad grad Phi, degree hdeg+1, exact nullspace basis) to psi AND T
+#                     on the ball |u| < rfit of the inscribed sphere, blended beyond r1..r2 into the order-4 interpolation of the data itself (patch-edge cells).
+# Frame-relative storage psi' = psi - V_l with V_l = psi_l at the cell containing the target (Float64, accumulated).  Lengths Mpc/h, delta at the level's D.
 module DeepDisp
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
-export polyfit_eval, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
+export harmfit_eval, harm_basis, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
 
 struct DLevel
     l::Int; start::NTuple{3,Int64}; n::NTuple{3,Int}; δ::Array{Float64,3}
@@ -166,48 +164,130 @@ end
 
 # ---------------------------------------------------------------- smooth (harmonic-like) outside-source field: Legendre polynomial fit
 legmat(u, N) = (P = zeros(length(u), N + 1); P[:, 1] .= 1; N >= 1 && (P[:, 2] .= u); for m in 2:N; P[:, m+1] .= ((2m - 1) .* u .* P[:, m] .- (m - 1) .* P[:, m-1]) ./ m; end; P)
-"""
-    polyfit_eval(Bs, fplo, fphi, wring, fine_start, fine_n, deg)
-Fit a total-degree-`deg` tensor-Legendre polynomial to the arrays Bs (each (nc..)-sized coarse array, indexed by LOCAL 0-based fp range fplo:fphi-1,
-excluding a ring of `wring` coarse cells) and evaluate it at the fine cell centres. Coordinates: u = (coarse position - fp centre)/half-width.
-"""
-function polyfit_eval(Bs::Vector{<:AbstractArray{Float64,3}}, fplo, fphi, cstart, wring, fstart, fn, deg)
-    cen = ntuple(d -> (fplo[d] + fphi[d]) / 2, 3); half = ntuple(d -> (fphi[d] - fplo[d]) / 2, 3)     # local coarse index units (edges at lo, hi)
-    wring = min(wring, max(0, (fphi[1] - fplo[1]) ÷ 2 - 6))                                            # keep a usable fit box on small footprints
-    rng = ntuple(d -> fplo[d]+wring:fphi[d]-wring-1, 3)                                               # 0-based local cells used in the fit
-    npts = prod(length.(rng)); while deg > 2 && (deg + 1) * (deg + 2) * (deg + 3) ÷ 6 > npts ÷ 3; deg -= 1; end   # overdetermined fit
-    Ls = ntuple(d -> legmat([((j + 0.5) - cen[d]) / half[d] for j in rng[d]], deg), 3)
-    Lf = ntuple(d -> legmat([(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) / half[d] for i in 0:fn[d]-1], deg), 3)
-    idx = [(i, j, k) for i in 0:deg for j in 0:deg-i for k in 0:deg-i-j]
-    n1, n2, n3 = length(rng[1]), length(rng[2]), length(rng[3])
-    X = Matrix{Float64}(undef, n1 * n2 * n3, length(idx))
-    for (c, (i, j, k)) in enumerate(idx)
-        X[:, c] = vec(reshape(Ls[1][:, i+1], n1, 1, 1) .* reshape(Ls[2][:, j+1], 1, n2, 1) .* reshape(Ls[3][:, k+1], 1, 1, n3))
+# ---------------------------------------------------------------- harmonic representation of the outside-source field (P1d)
+# The field of all sources outside a footprint is harmonic inside it.  Phi (psi = grad Phi, T = -grad grad Phi) is represented as a harmonic polynomial of total
+# degree <= D in the orthonormal-Legendre tensor basis (isotropic coordinates u = x / sigma, unit ball = inscribed sphere); the harmonic subspace (dimension (D+1)^2)
+# is the exact nullspace of the Laplacian in that basis, computed once per D.
+const _HARM = Dict{Int,Any}()
+function _legderiv(D)                                    # d/du of orthonormal Legendre phi_n = sum_k M[k,n] phi_k
+    M = zeros(D + 1, D + 1)
+    for n in 0:D, k in n-1:-2:0; M[k+1, n+1] = sqrt((2k + 1) * (2n + 1)); end
+    return M
+end
+function harm_basis(D)
+    haskey(_HARM, D) && return _HARM[D]
+    M = _legderiv(D); idx = [(a, b, c) for a in 0:D for b in 0:D-a for c in 0:D-a-b]; m = length(idx)
+    pos = Dict(t => i for (i, t) in enumerate(idx))
+    function dmat(ax)                                    # derivative operator on the coefficient vector (total degree stays <= D)
+        A = zeros(m, m)
+        for (j, t) in enumerate(idx)
+            n = t[ax]
+            for k in n-1:-2:0
+                u = ntuple(d -> d == ax ? k : t[d], 3); A[pos[u], j] += M[k+1, n+1]
+            end
+        end
+        return A
     end
-    Y = hcat([vec(B[(rng[1] .+ 1), (rng[2] .+ 1), (rng[3] .+ 1)]) for B in Bs]...)
-    coef = qr(X) \ Y                                   # one factorisation for all fields
-    out = Array{Float64,3}[]
-    for q in 1:length(Bs)
-        C = zeros(deg + 1, deg + 1, deg + 1); for (c, (i, j, k)) in enumerate(idx); C[i+1, j+1, k+1] = coef[c, q]; end
-        A = reshape(Lf[1] * reshape(C, deg + 1, :), fn[1], deg + 1, deg + 1)
-        A = permutedims(A, (2, 1, 3)); A = reshape(Lf[2] * reshape(A, deg + 1, :), fn[2], fn[1], deg + 1); A = permutedims(A, (3, 2, 1))
-        A = reshape(Lf[3] * reshape(A, deg + 1, :), fn[3], fn[1], fn[2])
-        push!(out, permutedims(A, (2, 3, 1)))
-    end
-    return out
+    Dx, Dy, Dz = dmat(1), dmat(2), dmat(3)
+    Lap = Dx * Dx .+ Dy * Dy .+ Dz * Dz
+    F = svd(Lap; full=true)
+    nnull = count(<(1e-9 * F.S[1]), F.S) + (m - length(F.S))
+    Z = F.V[:, m-nnull+1:m]                              # orthonormal harmonic coefficient basis
+    out = (; idx, pos, Dx, Dy, Dz, Z, nnull, D)
+    _HARM[D] = out; return out
+end
+phimat(u, D) = (P = legmat(u, D); P .* sqrt.((2 .* (0:D) .+ 1) ./ 2)')       # orthonormal Legendre values (n_points x D+1)
+
+function _evalcoef(C::AbstractArray{Float64,3}, Fx, Fy, Fz)                  # separable evaluation of a coefficient tensor on a grid
+    D1 = size(C, 1)
+    A = reshape(Fx * reshape(C, D1, :), size(Fx, 1), D1, D1)
+    A = permutedims(A, (2, 1, 3)); A = reshape(Fy * reshape(A, D1, :), size(Fy, 1), size(Fx, 1), D1); A = permutedims(A, (3, 2, 1))
+    A = reshape(Fz * reshape(A, D1, :), size(Fz, 1), size(Fx, 1), size(Fy, 1))
+    return permutedims(A, (2, 3, 1))
+end
+function _tensor(hb, c::AbstractVector)
+    D = hb.D; C = zeros(D + 1, D + 1, D + 1)
+    for (j, t) in enumerate(hb.idx); C[t[1]+1, t[2]+1, t[3]+1] = c[j]; end
+    return C
 end
 
 """
-Nested solution, domain-decomposition form with a smooth (Legendre-polynomial) outside field (default and only form kept; the alternatives measured in
-P1c, report Sec. P1c.2, were: literal correction form psi_l = I[psi_{l-1}] + iso(delta_l - I[delta_{l-1}]) -> 1-C ~ 1e-2 in the shells above 0.5 coarse Nyquist
-(interpolation images do not cancel); same with exact outside-field subtraction and Lagrange I[B] -> 2e-4..4e-3; here -> 4e-8..2e-6):
+    harmfit_eval(Bpsi, BT, fpn, cstart, fstart, fn; D, rfit, r1, r2, nfit)
+Fit one harmonic Phi to the outside-field data on the footprint grid (`Bpsi` 3 arrays, `BT` 6 arrays (T11 T22 T33 T12 T13 T23) or `nothing`), restricted to the ball
+|u| < rfit (u in units of the inscribed radius), and evaluate psi (3 arrays) and T (6) at the fine cell centres. Beyond |u| = r2 the fine values are the order-4 Lagrange
+interpolation of the data themselves (the near-edge field is rough at the coarse scale but real); between r1 and r2 they are blended (cos^2).
+"""
+function harmfit_eval(Bpsi, BT, fpn, cstart, fstart, fn, hc; D=16, rfit=0.9, r1=0.7, r2=0.9, nfit=28, ac=0.0, af=0.0)
+    hb = harm_basis(D + 1)
+    cen = ntuple(d -> fpn[d] / 2, 3); s = minimum(fpn) / 2                        # coarse cell units, inscribed radius
+    sigma = s * hc                                                                # length of the unit coordinate
+    st = ntuple(d -> max(1, round(Int, fpn[d] / nfit)), 3)
+    cells = ntuple(d -> collect(1:st[d]:fpn[d]), 3)
+    ug = ntuple(d -> [((j - 0.5) - cen[d]) / s for j in cells[d]], 3)
+    Fg = ntuple(d -> phimat(ug[d], D + 1), 3)
+    mask = [sqrt(ug[1][i]^2 + ug[2][j]^2 + ug[3][k]^2) < rfit for i in eachindex(ug[1]), j in eachindex(ug[2]), k in eachindex(ug[3])]
+    Bpsi0, BT0 = Bpsi, BT
+    Z = hb.Z; nz = size(Z, 2)
+    # The iso solves remove the k=0 mode, i.e. add a uniform neutralising background whose field Q = a (x - x0) (a = scale*sbar/3, div Q = +3a) is NOT harmonic.
+    # B_data = F_out - Q_c carries it; the fine iso_f carries +Q_f. Fit the harmonic part B_data + Q_c, evaluate, and remove Q_f afterwards.
+    if ac != 0.0
+        Bpsi = [Bpsi[d] .+ ac * hc .* reshape([(j - 0.5 - cen[d]) for j in 1:fpn[d]], ntuple(k -> k == d ? fpn[d] : 1, 3)) for d in 1:3]
+        if BT !== nothing
+            BT = copy(BT); for q in 1:3; BT[q] = BT[q] .- ac; end            # T_Q,c = -a delta_ij
+        end
+    end
+    ops(i, j) = i == 1 ? hb.Dx : i == 2 ? hb.Dy : hb.Dz
+    # design blocks: for every harmonic basis vector evaluate the derivative tensors on the fit grid (masked)
+    blocks = Vector{Matrix{Float64}}()
+    comps = [(:psi, 1), (:psi, 2), (:psi, 3)]; BT === nothing || append!(comps, [(:T, q) for q in 1:6])
+    tpairs = ((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3))
+    npt = count(mask); data = Vector{Vector{Float64}}()
+    wpsi = 1 / (sqrt(mean(sum(abs2, B[cells...][mask]) for B in Bpsi)) + 1e-300)
+    wT = BT === nothing ? 0.0 : 1 / (sqrt(mean(sum(abs2, B[cells...][mask]) for B in BT)) + 1e-300)
+    for (kind, q) in comps
+        Dm = kind == :psi ? ops(q, 0) * Z ./ sigma : -(ops(tpairs[q][1], 0) * ops(tpairs[q][2], 0) * Z) ./ sigma^2
+        w = kind == :psi ? wpsi : wT
+        G = Matrix{Float64}(undef, npt, nz)
+        for k in 1:nz
+            V = _evalcoef(_tensor(hb, view(Dm, :, k)), Fg[1], Fg[2], Fg[3])
+            G[:, k] = V[mask] .* w
+        end
+        push!(blocks, G)
+        push!(data, vec((kind == :psi ? Bpsi[q] : BT[q])[cells...][mask]) .* w)
+    end
+    A = vcat(blocks...); y = vcat(data...)
+    c = qr(A, ColumnNorm()) \ y
+    q = Z * c
+    # evaluate on the fine grid
+    uf = ntuple(d -> [(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) / s for i in 0:fn[d]-1], 3)
+    Ff = ntuple(d -> phimat(uf[d], D + 1), 3)
+    rr = [sqrt(uf[1][i]^2 + uf[2][j]^2 + uf[3][k]^2) for i in 1:fn[1], j in 1:fn[2], k in 1:fn[3]]
+    wb = [r <= r1 ? 1.0 : r >= r2 ? 0.0 : cos(π / 2 * (r - r1) / (r2 - r1))^2 for r in rr]
+    psiH = [_evalcoef(_tensor(hb, hb.Dx * q ./ sigma), Ff...) , _evalcoef(_tensor(hb, hb.Dy * q ./ sigma), Ff...), _evalcoef(_tensor(hb, hb.Dz * q ./ sigma), Ff...)]
+    TH = BT === nothing ? nothing : [_evalcoef(_tensor(hb, -(ops(tpairs[qq][1], 0) * ops(tpairs[qq][2], 0) * q) ./ sigma^2), Ff...) for qq in 1:6]
+    # data interpolation (order 4) of the footprint arrays for the outer cells
+    fpl = DLevel(0, ntuple(d -> cstart[d], 3), fpn, zeros(fpn...)); fl = DLevel(0, fstart, fn, zeros(fn...))
+    W = interp_mats(fl, fpl, 4)
+    psiI = [apply3(W, B) for B in Bpsi0]; TI = BT0 === nothing ? nothing : [apply3(W, B) for B in BT0]
+    if af != 0.0
+        for d in 1:3; psiH[d] = psiH[d] .- af * hc .* reshape([(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) for i in 0:fn[d]-1], ntuple(k -> k == d ? fn[d] : 1, 3)); end
+        TH === nothing || for q in 1:3; TH[q] = TH[q] .+ af; end
+    end
+    psi = [wb .* psiH[j] .+ (1 .- wb) .* psiI[j] for j in 1:3]
+    T = BT === nothing ? nothing : [wb .* TH[j] .+ (1 .- wb) .* TI[j] for j in 1:6]
+    return psi, T
+end
 
-    psi_l   = iso_l(delta_l)        + Poly[ psi_{l-1} - iso_{l-1}(delta_{l-1} 1_fp) ]          (1_fp = footprint of the level-l patch on level l-1)
-    T_l     = iso_l(delta_l)_T      + Poly[ T_{l-1}   - iso_{l-1}(delta_{l-1} 1_fp)_T ]
-    psi2_l  = iso_l(S_l w)          + Poly[ psi2_{l-1} - iso_{l-1}(S_{l-1} 1_fp w_c) ]         (S_l = (tr T_l)^2 - tr T_l^2 from the FULL T_l; w = edge taper)
+"""
+Nested solution, domain-decomposition form with a HARMONIC outside field (P1d):
 
-iso = zero-padded spectral solve whose padded domain is physically identical on both levels (neutralising k=0 background and periodic images cancel);
-Poly = total-degree-`bdeg` tensor-Legendre fit on the footprint minus a ring (the outside-source field is harmonic: smooth), evaluated on the fine cell centres.
+    psi_l   = iso_l(delta_l) + H_l,   H_l = Fit_harm[ psi_{l-1} - iso_{l-1}(delta_{l-1} 1_fp) + Q_c ] - Q_f       (1_fp = footprint of the level-l patch on level l-1)
+    T_l     likewise (the same harmonic Phi gives psi = grad Phi and T = -grad grad Phi);  psi2_l = iso_l(S_l w) + H2_l  with S_l from the FULL T_l, w an edge taper.
+
+iso = zero-padded spectral solve on physically identical padded domains; Q = field of the uniform neutralising background that the k=0 removal adds
+(a = scale * mean(source over the padded domain) / 3, Q = a (x - x0), NOT harmonic: it must be removed before and restored after the harmonic fit, else the tide
+is off by ~3 % per level).  Fit_harm = `harmfit_eval`.  Measured alternatives (report P1c.1): the literal correction form I[psi]+iso(delta - I[delta]) gives 1-C ~ 1e-2
+in the shells above 0.5 coarse Nyquist; Legendre polynomials instead of the harmonic fit: smooth part 3-8 % off.
 """
 function deep_root(r::DLevel, L, c)
     ψ, T, ψ2, S = solve_periodic(r.δ, L)
@@ -216,8 +296,8 @@ function deep_root(r::DLevel, L, c)
     return DRes(r.l, r.start, r.n, ψ, V, T, ψ2, V2, S)
 end
 
-function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0, bdeg=10, bring=0, sring_max=12)
-    h = L / 2.0^lv.l; p = pad === nothing ? maximum(lv.n) ÷ 2 : pad
+function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5)  # iso pad = padfrac*n
+    h = L / 2.0^lv.l; p = pad === nothing ? round(Int, padfrac * maximum(lv.n)) : pad
     lo = ntuple(d -> Int(lv.start[d] ÷ 2 - plv.start[d]), 3); hi = ntuple(d -> lo[d] + lv.n[d] ÷ 2, 3)
     (all(lo .>= 0) && all(hi .<= plv.n) && all(iseven.(lv.start)) && all(iseven.(lv.n))) || error("level $(lv.l): footprint outside parent or odd start/size")
     fp = ntuple(d -> lo[d]+1:hi[d], 3); fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
@@ -225,11 +305,13 @@ function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0
     hc = 2h
     ψc, Tc = poisson_all(plv.δ[fp...], hc; pad=p2 ÷ 2)
     ψi, Ti = poisson_all(lv.δ, h; pad=p2, taper)
-    Bs = Array{Float64,3}[pr.T[fp..., q] .- Tc[:, :, :, q] for q in 1:6]
-    append!(Bs, [pr.ψ[fp..., d] .- ψc[:, :, :, d] for d in 1:3])
+    Bpsi = Array{Float64,3}[pr.ψ[fp..., d] .- ψc[:, :, :, d] for d in 1:3]
+    BT = Array{Float64,3}[pr.T[fp..., q] .- Tc[:, :, :, q] for q in 1:6]
     sring = clamp(round(Int, minimum(lv.n) / 8), 2, sring_max)
-    ring = bring        # fit over the whole footprint: any extrapolation ring blows up at the patch edge (degree-10 polynomial)
-    Ev = polyfit_eval(Bs, (0, 0, 0), fpn, cs, bring, lv.start, lv.n, bdeg)
+    Ndc = prod(fpn .+ p2); Ndf = prod(lv.n .+ 2p2)          # padded-domain cell counts (coarse: fp + 2 (p2/2); fine: n + 2 p2)
+    ac = sum(plv.δ[fp...]) / Ndc / 3; af = sum(lv.δ) / Ndf / 3
+    EψH, ETH = harmfit_eval(Bpsi, BT, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit, r1, r2, ac, af)
+    Ev = vcat(ETH, EψH)               # 6 T comps then 3 psi comps
     Tf = similar(Ti); ψn = similar(ψi)
     for q in 1:6; Tf[:, :, :, q] .= Ti[:, :, :, q] .+ Ev[q]; end
     S = Sfun(Tf)
@@ -239,7 +321,9 @@ function deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=0
     ψ2i = poisson_all(S .* wf, h; pad=p2, taper, want=:psi, scale=3 / 14)[1]
     ψ2c = poisson_all(pr.S[fp...] .* wc, hc; pad=p2 ÷ 2, want=:psi, scale=3 / 14)[1]
     B2 = Array{Float64,3}[pr.ψ2[fp..., d] .- ψ2c[:, :, :, d] for d in 1:3]
-    Ev2 = polyfit_eval(B2, (0, 0, 0), fpn, cs, ring, lv.start, lv.n, bdeg)
+    smin = minimum(fpn) / 2; rfit2 = min(rfit, 1 - sring / (2 * smin) - 0.05)
+    ac2 = (3 / 14) * sum(pr.S[fp...] .* wc) / Ndc / 3; af2 = (3 / 14) * sum(S .* wf) / Ndf / 3
+    Ev2 = harmfit_eval(B2, nothing, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit=rfit2, r1=min(r1, rfit2 - 0.15), r2=rfit2, ac=ac2, af=af2)[1]
     ψ2n = similar(ψ2i)
     for d in 1:3
         ψn[:, :, :, d] .= ψi[:, :, :, d] .+ Ev[6+d]
@@ -268,7 +352,7 @@ end
 Stateful displacement provider for `ZoomLPT.nested_sources(m1, m2; q_ref, D, provider = f)` (P5 interface): `f(ld) -> (psi1, psi2, V1, V2)` is called once per level in
 increasing order. `ld.delta` (linear delta at D=1, in MUSIC's stored layout; the root array is rolled to the true frame internally and rolled back) drives the solver;
 psi1, psi2 (nx,ny,nz,3), Mpc/h at D=1, frame-relative with psi_abs = psi + V, V = level value at the cell containing `ld.q_ref`. psi2 = nothing for order 1.
-kw are passed to `deep_step` (pad, bdeg, bring, sring_max, taper).
+kw are passed to `deep_step` (hdeg, rfit, r1, r2, padfrac, sring_max, taper).
 """
 function deepdisp_provider(; order=2, kw...)
     state = Ref{Any}(nothing)

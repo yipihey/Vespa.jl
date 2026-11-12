@@ -5,7 +5,7 @@
 # the L20 test runs use the unfiltered table, the P2 filtered tables have 3 %).
 using Test, Statistics, LinearAlgebra, Printf, FFTW
 import ZoomLPT; const ZL = ZoomLPT
-include(joinpath(@__DIR__, "deepdisp.jl")); using .DeepDisp
+include(joinpath(@__DIR__, "..", "..", "src", "deepdisp.jl")); using .DeepDisp
 FFTW.set_num_threads(1); LinearAlgebra.BLAS.set_num_threads(8)
 d1 = length(ARGS) >= 1 ? ARGS[1] : "/zpool/nvme/data/tabel_scratch/deepzoom/p1/val/L20/a"
 d2 = length(ARGS) >= 2 ? ARGS[2] : "/zpool/nvme/data/tabel_scratch/deepzoom/p1/val/L20/a2"

@@ -33,6 +33,8 @@ include("pm.jl")
 include("musicfields.jl")
 # WP-D (table generator; nLPT via the DiscoDJNative package extension)
 include("generator.jl")
+# P1c/P1d (ADR-0008): nested displacement solver (psi1, psi2, T per level from MUSIC delta) and its nested_sources provider
+include("deepdisp.jl")
 # P5 (ADR-0008): end-to-end deep-zoom driver core
 include("deepzoom.jl")
 # WP-E (zoom driver, oracle control, T1)
