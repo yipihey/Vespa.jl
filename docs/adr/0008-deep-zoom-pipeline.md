@@ -368,6 +368,13 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 - streaming gas inflow and outflow boundary conditions for the isolated domain, from the outside baryon field;
 - a CDM-centred frame.
 
+**Update, 2026-11-12 (T. Abel):**
+- **Default z_start ≈ 1000–1100,** just after the recombination midpoint, to keep runs cheaper. CLASS's species transfers at that z already contain the tight-coupling and BAO history. The run carries the residual Compton drag, x_e and T_gas–T_CMB coupling.
+- **Physics reused, not re-derived:**
+  - the recombination network and the implicit CMB-Compton thermal coupling from `ChemistryKernels.jl` (`recombination.jl`, `subcycle.jl`);
+  - the Compton momentum drag as implemented and checked in T. Abel's PMF hydro code `yipihey/pmfglm`.
+- **P7c** therefore uses these instead of BlockAMR's `compton_drag!`.
+
 **P4b (the microhalo)** uses P7a with smooth baryons. Baryons are smooth below the Jeans mass (~1e4–1e5 M☉ at z ~ 30), so the streaming of a uniform baryon background exerts no force on a 1e-6 M☉ halo.
 
 ## Constraints (standing)
