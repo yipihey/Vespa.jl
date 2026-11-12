@@ -342,6 +342,34 @@ A `DeepZoomSpec` (universe: descriptor, box and cosmology; target: centre or hal
 
 Everything is recorded in one provenance file, so that many extreme runs are routine and reproducible.
 
+### P7. Starting at z = 1500: radiation, scale-dependent growth, and self-consistent baryon–CDM streaming (decided 2026-11-12 with T. Abel)
+**T. Abel's direction:**
+- Add radiation.
+- Start runs at z = 1500, so CICASS does not have to be run separately.
+- The baryon–CDM relative velocity must be correct everywhere, i.e. its speed and direction modulated by the large-scale (BAO-era) field at each target's location in the PANPHASIA universe.
+- The first microhalo uses a ~3σ peak at 16 particles per R_L.
+
+**P7a. Radiation and scale-dependent growth** (needed for every run starting at z ≳ 200):
+- **Background:** E(a) with photons and massless neutrinos, consistent with CLASS, in the reference PM and BlockAMR (drift and kick factors).
+- **Species:** CDM and baryon linear transfer T_x(k, a), x ∈ {c, b, γ, m}, tabulated from CLASS on a grid in a for z = 1500 → end.
+- **Scale-dependent growth in the outside table and the ICs:** a separable low-rank approximation g(k, a) = T(k, a)/T(k, a₀) ≈ Σ_i c_i(a) B_i(k), by SVD over the k-range each level carries.
+  - Each component B_i gives one displacement field per level (DeepDisp with T·B_i), and positions become Σ_i c_i(a) ψ^(i).
+  - Second order: 2LPT in the late, scale-independent regime only. State the validity.
+- **Smooth-baryon mode** for sub-Jeans targets: only CDM clusters. Poisson is sourced by ρ_c − ρ̄_c, while the baryons remain in the background expansion. Validated against CLASS's CDM growth at microhalo k.
+
+**P7b. Two-fluid deep ICs with location-dependent streaming** (for gas-bearing zooms such as first-star minihalos):
+- Per level, separate δ_c, δ_b, v_c, v_b, built from velocity transfer functions, not from growth-rate relations, which do not hold at z = 1500. Also the large-scale photon velocity at the target, needed as the Compton-drag reference frame.
+- The relative velocity v_bc at the target emerges from the long modes of the same universe, through the harmonic smooth part.
+- **Validation:** sample v_bc at many random locations against its expected Maxwellian distribution (σ_bc ≈ 30 km/s at z ≈ 1000; Tseliakhovich & Hirata 2010, to be verified on ADS) and its coherence length (~3 Mpc); and compare with CICASS at the same location.
+
+**P7c. BlockAMR two-fluid hybrid zoom from z = 1500:**
+- CDM particles plus baryon hydro;
+- Compton drag toward the local large-scale photon velocity, plus T_gas coupling to T_CMB (existing BlockAMR `compton_drag!`);
+- streaming gas inflow and outflow boundary conditions for the isolated domain, from the outside baryon field;
+- a CDM-centred frame.
+
+**P4b (the microhalo)** uses P7a with smooth baryons. Baryons are smooth below the Jeans mass (~1e4–1e5 M☉ at z ~ 30), so the streaming of a uniform baryon background exerts no force on a 1e-6 M☉ halo.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
