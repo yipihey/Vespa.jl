@@ -665,6 +665,42 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 
 **(b) Internal consistency:** 5-tier against 2-tier hybrid of the same smaller microhalo, after (a).
 
+### P10 part A result (2026-11-12, `docs/zoomlpt/reports/P10_depth_validation.md`; criteria `P10_criteria_frozen.md`)
+**Parent PM** (`pm_stream.jl`): CIC + −1/k² + FD4 + KDK, 24 B per particle.
+- 1024³ in-core: 40.7 GiB, 0.45–0.56 s/step, 142 s for z = 200 → 20.
+- Chunked host-memory path, general for 2048³: 2.4–2.9 s/step. It agrees with in-core to the atomic-noise floor.
+
+**ICs:**
+- 0.5 h⁻¹Mpc box, 1024³, 10 M☉/h per particle, `[Panph1,L10,(379,641,187),S1,CH-999,VESPA_P10_L05]`, as T4.
+- 2LPT via StreamFFT: ψ₁ 3e-7, ψ₂ 3e-6 against DiscoDJNative. No 3/2 dealiasing (0.55 % in ψ₂).
+- MUSIC with CLASS took 2737 s of CPU.
+
+**Target and layout:** T005, 1.83e6 M☉. R_f = 2.62 R_L = 81 cells, R_T = 3.9 R_L.
+- H1 (all fine): 7.37M particles. H2: 2.89M. H3: 2.72M.
+- Tilings exact; table order 2, 240 s.
+
+**Results:**
+- **Q2 FAILS: the all-fine BlockAMR control H1 itself departs from the parent PM.**
+  - FoF mass −25 % at z = 30 and −16 % at z = 25; C1 = 0.51 h at z = 20 (limit 0.25).
+  - C4, C5 and C6 are inside their thresholds.
+  - By the frozen rule, the H2/H3 verdicts against the parent are void.
+- **Tiering against the all-fine control** (same code and ICs): H3 matches H1 to C1 ≤ 0.019, C2 ≤ 0.0075, C4 ≤ 0.015, C5 ≤ 0.012 and C6 ≤ 0.0007 at all z. Q8 passes. H2 fails only C2 at z = 30, where the halo has barely formed. **Many-level tiering does not degrade the zoom.**
+- **Q5 FAILS:** 43–47 % of tier-1/2 particles sit in tiles finer than their tier allows. The tier shells (18–22 cells) are no wider than the refinement tile plus dilation.
+- **Q1:** ⟨g′⟩/|g_f| = 3.1–5.4e-3 against a 4e-3 gate, which is marginal. ⟨p′⟩ is 7e-7.
+- Q6 and Q7 pass: no coarse particle within 37 cells, mass drift ≤ 1.8e-8. The chaos floor is < 1e-5.
+- **Configuration note:** H1 at buffer B = 16 violated the Φ_ext validity rule, so all runs used B = 8. The first configuration's H2/H3 results are also reported.
+
+**Interpretation, to be tested:**
+- H1 is not the parent's operator: it has 2 AMR levels (finer force resolution) and BlockAMR's native gather. Finer forces change the FoF masses of just-forming halos.
+- So like T1, the comparison may partly measure the reference.
+
+**Next (P10b):**
+1. Isolate the gap: H1 with AMR off, at the parent's cell size and operator, then adding one AMR level at a time.
+2. Fix the tier-refinement dilation so Q5 can pass.
+3. Part B.
+
+**Cost of part A:** ~0.7 GPU-h.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
