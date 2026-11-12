@@ -520,6 +520,29 @@ Everything is recorded in one provenance file, so that many extreme runs are rou
 - At z_end ≈ 30: ~1e7 particles, r_τ ≈ 12 kpc/h, embedded in the 1 Gpc/h universe.
 - The outside table uses CLASS per-band laws. The inside dynamics is smooth-baryon, valid at k ≳ 1e3.
 
+### Microhalo target selection: excursion-set rarity (2026-11-12, T. Abel's question; `scripts/p8/microhalo_rarity.py`)
+Fixing M and z_coll selects δ(R_L) = 1.686/D(z_coll). A small LPT-valid region additionally needs D(z_end)·δ̄(<r) < τ for r ≥ R_reg.
+
+**Sharp-k excursion-set estimate:** the P8 WIMP spectrum at z = 1000, σ₈(1000) = 1.509e-3, smooth-baryon growth, mapping R = 2.5/k, τ = 0.4.
+- **Below the cutoff the field is coherent.** The variance added between R and R_L is 0 for R ≤ 30 R_L, 0.5 % at 100 R_L, 15 % at 300 R_L, 37 % at 1000 R_L and 69 % at 1e4 R_L. No region below ~100 R_L can be isolated: collapse there is coherent and sheet-like.
+- **Joint probability** (stay below τ/D for R ≥ R_reg, then reach δ_c/D(z_c) at R_L), per R_L volume, with the expected number N in (1 Gpc/h)³:
+
+  | z_c = z_end | R_reg | required jump | P | N |
+  |---|---|---|---|---|
+  | 30 | 300 R_L | 5.8σ | 7e-12 | ~1e15 |
+  | 30 | 1000 R_L | 3.6σ | 2e-6 | ~3e20 |
+  | 40 | 300 R_L | 7.4σ | 1e-16 | ~2e10 |
+  | 40 | 1000 R_L | 4.6σ | 2e-8 | ~3e18 |
+
+- **Reading:** isolated late-forming microhalos are a strong small-scale band peak in a mean-to-underdense environment. They are abundant in absolute numbers but rare per volume, so they need a guided search.
+
+**Proposed search:**
+1. Choose a coarse-level environment at the optimal δ̄(R ≥ R_reg).
+2. Inside it, run a MUSIC2-deep band-limited (k_reg < k < k_L) scan level of ~1e9 cells and pick its highest band peaks.
+3. For each candidate, verify the full profile, r_τ(z_end) and z_coll from the nested fields.
+
+These isolated microhalos are a biased population. Typical microhalos need the many-level design (r_τ ~ 1e4 R_L at z = 30). **Awaiting T. Abel's choice of population.**
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
