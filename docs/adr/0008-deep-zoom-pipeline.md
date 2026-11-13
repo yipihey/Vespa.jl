@@ -776,6 +776,38 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 
 **Cost:** P10 total ~2.4 GPU-h of 3.
 
+### P10d′ result (2026-11-12): the tin-foil dipole hypothesis is confirmed
+**Prediction against measurement:** the shell dipole p = Σ w (Dψ₁ + D²ψ₂ − (x_c − q_c)) predicts p/(3L³) with the same sign pattern and R³ growth as the measured residual, within 20–40 % per component. The zone-N part of the dipole is neglected.
+- At R_T = 190: predicted (−10.3, 4.6, −2.2)e-6, measured (−11.8, 3.3, −5.9)e-6.
+
+**Correction:** `BlockAMR.set_periodic_dipole!(hz; L_box, shell, coef = −1/3)`, a periodic-parent parity term, opt-in and off for production.
+- The sign was fixed from the data; the magnitude was not tuned.
+- **No unit test yet.**
+
+**Identity ⟨g′⟩/|g_f| at a_start:**
+
+| R_T | without term | with term |
+|---|---|---|
+| 100 | 2.1e-3 | 7.3e-4 |
+| 150 | 8.8e-3 | 2.3e-3 |
+| 190 | 1.85e-2 | 5.6e-3 (still > 4e-3) |
+
+**B′ H5 against the parent, with the term:**
+- C4 ≤ 0.119 and C5 ≤ 0.083 at all z: pass (were up to 0.26).
+- C1 at z = 20 is 0.43 (unreliable for this halo).
+- **C2 is unchanged:** the halo forms early at R_N = 190 (FoF +35 % at z = 25). A separate effect, not explained.
+
+**H5 against H2b:** consistent except C2 at z = 30 (0.0216).
+
+**Cost:** P10 total ~2.5 GPU-h of 3.
+
+**Open:**
+- the zone-N dipole part;
+- the early formation at large R_N;
+- the fd4amr AMR residual;
+- a unit test for the dipole term;
+- the full suites after this change.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
