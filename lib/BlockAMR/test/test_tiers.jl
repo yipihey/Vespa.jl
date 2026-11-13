@@ -80,3 +80,21 @@ end
 @testset "P9c allow_invalid_ext flag registry" begin
     @test isempty(BA._ALLOW_BAD_EXT) || all(values(BA._ALLOW_BAD_EXT))
 end
+
+@testset "P11 compensated drift: sub-ulp increments are not lost" begin
+    be = BA.backend(:cpu)
+    n = 4; hier = (be = be, box = 1.0)
+    px0 = Float32[0.5, 0.5, 0.5, 0.5]
+    inc = 3.0e-9                      # 0.05 ulp of a Float32 near 0.5
+    nsteps = 2000
+    plain = (px = copy(px0), py = copy(px0), pz = copy(px0), vx = fill(Float32(inc), n), vy = fill(Float32(inc), n), vz = fill(Float32(inc), n))
+    comp = (px = copy(px0), py = copy(px0), pz = copy(px0), cx = zeros(Float32, n), cy = zeros(Float32, n), cz = zeros(Float32, n),
+            vx = fill(Float32(inc), n), vy = fill(Float32(inc), n), vz = fill(Float32(inc), n))
+    for _ in 1:nsteps
+        BA.particles_drift!(hier, plain, 1.0)
+        BA.particles_drift!(hier, comp, 1.0)
+    end
+    exact = nsteps * Float64(Float32(inc))
+    @test plain.px[1] == 0.5f0                                              # the uncompensated drift stalls (the bug this fixes)
+    @test abs((Float64(comp.px[1]) + Float64(comp.cx[1])) - 0.5 - exact) < 1e-9 * 0.01 + 1e-12   # compensated: accurate to far below an ulp
+end

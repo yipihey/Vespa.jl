@@ -463,6 +463,29 @@ end
     end
 end
 
+# ADR-0008 P11: compensated (double-float) drift.  Positions are Float32 FRACTIONS of the domain; in a deep zoom the domain spans 4e4 fine-tier spacings x 2^4 ulp, so a per-step increment of
+# 0.005-0.01 spacing is 0.1-0.2 ulp and plain `px += v c` stalls (round-to-nearest loses it every step).  `cx` carries the low part, true position = px + cx (two-sum, error-free for |px| >= |y|).
+@inline function _cdrift(h::Float32, l::Float32, d::Float32)
+    y = d + l
+    t = h + y
+    l2 = y - (t - h)
+    if t >= 1.0f0
+        t -= 1.0f0
+    elseif t < 0.0f0
+        t += 1.0f0
+        t >= 1.0f0 && (t = prevfloat(1.0f0))
+    end
+    return t, l2
+end
+@kernel function _pdrift_kc!(px, py, pz, cx, cy, cz, @Const(vx), @Const(vy), @Const(vz), dtinvbox::Float32)
+    p = @index(Global)
+    @inbounds begin
+        px[p], cx[p] = _cdrift(px[p], cx[p], vx[p] * dtinvbox)
+        py[p], cy[p] = _cdrift(py[p], cy[p], vy[p] * dtinvbox)
+        pz[p], cz[p] = _cdrift(pz[p], cz[p], vz[p] * dtinvbox)
+    end
+end
+
 "v += a·dt (device particle SoA + accel arrays); streamed a tile at a time."
 function particles_kick!(hier, parts, ax, ay, az, dt)
     dtf = Float32(dt)
@@ -476,10 +499,17 @@ end
 "x += v·dt/box (positions box-normalized, periodic); streamed a tile at a time."
 function particles_drift!(hier, parts, dt)
     c = Float32(dt / hier.box)
+    comp = hasproperty(parts, :cx)
     for r in ptile_ranges(length(parts.px))
-        _pdrift_k!(hier.be)(view(parts.px, r), view(parts.py, r), view(parts.pz, r),
-                            view(parts.vx, r), view(parts.vy, r), view(parts.vz, r),
-                            c; ndrange = length(r))
+        if comp
+            _pdrift_kc!(hier.be)(view(parts.px, r), view(parts.py, r), view(parts.pz, r),
+                                 view(parts.cx, r), view(parts.cy, r), view(parts.cz, r),
+                                 view(parts.vx, r), view(parts.vy, r), view(parts.vz, r), c; ndrange = length(r))
+        else
+            _pdrift_k!(hier.be)(view(parts.px, r), view(parts.py, r), view(parts.pz, r),
+                                view(parts.vx, r), view(parts.vy, r), view(parts.vz, r),
+                                c; ndrange = length(r))
+        end
     end
     return nothing
 end

@@ -122,7 +122,7 @@ DM-only hybrid zoom state.  Particles at scale factor `a0` are given EITHER
 """
 function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x = nothing, p = nothing, x_rel = nothing, p_rel = nothing, V, a0,
                     mode::Symbol = :frame, gradient::Symbol = :native, amr_levels::Int = 0, mg::NamedTuple = (;),
-                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing, allow_invalid_ext::Bool = false)
+                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing, allow_invalid_ext::Bool = false, compensated::Bool = false)
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
     gradient in (:native, :fd4, :fd4amr) || error("gradient must be :native, :fd4 (topgrid only) or :fd4amr (FD4 on every AMR level, needs hier.ng >= 3)")
     N = hier.nbase[1]; L = spec.L; be = hier.be
@@ -146,6 +146,10 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
     v = pr ./ L
     dev(a) = to_device(be, Float32.(a), Float32)
     parts = (px = dev(u[1, :]), py = dev(u[2, :]), pz = dev(u[3, :]), vx = dev(v[1, :]), vy = dev(v[2, :]), vz = dev(v[3, :]))
+    if compensated    # ADR-0008 P11: low parts of the positions (true position = px + cx): the Float32 fraction of a 1e4-fold zoom domain is too coarse for per-step increments
+        lo(a, h) = dev(a .- Float64.(Array(h)))
+        parts = merge(parts, (cx = lo(u[1, :], parts.px), cy = lo(u[2, :], parts.py), cz = lo(u[3, :], parts.pz)))
+    end
     hz.Wq .= Wq; hz.xcq .= xq0; hz.x0q .= xq0
     hz.W .= hz.q_c .+ Wq; hz.pf .= pf; hz.xc .= hz.q_c .+ xq0; hz.D = D; hz.started = true
     hz2 = HybridZoom(hier, parts, hz.mass, spec, iso, N, L, mode, gradient, hz.rho, hz.rhos, hz.rhoext, hz.φ, hz.g1, hz.g2, hz.g3,
@@ -302,6 +306,13 @@ function hybrid_run!(hz::HybridZoom, a_list; callback = nothing)
     return hz
 end
 
+"Domain-fraction positions (Float64, 3-tuple): px (+ cx when the drift is compensated)."
+function _upos(hz::HybridZoom)
+    P = hz.parts; u = (Float64.(to_host(P.px)), Float64.(to_host(P.py)), Float64.(to_host(P.pz)))
+    hasproperty(P, :cx) && (u = (u[1] .+ Float64.(to_host(P.cx)), u[2] .+ Float64.(to_host(P.cy)), u[3] .+ Float64.(to_host(P.cz))))
+    return u
+end
+
 """
     hybrid_positions_rel(hz; to = :frame) -> 3×n Float64
 
@@ -309,13 +320,13 @@ Positions at the last force-evaluation scale factor WITHOUT any absolute number:
 (the frame of the `x_rel` IC); `:target` relative to q_c.  Exact to the Float32 box resolution (≈6e-8 of the domain edge), independent of the depth of the universe.
 """
 function hybrid_positions_rel(hz::HybridZoom; to::Symbol = :frame)
-    u = (Float64.(to_host(hz.parts.px)), Float64.(to_host(hz.parts.py)), Float64.(to_host(hz.parts.pz)))
+    u = _upos(hz)
     off = to === :frame ? hz.Wq .- hz.xcq : to === :frame0 ? hz.Wq .- hz.x0q : to === :target ? hz.Wq : error("to must be :frame, :frame0 or :target")
     return [u[c][j] * hz.L + off[c] for c in 1:3, j in eachindex(u[1])]
 end
 "World positions (3×n Float64, q_c + relative: exact only to ~level 35) at the last force-evaluation scale factor."
 function hybrid_positions(hz::HybridZoom)
-    u = (Float64.(to_host(hz.parts.px)), Float64.(to_host(hz.parts.py)), Float64.(to_host(hz.parts.pz)))
+    u = _upos(hz)
     return [u[c][j] * hz.L + hz.W[c] for c in 1:3, j in eachindex(u[1])]
 end
 "Canonical momenta p − p_f (the peculiar part; `:frame` mode) or p (`:cells`), 3×n Float64 — no absolute number."
