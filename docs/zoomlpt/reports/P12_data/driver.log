@@ -1,0 +1,38 @@
+== prepare_p12 /zpool/nvme/data/tabel_scratch/deepzoom/p12/run1  target [509.4844044446945, 511.1737722158432, 513.7102154493332] nu(R_L) 3.245602052298983 env -0.10138240653212872 R_L 1.2e-6
+transfer: inside sigma_8conf 1.184408 ; outside k_c 0.7854 h/Mpc sigma_8conf 1.177525
+law: ODE rank 2, D_eff(1e6): a0 1.27418e-03 -> z=30 2.62399e-02 (x20.59); err vs CLASS 4.89e-01
+layout: 9 tiers, lmax 30 dx_f 9.5367e-07 (1.26 cells/R_L), R_f 115.00 R_L, design R_T 13000 R_L, h_top 2.4414e-04 = 203.5 R_L (NB 272, L_dom 6.6406e-02), E_f 173.028 R_L, MUSIC padding 84 (G22/d22 = 168.2), 2*G[2] = 336.0 (<= L/2 = 512)
+MUSIC inside   1479.0 s
+[time] music_inside: 1492.7 s
+finest patch centre offset from the target: [-8.34e-7, -3.58e-7, -8.34e-7] h^-1Mpc = 0.88 finest cells; levels 9..30
+[time] rtau: 11.2 s
+r_tau(0.40, z_end=28) on the embedded field = 1.2327e-02 h^-1Mpc = 10272.4 R_L (design R_T = 13000 R_L); D_eff(z=30,1e6)/Din = 20.594
+stage rtau done
+== prepare_p12 /zpool/nvme/data/tabel_scratch/deepzoom/p12/run1  target [509.4844044446945, 511.1737722158432, 513.7102154493332] nu(R_L) 3.245602052298983 env -0.10138240653212872 R_L 1.2e-6
+transfer: inside sigma_8conf 1.184408 ; outside k_c 0.7854 h/Mpc sigma_8conf 1.177525
+law: ODE rank 2, D_eff(1e6): a0 1.27418e-03 -> z=30 2.62399e-02 (x20.59); err vs CLASS 4.89e-01
+layout: 9 tiers, lmax 30 dx_f 9.5367e-07 (1.26 cells/R_L), R_f 115.00 R_L, design R_T 13000 R_L, h_top 2.4414e-04 = 203.5 R_L (NB 272, L_dom 6.6406e-02), E_f 173.028 R_L, MUSIC padding 84 (G22/d22 = 168.2), 2*G[2] = 336.0 (<= L/2 = 512)
+MUSIC inside   0.1 s (cached)
+[time] music_inside: 14.1 s
+finest patch centre offset from the target: [-8.34e-7, -3.58e-7, -8.34e-7] h^-1Mpc = 0.88 finest cells; levels 9..30
+[time] rtau: 11.0 s
+r_tau(0.40, z_end=28) on the embedded field = 1.2327e-02 h^-1Mpc = 10272.4 R_L (design R_T = 13000 R_L); D_eff(z=30,1e6)/Din = 20.594
+FINAL R_T = r_tau = 10272.30 R_L (1.2327e-02 h^-1Mpc); R_S = 2.0216e-02 (16846.6 R_L), taper t = 9.766e-04, Rcov = 17456.9 R_L, NB 224, L_dom 5.4688e-02 (45573 R_L); tier boundaries [R_L]: 115.0 201.6 353.5 619.9 1086.9 1905.7 3341.4 5858.6 10272.3
+level  rin[R_L]  rout[R_L]  : 30:0.0/115.0  29:115.0/201.6  28:201.6/353.5  27:353.5/619.9  26:619.9/1086.9  25:1086.9/1905.7  24:1905.7/3341.4  23:3341.4/5858.6  22:5858.6/17456.9  21:17456.9/46413.8  20:46413.8/92800.5  19:92800.5/185574.0  18:185574.0/371120.9  17:371120.9/742214.6  16:742214.6/1484402.1  15:1484402.1/2968777.1  14:2968777.1/5937527.1  13:5937527.1/11875027.1  12:11875027.1/23750027.1  11:23750027.1/47500027.1  10:47500027.1/95000027.1  9:95000027.1/NaN
+rules: tier_shell_check OK (ok = true, min_width = 0.0001039637564005546, required = 1.621246337890625e-5)
+rules: coarse_tile_check OK (ok = true, R_union = 0.00404425, R_valid = 0.0192393239)
+[time] deepdisp_in: 1255.6 s
+inside sources: 34630921 cells in s < 11086 R_L
+MUSIC outside  1464.2 s
+[time] music_outside: 1474.2 s
+[time] deepdisp_out: 1136.1 s
+outside sources: 238362216 elements, tiling err 0.00e+00 (sum V / L^3 - 1); per level own cells: [133410971, 5647291, 5647422, 5646940, 5646400, 5647258, 5647249, 5647776, 5647163, 5647284, 5648862, 5650913, 6115584, 2678291, 704770, 1036787, 1525868, 2247542, 3314373, 4890496, 7220752, 13092224]
+max used/inscribed over levels: 0.699 
+bulk psi (out - in): [-3.02 -2.28 0.952; -1.2 -0.901 0.0944; -2.77 -2.09 -0.287]
+nested_setup info: (n_total = 238362216, n_N = 34463974, n_S = 2015599, n_inner = 111167828, n_rem = 104570130, per_level_own = [133410971, 5647291, 5647422, 5646940, 5646400, 5647258, 5647249, 5647776, 5647163, 5647284, 5648862, 5650913, 6115584, 2678291, 704770, 1036787, 1525868, 2247542, 3314373, 4890496, 7220752, 13092224], per_level_S = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2015599, 0, 0, 0, 0, 0, 0, 0, 0], per_level_inner = [42351512, 5647291, 5647422, 5646940, 5646400, 5647258, 5647249, 5647776, 5647163, 5647284, 5648862, 5650913, 6115584, 576174, 0, 0, 0, 0, 0, 0, 0, 0], per_level_rem = [104570130, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], n_rem_nonroot = 0, tiling_err = 0.0)
+zone S: R_S = 2.0216e-02, table valid to D_max = 0.02761 ; D(z_end) = 0.02624 -> D_run = 0.02629 (z = 27.94)
+S2(a) partition: 34463974 particles = table zone-N elements, sum V ratio - 1 = 0.00e+00
+particles per tier: t0:13092224 t1:7220752 t2:4890496 t3:3314373 t4:2247542 t5:1525868 t6:1036787 t7:704770 t8:431162 ; total 34463974 ; |p_f0| 1.930e-04
+[time] table: 165.4 s
+table: D in [0.00124, 0.02629], shell 2015599 elements (order 3)
+PREP DONE in 4395.1 s wall (1.22 h)

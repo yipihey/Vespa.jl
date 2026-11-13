@@ -1,0 +1,34 @@
+tide r<=1.5 R_L (n=30): mu = [0.0482 0.0351 0.0157]  trace 0.0990  ZA collapse z per axis [27.8  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 34.90303215703744
+tide r<=3.0 R_L (n=225): mu = [0.0482 0.0351 0.0157]  trace 0.0990  ZA collapse z per axis [27.8  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 34.90193698647218
+tide r<=6.0 R_L (n=1792): mu = [0.0482 0.0351 0.0157]  trace 0.0990  ZA collapse z per axis [27.8  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 34.89126619518264
+tide r<=10.0 R_L (n=8345): mu = [0.0482 0.0351 0.0156]  trace 0.0989  ZA collapse z per axis [27.8  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 34.86742942115975
+tide r<=30.0 R_L (n=225343): mu = [0.0481 0.0349 0.0154]  trace 0.0983  ZA collapse z per axis [27.7  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 34.632502279478075
+tide r<=100.0 R_L (n=8345104): mu = [0.0469 0.0333 0.0146]  trace 0.0948  ZA collapse z per axis [26.9  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 33.203937244348715
+tide r<=200.0 R_L (n=19800676): mu = [0.0434 0.0298 0.0133]  trace 0.0865  ZA collapse z per axis [24.6  nan  nan] ; spherical (delta_c=1.686 on the trace) z = 29.8630939617202
+z=35 dense-structure inertia axes [R_L] (rho>thr): {30: [27.6, 19.3, 13.7], 100: [27.6, 19.3, 13.7], 300: [24.7, 17.9, 12.7], 1000: [20.8, 18.6, 12.5]}
+z=30 dense-structure inertia axes [R_L] (rho>thr): {30: [31.0, 21.7, 16.7], 100: [31.0, 21.7, 16.8], 300: [29.8, 20.4, 16.5], 1000: [28.3, 20.9, 17.2]}
+z=28 dense-structure inertia axes [R_L] (rho>thr): {30: [32.7, 22.8, 18.5], 100: [32.7, 22.8, 18.6], 300: [31.3, 22.1, 18.4], 1000: [30.1, 23.4, 19.5]}
+z=35: fraction of the mass within 10 R_L of the peak with |q| < (9, 18, 36, 72, 115, 150, 200, 300, 400, 530) R_L: [0.0, 0.0, 0.01, 0.09, 0.32, 0.58, 0.83, 0.97, 1.0, 1.0] ; tier-0 particles ending within 10/30/100 R_L: 0.76/1.00/1.00
+z=30: fraction of the mass within 10 R_L of the peak with |q| < (9, 18, 36, 72, 115, 150, 200, 300, 400, 530) R_L: [0.0, 0.0, 0.01, 0.09, 0.3, 0.53, 0.77, 0.94, 0.99, 1.0] ; tier-0 particles ending within 10/30/100 R_L: 0.74/1.00/1.00
+z=28: fraction of the mass within 10 R_L of the peak with |q| < (9, 18, 36, 72, 115, 150, 200, 300, 400, 530) R_L: [0.0, 0.0, 0.01, 0.08, 0.27, 0.48, 0.71, 0.91, 0.99, 1.0] ; tier-0 particles ending within 10/30/100 R_L: 0.63/1.00/1.00
+z=35 |cos(angle)| of sheet normal (rho>100) with tide eigvecs (e1 = most collapsing): r100 [1.   0.04 0.01] ; r10 [0.99 0.11 0.01] ; r3 [0.99 0.11 0.01] ; FoF-group normal vs r100 [0.98 0.21 0.07]
+z=30 |cos(angle)| of sheet normal (rho>100) with tide eigvecs (e1 = most collapsing): r100 [0.99 0.09 0.07] ; r10 [0.98 0.16 0.07] ; r3 [0.98 0.16 0.07] ; FoF-group normal vs r100 [0.96 0.29 0.01]
+z=28 |cos(angle)| of sheet normal (rho>100) with tide eigvecs (e1 = most collapsing): r100 [0.99 0.05 0.13] ; r10 [0.98 0.12 0.13] ; r3 [0.98 0.12 0.13] ; FoF-group normal vs r100 [0.9  0.43 0.01]
+z=28 r<=1 R_L: Lagrangian bounding ellipsoid axes [510. 388. 305.] R_L ; |cos| with tide(100) eigvecs:
+[[0.9  0.42 0.11]
+ [0.35 0.85 0.38]
+ [0.25 0.31 0.92]]
+z=28 r<=3 R_L: Lagrangian bounding ellipsoid axes [507. 388. 317.] R_L ; |cos| with tide(100) eigvecs:
+[[0.87 0.5  0.02]
+ [0.45 0.77 0.46]
+ [0.21 0.41 0.89]]
+z=28 r<=10 R_L: Lagrangian bounding ellipsoid axes [517. 387. 322.] R_L ; |cos| with tide(100) eigvecs:
+[[0.85 0.52 0.02]
+ [0.49 0.77 0.41]
+ [0.2  0.36 0.91]]
+sphere_R99_count (z=28, r<=10)             V = 7.974e+07 R_L^3  R_enc = 267 R_L : n=2(l31,2.52/R_L): 1.27e+09  n=4(l32,5.03/R_L): 1.02e+10  n=8(l33,10.07/R_L): 8.13e+10  n=20(l34,20.13/R_L): 6.51e+11
+sphere_R100_count                          V = 1.057e+09 R_L^3  R_enc = 632 R_L : n=2(l31,2.52/R_L): 1.68e+10  n=4(l32,5.03/R_L): 1.35e+11  n=8(l33,10.07/R_L): 1.08e+12  n=20(l34,20.13/R_L): 8.63e+12
+sphere_R99_mass                            V = 4.941e+08 R_L^3  R_enc = 490 R_L : n=2(l31,2.52/R_L): 7.87e+09  n=4(l32,5.03/R_L): 6.30e+10  n=8(l33,10.07/R_L): 5.04e+11  n=20(l34,20.13/R_L): 4.03e+12
+sphere_R100_mass                           V = 1.057e+09 R_L^3  R_enc = 632 R_L : n=2(l31,2.52/R_L): 1.68e+10  n=4(l32,5.03/R_L): 1.35e+11  n=8(l33,10.07/R_L): 1.08e+12  n=20(l34,20.13/R_L): 8.63e+12
+ellipsoid (MVEE incl. cells, max over z)   V = 4.659e+08 R_L^3  R_enc = 620 R_L : n=2(l31,2.52/R_L): 7.43e+09  n=4(l32,5.03/R_L): 5.94e+10  n=8(l33,10.07/R_L): 4.75e+11  n=20(l34,20.13/R_L): 3.80e+12
+convex hull (max over z)                   V = 2.903e+08 R_L^3  R_enc = 620 R_L : n=2(l31,2.52/R_L): 4.63e+09  n=4(l32,5.03/R_L): 3.70e+10  n=8(l33,10.07/R_L): 2.96e+11  n=20(l34,20.13/R_L): 2.37e+12

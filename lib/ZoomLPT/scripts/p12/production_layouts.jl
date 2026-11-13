@@ -8,7 +8,7 @@ open(ARGS[2], "w") do io
     println(io, "R_e_RL,n_req,lmax,n_act_per_RL,levelmin,n_tiers,ok,N_sphere_tier0,N_outer_tiers,N_total_sphere,padding,NB,h_top_RL,msg")
     for Re in parse.(Float64, ARGS[3:end]), n in (2, 4, 8, 20)
         done = false
-        for lm in (9, 10, 11), nt in 0:4
+        for lm in (9, 10, 11), nt in -4:4
             done && break
             try
                 J0 = ceil(Int, log2(RT / (Re * RL))) + 1 + nt

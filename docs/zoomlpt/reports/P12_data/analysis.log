@@ -1,0 +1,19 @@
+q_c - q_ref [R_L]: [0.69538752 0.29802322 0.69538752]
+tide eigenvalues at a_start (-dpsi/dq): {10: [0.048186, 0.035095, 0.01564], 30: [0.048059, 0.034873, 0.015418], 100: [0.046896, 0.033345, 0.014568], 200: [0.043449, 0.029817, 0.013267]}
+ZA collapse z per axis (descending mu): {10: [1000.0, 1000.0, 1000.0], 30: [1000.0, 1000.0, 1000.0], 100: [1000.0, 1000.0, 1000.0], 200: [1000.0, 1000.0, 1000.0]}
+z=100 core-group n=1 (core particles in it 1 / 541) max group 39  rho32 max 3.2 med 3.0 core rms 2.1 R_L
+z=80 core-group n=1 (core particles in it 1 / 541) max group 284  rho32 max 5.3 med 4.6 core rms 1.9 R_L
+z=70 core-group n=1 (core particles in it 1 / 541) max group 9540  rho32 max 9.1 med 7.9 core rms 1.7 R_L
+z=64 core-group n=1 (core particles in it 1 / 541) max group 222658  rho32 max 14.4 med 11.9 core rms 1.5 R_L
+z=60 core-group n=1 (core particles in it 1 / 541) max group 2012296  rho32 max 28.9 med 22.0 core rms 1.4 R_L
+z=56 core-group n=3 (core particles in it 3 / 541) max group 6877828  rho32 max 65.2 med 44.5 core rms 1.3 R_L
+z=52 core-group n=11732969 (core particles in it 541 / 541) max group 11732969  rho32 max 1822.0 med 696.4 core rms 1.2 R_L
+z=48 core-group n=12673419 (core particles in it 541 / 541) max group 12673419  rho32 max 1081.4 med 420.8 core rms 1.1 R_L
+z=44 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 16106.2 med 4755.3 core rms 0.8 R_L
+z=40 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 20085.7 med 5369.5 core rms 0.5 R_L
+z=36 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 17502.1 med 6687.1 core rms 0.4 R_L
+z=34 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 36076.0 med 10071.9 core rms 0.7 R_L
+z=32 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 28098.2 med 9104.2 core rms 0.6 R_L
+z=30 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 48304.6 med 10674.0 core rms 0.4 R_L
+z=28 core-group n=1 (core particles in it 1 / 541) max group 1  rho32 max 20962.0 med 2901.4 core rms 1.4 R_L
+wrote /zpool/nvme/data/tabel_scratch/deepzoom/p12/run1/analysis/p12_analysis.json

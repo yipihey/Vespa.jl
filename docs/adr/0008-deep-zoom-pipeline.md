@@ -841,6 +841,13 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 - (b) **At the free-streaming scale, point-particle N-body is known to fragment sheets artificially.** The phase-space-sheet/tessellation method (Abel, Hahn & Kaehler; Hahn, Abel & Kaehler — to be verified on ADS) inside the nested hybrid is probably the physically appropriate approach.
 - **Awaiting T. Abel's decision.**
 
+### P12 result (2026-11-13, `docs/zoomlpt/reports/P12_pilot2.md`; criteria frozen in `P12_pilot2_criteria_frozen.md`): pilot 2 at 1 particle per R_L maps a Lagrangian region of 150-500 R_L
+**Setup:** P11's universe and target; levelmax 30 (d_0 = 0.795 R_L), levelmin 9, R_f = 115 R_L, 9 tiers (radii x1.77, spacing x2) to R_T = r_tau(0.4, z = 28) = 10272 R_L, **34.5M particles**, 19 GiB, 574 steps, 2.2 s/step. Prep 1.22 h wall (a loaded box), run 0.37 h. All six frozen criteria pass (zero-mean-acceleration option declared); <g'>/|g_f| = 2.3 % (unchanged); suites ZoomLPT 517/517 and BlockAMR 2924/2924.
+**Findings:**
+* The whole fine sphere falls into a clump of 10-30 R_L by z = 28 (peak 1.4e4-3.7e4 rho_m); one FoF group percolates (25M particles, 27-55 Msun/h); the dense structure is a 33:23:19 R_L blob whose short axis lies along the strongest-collapse tide eigenvector (|cos| 0.98-0.99). The sheet forms in the particles at z ~ 55, well before the smooth-tide ZA (z = 27.8; spherical z = 34.9).
+* Particles within 1 R_L of the peak at z = 28 come from |q| = 87 / 110 / 152 / 514 R_L (50/90/99/100 %, count) and 95 / 215 / 462 / 514 R_L (mass); 99 %-mass ellipsoid 517 x 387 x 322 R_L; coarse tiers carry 29 % of the mass at 1 R_L, 72 % at 10 R_L. R_f = 115 R_L was ~4x too small in radius for the mass.
+* **No uniform fine region over this Lagrangian region fits the 44 GiB card** at >= 2.5 particles per R_L (1e9-1e12 particles); the card holds ~7e7, i.e. a spherical R_f of 145 / 72 / 36 / 18 / 9 R_L at 1.26 / 2.5 / 5 / 10 / 20 per R_L. The choice of production strategy is open (T. Abel).
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
