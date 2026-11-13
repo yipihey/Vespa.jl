@@ -808,6 +808,39 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 - a unit test for the dipole term;
 - the full suites after this change.
 
+### P11 result (2026-11-13, `docs/zoomlpt/reports/P11_microhalo.md`; criteria frozen in `P11_microhalo_criteria_frozen.md`): the pipeline runs end to end; no clean, converged microhalo
+**Setup as run:**
+- P8 target; z_start = 1000; CLASS × WIMP cutoff; MUSIC2-deep to level 34; GPU DeepDisp; smooth-baryon mode with radiation.
+- R_T = r_τ(0.4, 30) = 9720 R_L. R_f = 3 R_L. 13 tiers, 8.2M particles (tier 0: 0.99M).
+- 12 static tier levels, fd4amr, lattice hole.
+- Preparation 0.6 h; runs 7–10 min each (1.8 s/step); ~1.1 GPU-h for six runs.
+
+**Frozen sanity checks:**
+- **Pass:** S2 mass, S3 containment, S7 hard layout rules.
+- **Fail:**
+  - S1 ⟨g′⟩/|g_f| = 2.2e-2: the table's own l = 1 and its frame force differ by 2 %.
+  - S4 contamination: tier 4–7 particles reach the centre by z ≈ 35.
+  - S5 frame: up to 0.074 R_T. It passes only with a post-hoc zero-mean-acceleration option.
+  - S6 tiles: 9.5 % of tier-1 particles start in too-fine tiles.
+
+**What forms is a sheet, not a halo:** a ~1.1 × 0.25 × 0.1 R_L pancake/filament at z = 35, with a flat core, not virialised by z = 28. It draws mass from hundreds of R_L.
+- The first spherical-overdensity object with N₂₀₀ ≥ 1000 appears at z ≈ 34–38.
+- **No inner slope is quotable;** there is no comparison with r^−1.5.
+- **This is consistent with the rarity analysis:** the cut-off field is coherent below ~100 R_L, so collapse at the cutoff is sheet-like. **R_f = 3 R_L was far too small.** That was a planning error: the coherence result should have set R_f.
+
+**Environment at z = 28:** a strong planar tide (eigenvalues −21, 3.1, 17.9 in units of 4πGρ̄/3).
+
+**Other findings:**
+1. The outside table used the inside rank-2 ODE law, because the schema holds one law. Long-mode growth is therefore 4–47 % off CLASS.
+2. A frame from the unfiltered inside field fails ⟨g′⟩ (0.59), because k > k_c modes shift the bulk by 20 %. The frame was taken from the filtered field, leaving a 2 % residual.
+3. **Unexplained run-to-run scatter:** core radius ±8–10 % between nearly identical tables or steps. No convergence is established.
+4. Float32 domain-fraction positions stalled on sub-ulp drifts. **Fixed:** an opt-in compensated (double-float) drift in HybridZoom, plus an opt-in zero-mean-acceleration option, with tests. The full suites were not rerun.
+
+**Implications (proposed):**
+- (a) Size the fine region from the Lagrangian region of the material that collapses: trace back from P11 as a pilot, with a convex hull plus buffer. That is likely ~100–300 R_L, which needs lower resolution or an anisotropic, sheet-following fine region.
+- (b) **At the free-streaming scale, point-particle N-body is known to fragment sheets artificially.** The phase-space-sheet/tessellation method (Abel, Hahn & Kaehler; Hahn, Abel & Kaehler — to be verified on ADS) inside the nested hybrid is probably the physically appropriate approach.
+- **Awaiting T. Abel's decision.**
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
