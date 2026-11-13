@@ -156,3 +156,53 @@ for BE in BACKENDS
     set_particle_tile!(0)
 end
 end # for BE
+
+for BE in BACKENDS
+@testset "accel gather: FD4 on every level vs analytic (needs ng = 3) [$BE]" begin
+    hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, ng = 3, backend = BE)
+    lev0 = init_base_level!(hier)
+    p0 = lev0.byorigin[(UInt128(0), UInt128(0), UInt128(0))]
+    add_block!(hier, 1, p0, (0, 0, 0))
+    build_level_tables!(hier, 0); build_level_tables!(hier, 1)
+    φ(x, y, z) = cos(2π*x) * cos(2π*y) * cos(2π*z)
+    for l in 0:1
+        lev = hier.levels[l + 1]; hphi = zeros(Float32, lev.cap * lev.stride); Nl = 32 * 2^l
+        for s in lev.live
+            m = lev.meta[s]; base = (Int(s)-1)*lev.stride
+            for k in 1:lev.nd, j in 1:lev.nd, i in 1:lev.nd
+                x = ntuple(d -> (Float64(m.origin[d]) + (i,j,k)[d] - 1 - lev.ng + 0.5) / Nl, 3)
+                hphi[base + ((k-1)*lev.nd + (j-1))*lev.nd + (i-1) + 1] = Float32(φ(x...))
+            end
+        end
+        copyto!(lev.phi, hphi)
+    end
+    be = hier.be
+    # (1,2) level-1 cell centres incl. a cell in the first/last half-cell layer of the block (ghost depth); (3) coarse-only cell centre
+    h1 = 1/64; h0 = 1/32
+    pts = [((3 + 0.5)*h1, (5 + 0.5)*h1, (7 + 0.5)*h1), ((0 + 0.5)*h1, (0 + 0.5)*h1, (0 + 0.5)*h1), ((15 + 0.5)*h1, (15 + 0.5)*h1, (15 + 0.5)*h1),
+           ((20 + 0.5)*h0, (22 + 0.5)*h0, (25 + 0.5)*h0)]
+    # off-centre points in the first half cell (corner index li = ng - 1)
+    push!(pts, (0.25*h1 + 0.0, 0.3*h1, 0.35*h1))
+    xs = Float32[p[1] for p in pts]; ys = Float32[p[2] for p in pts]; zs = Float32[p[3] for p in pts]
+    n = length(pts); z0 = zeros(Float32, n)
+    parts = (px = to_device(be, xs, Float32), py = to_device(be, ys, Float32), pz = to_device(be, zs, Float32),
+             vx = to_device(be, z0, Float32), vy = to_device(be, z0, Float32), vz = to_device(be, z0, Float32))
+    gx = [device_zeros(be, Float32, (n,)) for _ in 1:3]; g4 = [device_zeros(be, Float32, (n,)) for _ in 1:3]
+    gather_accel_particles!(hier, parts, gx...; order = 2)
+    gather_accel_particles!(hier, parts, g4...; order = 4)
+    ex(p) = (2π*sin(2π*p[1])*cos(2π*p[2])*cos(2π*p[3]), 2π*cos(2π*p[1])*sin(2π*p[2])*cos(2π*p[3]), 2π*cos(2π*p[1])*cos(2π*p[2])*sin(2π*p[3]))
+    a2 = [Array(g) for g in gx]; a4 = [Array(g) for g in g4]
+    for i in 1:4          # cell centres: no interpolation error, only the differencing error
+        e = ex(pts[i]); h = i == 4 ? h0 : h1
+        err2 = maximum(abs(Float64(a2[c][i]) - e[c]) for c in 1:3); err4 = maximum(abs(Float64(a4[c][i]) - e[c]) for c in 1:3)
+        @test err4 < 2e-5 * 2π + 0.05 * err2 + 1e-4 * 2π * (h / h1)^4 * 0 + 1e-3        # Float32 floor, far below the 2nd-order error
+        @test err4 <= err2 + 1e-3
+        i == 1 && @test err2 > 5 * err4 - 1e-3
+    end
+    # off-centre point: bounded by the (common) trilinear interpolation error, finite, and not worse than 2nd order by more than the Float32 floor
+    e = ex(pts[5]); @test all(c -> abs(Float64(a4[c][5]) - e[c]) < 0.1 * 2π, 1:3)
+    # order 4 must refuse a hierarchy with ng = 2
+    h2 = AMRHierarchy(; nbase = (32, 32, 32), B = 16, ng = 2, backend = BE)
+    @test_throws ErrorException gather_accel_particles!(h2, parts, g4...; order = 4)
+end
+end

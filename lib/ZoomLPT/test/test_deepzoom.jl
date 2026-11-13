@@ -243,3 +243,19 @@ end
     @test ZL.ext_validity_check(; h_top=1.0, R_S=40.0, t=4.0, n_amr=3).ok
     @test ZL.ext_validity_check(; h_top=1.0, R_S=5.0, t=4.0, n_amr=0).ok          # no refinement: no rule
 end
+
+@testset "deepzoom P10c: tier-shell width rule (2B+1 finest cells) is a hard layout error" begin
+    ZL = ZoomLPT
+    h = 1 / 1024
+    # T005 of P10: R_f = 81, R_T = 120.7 cells, 3 tiers -> shells 17.9 and 21.8 cells >= 17 (B = 8): passes
+    r = ZL.tier_radii(; R_f=81h, R_T=120.7h, dx_f=h, n_tiers=3)
+    @test ZL.tier_shell_check(; r_out=r, dx_f=h, B=8).ok
+    # B = 16 needs 33 cells: refused with the numbers
+    err = try; ZL.tier_shell_check(; r_out=r, dx_f=h, B=16); ""; catch e; sprint(showerror, e); end
+    @test occursin("17.9", err) && occursin("33", err)
+    # the layout enforces it by default and check_tiles = false overrides
+    kw = (; R_f=18h, R_T=29.4h, dx_f=h, L=1.0, n_tiers=3, levelmin=3, deep_pad=1, check_ext=false)
+    errl = try; ZL.many_level_layout(; kw...); ""; catch e; sprint(showerror, e); end
+    @test occursin("tier shell", errl)
+    @test !occursin("tier shell", (try; ZL.many_level_layout(; kw..., check_tiles=false); ""; catch e; sprint(showerror, e); end))
+end

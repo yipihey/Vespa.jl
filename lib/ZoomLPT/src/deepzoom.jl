@@ -461,7 +461,7 @@ end
 # P9: the many-nested-level hybrid.  Particle TIERS j = 0..J−1 (tier 0 = the fine region), spacing d_j = 2^j dx_f, mass 8^j m_f, each tier a MUSIC level
 # (ℓ_j = lmax − j) restricted to its own spherical Lagrangian shell r_in_j ≤ s < r_out_j; the LPT table starts at R_T = r_out_{J−1}.
 # ---------------------------------------------------------------------------------------------------------------------------------------------
-export ext_validity_check, many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
+export ext_validity_check, tier_shell_check, many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
 
 """
     tier_softening(d; soft_fac = 1/2.38, eps_min = 0.0) -> ε
@@ -508,6 +508,24 @@ function tier_radii(; R_f::Real, R_T::Real, dx_f::Real, mode::Symbol=:geometric,
 end
 
 """
+    tier_shell_check(; r_out, dx_f, B = 8, what = "layout") -> (; ok, min_width, required)
+
+HARD rule (ADR-0008 P10c; the tier-following static refinement of BlockAMR with block size `B` and trim margin `marg_fac = 3`): every tier shell j ≥ 1, [r_out[j], r_out[j+1]), must be at least
+(2B + 1) finest cells wide, so that the refined tiles (B cells of the finest level, plus the dilation tile) of the inner tiers never reach into a shell whose tier is coarser than the tile level.
+Verified for B = 8, one buffer tile: shells of 17.9 and 21.8 fine cells keep the refinement-restriction violation at a_start to 0 % and 0.8 % of the tier (limit 2 %), whereas 18-22-cell shells
+with the old 1× trim margin and B = 8 gave 43-47 % and with B = 16 more than 77 %.  For other B the rule is a conservative extrapolation.  Errors with the numbers.
+"""
+function tier_shell_check(; r_out::AbstractVector, dx_f::Real, B::Int=8, what::AbstractString="layout")
+    req = (2B + 1) * dx_f
+    ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]
+    isempty(ws) && return (; ok=true, min_width=Inf, required=req)
+    bad = findall(<(req - 1e-12 * req), ws)
+    isempty(bad) || error("$what: tier shell(s) $(bad) are $(round.(ws[bad] ./ dx_f, digits=1)) finest cells wide, but the tier-refinement rule needs ≥ (2B+1) = $(2B + 1) cells (B = $B): " *
+                          "refined tiles of the inner tiers would reach into coarser tiers (ADR-0008 P10c).  Widen the shells (larger R_T/R_f or fewer tiers) or reduce B.")
+    return (; ok=true, min_width=minimum(ws), required=req)
+end
+
+"""
     many_level_layout(; R_f, R_T, dx_f, L, n_tiers = nothing, growth = 2.0, mode = :geometric, N_tier = nothing, levelmin = 7, deep_pad = 16, used_frac = 0.7,
                         R_L = nothing, soft_fac = 1/2.38, eps_min = 0.0, margin_cells = 2) -> NamedTuple
 
@@ -523,13 +541,14 @@ pad ≥ `deep_pad` such that every tier's used radius r_out is ≤ `used_frac` o
 """
 function many_level_layout(; R_f::Real, R_T::Real, dx_f::Real, L::Real, n_tiers::Union{Nothing,Integer}=nothing, growth::Real=2.0, mode::Symbol=:geometric,
                            N_tier::Union{Nothing,Real}=nothing, levelmin::Int=7, deep_pad::Int=16, used_frac::Real=0.7, R_L=nothing,
-                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0, w_factor::Real=0.64, check_ext::Bool=true)
+                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0, w_factor::Real=0.64, check_ext::Bool=true, check_tiles::Bool=true, tile_B::Int=8, tile_nbuf::Int=1)
     lmax = ceil(Int, log2(L / dx_f) - 1e-9); dxf = L / 2.0^lmax
     r_out = tier_radii(; R_f, R_T, dx_f=dxf, mode, n_tiers, growth, N_tier); J = length(r_out)
     # P9c: tier-following refinement puts h_top = the outermost tier's block; Φ_ext must be valid over the refined union
     h_top = dxf * 2.0^(J - 1); R_S = R_T * (1 + w_factor)
     extchk = check_ext ? ext_validity_check(; h_top, R_S, t=4h_top, n_amr=J - 1, margin_cells, what="many_level_layout") : (; ok=false, R_union=NaN, R_valid=NaN)
     NB = max(64, 16 * cld(ceil(Int, 2.4 * (R_S + 4h_top) / h_top), 16))
+    check_tiles && tier_shell_check(; r_out, dx_f=dxf, B=tile_B, what="many_level_layout")
     r_in = vcat(0.0, r_out[1:end-1])
     # MUSIC nesting: the finest patch half-extent E_f must hold the fine sphere inside `used_frac` of its inscribed sphere; every coarser tier j sits on level lmax − j
     E_f = R_f / used_frac + dxf

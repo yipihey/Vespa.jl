@@ -33,7 +33,7 @@ function run_one(name)
     d_tier = [H_MESH * 2.0^j for j in 0:ntier-1]
     lj = [max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier]
     lstat = parse(Int, get(ENV, "P10_LSTAT", string(TIERREF ? maximum(lj) : nam))); lmax = lstat + NDYN
-    hier = AMRHierarchy(; nbase = (NB, NB, NB), B = parse(Int, get(ENV, "P10_B", "16")), backend = :cuda, T = (get(ENV, "P10_T", "f16") == "f32" ? Float32 : Float16), nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
+    hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = parse(Int, get(ENV, "P10_NG", get(ENV, "P10_GRAD", "native") == "fd4amr" ? "3" : "2")), B = parse(Int, get(ENV, "P10_B", "16")), backend = :cuda, T = (get(ENV, "P10_T", "f16") == "f32" ? Float32 : Float16), nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
     init_base_level!(hier); build_level_tables!(hier, 0)
     it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
     pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = 3.0, nbuf = parse(Int, get(ENV, "P10_NBUF", "2")), every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)

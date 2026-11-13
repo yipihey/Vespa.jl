@@ -105,7 +105,7 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
                     mode::Symbol = :frame, gradient::Symbol = :native, amr_levels::Int = 0, mg::NamedTuple = (;),
                     phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing, allow_invalid_ext::Bool = false)
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
-    gradient in (:native, :fd4) || error("gradient must be :native or :fd4")
+    gradient in (:native, :fd4, :fd4amr) || error("gradient must be :native, :fd4 (topgrid only) or :fd4amr (FD4 on every AMR level, needs hier.ng >= 3)")
     N = hier.nbase[1]; L = spec.L; be = hier.be
     (x === nothing) != (x_rel === nothing) && (p === nothing) != (p_rel === nothing) || error("HybridZoom: give x (world) or x_rel, and p (world) or p_rel")
     (x === nothing) == (p === nothing) || error("HybridZoom: x and p must be given in the same form (world or relative)")
@@ -237,7 +237,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     if hz.gradient === :fd4
         gather_topgrid_fd4!(hz.ax, hz.ay, hz.az, parts, hz.φ, N, hz.g1, hz.g2, hz.g3)
     else
-        gather_accel_particles!(hier, parts, hz.ax, hz.ay, hz.az; lmax_dm = amr ? hz.amr_levels : 0)
+        gather_accel_particles!(hier, parts, hz.ax, hz.ay, hz.az; lmax_dm = amr ? hz.amr_levels : 0, order = hz.gradient === :fd4amr ? 4 : 2)
     end
     tiers !== nothing && tiers.nsoft > 0 && _tier_gather!(hz, tiers, amr)
     if hz.mode === :frame

@@ -371,6 +371,43 @@ end
     end
 end
 
+# FD4 variant (P10c): a = -(1/12h) [8 (phi_{+1} - phi_{-1}) - (phi_{+2} - phi_{-2})] at the CIC corner cells, then trilinear.  Needs 3 ghost layers (ng >= 3).
+@kernel function _pgather4_k!(ax, ay, az, done,
+                              @Const(px), @Const(py), @Const(pz), @Const(phi),
+                              @Const(pkey), @Const(pslot), nkey::Int32,
+                              N::Float32, inv12h::Float32, B::Int32, ng::Int32,
+                              nd::Int32, stride::Int32)
+    p = @index(Global)
+    @inbounds if done[p] == UInt8(0)
+        gx = px[p] * N; gy = py[p] * N; gz = pz[p] * N
+        cx = unsafe_trunc(Int32, gx); cy = unsafe_trunc(Int32, gy)
+        cz = unsafe_trunc(Int32, gz)
+        key = Int64(cx ÷ B) | (Int64(cy ÷ B) << 21) | (Int64(cz ÷ B) << 42)
+        slot = _lookup_slot(pkey, pslot, nkey, key)
+        if slot != Int32(0)
+            base = (slot - Int32(1)) * stride
+            hx = gx - 0.5f0; hy = gy - 0.5f0; hz = gz - 0.5f0
+            i0 = unsafe_trunc(Int32, floor(hx)); fx = hx - Float32(i0)
+            j0 = unsafe_trunc(Int32, floor(hy)); fy = hy - Float32(j0)
+            k0 = unsafe_trunc(Int32, floor(hz)); fz = hz - Float32(k0)
+            li = i0 - (cx ÷ B) * B + ng; lj = j0 - (cy ÷ B) * B + ng
+            lk = k0 - (cz ÷ B) * B + ng
+            aax = 0.0f0; aay = 0.0f0; aaz = 0.0f0
+            s1 = Int32(1); s2 = nd; s3 = nd * nd
+            for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
+                w = (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) *
+                    (c3 == 0 ? 1.0f0 - fz : fz)
+                idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
+                aax -= w * (8.0f0 * (Float32(phi[idx + s1]) - Float32(phi[idx - s1])) - (Float32(phi[idx + 2 * s1]) - Float32(phi[idx - 2 * s1]))) * inv12h
+                aay -= w * (8.0f0 * (Float32(phi[idx + s2]) - Float32(phi[idx - s2])) - (Float32(phi[idx + 2 * s2]) - Float32(phi[idx - 2 * s2]))) * inv12h
+                aaz -= w * (8.0f0 * (Float32(phi[idx + s3]) - Float32(phi[idx - s3])) - (Float32(phi[idx + 2 * s3]) - Float32(phi[idx - 2 * s3]))) * inv12h
+            end
+            ax[p] = aax; ay[p] = aay; az[p] = aaz
+            done[p] = UInt8(1)
+        end
+    end
+end
+
 """
     gather_accel_particles!(hier, parts, ax, ay, az; lmax_dm = …) -> nothing
 
@@ -380,7 +417,9 @@ coarse (level 0 covers everything in standalone hierarchies).  φ pools must be
 solved and ghost-consistent.
 """
 function gather_accel_particles!(hier::AMRHierarchy, parts, ax, ay, az;
-                                 lmax_dm::Int = length(hier.levels) - 1)
+                                 lmax_dm::Int = length(hier.levels) - 1, order::Int = 2)
+    order in (2, 4) || error("gather_accel_particles!: order must be 2 or 4")
+    order == 4 && hier.ng < 3 && error("gather_accel_particles!(order = 4) needs ng >= 3 ghost layers (hierarchy has ng = $(hier.ng))")
     np = length(parts.px)
     done = device_zeros(hier.be, UInt8, (np,))            # np bytes — cheap, stays resident
     for l in min(lmax_dm, length(hier.levels) - 1, particle_lmax(hier)):-1:0
@@ -395,9 +434,9 @@ function gather_accel_particles!(hier::AMRHierarchy, parts, ax, ay, az;
         # particle tile gathers from it, then evicts — good φ locality under
         # streaming; the particle SoA + accel stream a tile at a time.
         for r in ptile_ranges(np)
-            _pgather_k!(lev.be)(view(ax, r), view(ay, r), view(az, r), view(done, r),
+            (order == 4 ? _pgather4_k! : _pgather_k!)(lev.be)(view(ax, r), view(ay, r), view(az, r), view(done, r),
                                 view(parts.px, r), view(parts.py, r), view(parts.pz, r),
-                                lev.phi, lev.tabs[:pkey], lev.tabs[:pslot], nkey, N, inv2h,
+                                lev.phi, lev.tabs[:pkey], lev.tabs[:pslot], nkey, N, order == 4 ? Float32(1.0 / (12.0 * level_dx(hier, l))) : inv2h,
                                 Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
                                 Int32(lev.stride); ndrange = length(r))
         end
