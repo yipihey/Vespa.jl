@@ -109,6 +109,8 @@ GPU time P10b: ~0.6 GPU-h (ladder runs 15 x 1.5-2 min, order-1 table 4 min). P10
 
 # P10c: FD4 gather on every AMR level, tier-shell rule, Part B'
 
+Suites after P10c: ZoomLPT 513/513, BlockAMR 921/921.
+
 ## 1. `gradient = :fd4amr` (BlockAMR `particles.jl`, `zoom_hybrid.jl`)
 `gather_accel_particles!(...; order = 4)` (kernel `_pgather4_k!`): -(1/12h)[8(phi_{+1}-phi_{-1}) - (phi_{+2}-phi_{-2})] at the 8 CIC corner cells of the finest covering level, then trilinear, each level from its own phi pool. The native ghost ring (ng = 2) is one layer too thin for the +-2 taps at the first half-cell of a block, so the hierarchy needs **ng = 3** (`AMRHierarchy(; ng = 3)`; the gather refuses ng = 2 with an error). `HybridZoom(...; gradient = :fd4amr)`; `run_bamr10.jl` sets ng = 3 automatically. Opt-in (it does NOT meet the parent thresholds, see below, so it is not made the default).
 Unit test (`test/test_particles.jl`, CPU and CUDA, 11 assertions each): a level-1 block in a 32^3 topgrid, phi = cos cos cos on all cells including ghosts; at cell centres (no interpolation error) FD4 is >5x more accurate than the 2nd-order gather and within the Float32 floor of the analytic gradient, also in the first/last half-cell of the block and on a level-0-only cell; an off-centre point in the first half cell is within the trilinear error; ng = 2 raises.
