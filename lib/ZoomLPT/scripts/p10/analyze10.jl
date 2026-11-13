@@ -4,6 +4,7 @@
 using HDF5, Printf, Statistics, Mmap
 include(joinpath(@__DIR__, "common_h10.jl")); include(joinpath(@__DIR__, "..", "t4", "metrics.jl"))
 const PFX = get(ENV, "P10_PFX", "bamr_"); const SUF = get(ENV, "P10_SUF", "")
+const CTRL = get(ENV, "P10_CTRL", "H1")
 const VARS = isempty(ARGS) ? ["H1", "H2", "H3"] : ARGS
 const THR = Dict(30.0 => (C1 = 0.1, C2 = 0.01, C4 = 0.1), 25.0 => (C1 = 0.1, C2 = 0.01, C4 = 0.1), 20.0 => (C1 = 0.25, C2 = 0.03, C4 = 0.5))
 const THR_C5 = 0.1; const THR_C6 = 0.02
@@ -42,8 +43,8 @@ for (jz, z) in enumerate(OUT_Z)
         dmin = any(coarse) ? minimum(d[coarse]) : NaN
         # relative to the all-fine control H1: same fine ids; C1/C4/C5/C6/C2 of v against H1 (not the parent)
         rel = (; C1 = NaN, C2 = NaN, C4 = NaN, C5 = NaN, C6 = NaN)
-        if v != "H1" && haskey(runs, "H1")
-            R1 = runs["H1"]
+        if v != CTRL && haskey(runs, CTRL)
+            R1 = runs[CTRL]
             pos1 = Dict(R1.lid[j] => j for j in eachindex(R1.lid) if R1.size[j] == 1)
             XN1 = Float64.(R1.pos[:, [pos1[l] for l in lidf], jz])
             mm = target_metrics(; run = (XN = XNr, X6 = XNr), ref = (XN = XN1, X6 = XN1), ids_mask = mask, L = L_BOX, h = H_MESH, R_N = RF, R200 = R200)
@@ -83,24 +84,25 @@ for v in VARS
 end
 println(io, "\nQ3 (absolute vs parent): ", join(("$v=$(q3[v] ? "PASS" : "FAIL")" for v in VARS if haskey(q3, v)), ", "))
 println(io, "\nQ4 (relative: H3 <= max(1.5 x H2, 0.25 x thr), H2 against the parent):\n")
-if haskey(runs, "H2") && haskey(runs, "H3")
+for (vn, vc) in (("H3", "H2"), ("H5", "H2b"))
+    (haskey(runs, vc) && haskey(runs, vn)) || continue
     ok = true; bad = String[]
     for z in OUT_Z
-        r = get_("H3", z); r2 = get_("H2", z); t = THR[z]
-        for (nm, a, b, th) in (("C1", r.C1, r2.C1, t.C1), ("C4", r.C4, r2.C4, t.C4), ("C5", r.C5, r2.C5, THR_C5), ("C6N", r.C6N, r2.C6N, THR_C6), ("C2", r.C2, r2.C2, t.C2))
+        r = get_(vn, z); r2 = get_(vc, z); t = THR[z]
+        for (nm, a_, b, th) in (("C1", r.C1, r2.C1, t.C1), ("C4", r.C4, r2.C4, t.C4), ("C5", r.C5, r2.C5, THR_C5), ("C6N", r.C6N, r2.C6N, THR_C6), ("C2", r.C2, r2.C2, t.C2))
             nm == "C2" && !evalC2(r) && continue
-            (a <= max(1.5b, 0.25th)) || (ok = false; push!(bad, @sprintf("%s z=%.0f %.4g vs H2 %.4g", nm, z, a, b)))
+            (a_ <= max(1.5b, 0.25th)) || (ok = false; push!(bad, @sprintf("%s z=%.0f %.4g vs %s %.4g", nm, z, a_, vc, b)))
         end
     end
-    println(io, "* H3 vs H2: ", ok ? "PASS" : "FAIL (" * join(bad, "; ") * ")")
+    println(io, "* $vn vs $vc: ", ok ? "PASS" : "FAIL (" * join(bad, "; ") * ")")
 end
 println(io, "\nAgainst the all-fine control H1 (same ICs, same code: isolates the effect of merging; C* = H_v vs H1):\n")
 println(io, "| variant | z | C1 | C2 | C4 | C5 | C6 |\n|---|---|---|---|---|---|---|")
 for v in VARS, z in OUT_Z
-    (v == "H1" || !haskey(runs, v)) && continue
+    (v == CTRL || !haskey(runs, v)) && continue
     r = get_(v, z); @printf io "| %s | %.0f | %.4f | %.4f | %.4f | %.4f | %.4f |\n" v z r.rel.C1 r.rel.C2 r.rel.C4 r.rel.C5 r.rel.C6
 end
-println(io, "\nQ8 (H_v vs the all-fine control H1, thresholds as Q3): ", join((let ok = all(z -> (r = get_(v, z); t = THR[z]; r.rel.C1 <= t.C1 && r.rel.C4 <= t.C4 && r.rel.C5 <= THR_C5 && r.rel.C6 <= THR_C6 && (!evalC2(r) || r.rel.C2 <= t.C2)), OUT_Z); "$v=$(ok ? "PASS" : "FAIL")" end for v in VARS if v != "H1" && haskey(runs, v) && haskey(runs, "H1")), ", "))
+println(io, "\nQ8 (H_v vs the all-fine control H1, thresholds as Q3): ", join((let ok = all(z -> (r = get_(v, z); t = THR[z]; r.rel.C1 <= t.C1 && r.rel.C4 <= t.C4 && r.rel.C5 <= THR_C5 && r.rel.C6 <= THR_C6 && (!evalC2(r) || r.rel.C2 <= t.C2)), OUT_Z); "$v=$(ok ? "PASS" : "FAIL")" end for v in VARS if v != CTRL && haskey(runs, v) && haskey(runs, CTRL)), ", "))
 println(io, "\nContamination (coarse = block > 1; about the parent centre):\n")
 println(io, "| variant | z | coarse within R200 | within 2 R200 | within R_f (n, mass frac) | nearest coarse [cells] | mass drift |\n|---|---|---|---|---|---|---|")
 for v in VARS, z in OUT_Z

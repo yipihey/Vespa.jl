@@ -106,3 +106,51 @@ so at the start of the run a tier-j particle is (to <= 0.8 %) never in a finer t
 Plan (frozen criteria first, same Q-structure as P10): P8 universe `[Panph1,L2,(1,2,1),...]` is too extreme (13 tiers); choose a smaller microhalo (R_L ~ 1e-5 h^-1 Mpc ~ 1e-3 M_sun, nu ~ 3 sigma) with z_end where r_tau ~ 1e3 R_L so 5 tiers (d, 2d, ..., 16d) with >= 17-cell shells fit between R_f = 3 R_L and R_T; MUSIC2-deep nested levels l_max ... l_max-4 (CPU: MUSIC ~ 1 h of CLASS plus a few minutes), DeepDisp on the GPU (`DeepDisp.use_engine!(StreamFFT.Engine(Float32))`; ~75 min on the CPU for 28-33 levels, ~15 min GPU estimated at the reported 5x), the 5-tier set from the nested levels (own-cell partition) vs a 2-tier set from the same ICs built by merging the finer levels' cells into the level-(l_max-4) mass (merged-lattice style inside the MUSIC levels is not implemented; the clean route is H5 = 5 MUSIC levels vs H2 = fine level + one coarse level of spacing 16 d from the same nested field), BlockAMR with AMR OFF where the topgrid cell equals the finest tier spacing is impossible at 5 tiers (h_top = 16 d), so tier-following refinement with `marg_fac = 3` and the shell rule above is required. Estimated cost: DeepDisp GPU 0.25 GPU-h, table 5 min, two BlockAMR runs 0.2 GPU-h, i.e. ~0.5 GPU-h, plus ~1.5 h of CPU for MUSIC. Not started in this session.
 
 GPU time P10b: ~0.6 GPU-h (ladder runs 15 x 1.5-2 min, order-1 table 4 min). P10 total ~1.3 GPU-h.
+
+# P10c: FD4 gather on every AMR level, tier-shell rule, Part B'
+
+## 1. `gradient = :fd4amr` (BlockAMR `particles.jl`, `zoom_hybrid.jl`)
+`gather_accel_particles!(...; order = 4)` (kernel `_pgather4_k!`): -(1/12h)[8(phi_{+1}-phi_{-1}) - (phi_{+2}-phi_{-2})] at the 8 CIC corner cells of the finest covering level, then trilinear, each level from its own phi pool. The native ghost ring (ng = 2) is one layer too thin for the +-2 taps at the first half-cell of a block, so the hierarchy needs **ng = 3** (`AMRHierarchy(; ng = 3)`; the gather refuses ng = 2 with an error). `HybridZoom(...; gradient = :fd4amr)`; `run_bamr10.jl` sets ng = 3 automatically. Opt-in (it does NOT meet the parent thresholds, see below, so it is not made the default).
+Unit test (`test/test_particles.jl`, CPU and CUDA, 11 assertions each): a level-1 block in a 32^3 topgrid, phi = cos cos cos on all cells including ghosts; at cell centres (no interpolation error) FD4 is >5x more accurate than the 2nd-order gather and within the Float32 floor of the analytic gradient, also in the first/last half-cell of the block and on a level-0-only cell; an off-centre point in the first half cell is within the trilinear error; ng = 2 raises.
+
+Ladder rungs (iii) and (iv) with the new gather (H1, native -> fd4amr), against the parent, z = 30 / 25 / 20:
+
+| rung | C2 | C4 | C5 | C6 | FoF members z=30/25 (parent 1487 / 11402) |
+|---|---|---|---|---|---|
+| (i) AMR off, fd4 (reference of P10b) | .012 .024 .018 | .060 .078 .111 | .042 .061 .099 | .0008 | 1469 / 11678 |
+| (iii) 1 level, native | .250 .160 .0005 | .062 .083 .124 | .042 .061 .098 | .0034 | 1116 / 9575 |
+| **(iii) 1 level, fd4amr** | .070 .046 .006 | .066 .088 .138 | .042 .060 .098 | .0053 | 1591 / 11922 |
+| (iv) 2 levels, native | .250 .160 .0006 | .062 .082 .121 | .041 .059 .094 | .0034 | 1116 / 9578 |
+| **(iv) 2 levels, fd4amr** | .072 .045 .0065 | .065 .087 .136 | .041 .059 .094 | .0053 | 1594 / 11916 |
+
+The delay is gone (C2 .25/.16 -> .07/.045) but the halo is now ~5-7 % ahead (more mass than the parent) and C6 is 0.005, i.e. 5-6x worse than rung (i): the remaining AMR-vs-no-AMR difference is not the gather (candidates: the Dirichlet ring from a trilinear parent prolongation, the 2nd-order Laplacian on refined levels vs the spectral topgrid kernel, level-boundary mass deposit). C1 at z = 20 is again 0.49. Merged tiers on top of fd4amr + trim (marg 3), vs the all-fine H1: H2 C1 <= .018, C2 <= .003, C4 <= .022, C5 <= .015, C6 <= .0033; H3 C1 <= .0093, C2 <= .0025, C4 <= .0155, C5 <= .0157, C6 <= .0034: **Q8 PASS for both (the z = 30 C2 failure of H2 with the native gather is gone)**; Q4 PASS; <g'>/|g_f| 5.1e-3 (H2), 4.2e-3 (H3), 3.0e-3 (H1); Q5 at a_start H3 0 % / 0.8 %. Because rung (iv) still fails C2/C6 against the parent, `:fd4amr` stays opt-in.
+
+## 2. Tier-shell rule (hard error)
+`ZoomLPT.tier_shell_check(; r_out, dx_f, B)`: every tier shell must be >= (2B+1) finest cells (B = 8: 17); called by `many_level_layout` (keywords `check_tiles = true`, `tile_B = 8`, `tile_nbuf = 1`) and by `BlockAMR.set_tier_refinement!` when `r_out` is given (uses the hierarchy's B). `set_tier_refinement!` default `marg_fac = 3`. Tests: `test_deepzoom.jl` "P10c" (T005 layout passes at B = 8, B = 16 is refused with the numbers 17.9 / 33, the layout refuses narrow shells and `check_tiles = false` overrides). The rule is stated for doubling tiers; a 2-level jump between neighbours (e.g. the merged-lattice H2 = {1,4}) needs about (2B+1)(2^n - 1) cells: H2 (39.7-cell shell) gives 29 % violations at a_start, as measured.
+
+## 3. Part B' (substitute; the microhalo Part B was not run)
+**Why the planned microhalo Part B does not work as specified**: five doubling tiers span R_T/R_f <= 2^4 = 16 (geometric radii, shells >= 17 cells), so with R_f = 3 R_L they reach 48 R_L, not r_tau ~ 1e3 R_L (reaching 1e3 R_L needs ~9 tiers, and r_tau(0.4) of a 3-sigma microhalo is 1e4 R_L at z = 30). With R_T = 48 R_L the tau criterion is not met at the tier edge (the table beyond is not in its LPT-valid regime), so only a self-consistency comparison would be possible, and each step of the pipeline (target at 1e-3 Msun, nested MUSIC2-deep to level ~31 with ~25 levels, GPU DeepDisp, own-cell 5-level tier ICs, a 2-level set that skips 3 MUSIC levels) is new and untested; not started. The test of 5 tiers vs 2 tiers can instead be made with the P10 parent as the reference, which is stronger (a periodic parent, exact merged tiers up to 16^3 blocks):
+
+**B' setup** (criteria `P10Bprime_criteria_frozen.md`, frozen before the runs; amended once, before any result: h_top = 4 cells instead of 16 because with B = 8 a 16-cell topgrid puts the refined level-1 union at 0.162-0.166 > R_valid = 0.1365 (Phi_ext rule) for B = 8 and for B = 6, so the 4-cell topgrid is used and the 8- and 16-cell blocks are handled by the cube-averaged softening, refinement tier clipped to the h_top tier): target T005, ICs = parent ICs, R_f = 81, R_T = 190 cells (> r_tau = 120.7), R_S = 311.6 cells = 0.30 N, new table (R_N = 190, order 2, 177 s, 108 M shell elements).
+* **H5** = {1, 2^3, 4^3, 8^3, 16^3}, radii 81 / 100.2 / 124.1 / 153.5 / 190 cells (shells 19-37), **3 053 651 particles** (2.63 M singles incl. 0.40 M skin, 324 601 2-blocks, 79 486 4-blocks, 18 918 8-blocks, 2 132 16-blocks) against 28.7 M all-fine: 9.4x fewer.
+* **H2b** = {1, 16^3}: 8 092 314 particles, of which only 5 040 are 16-blocks (5.86 M singles beyond R_f: 16-blocks fit only where a whole 16-cube lies in the shell, and without intermediate sizes the spherical boundaries are skins of singles). H2b is therefore a poor 2-tier set; the cost advantage of the 5-tier set over it is 2.7x.
+* BlockAMR: fd4amr gather (ng = 3), static levels 2, B = 8, nbuf 1, trim marg 3: 0.34 s/step each (69 and 67 s), mass drift <= 3.5e-9.
+
+Results (parent cells; thresholds C1 .1/.1/.25, C2 .01/.01/.03, C4 .1/.1/.5, C5 .1, C6 .02):
+
+| run vs parent | z | C1 | C2 | C4 | C5 | C6 |
+|---|---|---|---|---|---|---|
+| H5 | 30 / 25 / 20 | .137 .160 **.584** | **.112 .347** .011 | .141 .187 .262 | .137 .180 .252 | .0053 .0060 .0050 |
+| H2b | 30 / 25 / 20 | .126 .148 .315 | .128 .360 .010 | .129 .172 .246 | .127 .171 .244 | .0049 .0059 .0044 |
+| **H5 vs H2b** | 30 / 25 / 20 | .0225 .0186 **.275** | **.0185** .0094 .0006 | .027 .029 .034 | .022 .019 .019 | .0006 .0008 .0014 |
+
+* B1 FAILS: <g'>/|g_f| at a_start is 1.85e-2 (H5) and 1.75e-2 (H2b) (<p'>/|p_f| 4e-7); the force balance of the R_N = 190 table (|g_f| = 7.4e-4) is 4-5x worse than the R_N = 120.7 table (3-5e-3). Not diagnosed. It plausibly causes the common-mode shift of both sets against the parent (C4/C5 0.13-0.26 cell, C2 up to 0.35 at z = 25: the halo forms early), so B2 (H5 vs the parent) FAILS and says nothing about the tiers.
+* **B3, the consistency test: partly met.** H5 vs H2b (same ICs, same code): positions agree to C4 <= 0.034 cell, C5 <= 0.022, C6 <= 0.0014 at all z (limits .1/.1/.02), the FoF mass to 0.6-1.9 %, but C1 at z = 20 is 0.275 (limit 0.25; the shrinking-sphere centre jump again) and C2 at z = 30 is 0.0185 (limit 0.01); the relative rule "H5 <= max(1.5 H2b, 0.25 thr)" FAILS on C1 at z = 20 (0.58 vs 0.31). The merged tiers of 5 levels (mass ratio 4096) therefore reproduce the 2-tier set to a few hundredths of a cell and 1-2 % in FoF mass, with the exceptions named.
+* B4: at a_start 0 %, 0 %, 0.2 % of the three refinement tiers (trim + rule), at z = 20 17.5 % and 5.5 % (infall). B5: no coarse particle within 37 cells of the centre (R_200 = 5.3 cells), no divergence.
+
+## 4. Problems and open items
+1. Parent-parity at depth is not reached in any BlockAMR configuration with AMR; only AMR-off + fd4 on a parent-cell topgrid (rung i) matches (12 of 15 cells). The AMR residual (fd4amr: halo 5-7 % ahead, C6 0.005) is not isolated.
+2. The R_N = 190 table's force balance (<g'>/|g_f| = 1.8e-2) is unexplained; before more microhalo-style layouts with R_T >> r_tau, run the P6c identity decomposition (self/shell/hole/ext/frame) on it.
+3. Deep tiers on a coarse topgrid need B <= 8 and h_top <= 4 cells here (Phi_ext rule); the refined-union radius grows with B h_top (B = 8, h_top = 16: 0.162 vs 0.1365 allowed). A layout rule that bounds B h_top (the level-0 tile) against R_S would be the next hard check.
+4. The microhalo Part B needs ~9 tiers to reach 1e3 R_L (or a lower R_L / earlier z_end); the 5-tier microhalo cannot be validated physically (see 3).
+5. GPU time P10c: unit tests + 7 BlockAMR runs (~1.5 min each) + 2 tables (6 min) = ~0.35 GPU-h; P10 total ~1.7 GPU-h.

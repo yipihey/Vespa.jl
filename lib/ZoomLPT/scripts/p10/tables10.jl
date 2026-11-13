@@ -11,7 +11,7 @@ tag = length(ARGS) >= 4 ? ARGS[4] : ""
 ORD = parse(Int, get(ENV, "P10_ORDER", "2"))
 d, hd = readdlm(joinpath(WL, "rtau.csv"), ','; header = true); ci(nm) = findfirst(==(nm), vec(hd))
 row = first(i for i in axes(d, 1) if String(d[i, ci("target")]) == name && Float64(d[i, ci("z_end")]) == zend && Float64(d[i, ci("tau")]) == 0.4)
-RN = Float64(d[row, ci("r_tau_cells")]) * H_MESH
+RN = parse(Float64, get(ENV, "P10_RT_CELLS", string(Float64(d[row, ci("r_tau_cells")])))) * H_MESH
 tdir = joinpath(WL, "tables"); mkpath(tdir)
 path = joinpath(tdir, @sprintf("%s_z%.0f_h%g%s.h5", name, zend, htop, tag)); isfile(path) && (say("exists $path"); exit(0))
 qc = h5open(f -> read(f["$name/q_c"]), joinpath(WL, "targets.h5"), "r")

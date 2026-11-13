@@ -28,6 +28,7 @@ function run_one(name)
     srad = vec(sqrt.(sum(abs2, qrel; dims = 1)))
     shell = [min(searchsortedfirst(ic.r_out, s; lt = (a, b) -> a <= b), length(ic.r_out)) for s in srad]          # 1-based radial shell
     rtier = Int8[ic.size[j] > 1 ? mtier[j] : Int8(round(Int, log2(ic.sizes[shell[j]]))) for j in 1:n]       # blocks: own tier; singles (incl. skin): the block size of their shell
+    rtier = Int8.(min.(rtier, nam))        # P10 B': tiers coarser than h_top (blocks of 8, 16 cells on a 4-cell topgrid) refine like the h_top tier; their softening comes from the cube-averaged deposit (mtier)
     spec = BA.zoom_spec(be, tab; N = NB, L, Ωm = OMEGA_M)
     ntier = nam + 1
     d_tier = [H_MESH * 2.0^j for j in 0:ntier-1]

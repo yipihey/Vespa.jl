@@ -4,21 +4,22 @@ using DelimitedFiles, Mmap
 import ZoomLPT
 const TARGET = get(ENV, "P10_TARGET", "T001"); const ZEND = parse(Float64, get(ENV, "P10_ZEND", "20")); const TAU = 0.4
 const HTOP_CELLS = parse(Float64, get(ENV, "P10_HTOP", "4"))
-const HD = joinpath(WL, "hybrid_" * TARGET); const ICDIR = joinpath(HD, "ics"); const RDIR = joinpath(HD, "runs"); const ADIR = joinpath(HD, "analysis")
+const HD = joinpath(WL, "hybrid_" * TARGET * get(ENV, "P10_HD_TAG", "")); const ICDIR = joinpath(HD, "ics"); const RDIR = joinpath(HD, "runs"); const ADIR = joinpath(HD, "analysis")
 for d in (HD, ICDIR, RDIR, ADIR); mkpath(d); end
 const TABLE_H = parse(Float64, get(ENV, "P10_TABLE_H", "4"))      # h_top the table was generated for (taper t = 4 TABLE_H cells)
 const TABLE = joinpath(WL, "tables", @sprintf("%s_z%.0f_h%g%s.h5", TARGET, ZEND, TABLE_H, get(ENV, "P10_TABLE_TAG", "")))
+const HD_TAG = get(ENV, "P10_HD_TAG", "")
 function target_rows()
     d, hd = readdlm(joinpath(WL, "rtau.csv"), ','; header = true); ci(nm) = findfirst(==(nm), vec(hd))
     row = first(i for i in axes(d, 1) if String(d[i, ci("target")]) == TARGET && Float64(d[i, ci("z_end")]) == ZEND && Float64(d[i, ci("tau")]) == TAU)
     return (; RT_cells = Float64(d[row, ci("r_tau_cells")]), RL_cells = Float64(d[row, ci("R_L_cells")]), Np = Int(d[row, ci("Np")]))
 end
 const TR = target_rows()
-const RT = TR.RT_cells * H_MESH
+const RT = parse(Float64, get(ENV, "P10_RT_CELLS", string(TR.RT_cells))) * H_MESH      # P10_RT_CELLS: R_T override (Part B-prime: R_T > r_tau is allowed, LPT is better beyond r_tau)
 const RF_CELLS = parse(Float64, get(ENV, "P10_RF", string(max(60.0, ceil(2.6 * TR.RL_cells)))))
 const RF = RF_CELLS * H_MESH
-const VARIANTS = Dict("H1" => [1], "H2" => [1, 4], "H3" => [1, 2, 4])
-variant_radii(name) = name == "H1" ? [RT] : (J = length(VARIANTS[name]); name == "H2" ? [RF, RT] : ZoomLPT.tier_radii(; R_f = RF, R_T = RT, dx_f = H_MESH, n_tiers = J))
+const VARIANTS = Dict("H1" => [1], "H2" => [1, 4], "H3" => [1, 2, 4], "H5" => [1, 2, 4, 8, 16], "H2b" => [1, 16])
+variant_radii(name) = name == "H1" ? [RT] : (J = length(VARIANTS[name]); name in ("H2", "H2b") ? [RF, RT] : ZoomLPT.tier_radii(; R_f = RF, R_T = RT, dx_f = H_MESH, n_tiers = J))
 minimg1(d) = d - L_BOX * round(d / L_BOX)
 lattice_ijk(e) = ((e - 1) % NP, ((e - 1) ÷ NP) % NP, (e - 1) ÷ NP^2)
 lattice_e(i, j, k) = (mod(i, NP) + 1) + NP * mod(j, NP) + NP^2 * mod(k, NP)
