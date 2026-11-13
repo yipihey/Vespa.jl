@@ -735,6 +735,32 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 2. Enforce the shell rule and make `marg_fac = 3` the default.
 3. Part B: 5-tier against 2-tier of a smaller microhalo (~1e-3 M☉) from MUSIC2-deep nested levels with GPU DeepDisp; ~0.5 GPU-h plus ~1.5 h CPU.
 
+### P10c result (2026-11-12, `P10_depth_validation.md` §P10c)
+**Refined-level FD4 gather** (`gradient = :fd4amr`, opt-in; needs ng = 3 ghost layers):
+- Unit tests: more than 5× closer to analytic than the native gather, including at block edges.
+- Ladder, FoF mass C2 at z = 30 / 25: native 0.25 / 0.16; **fd4amr 0.07 / 0.045**. The collapse delay is gone.
+- The halo now runs 5–7 % ahead of the parent, and C6 is 0.005 (AMR-off 8e-4). That residual of AMR against no AMR is not isolated, and the thresholds are not yet met, so **fd4amr stays opt-in**.
+- With fd4amr and marg_fac 3, the merged H2/H3 pass every cell against the all-fine H1.
+
+**Tier-shell rule enforced** as a hard error (`tier_shell_check`, shell ≥ (2B+1) finest cells); `marg_fac` defaults to 3.
+- The rule assumes adjacent tiers differ by one level. The 2-level jump {1, 4³} shows 29 % violations at the start.
+
+**Part B as specified was infeasible:** 5 doubling tiers span only R_T/R_f ≤ 16, while the microhalo needs ~9 tiers. My specification error.
+
+**B′, on the 1024³ parent** (T005; criteria frozen first; h_top amended to 4 before any result, to satisfy the Φ_ext rule):
+- **H5** (5 tiers, 3.05M particles) against **H2b** ({1, 16³}, 8.1M particles), H5 against the 28.7M all-fine set:
+  - consistent in C4 ≤ 0.034, C5 ≤ 0.022, C6 ≤ 1.4e-3, and FoF within 0.6–1.9 % at z = 25 and 20;
+  - fails C1 at z = 20 (0.275; C1 is unreliable for this halo, see P10b) and C2 at z = 30 (0.0185).
+- **Against the parent both fail together:** common-mode shifts of 0.13–0.26 cell, with **⟨g′⟩/|g_f| = 1.8e-2 at a_start** (gate 4e-3).
+- **Main open item before the microhalo:** the table's force balance at large R_T (R_N = 190).
+
+**Cost:** P10 total ~1.7 GPU-h.
+
+**Next (P10d):**
+1. Diagnose the large-R_T force balance.
+2. Add a hard layout check on the coarsest tile against R_S.
+3. Isolate the fd4amr AMR residual.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
