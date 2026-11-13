@@ -275,7 +275,22 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         gd = pd.coef .* p ./ pd.L_box^3
         hz.ax .+= Float32(gd[1] / L); hz.ay .+= Float32(gd[2] / L); hz.az .+= Float32(gd[3] / L)
     end
+    if get(_MEANACC, hz, false)      # ADR-0008 P11 (opt-in): remove the net (mass-weighted mean) acceleration, so the particle set's centre of mass stays on the table frame (identity <g'> = 0 enforced)
+        _zero_mean_accel!(hz.ax, hz.ay, hz.az, hz.mass)
+    end
     hz.acc_valid = true
+    return nothing
+end
+
+const _MEANACC = IdDict{Any,Bool}()
+"Opt-in: enforce <g'> = 0 (mass-weighted mean particle acceleration, frame force included) at every force evaluation.  Used when the table's l = 1 field and its frame force are inconsistent at the % level (DeepDisp smooth-part accuracy)."
+set_zero_mean_accel!(hz::HybridZoom, on::Bool = true) = (_MEANACC[hz] = on; hz.acc_valid = false; hz)
+function _zero_mean_accel!(ax, ay, az, mass)
+    wsum = sum(Float64, mass)
+    for a in (ax, ay, az)
+        mu = sum(Float64, a .* mass) / wsum
+        a .-= Float32(mu)
+    end
     return nothing
 end
 

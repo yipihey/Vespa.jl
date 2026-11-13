@@ -98,3 +98,9 @@ end
     @test plain.px[1] == 0.5f0                                              # the uncompensated drift stalls (the bug this fixes)
     @test abs((Float64(comp.px[1]) + Float64(comp.cx[1])) - 0.5 - exact) < 1e-9 * 0.01 + 1e-12   # compensated: accurate to far below an ulp
 end
+
+@testset "P11 zero-mean acceleration helper" begin
+    ax = Float32[1, 2, 3, 4]; ay = Float32[0, 0, 1, 1]; az = zeros(Float32, 4); m = Float32[1, 1, 2, 4]
+    BA._zero_mean_accel!(ax, ay, az, m)
+    @test abs(sum(Float64.(ax) .* m)) < 1e-5 && abs(sum(Float64.(ay) .* m)) < 1e-5
+end

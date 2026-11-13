@@ -8,7 +8,7 @@ include(joinpath(@__DIR__, "..", "p8", "common8.jl")); include(joinpath(@__DIR__
 FFTW.set_num_threads(1); LinearAlgebra.BLAS.set_num_threads(16)
 wd = ARGS[1]; mkpath(wd); mkpath(joinpath(wd, "cache"))
 levelmin = parse(Int, get(ENV, "P11_LEVELMIN", "8")); RT_RL = parse(Float64, get(ENV, "P11_RT_RL", "1.0e4")); RF_RL = parse(Float64, get(ENV, "P11_RF_RL", "3.0")); PER_RL = parse(Float64, get(ENV, "P11_PER_RL", "20"))
-stage = get(ENV, "P11_STAGE", "all"); z_end = 30.0; tau = 0.4; w_factor = 0.64; USED = 0.7
+stage = get(ENV, "P11_STAGE", "all"); z_end = 30.0; z_run = parse(Float64, get(ENV, "P11_ZRUN", "30")); tau = 0.4; w_factor = 0.64; USED = 0.7
 logf = open(joinpath(wd, "driver.log"), "a"); lg(args...) = (s = string(args...); println(s); println(logf, s); flush(logf))
 T0 = time(); tm = Dict{String,Float64}()
 tic(name) = (tm[name] = time())
@@ -140,7 +140,7 @@ mpsi = ZL.nested_mean_psi(src_out, R_T)
 NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
 lg("nested_setup info: ", string(NS.info))
 vr = ZL.nested_valid_range(NS; Dgrid=range(LT.D[1], LT.D[end]; length=120))
-D_end = ZL.lt_D(LT, a_end); D_run = min(D_end, 0.9 * vr.Dmax)
+D_end = ZL.lt_D(LT, 1 / (1 + z_run)); D_run = min(D_end * 1.002, 0.98 * vr.Dmax); D_run >= D_end || lg(@sprintf("WARNING: table validity D_max = %.5f < D(z_run = %g) = %.5f: the run is cut at z = %.2f", vr.Dmax, z_run, D_end, 1 / ZL.lt_a(LT, D_run) - 1))
 lg(@sprintf("zone S: R_S = %.4e, table valid to D_max = %.5f ; D(z_end) = %.5f -> D_run = %.5f (z = %.2f)", R_S, vr.Dmax, D_end, D_run, 1 / ZL.lt_a(LT, D_run) - 1))
 D_run < 1.1 * LT.D[1] && error("table valid only to D_max < 1.1 D_start")
 ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=C8.Omega_m, law=LT)
@@ -157,16 +157,16 @@ tab = ZL.generate_table_nested(NS; N_t=24, Drange=(LT.D[1] * 0.97, D_run), devic
                                provenance=Dict("panphasia_descriptor" => DESC_MICROHALO, "p11" => "microhalo production: ODE growth law rank 2, CLASS z=1000 CDM x WIMP cutoff, 13 spherical tiers", "target_nu" => tg.nu), growth=ZL.law_dict(LT, law))
 tab.criterion["q_ref_level"] = origin.level; tab.criterion["q_ref_idx2"] = join(string.(origin.idx2), ",")
 toc("table")
-tp = joinpath(wd, "table.h5"); ZL.write_table(tp, tab)
+tp = joinpath(wd, get(ENV, "P11_TABLE", "table.h5")); ZL.write_table(tp, tab)
 lg(@sprintf("table: D in [%.5f, %.5f], shell %d elements (order %d)", tab.domain[1], tab.domain[2], length(tab.shell.V), tab.lpt_order))
 ip = joinpath(wd, "ics.h5"); ZL.write_deep_zoom_ics(ip, ic; attrs=Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "microhalo_P11", "descriptor" => DESC_MICROHALO), origin)
 h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
     h["tier"] = Int8.(tier_of); h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
 end
-a_run = ZL.lt_a(LT, D_run)
+a_run = min(ZL.lt_a(LT, D_run), 1 / (1 + z_run)) * (D_run >= D_end ? 1.0 : 1.0)
 cfg = Dict{String,Any}("name" => "microhalo_P11", "table" => tp, "ics" => ip, "tiers" => joinpath(wd, "ics_tiers.h5"), "Omega_m" => C8.Omega_m, "NB" => lay.NB, "L" => lay.L_dom, "h_top" => h_top,
                        "levelmax" => lmax, "dx_fine" => dxf, "J" => J, "a_start" => a0, "a_end" => a_run, "z_end_requested" => z_end, "z_end_valid" => 1 / a_run - 1,
                        "R_f" => R_f, "R_N" => R_T, "R_T" => R_T, "R_S" => R_S, "t" => t_, "R_L" => RL, "target_centre" => qc0, "target_nu" => tg.nu,
                        "n_particles" => length(ic.V), "tier_d" => [t.d for t in lay.tiers], "tier_rout" => [t.r_out for t in lay.tiers], "tier_eps" => [t.eps for t in lay.tiers])
-open(joinpath(wd, "run.toml"), "w") do io; TOML.print(io, cfg); end
+open(joinpath(wd, get(ENV, "P11_RUNTOML", "run.toml")), "w") do io; TOML.print(io, cfg); end
 lg(@sprintf("PREP DONE in %.1f s wall (%.2f h)", time() - T0, (time() - T0) / 3600))

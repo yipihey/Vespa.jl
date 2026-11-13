@@ -10,13 +10,13 @@ NDYN = parse(Int, get(ENV, "P11_NDYN", "2")); ETA = parse(Float64, get(ENV, "P11
 NREF = parse(Float64, get(ENV, "P11_NREF", "8")); BBLK = 8; NBUF = parse(Int, get(ENV, "P11_NBUF", "2"))
 out = joinpath(wd, TAG); mkpath(out)
 logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
-cfg = TOML.parsefile(joinpath(wd, "run.toml")); be = BA.backend(:cuda)
+cfg = TOML.parsefile(joinpath(wd, get(ENV, "P11_RUNTOML", "run.toml"))); be = BA.backend(:cuda)
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
 LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc
-a0 = cfg["a_start"]; a_end = cfg["a_end"] * (1 - 1e-8); a_end_tol = cfg["a_end"] * (1 + 1e-6)
-zout = [100.0, 60.0, 45.0, 40.0, 35.0, 30.0]; aout = [1 / (1 + z) for z in zout if 1 / (1 + z) <= a_end_tol]; zout = [z for z in zout if 1 / (1 + z) <= a_end_tol]
+a0 = cfg["a_start"]; a_end = cfg["a_end"]; a_end_tol = cfg["a_end"] * (1 + 1e-6)
+zout = [100.0, 60.0, 45.0, 40.0, 35.0, 30.0, 29.0, 28.0]; aout = [1 / (1 + z) for z in zout if 1 / (1 + z) <= a_end_tol]; zout = [z for z in zout if 1 / (1 + z) <= a_end_tol]
 n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
 d_tier = tier_h5.d
 lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + (get(ENV, "P11_NOAMR", "0") == "1" ? -lstat : NDYN)
@@ -24,7 +24,7 @@ spec = BA.zoom_spec(be, tab; N = NB, L, Ωm)
 restart = get(ENV, "P11_RESTART", "")
 xrel0 = ic.xrel; prel0 = ic.prel; astart = a0; step0 = 0
 if !isempty(restart)
-    h5open(restart, "r") do h; global xrel0 = read(h["xrel"]); global prel0 = read(h["prel"]); global astart = read(attributes(h)["a"]); global step0 = Int(read(attributes(h)["step"])); end
+    h5open(restart, "r") do h; global xrel0 = read(h["xrel"]); global prel0 = read(h["prel"]); global astart = read(HDF5.attributes(h)["a"]); global step0 = Int(read(HDF5.attributes(h)["step"])); end
     say("RESTART from $restart at a = $astart (z = $(1/astart - 1)), step $step0")
 end
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = 3, B = BBLK, backend = :cuda, T = Float32, nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
@@ -64,6 +64,7 @@ if get(ENV, "P11_DECOMP", "0") == "1"      # mean acceleration at a_start by com
     hz.use_ext = true; hz.use_hole = true; hz.use_shell = true
     get(ENV, "P11_DECOMP_ONLY", "0") == "1" && exit(0)
 end
+get(ENV, "P11_G0", "0") == "1" && (BA.set_zero_mean_accel!(hz); say("P11_G0: mean acceleration forced to zero at every force evaluation (post hoc, opt-in)"))
 live = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]
 efc = BA.ext_footprint_check(hz)
 say(@sprintf("HybridZoom: %d particles, tiers %s, NB %d, L_dom %.4e (%.0f R_L), h_top %.3e, static levels %d + dynamic %d (finest cell %.4e = %.4f R_L), live blocks %s, setup %.1f s, Phi_ext footprint R_union %.3e / R_valid %.3e (ratio %.3f)",
@@ -89,23 +90,23 @@ function snapshot_full(hz, name)
     x = Float32.(hybrid_positions_rel(hz; to = :frame)); p = Float32.(hybrid_momenta_rel(hz))
     h5open(joinpath(out, name * ".tmp"), "w") do h
         h["xrel"] = x; h["prel"] = p; h["V"] = ic.V; h["tier"] = tier_h5.tier; h["qrel"] = Float32.(ic.q)
-        a = attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; a["R_L"] = RL; a["R_T"] = R_T; a["x_c"] = collect(hz.xc); a["frame"] = "xrel = x - x_c(a) [h^-1 Mpc]; prel = p - p_f (canonical)"
+        a = HDF5.attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; a["R_L"] = RL; a["R_T"] = R_T; a["x_c"] = collect(hz.xc); a["frame"] = "xrel = x - x_c(a) [h^-1 Mpc]; prel = p - p_f (canonical)"
     end
     mv(joinpath(out, name * ".tmp"), joinpath(out, name); force = true); return x
 end
 function snapshot_fine(hz, name)
     x = Float32.(hybrid_positions_rel(hz; to = :frame)[:, tier0])
-    h5open(joinpath(out, name), "w") do h; h["xrel"] = x; h["ids"] = Int32.(tier0); a = attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; end
+    h5open(joinpath(out, name), "w") do h; h["xrel"] = x; h["ids"] = Int32.(tier0); a = HDF5.attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; end
 end
 function checkpoint(hz, step)
     h5open(joinpath(out, "ckpt.tmp"), "w") do h
         h["xrel"] = hybrid_positions_rel(hz; to = :frame); h["prel"] = hybrid_momenta_rel(hz)
-        a = attributes(h); a["a"] = hz.a; a["step"] = step
+        a = HDF5.attributes(h); a["a"] = hz.a; a["step"] = step
     end
     mv(joinpath(out, "ckpt.tmp"), joinpath(out, "ckpt_latest.h5"); force = true)
 end
 ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "step,a,z,dlna,rh_core,r10_core,rho10,wall_step,wall_total,nlive")
-fine_z = [z for z in 60.0:-1.0:30.0 if 1 / (1 + z) <= a_end_tol]; nextfine = 1
+fine_z = [z for z in 60.0:-1.0:28.0 if 1 / (1 + z) <= a_end_tol]; nextfine = 1
 while nextfine <= length(fine_z) && 1 / (1 + fine_z[nextfine]) <= astart * (1 + 1e-9); global nextfine += 1; end
 nxt = 1; while nxt <= length(aout) && aout[nxt] <= astart * (1 + 1e-9); global nxt += 1; end
 st = core_state(hz); step = step0; a = astart; tws = Float64[]; mass = Float64[]; comrel = Float64[]; chk = NamedTuple[]
