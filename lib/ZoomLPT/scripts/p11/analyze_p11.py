@@ -32,7 +32,7 @@ def halo(x):
 def shape(x, idx):
     p = x[idx] - x[idx].mean(axis=0); I = p.T@p/len(idx); w = np.sort(np.sqrt(np.maximum(np.linalg.eigvalsh(I), 0)))[::-1]; return w.tolist()
 rows = []; files = sorted(glob.glob(run+"/fine_z*.h5")) + sorted(glob.glob(run+"/snap_z*.h5"))
-res = {}
+res = {}; byz = {}
 for f in files:
     with h5py.File(f, "r") as h:
         z = float(h.attrs["z"]); full = "tier" in h
@@ -51,6 +51,9 @@ for f in files:
     if full:
         xa = x; dist = np.linalg.norm(xa - c, axis=1); co = tier > 0
         rec["min_coarse_dist"] = float(dist[co].min()); rec["tier_min"] = {int(t): float(dist[tier == t].min()) for t in np.unique(tier)}
+        for ap in (0.1, 0.3, 1.0, 3.0):
+            sel = dist < ap*RL
+            rec[f"n_coarse_in_{ap}RL"] = int((sel & co).sum()); rec[f"coarse_mass_frac_in_{ap}RL"] = float(V[sel & co].sum()/max(V[sel].sum(), 1e-300)); rec[f"n_tier0_in_{ap}RL"] = int((sel & ~co).sum())
         for k in (1, 2, 3):
             sel = dist < k*r200 if np.isfinite(r200) else dist < 0
             rec[f"coarse_mass_in_{k}R200"] = float(V[sel & co].sum()*RHO); rec[f"fine_mass_in_{k}R200"] = float(V[sel & ~co].sum()*RHO)
@@ -65,10 +68,9 @@ for f in files:
         Tm = (3/(4*np.pi))*(np.eye(3)*w.sum() - 3*np.einsum("k,ki,kj->ij", w, n, n))
         Tm -= np.eye(3)*np.trace(Tm)/3          # trace part is the isotropic (density) piece; keep the traceless tide
         rec["tidal_eigs_units_4piGrho/3"] = np.sort(np.linalg.eigvalsh(Tm)).tolist()
-    rows.append(rec); res[f] = rec
+    rows.append(rec); res[f] = rec; byz[round(z, 2)] = rec
     print(f"z={z:6.2f} N_FoF={rec['nfof']:7d} M_FoF={rec['mfof']:.3e} Msun/h  R200={rec['r200']/RL:.3f} R_L N200={n200}" + (f" coarse_in_R200={rec['n_coarse_in_1R200']} 2R200={rec['n_coarse_in_2R200']} min_coarse={rec['min_coarse_dist']/RL:.1f} R_L" if full else ""))
-rows.sort(key=lambda r: -r["z"])
-rows=[r for r in rows]
+rows = sorted(byz.values(), key=lambda r: -r["z"])
 coll = [r for r in rows if r["nfof"] >= 32]
 print("collapse redshift (first FoF b=0.2 group >= 32 tier-0 particles, sampled at the outputs): ", coll[0]["z"] if coll else None)
 virial = [r for r in rows if r["n200"] >= 1000 and r["r200"] > 2*d0]

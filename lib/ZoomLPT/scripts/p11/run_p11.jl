@@ -106,7 +106,7 @@ function checkpoint(hz, step)
     mv(joinpath(out, "ckpt.tmp"), joinpath(out, "ckpt_latest.h5"); force = true)
 end
 ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "step,a,z,dlna,rh_core,r10_core,rho10,wall_step,wall_total,nlive")
-fine_z = [z for z in 60.0:-1.0:28.0 if 1 / (1 + z) <= a_end_tol]; nextfine = 1
+fine_z = [z for z in vcat(collect(100.0:-4.0:64.0), collect(60.0:-1.0:28.0)) if 1 / (1 + z) <= a_end_tol]; nextfine = 1
 while nextfine <= length(fine_z) && 1 / (1 + fine_z[nextfine]) <= astart * (1 + 1e-9); global nextfine += 1; end
 nxt = 1; while nxt <= length(aout) && aout[nxt] <= astart * (1 + 1e-9); global nxt += 1; end
 st = core_state(hz); step = step0; a = astart; tws = Float64[]; mass = Float64[]; comrel = Float64[]; chk = NamedTuple[]
