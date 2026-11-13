@@ -259,3 +259,18 @@ end
     @test occursin("tier shell", errl)
     @test !occursin("tier shell", (try; ZL.many_level_layout(; kw..., check_tiles=false); ""; catch e; sprint(showerror, e); end))
 end
+
+@testset "deepzoom P10d: coarsest-tile / refined-union rule against the Phi_ext validity radius (hard error)" begin
+    ZL = ZoomLPT
+    h = 1 / 1024
+    # P10 B': R_f = 81, R_S = 311.6, t = 4 h_top.  h_top = 4, B = 8: union 145 <= 311.6 - 8 - 8 : passes
+    @test ZL.coarse_tile_check(; R_f=81h, h_top=4h, B=8, R_S=311.6h, t=16h).ok
+    # h_top = 16, B = 8: union 337 cells > 311.6 - 32 - 32 = 247.6 (observed 332 cells in BlockAMR): refused with the numbers
+    err = try; ZL.coarse_tile_check(; R_f=81h, h_top=16h, B=8, R_S=311.6h, t=64h); ""; catch e; sprint(showerror, e); end
+    @test occursin("exceeds the Φ_ext validity", err) && occursin("coarsest tile", err)
+    # B = 6 (also refused, observed 339 cells)
+    @test_throws ErrorException ZL.coarse_tile_check(; R_f=81h, h_top=16h, B=6, R_S=311.6h, t=64h)
+    # microhalo-like 5-tier layout still passes (R_f = 60 d0, h_top = 16 d0, R_S = 98 h_top)
+    d0 = 1024.0 / 2.0^34
+    @test ZL.coarse_tile_check(; R_f=60d0, h_top=16d0, B=8, R_S=1.64 * 960d0, t=64d0).ok
+end

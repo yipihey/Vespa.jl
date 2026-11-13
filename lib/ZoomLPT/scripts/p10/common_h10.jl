@@ -35,8 +35,8 @@ sfun_of(qc) = (i, j, k) -> s_of(((i + 0.5) * H_MESH, (j + 0.5) * H_MESH, (k + 0.
 cfun_of(qc) = (x, y, z) -> s_of((x * H_MESH, y * H_MESH, z * H_MESH), qc)
 # ICs through mmap: x(c, e) = (lattice centre + s h) (unwrapped, NOT wrapped), p(c, e)
 struct ICView{T}; S::Matrix{Float32}; kind::Symbol; end
-ic_S() = Mmap.mmap(joinpath(WL, "ics", "S.f32"), Matrix{Float32}, (3, NP^3))
-ic_P() = Mmap.mmap(joinpath(WL, "ics", "P.f32"), Matrix{Float32}, (3, NP^3))
+ic_S() = Mmap.mmap(joinpath(WL, ICSUB, "S.f32"), Matrix{Float32}, (3, NP^3))
+ic_P() = Mmap.mmap(joinpath(WL, ICSUB, "P.f32"), Matrix{Float32}, (3, NP^3))
 function xpar(S, c, e)
     i, j, k = lattice_ijk(e)
     return ((c == 1 ? i : c == 2 ? j : k) + 0.5) * H_MESH + Float64(S[c, e]) * H_MESH

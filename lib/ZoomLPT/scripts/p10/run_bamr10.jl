@@ -7,7 +7,7 @@ const BA = BlockAMR; const ZL = ZoomLPT
 include(joinpath(@__DIR__, "common_h10.jl"))
 const LATHOLE = get(ENV, "P10_LATHOLE", "1") == "1"; const TIERREF = get(ENV, "P10_TIERREF", "1") == "1"
 const NDYN = parse(Int, get(ENV, "P10_NDYN", "0"))
-const SUF = (get(ENV, "P10_HTOP_EXACT", "0") == "1" ? "_ex" : "") * (get(ENV, "P10_TRIM", "0") == "1" ? "_trim" * get(ENV, "P10_MARG", "") : "") * (HTOP_CELLS != 4.0 ? "_ht$(Int(HTOP_CELLS))" : "") * (get(ENV, "P10_T", "f16") == "f32" ? "_f32" : "") * get(ENV, "P10_TABLE_TAG", "") * (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
+const SUF = (get(ENV, "P10_NOAMR", "0") == "1" ? "_noamr" : "") * (get(ENV, "P10_HTOP_EXACT", "0") == "1" ? "_ex" : "") * (get(ENV, "P10_TRIM", "0") == "1" ? "_trim" * get(ENV, "P10_MARG", "") : "") * (HTOP_CELLS != 4.0 ? "_ht$(Int(HTOP_CELLS))" : "") * (get(ENV, "P10_T", "f16") == "f32" ? "_f32" : "") * get(ENV, "P10_TABLE_TAG", "") * (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
 const al = step_list(); const nst = length(al)
 const outk = Dict{Int,Int}(); for (j, z) in enumerate(OUT_Z); outk[argmin(abs.(al .- 1 / (1 + z)))] = j; end
 be = BA.backend(:cuda)
@@ -55,6 +55,29 @@ function run_one(name)
         pmean = ic.p * w_ .- collect(pf_); gmean = Aall * w_
         global ID_PP = norm(pmean) / norm(collect(pf_)); global ID_GG = norm(gmean) / norm(collect(gf_))
         say(@sprintf("  IDENTITY a_start: <p'>/|p_f| = %.3e   <g'>/|g_f| = %.3e   (|p_f| = %.4e, |g_f| = %.4e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_))))
+    end
+    if get(ENV, "P10_DECOMP", "0") == "1"      # P10d: decomposition of the mean acceleration at a_start (P6c method): self / shell / hole / ext / frame
+        D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, al[1]); w_ = ic.V ./ sum(ic.V); gfv = collect(gf_)
+        function meanacc(; ext, hole, shell, frame)
+            hz.use_ext = ext; hz.use_hole = hole; hz.use_shell = shell
+            BA.hybrid_compute_accel!(hz, al[1]); CUDA.synchronize()
+            A = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+            frame || (A .-= gfv)
+            return A * w_
+        end
+        T = Dict("self" => meanacc(ext = false, hole = false, shell = false, frame = false), "shell" => meanacc(ext = false, hole = false, shell = true, frame = false),
+                 "hole" => meanacc(ext = false, hole = true, shell = false, frame = false), "ext" => meanacc(ext = true, hole = false, shell = false, frame = false),
+                 "shell+hole" => meanacc(ext = false, hole = true, shell = true, frame = false), "total" => meanacc(ext = true, hole = true, shell = true, frame = true))
+        say(@sprintf("DECOMP %s: |g_f| = %.4e, frame force %s", name, norm(gfv), string(round.(gfv, sigdigits = 4))))
+        for k in ("self", "shell", "hole", "ext", "shell+hole")
+            d = k == "self" ? T[k] : T[k] .- T["self"]
+            say(@sprintf("DECOMP   %-10s %s  |.|/|g_f| = %.3e", k, string(round.(d, sigdigits = 4)), norm(d) / norm(gfv)))
+        end
+        say(@sprintf("DECOMP   TOTAL      %s  |.|/|g_f| = %.3e", string(round.(T["total"], sigdigits = 4)), norm(T["total"]) / norm(gfv)))
+        al1 = ZL.table_eval(tab, D_)
+        say(@sprintf("DECOMP   table l=1 (y,z,x) %s ; lattice l=1 %s", string(round.(al1[1][2:4], sigdigits = 4)), tab.alm_lattice === nothing ? "none" : string(round.(tab.alm_lattice[2:4, argmin(abs.(tab.D .- D_))], sigdigits = 3))))
+        hz.use_ext = true; hz.use_hole = true; hz.use_shell = true
+        get(ENV, "P10_DECOMP_ONLY", "0") == "1" && return nothing
     end
     tier_nsoft = BA.get_tiers(hz).nsoft
     live = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]

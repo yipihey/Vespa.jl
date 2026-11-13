@@ -156,3 +156,35 @@ Results (parent cells; thresholds C1 .1/.1/.25, C2 .01/.01/.03, C4 .1/.1/.5, C5 
 3. Deep tiers on a coarse topgrid need B <= 8 and h_top <= 4 cells here (Phi_ext rule); the refined-union radius grows with B h_top (B = 8, h_top = 16: 0.162 vs 0.1365 allowed). A layout rule that bounds B h_top (the level-0 tile) against R_S would be the next hard check.
 4. The microhalo Part B needs ~9 tiers to reach 1e3 R_L (or a lower R_L / earlier z_end); the 5-tier microhalo cannot be validated physically (see 3).
 5. GPU time P10c: unit tests + 7 BlockAMR runs (~1.5 min each) + 2 tables (6 min) = ~0.35 GPU-h; P10 total ~1.7 GPU-h.
+
+# P10d: the <g'>/|g_f| = 1.8e-2 identity residual at large R_T (diagnosis), coarsest-tile rule
+
+Scripts: `p10/run_bamr10.jl` with `P10_DECOMP=1 P10_DECOMP_ONLY=1 P10_LSTAT=0` (P6c decomposition at a_start, topgrid only), `p10/shell_exact.jl` (direct sum of the table's zone-S elements at the frame centre), `p10/far_exact.jl`, `p10/images_NS.jl`, `tables10.jl` env `P10_IMESH/P10_MESH/P10_ROUT/P10_TOUT/P10_ORDER/P10_RT_CELLS`, `ics_stream.jl` env `P10_ZSTART/P10_ICSUB`.
+
+## Decomposition at a_start (V-weighted mean acceleration on all particles, units of |g_f|; target T005, z_start = 200, topgrid h_top = 4 cells, AMR off)
+| R_T (cells) | R_S/L | \|g_f\| | self | shell (mesh) | hole | ext (table l>=1) | TOTAL = <g'>/\|g_f\| (absolute) |
+|---|---|---|---|---|---|---|---|
+| 100.0 (H3) | 0.160 | 1.09e-3 | 8e-4 | - | - | - | **2.1e-3** (2.3e-6) |
+| 120.7 (H3) | 0.193 | 1.02e-3 | 8.5e-4 | 0.216 | 2e-4 | 0.792 | **4.2e-3** (4.3e-6) |
+| 150.0 (H3) | 0.240 | 8.9e-4 | - | 0.247 | - | 0.784 | **8.8e-3** (7.9e-6) |
+| 190.0 (H5) | 0.304 | 7.4e-4 | 8.5e-4 | 0.270 | 2.4e-4 | 0.839 | **1.85e-2** (1.36e-5) |
+The self-force (a pure CIC/mesh mean-force error) and the lattice hole are < 1e-3 at every R_T; the residual is the small difference of two large terms, ext + shell vs the frame force.
+
+## What is excluded
+* **Self term, lattice hole**: <= 8.5e-4 |g_f|, independent of R_T.
+* **Shell CIC smearing on the coarse topgrid**: the mesh shell net force equals the direct sum over the table's 108 M shell elements to 3e-6 (R_T = 190: mesh (1.770, -0.816, 0.386)e-4 vs exact (1.799, -0.813, 0.398)e-4; R_T = 120.7: 2e-6). h_top = 4 -> 2 cells at R_T = 150 changes <g'> 8.8e-3 -> 7.6e-3 only (the shell part improves by 1 %); the rest is not mesh error.
+* **Table far-field numerics**: the table's l = 1 coefficients are identical to 4 digits when the remainder mesh goes M = 270 -> 420, the image mesh 48 -> 96, or R_out/t_out 0.40/0.05 -> 0.44/0.04 L (the l = 1 of the far field is carried by the direct inner sum). The mesh ext mean reproduces the table l = 1 to 1.3e-6.
+* **LPT-closure (nonlinear) error**: the identity residual is **linear in D**: the same R_T = 190 hybrid started at z = 800 (D four times smaller; rms s 0.48 cells) has |g_f| = 1.84e-4 and <g'>/|g_f| = 1.86e-2, unchanged. It is therefore not a D^2 term (3LPT/2LPT truncation), nor related to the 2LPT dealiasing of the ICs.
+* **Tier layout**: H5, H2b, H3 give the same value (1.85e-2, 1.75e-2) at a given R_T.
+* **Nearest periodic images of N+S** (perturbed minus lattice, 26 images): 3e-7 (R_T = 120.7) and 3.3e-6 (R_T = 190), i.e. 7 % and 24 % of the residual, with the wrong direction pattern: not the explanation (the sum is conditionally convergent; no full Ewald was done).
+* A minimum-image cube sum over the F zone is useless as an independent check (conditionally convergent: it differs from the table by 40 %); a proper Ewald evaluation of the F-zone l = 1 is still needed to say whether the table or the frame carries the error.
+The consistent facts: the table's l = 1 and the frame force agree to 2e-6 at R_T = 120.7 (R_S/L = 0.19) and disagree by 1.0e-5 (1.4 % of |g_f|) at R_T = 190 (R_S/L = 0.30); the discrepancy scales as ~(R_S/L)^3 (<g'> absolute 2.3, 4.3, 7.9, 13.6 e-6 for R_S/L = 0.160, 0.193, 0.240, 0.304), i.e. as the volume (mass) of the excluded region.
+
+## Consequence for microhalos
+Because the residual scales with the volume fraction (R_S/L)^3 of the isolated region in its periodic universe, it is a property of the 0.5 h^-1 Mpc validation box (R_S = 0.3 L), not of the method for R_T ~ 1e4 R_L: a microhalo hybrid has R_S/L ~ 1e-8 in a 1 Gpc/h universe, where the same law gives < 1e-20. The identity is satisfied to 2e-3 - 4e-3 for R_S/L <= 0.2 (below the 4e-3 gate). **No fix was made**; the cause of the (R_S/L)^3 term is not isolated (candidates: the table's cube-vs-sphere remainder geometry near the box faces for R_out = 0.4 L; the frame definition by the zone-N mean of the filtered psi; the missing Ewald images of the excluded ball), and the B' common-mode shifts vs the parent (R_T = 190: C4/C5 0.13-0.26 cell) are not re-measured. A frame-consistency projection (removing the a_start residual from the table l = 1) would hide, not explain, it; it was not applied.
+
+## Coarsest-tile rule (hard error)
+`ZoomLPT.coarse_tile_check(; R_f, h_top, B, R_S, t, nbuf = 1)` (called by `many_level_layout`, keyword `check_union`): R_union = R_f + (1 + nbuf) B h_top must stay below R_S - t/2 - margin h_top. Predicted 337 vs measured 332 cells for (B = 8, h_top = 16, R_f = 81), which BlockAMR refused (0.162 > 0.1365), and the refusal for B = 6 (predicted 273 / measured 339 cells... both over the limit); passes for B = 8, h_top = 4 (145 cells) and for the 5-tier microhalo layout. Tests: `test_deepzoom.jl` "P10d" (121 assertions in the file pass).
+
+## Not done
+Item 3 (the fd4amr AMR-vs-no-AMR residual, level-coupling Dirichlet ring order) was not attempted for budget. GPU time P10d ~0.7 GPU-h (7 tables of 3-4.5 min, 14 decomposition runs, 1 IC); P10 total ~2.4 GPU-h.

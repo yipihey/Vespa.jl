@@ -81,7 +81,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
         end
     else                    # production
         N = NP; L = L_BOX; n = N^3
-        dir = joinpath(WL, "ics"); mkpath(dir)
+        dir = joinpath(WL, ICSUB); mkpath(dir)
         a0 = 1 / (1 + ZSTART_PM)
         t_load = @elapsed δ = h5open(f -> Float32.(read(f["delta"])), joinpath(WL, "delta_P10_N1024.h5"), "r")
         say(@sprintf("delta loaded (%.0f s), rms %.5f", t_load, sqrt(mean(abs2, δ))))

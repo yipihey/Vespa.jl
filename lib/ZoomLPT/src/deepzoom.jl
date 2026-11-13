@@ -461,7 +461,7 @@ end
 # P9: the many-nested-level hybrid.  Particle TIERS j = 0..J−1 (tier 0 = the fine region), spacing d_j = 2^j dx_f, mass 8^j m_f, each tier a MUSIC level
 # (ℓ_j = lmax − j) restricted to its own spherical Lagrangian shell r_in_j ≤ s < r_out_j; the LPT table starts at R_T = r_out_{J−1}.
 # ---------------------------------------------------------------------------------------------------------------------------------------------
-export ext_validity_check, tier_shell_check, many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
+export ext_validity_check, coarse_tile_check, tier_shell_check, many_level_layout, tier_radii, merged_lattice_tiling, tier_softening, tier_of_radius
 
 """
     tier_softening(d; soft_fac = 1/2.38, eps_min = 0.0) -> ε
@@ -508,6 +508,19 @@ function tier_radii(; R_f::Real, R_T::Real, dx_f::Real, mode::Symbol=:geometric,
 end
 
 """
+    coarse_tile_check(; R_f, h_top, B, R_S, t, nbuf = 1, margin_cells = 2, what = "layout") -> (; ok, R_union, R_valid)
+
+HARD rule (ADR-0008 P10d): the static refined union is the fine sphere dilated by the coarsest tile and its buffer, R_union ≈ R_f + (1 + nbuf)·B·h_top (the level-0 block of B topgrid cells, one buffer tile; B = 8, h_top = 16 cells, R_f = 81:
+337 cells predicted, 332 measured), and it must stay inside the Φ_ext validity sphere R_S − t/2 − margin·h_top.  Complements `ext_validity_check` (which assumes B = 16 blocks and no fine radius).  Errors with the numbers.
+"""
+function coarse_tile_check(; R_f::Real, h_top::Real, B::Int, R_S::Real, t::Real, nbuf::Int=1, margin_cells::Real=2.0, what::AbstractString="layout")
+    R_union = R_f + (1 + nbuf) * B * h_top; R_valid = R_S - t / 2 - margin_cells * h_top
+    R_union <= R_valid || error("$what: the refined union R_f + (1+nbuf) B h_top = $(round(R_union, sigdigits=4)) (B = $B blocks of h_top = $(round(h_top, sigdigits=4)), coarsest tile $(round(B * h_top, sigdigits=4))) exceeds the Φ_ext validity " *
+                                "radius R_S − t/2 − $(margin_cells) h_top = $(round(R_valid, sigdigits=4)) (ADR-0008 P10d): use a smaller B or topgrid cell h_top, or a larger R_S.")
+    return (; ok=true, R_union, R_valid)
+end
+
+"""
     tier_shell_check(; r_out, dx_f, B = 8, what = "layout") -> (; ok, min_width, required)
 
 HARD rule (ADR-0008 P10c; the tier-following static refinement of BlockAMR with block size `B` and trim margin `marg_fac = 3`): every tier shell j ≥ 1, [r_out[j], r_out[j+1]), must be at least
@@ -541,12 +554,13 @@ pad ≥ `deep_pad` such that every tier's used radius r_out is ≤ `used_frac` o
 """
 function many_level_layout(; R_f::Real, R_T::Real, dx_f::Real, L::Real, n_tiers::Union{Nothing,Integer}=nothing, growth::Real=2.0, mode::Symbol=:geometric,
                            N_tier::Union{Nothing,Real}=nothing, levelmin::Int=7, deep_pad::Int=16, used_frac::Real=0.7, R_L=nothing,
-                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0, w_factor::Real=0.64, check_ext::Bool=true, check_tiles::Bool=true, tile_B::Int=8, tile_nbuf::Int=1)
+                           soft_fac::Real=1 / 2.38, eps_min::Real=0.0, margin_cells::Real=2.0, w_factor::Real=0.64, check_ext::Bool=true, check_tiles::Bool=true, tile_B::Int=8, tile_nbuf::Int=1, check_union::Bool=true)
     lmax = ceil(Int, log2(L / dx_f) - 1e-9); dxf = L / 2.0^lmax
     r_out = tier_radii(; R_f, R_T, dx_f=dxf, mode, n_tiers, growth, N_tier); J = length(r_out)
     # P9c: tier-following refinement puts h_top = the outermost tier's block; Φ_ext must be valid over the refined union
     h_top = dxf * 2.0^(J - 1); R_S = R_T * (1 + w_factor)
     extchk = check_ext ? ext_validity_check(; h_top, R_S, t=4h_top, n_amr=J - 1, margin_cells, what="many_level_layout") : (; ok=false, R_union=NaN, R_valid=NaN)
+    check_ext && check_union && coarse_tile_check(; R_f, h_top, B=tile_B, R_S, t=4h_top, nbuf=tile_nbuf, margin_cells, what="many_level_layout")
     NB = max(64, 16 * cld(ceil(Int, 2.4 * (R_S + 4h_top) / h_top), 16))
     check_tiles && tier_shell_check(; r_out, dx_f=dxf, B=tile_B, what="many_level_layout")
     r_in = vcat(0.0, r_out[1:end-1])
