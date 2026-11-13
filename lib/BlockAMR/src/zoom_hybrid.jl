@@ -86,6 +86,25 @@ mutable struct HybridZoom{H,P,S,I,V,A,B}
     Wqlog::Vector{NTuple{4,Float64}}
 end
 
+const _PERDIP = IdDict{Any,Any}()
+"""
+    set_periodic_dipole!(hz; L_box, shell, coef = -1/3)
+
+Opt-in periodic-parent parity term (ADR-0008 P10d'): adds the uniform acceleration `coef · p / L_box³` (reduced units ∇²Φ = δ) with p the dipole of the zone-S shell displacement
+about the frame centre, p(D) = Σ_n Dⁿ Σ_s w_s ψ_n(s) − (x_c − q_c) Σ_s w_s (the zone-N part vanishes by the definition of x_c).  `shell` is the table's `ShellData` (host).  Off by default; for a
+physical (isolated) zoom this term does not exist.  `coef` was fitted to the sign of the measured identity residual (the tin-foil value is ±1/3).
+"""
+function set_periodic_dipole!(hz::HybridZoom; L_box::Real, shell, coef::Real = -1 / 3)
+    nord = 2 + length(shell.psi_higher)
+    Ws = Vector{NTuple{3,Float64}}()
+    for P in (shell.psi1, shell.psi2, shell.psi_higher...)
+        push!(Ws, ntuple(c -> sum(shell.V[j] * P[c, j] for j in eachindex(shell.V)), 3))
+    end
+    _PERDIP[hz] = (; W = Ws, Wtot = sum(shell.V), L_box = Float64(L_box), coef = Float64(coef))
+    hz.acc_valid = false
+    return hz
+end
+
 # frame at scale factor a RELATIVE to the target: (D, xc − q_c, pf, gf, dq)
 function _frame(sp::ZoomSpec, a)
     sp.frame_rel !== nothing && return sp.frame_rel(a)
@@ -242,6 +261,15 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     tiers !== nothing && tiers.nsoft > 0 && _tier_gather!(hz, tiers, amr)
     if hz.mode === :frame
         hz.ax .+= Float32(gf[1] / L); hz.ay .+= Float32(gf[2] / L); hz.az .+= Float32(gf[3] / L)
+    end
+    pd = get(_PERDIP, hz, nothing)
+    if pd !== nothing          # P10d': tin-foil field of the isolated region's own dipole in its periodic universe, g = coef p / L_box^3, p = sum_S w (sum_n D^n psi_n - (x_c - q_c))  (shell part; opt-in parity term)
+        p = zeros(3)
+        for c in 1:3
+            p[c] = sum(D^n * pd.W[n][c] for n in eachindex(pd.W)) - Float64(xcq[c]) * pd.Wtot
+        end
+        gd = pd.coef .* p ./ pd.L_box^3
+        hz.ax .+= Float32(gd[1] / L); hz.ay .+= Float32(gd[2] / L); hz.az .+= Float32(gd[3] / L)
     end
     hz.acc_valid = true
     return nothing

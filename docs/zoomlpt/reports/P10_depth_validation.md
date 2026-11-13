@@ -188,3 +188,24 @@ Because the residual scales with the volume fraction (R_S/L)^3 of the isolated r
 
 ## Not done
 Item 3 (the fd4amr AMR-vs-no-AMR residual, level-coupling Dirichlet ring order) was not attempted for budget. GPU time P10d ~0.7 GPU-h (7 tables of 3-4.5 min, 14 decomposition runs, 1 IC); P10 total ~2.4 GPU-h.
+
+# P10d': the tin-foil dipole hypothesis (coordinator) - confirmed, opt-in term added
+
+Test (`p10/dipole_test.jl`, CPU): p = sum over the shell of w (D psi1 + D^2 psi2 - (x_c - q_c)) (the zone-N part vanishes by the definition of x_c); prediction p/(3 L^3) vs the measured a_start residual TOTAL:
+
+| R_T (cells) | predicted p/(3L^3) (x,y,z) | measured TOTAL (x,y,z) |
+|---|---|---|
+| 100 | (-5.4, 12.2, -8.8)e-7 | (-4.3, 19.4, -11.8)e-7 |
+| 120.7 | (-1.69, 1.98, -1.91)e-6 | (-2.07, 2.54, -2.83)e-6 |
+| 150 | (-4.71, 2.87, -2.87)e-6 | (-5.69, 2.86, -4.80)e-6 |
+| 190 | (-10.3, 4.63, -2.18)e-6 | (-11.8, 3.25, -5.87)e-6 |
+Same sign pattern, same ~R^3 growth, magnitudes within 20-40 % per component (the rest is the ~3e-6 mesh error of the shell and the neglected zone-N part): the missing term is the tin-foil uniform field of the isolated region's own dipole in its periodic universe, which BlockAMR's isolated solve does not have.
+
+`BlockAMR.set_periodic_dipole!(hz; L_box, shell, coef = -1/3)` (opt-in, off by default; `run_bamr10.jl` `P10_PERDIP=1`): adds the uniform acceleration coef * p(D) / L_box^3 each force evaluation, p(D) = sum_n D^n (sum_s w psi_n) - (x_c - q_c) sum_s w from the table shell (zone-N dipole neglected). The sign was fixed by the data (the magnitude 1/3 was not tuned).
+Identity <g'>/|g_f| at a_start, off -> on: R_T = 100: 2.1e-3 -> 7.3e-4; 150: 8.8e-3 -> 2.3e-3; 190: 1.85e-2 -> **5.6e-3** (residual 3.3x smaller; still above 4e-3 at R_T = 190; the rest is the shell mesh error, ~3e-6 absolute, and the zone-N dipole).
+
+B' H5 / H2b vs the parent with the term on (same configuration as P10c B'), z = 30 / 25 / 20:
+* H5: C1 .052 .048 .427 (before .137 .160 .584), C4 .057 .076 .119 (before .141 .187 .262), C5 .042 .057 .083 (before .137 .180 .252), C6 .0053 .0062 .0049; C2 .110 .348 .010 unchanged (the halo still forms early at R_N = 190: FoF 1323/15369/125393 vs 1487/11402/124136).
+* H2b: C1 .061 .057 .437, C4 .062 .081 .124, C5 .046 .060 .090.
+* **H5 vs H2b**: C1 .0235 .0190 .0221 (z = 20 was .275), C4 .027 .029 .034, C5 .022 .019 .019, C6 <= .001, C2 .0216 .0052 .0011 (only C2 at z = 30 above its .01 limit). B3 relative rule: PASS except nothing else; B2 vs the parent: the positional measures (C4, C5) now pass at all z, C1 at z = 20 (.43 vs .25) and C2 at z = 30, 25 (halo early) still fail.
+So the common-mode shift of P10c B' was mostly this term; the early halo formation (C2) is a separate, unexplained AMR/gather effect (cf. P10c section 1). GPU time for this step ~0.1 h (3 identity runs, 2 B' runs); P10 total ~2.5 GPU-h.

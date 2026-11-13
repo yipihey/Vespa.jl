@@ -7,7 +7,7 @@ const BA = BlockAMR; const ZL = ZoomLPT
 include(joinpath(@__DIR__, "common_h10.jl"))
 const LATHOLE = get(ENV, "P10_LATHOLE", "1") == "1"; const TIERREF = get(ENV, "P10_TIERREF", "1") == "1"
 const NDYN = parse(Int, get(ENV, "P10_NDYN", "0"))
-const SUF = (get(ENV, "P10_NOAMR", "0") == "1" ? "_noamr" : "") * (get(ENV, "P10_HTOP_EXACT", "0") == "1" ? "_ex" : "") * (get(ENV, "P10_TRIM", "0") == "1" ? "_trim" * get(ENV, "P10_MARG", "") : "") * (HTOP_CELLS != 4.0 ? "_ht$(Int(HTOP_CELLS))" : "") * (get(ENV, "P10_T", "f16") == "f32" ? "_f32" : "") * get(ENV, "P10_TABLE_TAG", "") * (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
+const SUF = (get(ENV, "P10_PERDIP", "0") == "1" ? "_pdip" : "") * (get(ENV, "P10_NOAMR", "0") == "1" ? "_noamr" : "") * (get(ENV, "P10_HTOP_EXACT", "0") == "1" ? "_ex" : "") * (get(ENV, "P10_TRIM", "0") == "1" ? "_trim" * get(ENV, "P10_MARG", "") : "") * (HTOP_CELLS != 4.0 ? "_ht$(Int(HTOP_CELLS))" : "") * (get(ENV, "P10_T", "f16") == "f32" ? "_f32" : "") * get(ENV, "P10_TABLE_TAG", "") * (get(ENV, "P10_GRAD", "native") != "native" ? "_" * ENV["P10_GRAD"] : "") * (get(ENV, "P10_B", "16") != "16" ? "_B" * ENV["P10_B"] : "") * (get(ENV, "P10_NBUF", "2") != "2" ? "_nb" * ENV["P10_NBUF"] : "") * (haskey(ENV, "P10_LSTAT") ? "_lstat$(ENV["P10_LSTAT"])" : "") * (LATHOLE ? "" : "_anahole") * (TIERREF ? "" : "_finerefonly") * (NDYN > 0 ? "_dyn$NDYN" : "")
 const al = step_list(); const nst = length(al)
 const outk = Dict{Int,Int}(); for (j, z) in enumerate(OUT_Z); outk[argmin(abs.(al .- 1 / (1 + z)))] = j; end
 be = BA.backend(:cuda)
@@ -47,6 +47,7 @@ function run_one(name)
         BA.get_tiers(hz)
     end
     LATHOLE && BA.set_lattice_hole!(hz, qrel)
+    get(ENV, "P10_PERDIP", "0") == "1" && BA.set_periodic_dipole!(hz; L_box = L_BOX, shell = tab.shell, coef = parse(Float64, get(ENV, "P10_PERDIP_COEF", "-0.3333333333333333")))
     lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end        # one regrid refines one level deeper
     BA.hybrid_compute_accel!(hz, al[1]); CUDA.synchronize()
     # identity checks at a_start (Q1/ADR): <p'>/|p_f| (V-weighted mean momentum minus frame momentum) and <g'>/|g_f| (V-weighted mean total acceleration, frame force included)
