@@ -761,6 +761,21 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 2. Add a hard layout check on the coarsest tile against R_S.
 3. Isolate the fd4amr AMR residual.
 
+### P10d result (2026-11-12, `P10_depth_validation.md` §P10d)
+**The large-R_T identity residual:** ⟨g′⟩/|g_f| at a_start is 2.1e-3, 4.2e-3, 8.8e-3 and 1.85e-2 for R_T = 100, 121, 150 and 190 cells (R_S/L = 0.16–0.30).
+- It is linear in D (the same from z = 800), layout-independent, and grows roughly as (R_S/L)³.
+- **Ruled out:**
+  - self force and the lattice hole (≤ 8.5e-4);
+  - shell CIC (the mesh against a 108M-element direct sum agrees to ~3e-6);
+  - table numerics (4 digits under every mesh and radius change);
+  - nonlinear terms;
+  - the 26 nearest periodic images (≤ 3.3e-6).
+- **Hypothesis under test (P10e):** the tin-foil uniform field p/(3L³) of the isolated region's own dipole, present in the periodic parent and absent from BlockAMR's isolated solve. It is a periodic-parent parity term, ∝ (R/L)³, and **negligible in production** (R_S/L ~ 1e-8 for microhalos in a Gpc/h universe).
+
+**Coarsest-tile rule:** `coarse_tile_check` is a hard error in `many_level_layout`. Its prediction agrees with BlockAMR's refusal (337 vs 332 cells).
+
+**Cost:** P10 total ~2.4 GPU-h of 3.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
