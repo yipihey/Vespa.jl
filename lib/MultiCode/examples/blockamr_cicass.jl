@@ -335,6 +335,25 @@ function main()
     paz = BlockAMR.device_zeros(hier.be, Float32, (Np,))
 
     nstep = Int(hier.nstep[1]); t0 = time(); xe_mean = xHII0
+    # ZOOM MOVIE (BAM_ZOOMMOVIE=<dir>): per-level additive projection layers
+    # (gas ρ/ρ²/ρ³ + ρⁿ-weighted T, NGP DM) examined at every level substep and
+    # streamed to <dir> when they leave the error budget (BAM_ZOOMMOVIE_EPS, 1 %);
+    # <dir>/index.html is the browser player.  Point <dir> at scratch.
+    # BAM_ZOOMMOVIE_DUMP=N additionally writes the RAW layers every N root steps.
+    zmdir = get(ENV, "BAM_ZOOMMOVIE", "")
+    zmdump = parse(Int, get(ENV, "BAM_ZOOMMOVIE_DUMP", "0"))
+    zmv = zmdir == "" ? nothing : BlockAMR.ZoomMovie(; fh = c.XH, mu = 1.22)
+    zmw = nothing
+    if zmv !== nothing
+        BlockAMR.set_zoommovie_units!(zmv; temp_fac = (GAMMA - 1) * MultiCode.cosmo_units(c, a).T2)
+        zmw = BlockAMR.ZoomMovieWriter(zmdir, zmv, hier;
+                                       eps_gas = parse(Float64, get(ENV, "BAM_ZOOMMOVIE_EPS", "0.01")),
+                                       eps_dm = parse(Float64, get(ENV, "BAM_ZOOMMOVIE_EPS_DM", "0.05")),
+                                       mstep = parse(Int, get(ENV, "BAM_ZOOMMOVIE_MSTEP", "4")))
+        BlockAMR.zoommovie_mark!(zmw; a = a)
+        BlockAMR.zoommovie_keyframe!(zmw, hier)
+        BlockAMR.ZOOMMOVIE[] = zmv
+    end
     # out-of-core: block pools default to host RAM; the small hot topgrid/particle
     # arrays stay device-resident (touched every step by the FFT + CIC).
     if MEMMODE === :managed
@@ -482,6 +501,11 @@ function main()
 
         # ── one root step: hydro + native gravity + chem on every level ──
         u = MultiCode.cosmo_units(c, a)
+        if zmv !== nothing                       # K per (code specific energy × μ), this root step
+            BlockAMR.set_zoommovie_units!(zmv; temp_fac = (GAMMA - 1) * u.T2)
+            zmv.root = nstep + 1
+            BlockAMR.zoommovie_mark!(zmw; a = a)
+        end
         if get(ENV, "BAM_DISSECT", "") == string(nstep + 1)
             # replicate advance_level_w!(0) stage by stage with finite probes
             λv = hier.λ
@@ -765,6 +789,13 @@ function main()
         k1 = MultiCode.dadtau(c, a); amid = a + 0.5 * k1 * dτ
         a = min(a + MultiCode.dadtau(c, amid) * dτ, a_end)
         nstep += 1
+        if zmv !== nothing                       # DM layers at particle (root) cadence
+            BlockAMR.zoommovie_dm!(zmw, hier, parts; mass_code)
+            nstep % 10 == 0 && flush(zmw)        # manifest + index readable by the player mid-run
+            zmdump > 0 && nstep % zmdump == 0 &&
+                BlockAMR.zoommovie_dump(joinpath(zmdir, @sprintf("layers%s_%06d.jls", TAG, nstep)),
+                                        zmv, hier; extra = (a = a, nstep = nstep))
+        end
         # BAM_SPPROBE=1: per-step per-level max species fractions (the u16 codec is
         # MONOTONIC in the code, so maxX = decode(maximum(codes)) — one device
         # reduction per level per species).  Growth of a max fraction between
@@ -819,6 +850,7 @@ function main()
                         jeans_coef = jcoef, jeans_efix = jefix)
             end
             MEMMODE === :managed && BlockAMR.advise_all_host!(hier)  # new blocks → host home
+            zmw !== nothing && BlockAMR.zoommovie_regrid!(zmw, hier)  # movie: one time stamp for the new topology
             # NEW LEVEL → radial profile around the baryon density maximum
             if PROFLV
                 Lnow = curlevel()
@@ -931,6 +963,7 @@ function main()
     end
     @printf("done: %d root steps to z=%.1f in %.1f s\n", nstep, 1/a - 1, time() - t0)
 
+    zmw !== nothing && (BlockAMR.ZOOMMOVIE[] = nothing; BlockAMR.zoommovie_sync!(zmw, hier); close(zmw))   # finalize the zoom-movie manifest
     # ── phase dump (composite level-0 after restriction) for the H2(ρ) pipeline ──
     lev = hier.levels[1]
     hDf = Array(lev.D); hGf = Array(lev.Ge); hsc = Array(lev.Dsc); hesc = Array(lev.Gsc)

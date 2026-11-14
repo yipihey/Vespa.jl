@@ -67,6 +67,8 @@ export set_periodic_dipole!, gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_
 export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, gas_kms, gas_drag_rate, gas_drag_over_H, gas_hubble_s, gas_dadtau,
        gas_e_of_T, gas_T_of_e, match_chem_cosmology, set_gas_bc!, clear_gas_bc!, set_level0_gas!, level0_field, outside_chem_step!, gas_xe,
        attach_gas!, detach_gas!, hole_weight, gaszoom_step!, gaszoom_run!, gas_timestep, gas_uniform_kick!, gas_gravity_kick!, install_bc!
+export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_layers, zoommovie_composite, zoommovie_dump, set_zoommovie_units!
+export ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
@@ -172,6 +174,8 @@ include("isolated_topgrid.jl") # OPT-IN (ADR-0008 P3): isolated Hockney topgrid 
 include("zoom_external.jl")    # OPT-IN: Φ_ext, taper hole, zone-S shell, FD4 gather
 include("zoom_hybrid.jl")      # OPT-IN: DM-only hybrid-zoom driver (frame + KDK)
 include("zoom_tiers.jl")       # OPT-IN (ADR-0008 P9): particle tiers (refinement restriction, cube-averaged softening, contamination diagnostics)
+include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (per-level additive E/S images, gas moments + NGP DM)
+include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
 
 end # module BlockAMR

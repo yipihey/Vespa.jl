@@ -440,6 +440,7 @@ regrid or pool growth.
 """
 function build_level_tables!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
+    _bump_topo_epoch!(lev)                                # zoom-movie registries: topology-keyed
     # NOTE: Morton-ordering the LAUNCH list alone regressed throughput 10× —
     # slots don't move, so spatially-adjacent launch order scatters pool
     # accesses that allocation order kept contiguous.  _morton stays for the

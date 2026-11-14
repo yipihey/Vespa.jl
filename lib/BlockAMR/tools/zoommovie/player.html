@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BlockAMR zoom movie</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0b0c0e; color: #d8dade;
+               font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  #bar { position: absolute; left: 0; right: 0; top: 0; padding: 6px 10px; display: flex; flex-wrap: wrap;
+         gap: 6px 12px; align-items: center; background: #15171bee; border-bottom: 1px solid #2a2d33; z-index: 3; }
+  #bar label { display: flex; gap: 5px; align-items: center; white-space: nowrap; color: #9aa0a8; }
+  select, input, button { font: inherit; color: #e6e8eb; background: #23262c; border: 1px solid #3a3e46;
+                          border-radius: 4px; padding: 2px 6px; }
+  input[type=number] { width: 5.2em; }
+  input[type=range] { padding: 0; accent-color: #7aa7ff; }
+  button { cursor: pointer; } button:hover { background: #2d3138; }
+  #time { flex: 1 1 260px; min-width: 160px; }
+  #view { position: absolute; left: 0; right: 0; bottom: 0; }
+  canvas#gl { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  canvas#gl.drag { cursor: grabbing; }
+  #hud { position: absolute; left: 10px; bottom: 10px; padding: 5px 8px; background: #000a; border-radius: 4px;
+         font-variant-numeric: tabular-nums; pointer-events: none; white-space: pre; z-index: 2; }
+  #cbar { position: absolute; right: 12px; top: 12px; z-index: 2; pointer-events: none; background: #000a; border-radius: 4px; }
+  #scale { position: absolute; right: 12px; bottom: 12px; z-index: 2; pointer-events: none; text-align: center;
+           background: #000a; border-radius: 4px; padding: 6px 8px 3px; }
+  #scale div { height: 4px; border: 1px solid #fff; border-top: 0; margin-bottom: 2px; }
+  #msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center;
+         max-width: 34em; padding: 18px 22px; background: #15171b; border: 1px solid #2a2d33; border-radius: 8px; z-index: 4; }
+  #msg h1 { font-size: 16px; margin: 0 0 8px; } #msg p { margin: 6px 0; color: #9aa0a8; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <label>show <select id="quantity"></select></label>
+  <label>along <select id="axis"><option value="1">x</option><option value="2">y</option><option value="3" selected>z</option></select></label>
+  <label>colors <select id="cmap"><option>inferno</option><option>viridis</option><option>magma</option><option>gray</option></select></label>
+  <label>log<sub>10</sub> range <input id="lo" type="number" step="0.1"> – <input id="hi" type="number" step="0.1">
+         <input id="auto" type="checkbox" checked title="follow the 1–99.9 % range of what is on screen">auto</label>
+  <label title="drop the projection layers of levels coarser than this (removes the far-field column)">levels ≥
+         <input id="lmin" type="range" min="0" max="0" value="0" style="width:90px"><span id="lminv">0</span></label>
+  <button id="play" title="space">▶</button>
+  <label>length <select id="dur"><option value="5">5 s</option><option value="15" selected>15 s</option>
+         <option value="60">1 min</option><option value="300">5 min</option></select></label>
+  <input id="time" type="range" min="0" max="1" step="any" value="0">
+  <button id="find" title="centre on the deepest refinement (f)">find zoom</button>
+  <button id="home" title="whole box (r)">whole box</button>
+  <button id="reload" title="re-read the movie (a running simulation keeps appending)">reload</button>
+</div>
+<div id="view">
+  <canvas id="gl"></canvas>
+  <canvas id="cbar" width="92" height="260"></canvas>
+  <div id="scale"><div></div><span></span></div>
+  <div id="hud"></div>
+</div>
+<div id="msg">
+  <h1>BlockAMR zoom movie</h1>
+  <p id="msgtext">Loading…</p>
+  <p><input id="dir" type="file" webkitdirectory multiple class="hidden">
+     <button id="pick" class="hidden">Open a movie folder…</button></p>
+</div>
+
+<script>
+"use strict";
+// ───────────────────────────────────────────────────────────────── utilities
+const $ = id => document.getElementById(id);
+const FR = 80n;                       // camera fixed point: 2^80 units per level-0 cell
+const FRF = Math.pow(2, 80);
+function fail(e) {
+  console.error(e);
+  document.title = "ZM error: " + (e && e.message || e);
+  $("msgtext").textContent = "Error: " + (e && e.message || e);
+  $("msg").classList.remove("hidden");
+}
+window.addEventListener("error", e => fail(e.error || e.message));
+window.addEventListener("unhandledrejection", e => fail(e.reason));
+
+// ───────────────────────────────────────────────────────────────── data source
+// Either HTTP (movie served next to this page, or ?dir=…) or a picked folder.
+const CHUNK = 1 << 22;
+class Source {
+  constructor(base, files) { this.base = base; this.files = files; this.chunks = new Map(); this.whole = new Map(); }
+  async whole_(name) {
+    if (this.files) { const f = this.files.get(name); if (!f) throw new Error("missing file " + name); return f.arrayBuffer(); }
+    const r = await fetch(this.base + name, { cache: "no-store" });
+    if (!r.ok) throw new Error(name + ": HTTP " + r.status);
+    return r.arrayBuffer();
+  }
+  async chunk(name, ci) {
+    const w = this.whole.get(name);
+    if (w) return w.slice(ci * CHUNK, (ci + 1) * CHUNK);
+    const key = name + "#" + ci;
+    let p = this.chunks.get(key);
+    if (!p) {
+      const a = ci * CHUNK, b = a + CHUNK;
+      if (this.files) {
+        const f = this.files.get(name); if (!f) throw new Error("missing file " + name);
+        p = f.slice(a, b).arrayBuffer();
+      } else {
+        p = fetch(this.base + name, { cache: "no-store", headers: { Range: `bytes=${a}-${b - 1}` } }).then(async r => {
+          if (r.status === 206) return r.arrayBuffer();
+          if (!r.ok) throw new Error(name + ": HTTP " + r.status);
+          const all = await r.arrayBuffer();           // server ignores Range: keep the whole segment
+          this.whole.set(name, all);
+          return all.slice(a, b);
+        });
+      }
+      this.chunks.set(key, p);
+      if (this.chunks.size > 64) this.chunks.delete(this.chunks.keys().next().value);
+    }
+    return p;
+  }
+  async bytes(name, off, len) {
+    const out = new Uint8Array(len);
+    let done = 0;
+    while (done < len) {
+      const ci = Math.floor((off + done) / CHUNK), o = (off + done) - ci * CHUNK;
+      let buf = await this.chunk(name, ci);
+      if (buf.byteLength <= o) {                        // file grew since this chunk was cached
+        this.chunks.delete(name + "#" + ci); this.whole.delete(name);
+        buf = await this.chunk(name, ci);
+        if (buf.byteLength <= o) throw new Error("short read in " + name);
+      }
+      const n = Math.min(len - done, buf.byteLength - o);
+      out.set(new Uint8Array(buf, o, n), done);
+      done += n;
+    }
+    return out;
+  }
+}
+
+// ───────────────────────────────────────────────────────────────── movie model
+let src = null, man = null, M = null;
+// M: { n, t, ku, kv, chunk, off, nb, level, axis, kind, tomb, keyf,
+//      streams: Map("kind/axis/level" → Map(key → {ku,kv,recs:[]})), t0, t1, lmax }
+let CHUNKS = null;                    // { seg, off, clen, ulen } per deflate chunk
+const EMPTY = -2147483648;
+function parseChunks(buf) {
+  const R = man.chunk_record_bytes, n = Math.floor(buf.byteLength / R), dv = new DataView(buf), out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = i * R;
+    out[i] = { seg: dv.getUint32(o, true), off: Number(dv.getBigUint64(o + 4, true)), clen: dv.getUint32(o + 12, true), ulen: dv.getUint32(o + 16, true) };
+  }
+  return out;
+}
+function parseIndex(buf) {
+  const R = man.record_bytes, dv = new DataView(buf);
+  let n = Math.floor(buf.byteLength / R);
+  for (let i = 0; i < n; i++) if (dv.getUint32(i * R + 24, true) >= CHUNKS.length) { n = i; break; }   // not flushed yet
+  const m = { n, t: new Float64Array(n), ku: new Array(n), kv: new Array(n), chunk: new Uint32Array(n),
+              off: new Uint32Array(n), nb: new Uint32Array(n), level: new Uint8Array(n), axis: new Uint8Array(n),
+              kind: new Uint8Array(n), tomb: new Uint8Array(n), keyf: new Uint8Array(n),
+              streams: new Map(), t0: Infinity, t1: -Infinity, lmax: 0 };
+  for (let i = 0; i < n; i++) {
+    const o = i * R;
+    m.t[i] = dv.getFloat64(o, true);
+    m.ku[i] = dv.getBigUint64(o + 8, true); m.kv[i] = dv.getBigUint64(o + 16, true);
+    m.chunk[i] = dv.getUint32(o + 24, true); m.off[i] = dv.getUint32(o + 28, true); m.nb[i] = dv.getUint32(o + 32, true);
+    m.level[i] = dv.getUint8(o + 40); m.axis[i] = dv.getUint8(o + 41);
+    const k = dv.getUint8(o + 42); m.kind[i] = k & 127; m.tomb[i] = k >> 7;
+    m.keyf[i] = dv.getUint8(o + 43) & 1;
+    if (m.t[i] < m.t0) m.t0 = m.t[i]; if (m.t[i] > m.t1) m.t1 = m.t[i];
+    if (m.level[i] > m.lmax) m.lmax = m.level[i];
+    const sk = m.kind[i] + "/" + m.axis[i] + "/" + m.level[i];
+    let s = m.streams.get(sk); if (!s) m.streams.set(sk, s = new Map());
+    const fk = m.ku[i] + "," + m.kv[i];
+    let f = s.get(fk); if (!f) s.set(fk, f = { ku: m.ku[i], kv: m.kv[i], recs: [] });
+    f.recs.push(i);                                     // the index is append-only ⇒ time-ordered per footprint
+  }
+  if (!(m.t1 > m.t0)) m.t1 = m.t0 + 1e-300;
+  return m;
+}
+// position in f.recs of the latest record at or before time t (−1: none yet)
+function posAt(f, t) {
+  const r = f.recs; let lo = 0, hi = r.length - 1, ans = -1;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (M.t[r[mid]] <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+  return ans;
+}
+function recordAt(f, t) { const j = posAt(f, t); return j < 0 ? -1 : f.recs[j]; }
+const segName = s => "seg_" + String(s).padStart(5, "0") + ".bin";
+const CHUNKDATA = new Map();          // chunk id → Promise<Uint8Array> (inflated)
+function chunkData(id) {
+  let p = CHUNKDATA.get(id);
+  if (!p) {
+    const c = CHUNKS[id];
+    p = src.bytes(segName(c.seg), c.off, c.clen).then(async u8 => {
+      const out = await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+      if (out.byteLength !== c.ulen) throw new Error("chunk " + id + " inflated to the wrong size");
+      return new Uint8Array(out);
+    });
+    CHUNKDATA.set(id, p);
+    if (CHUNKDATA.size > 48) CHUNKDATA.delete(CHUNKDATA.keys().next().value);
+  }
+  return p;
+}
+// Apply one record payload to a footprint's codes (see src/zoommovie_writer.jl).
+function applyRecord(codes, d, npl, B2) {
+  const present = d[0] | (d[1] << 8), keym = d[2] | (d[3] << 8), seq = d[4] | (d[5] << 8);
+  let o = 8;
+  for (let p = 0; p < npl; p++) {
+    if (!((present >> p) & 1)) continue;
+    let pred = d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24); o += 4;
+    const key = (keym >> p) & 1, pb = p * B2;
+    for (let q = 0; q < B2; q++) {
+      let r = d[o + q] | (d[o + B2 + q] << 8); if (r >= 32768) r -= 65536;
+      if (key) { if (r === -32768) codes[pb + q] = EMPTY; else { pred += r; codes[pb + q] = pred; } }
+      else if (codes[pb + q] !== EMPTY) codes[pb + q] += r;
+    }
+    o += 2 * B2;
+  }
+  for (let c = 0; 2 * c < npl; c++) if ((seq >> c) & 1) codes.copyWithin((2 * c + 1) * B2, 2 * c * B2, (2 * c + 1) * B2);
+}
+
+// quantities: [label, kind, density channel, temperature channel (−1: none), unit]
+// gas channels: D1 D2 D3 T1 T2 T3 (T_n = ∫ρⁿT dl / ∫ρⁿ dl);  dm channels: D1 D2 D3
+const QUANT = [
+  ["gas  ∫ρ dl",              0, 0, -1, "code"],
+  ["gas  ∫ρ² dl",             0, 1, -1, "code"],
+  ["gas  ∫ρ³ dl",             0, 2, -1, "code"],
+  ["T  (ρ-weighted)",         0, 0,  3, "K"],
+  ["T  (ρ²-weighted)",        0, 1,  4, "K"],
+  ["T  (ρ³-weighted)",        0, 2,  5, "K"],
+  ["dark matter  ∫ρ dl",      1, 0, -1, "code"],
+  ["dark matter  ∫ρ² dl",     1, 1, -1, "code"],
+  ["dark matter  ∫ρ³ dl",     1, 2, -1, "code"],
+];
+
+// ───────────────────────────────────────────────────────────────── state
+const S = { q: 0, axis: 3, t: 0, playing: false, lmin: 0, lo: -1, hi: 1, auto: true,
+            cx: 0n, cy: 0n,          // camera centre, fixed point (FR bits per level-0 cell)
+            ppc: 1,                  // screen pixels per level-0 cell
+            dirty: true, lastAuto: 0, p: 0, drawn: 0, missing: 0 };
+
+// ───────────────────────────────────────────────────────────────── WebGL
+const canvas = $("gl");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
+let progAcc, progMap, fbo, accTex, lutTex, vao, accW = 0, accH = 0, floatType;
+function shader(type, s) {
+  const sh = gl.createShader(type); gl.shaderSource(sh, s); gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+  return sh;
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); u[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, u };
+}
+const VS = `#version 300 es
+layout(location=0) in vec2 a;          // unit quad
+uniform vec4 uRect;                    // clip-space x0,y0,x1,y1 (already clipped to the screen)
+out vec2 s;
+void main() { s = a; gl_Position = vec4(mix(uRect.xy, uRect.zw, a), 0.0, 1.0); }`;
+// One footprint: read log₂ values (density plane, optional temperature plane),
+// interpolate in log between the bracketing records, and ADD into the float
+// target: R = ∫ρⁿ dl (or ∫ρⁿT dl when a temperature plane is given), G = ∫ρⁿ dl.
+// Texel coordinate = uBase + floor(mix(uD0, uD1, s)): the integer base is taken
+// out on the CPU in double precision, so texel edges stay sharp at any zoom.
+const FS_ACC = `#version 300 es
+precision highp float; precision highp int;
+uniform sampler2D uT0, uT1;
+uniform vec2 uD0, uD1; uniform ivec2 uBase;
+uniform int uB, uPD, uPT;
+uniform float uF, uRefN, uRefD;
+in vec2 s; out vec4 o;
+float lg(int plane, ivec2 px) {
+  ivec2 q = ivec2(px.x, px.y + plane * uB);
+  float a = texelFetch(uT0, q, 0).r;
+  if (a < -1e29 || uF <= 0.0) return a;
+  float b = texelFetch(uT1, q, 0).r;
+  return b < -1e29 ? a : mix(a, b, uF);
+}
+void main() {
+  ivec2 px = clamp(uBase + ivec2(floor(mix(uD0, uD1, s))), ivec2(0), ivec2(uB - 1));
+  float ld = lg(uPD, px);
+  if (ld < -1e29) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  if (uPT < 0) { o = vec4(exp2(ld - uRefN), 0.0, 0.0, 1.0); return; }
+  float lt = lg(uPT, px);
+  o = vec4(lt < -1e29 ? 0.0 : exp2(ld + lt - uRefN), exp2(ld - uRefD), 0.0, 1.0);
+}`;
+const FS_MAP = `#version 300 es
+precision highp float;
+uniform sampler2D uAcc, uLut;
+uniform float uRefN, uRefD, uLo, uHi; uniform int uRatio;
+in vec2 s; out vec4 o;
+void main() {
+  vec2 v = texelFetch(uAcc, ivec2(gl_FragCoord.xy), 0).rg;
+  if (!(v.r > 0.0) || (uRatio == 1 && !(v.g > 0.0))) { o = vec4(0.03, 0.03, 0.04, 1.0); return; }
+  float l2 = log2(v.r) + uRefN;
+  if (uRatio == 1) l2 -= log2(v.g) + uRefD;
+  float x = clamp((l2 * 0.30102999566 - uLo) / (uHi - uLo), 0.0, 1.0);
+  o = vec4(texture(uLut, vec2(x * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb, 1.0);
+}`;
+const CMAPS = {
+  inferno: ["000004","1b0c41","4a0c6b","781c6d","a52c60","cf4446","ed6925","fb9b06","f7d13d","fcffa4"],
+  viridis: ["440154","482878","3e4989","31688e","26828e","1f9e89","35b779","6ece58","b5de2b","fde725"],
+  magma:   ["000004","180f3d","440f76","721f81","9e2f7f","cd4071","f1605d","fd9668","feca8d","fcfdbf"],
+  gray:    ["000000","ffffff"],
+};
+function lutPixels(name) {
+  const st = CMAPS[name].map(h => [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16)));
+  const px = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255 * (st.length - 1), j = Math.min(st.length - 2, Math.floor(x)), f = x - j;
+    for (let c = 0; c < 3; c++) px[4 * i + c] = Math.round(st[j][c] * (1 - f) + st[j + 1][c] * f);
+    px[4 * i + 3] = 255;
+  }
+  return px;
+}
+function setLut(name) {
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, lutTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutPixels(name));
+  drawColorbar();
+}
+function initGL() {
+  if (!gl) throw new Error("this browser has no WebGL2");
+  if (!gl.getExtension("EXT_color_buffer_float")) throw new Error("WebGL2 float render targets are not available");
+  floatType = gl.getExtension("EXT_float_blend") ? gl.RGBA32F : gl.RGBA16F;
+  progAcc = program(VS, FS_ACC); progMap = program(VS, FS_MAP);
+  vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  lutTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, lutTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  accTex = gl.createTexture(); fbo = gl.createFramebuffer();
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+}
+function resize() {
+  const bar = $("bar").getBoundingClientRect().height;
+  $("view").style.top = bar + "px";
+  const r = $("view").getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const w = Math.max(2, Math.round(r.width * dpr)), h = Math.max(2, Math.round(r.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  if (accW !== w || accH !== h) {
+    accW = w; accH = h;
+    gl.bindTexture(gl.TEXTURE_2D, accTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, floatType, w, h, 0, gl.RGBA, floatType === gl.RGBA32F ? gl.FLOAT : gl.HALF_FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, accTex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error("float framebuffer incomplete");
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+  S.dirty = true;
+}
+
+// ───────────────────────────────────────────────────────────────── footprint states
+// The state of a footprint after record i: codes (for decoding the next delta),
+// a float texture of log₂ values, and the per-plane maxima (overflow reference).
+const ST = new Map();        // record → { codes, tex, mx }   (insertion order = LRU)
+const PENDING = new Set();
+function stateFor(f, j) {
+  const i = f.recs[j], e = ST.get(i);
+  if (e) { ST.delete(i); ST.set(i, e); return e; }
+  if (!PENDING.has(i) && PENDING.size < 96) { PENDING.add(i); buildState(f, j).catch(fail).finally(() => PENDING.delete(i)); }
+  return null;
+}
+async function buildState(f, j) {
+  const B2 = man.B * man.B, npl = M.kind[f.recs[j]] === 0 ? 12 : 6;
+  // start from the nearest earlier state we still hold, else from the keyframe
+  let k = j, base = null;
+  for (;;) {
+    if (M.keyf[f.recs[k]]) break;
+    if (k > 0 && ST.has(f.recs[k - 1])) { base = ST.get(f.recs[k - 1]).codes; break; }
+    if (--k < 0) throw new Error("footprint has no keyframe");
+  }
+  const codes = base ? Int32Array.from(base) : new Int32Array(npl * B2).fill(EMPTY);
+  for (let r = k; r <= j; r++) {
+    const i = f.recs[r], data = await chunkData(M.chunk[i]);
+    applyRecord(codes, data.subarray(M.off[i], M.off[i] + M.nb[i]), npl, B2);
+  }
+  const logs = new Float32Array(npl * B2), mx = new Float32Array(npl).fill(-1e30);
+  for (let p = 0; p < npl; p++) for (let q = 0; q < B2; q++) {
+    const c = codes[p * B2 + q], v = c === EMPTY ? -1e30 : c / man.step;
+    logs[p * B2 + q] = v; if (v > mx[p]) mx[p] = v;
+  }
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, man.B, man.B * npl, 0, gl.RED, gl.FLOAT, logs);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  ST.set(f.recs[j], { codes, tex, mx });
+  if (ST.size > 6000) { const old = ST.keys().next().value; gl.deleteTexture(ST.get(old).tex); ST.delete(old); }
+  S.dirty = true;
+}
+
+// ───────────────────────────────────────────────────────────────── drawing
+function boxCells() { return man.nbase[S.axis === 1 ? 1 : 0]; }      // cells along image-u at level 0
+function boxCellsV() { return man.nbase[S.axis === 3 ? 1 : 2]; }
+function lmaxAt(kind) {
+  let L = 0;
+  for (let l = M.lmax; l >= 0; l--) {
+    const s = M.streams.get(kind + "/" + S.axis + "/" + l); if (!s) continue;
+    for (const f of s.values()) { const i = recordAt(f, S.t); if (i >= 0 && !M.tomb[i]) { L = l; l = -1; break; } }
+  }
+  return L;
+}
+function draw() {
+  S.dirty = false;
+  const W = canvas.width, H = canvas.height, B = man.B;
+  const [, kind, chD, chT] = QUANT[S.q];
+  const L = lmaxAt(kind);
+  // display level: finest level whose pixels are still ≥ 1 screen pixel (capped at what exists)
+  const p = Math.max(0, Math.min(L, Math.ceil(Math.log2(Math.max(S.ppc, 1e-300)))));
+  S.p = p;
+  const lmin = Math.min(S.lmin, p);
+  // gather the visible footprints
+  const list = []; let missing = 0, refN = -1e9, refD = -1e9;
+  for (let l = lmin; l <= p; l++) {
+    const s = M.streams.get(kind + "/" + S.axis + "/" + l); if (!s) continue;
+    const sh = FR - BigInt(l), size = BigInt(B) << sh;                // footprint edge, camera units
+    const sizeN = Number(size) / FRF * S.ppc;                         // … in screen pixels
+    for (const f of s.values()) {
+      const x0 = Number(f.ku * size - S.cx) / FRF * S.ppc + W / 2;
+      const y0 = Number(f.kv * size - S.cy) / FRF * S.ppc + H / 2;
+      if (x0 >= W || y0 >= H || x0 + sizeN <= 0 || y0 + sizeN <= 0) continue;
+      const j = posAt(f, S.t);
+      if (j < 0 || M.tomb[f.recs[j]]) continue;
+      const e = stateFor(f, j);
+      if (!e) { missing++; continue; }
+      // the next record, for interpolation in log (skipped until it is decoded)
+      let e1 = null, fr = 0;
+      if (j + 1 < f.recs.length && !M.tomb[f.recs[j + 1]]) {
+        e1 = stateFor(f, j + 1);
+        if (e1) { const ta = M.t[f.recs[j]], tb = M.t[f.recs[j + 1]]; fr = tb > ta ? Math.min(1, Math.max(0, (S.t - ta) / (tb - ta))) : 0; }
+      }
+      const layer = l < p ? 0 : 1;                                    // E below the display level, S at it
+      const pd = 2 * chD + layer, pt = chT < 0 ? -1 : 2 * chT + layer;
+      const md = Math.max(e.mx[pd], e1 ? e1.mx[pd] : -1e30);
+      if (md < -1e29) continue;                                       // nothing in this layer here
+      refD = Math.max(refD, md);
+      refN = Math.max(refN, pt < 0 ? md : md + Math.max(e.mx[pt], e1 ? e1.mx[pt] : -1e30));
+      list.push({ e, e1, fr, x0, y0, sizeN, pd, pt });
+    }
+  }
+  S.drawn = list.length; S.missing = missing;
+  // pass 1: additive accumulation in units of 2^ref
+  gl.bindVertexArray(vao);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(progAcc.p); const u = progAcc.u;
+  gl.uniform1i(u.uT0, 0); gl.uniform1i(u.uT1, 1); gl.uniform1i(u.uB, B);
+  gl.uniform1f(u.uRefN, refN); gl.uniform1f(u.uRefD, refD);
+  for (const q of list) {
+    const X0 = Math.max(0, q.x0), Y0 = Math.max(0, q.y0), X1 = Math.min(W, q.x0 + q.sizeN), Y1 = Math.min(H, q.y0 + q.sizeN);
+    const tpp = B / q.sizeN;                                          // texels per screen pixel
+    const tx0 = (X0 - q.x0) * tpp, tx1 = (X1 - q.x0) * tpp, ty0 = (Y0 - q.y0) * tpp, ty1 = (Y1 - q.y0) * tpp;
+    const bx = Math.round(0.5 * (tx0 + tx1)), by = Math.round(0.5 * (ty0 + ty1));
+    gl.uniform4f(u.uRect, X0 / W * 2 - 1, Y0 / H * 2 - 1, X1 / W * 2 - 1, Y1 / H * 2 - 1);
+    gl.uniform2f(u.uD0, tx0 - bx, ty0 - by); gl.uniform2f(u.uD1, tx1 - bx, ty1 - by);
+    gl.uniform2i(u.uBase, bx, by);
+    gl.uniform1i(u.uPD, q.pd); gl.uniform1i(u.uPT, q.pt); gl.uniform1f(u.uF, q.e1 ? q.fr : 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, (q.e1 || q.e).tex);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, q.e.tex);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+  gl.disable(gl.BLEND);
+  if (S.auto && list.length && performance.now() - S.lastAuto > 300 && missing === 0) autoRange(refN, refD, chT >= 0);
+  // pass 2: colour map
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.useProgram(progMap.p); const m = progMap.u;
+  gl.uniform4f(m.uRect, -1, -1, 1, 1);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, accTex); gl.uniform1i(m.uAcc, 0);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, lutTex); gl.uniform1i(m.uLut, 2);
+  gl.uniform1f(m.uRefN, refN); gl.uniform1f(m.uRefD, refD); gl.uniform1i(m.uRatio, chT >= 0 ? 1 : 0);
+  gl.uniform1f(m.uLo, S.lo); gl.uniform1f(m.uHi, S.hi > S.lo ? S.hi : S.lo + 1e-6);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  hud(L);
+  document.title = `ZM ready drawn=${S.drawn} missing=${S.missing} level=${p}`;
+}
+function autoRange(refN, refD, ratio) {
+  S.lastAuto = performance.now();
+  const W = canvas.width, H = canvas.height, st = Math.max(1, Math.floor(Math.max(W, H) / 512));
+  const w = Math.floor(W / st), h = Math.floor(H / st);
+  // read a decimated copy: blit the float target into a small one would need another FBO — rows suffice
+  const row = new Float32Array(W * 4), vals = [];
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  for (let j = 0; j < h; j++) {
+    gl.readPixels(0, j * st, W, 1, gl.RGBA, gl.FLOAT, row);
+    for (let i = 0; i < w; i++) {
+      const n = row[4 * i * st], d = row[4 * i * st + 1];
+      if (!(n > 0) || (ratio && !(d > 0))) continue;
+      let l2 = Math.log2(n) + refN; if (ratio) l2 -= Math.log2(d) + refD;
+      vals.push(l2 * 0.30102999566);
+    }
+  }
+  if (vals.length < 16) return;
+  vals.sort((a, b) => a - b);
+  let lo = vals[Math.floor(0.01 * (vals.length - 1))], hi = vals[Math.floor(0.999 * (vals.length - 1))];
+  if (hi - lo < 0.02) { const c = 0.5 * (lo + hi); lo = c - 0.01; hi = c + 0.01; }
+  S.lo = lo; S.hi = hi; $("lo").value = lo.toFixed(2); $("hi").value = hi.toFixed(2);
+  drawColorbar();
+}
+function drawColorbar() {
+  const c = $("cbar"), g = c.getContext("2d"), px = lutPixels($("cmap").value);
+  g.clearRect(0, 0, c.width, c.height);
+  const x = 8, y = 22, w = 14, h = c.height - 34;
+  for (let j = 0; j < h; j++) { const i = Math.round((1 - j / (h - 1)) * 255); g.fillStyle = `rgb(${px[4*i]},${px[4*i+1]},${px[4*i+2]})`; g.fillRect(x, y + j, w, 1); }
+  g.strokeStyle = "#fff8"; g.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1);
+  g.fillStyle = "#e6e8eb"; g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle";
+  g.fillText("log₁₀ " + QUANT[S.q][4], 4, 9);
+  const span = S.hi - S.lo, step = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50].find(s => span / s <= 7) || 100;
+  for (let v = Math.ceil(S.lo / step) * step; v <= S.hi + 1e-9; v += step) {
+    const yy = y + (1 - (v - S.lo) / span) * (h - 1);
+    g.fillRect(x + w, yy - 0.5, 4, 1); g.fillText((Math.abs(v) < 1e-9 ? 0 : v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0), x + w + 7, yy);
+  }
+}
+function fmt(x) { return x === 0 ? "0" : (Math.abs(x) >= 1e4 || Math.abs(x) < 1e-3) ? x.toExponential(3) : x.toPrecision(5); }
+function scaleAt(t) {                                   // expansion factor from the timeline (null if absent)
+  const tl = man.timeline || []; let a = null;
+  for (let i = 0; i < tl.length; i++) {
+    if (tl[i][2] == null) continue;
+    if (tl[i][1] <= t) a = tl[i][2];
+    else { if (a == null) a = tl[i][2]; else if (i > 0 && tl[i-1][2] != null) { const f = (t - tl[i-1][1]) / (tl[i][1] - tl[i-1][1]); a = tl[i-1][2] + f * (tl[i][2] - tl[i-1][2]); } break; }
+  }
+  return a;
+}
+function hud(L) {
+  const dpr = window.devicePixelRatio || 1, W = canvas.width;
+  const viewBox = W / S.ppc / boxCells();               // view width as a fraction of the box
+  const a = scaleAt(S.t);
+  $("hud").textContent =
+    `t = ${fmt(S.t)}` + (a != null ? `   a = ${fmt(a)}   z = ${fmt(1 / a - 1)}` : "") +
+    `\nlevel shown ${S.p} of ${L}   zoom ×${fmt(1 / viewBox)}` +
+    (S.missing ? `\nloading ${S.missing} footprints…` : "");
+  // scale bar: a round fraction of the box, ≤ 1/4 of the view
+  const target = viewBox / 4, e = Math.floor(Math.log10(target)), mant = target / Math.pow(10, e);
+  const nice = (mant >= 5 ? 5 : mant >= 2 ? 2 : 1) * Math.pow(10, e);
+  const sc = $("scale"); sc.firstElementChild.style.width = (nice / viewBox * W / dpr) + "px";
+  sc.lastElementChild.textContent = (nice >= 1e-3 ? String(+nice.toPrecision(1)) : nice.toExponential(0)) + " × box";
+}
+
+// ───────────────────────────────────────────────────────────────── camera
+function clampCam() {
+  const minppc = Math.min(canvas.width / boxCells(), canvas.height / boxCellsV()) * 0.9;
+  const maxppc = Math.pow(2, M.lmax) * 64;
+  S.ppc = Math.min(Math.max(S.ppc, minppc), maxppc);
+}
+function home() {
+  S.cx = BigInt(boxCells()) << (FR - 1n); S.cy = BigInt(boxCellsV()) << (FR - 1n);
+  S.ppc = 0; clampCam(); S.dirty = true;
+}
+function findZoom() {                                   // centre on the deepest level present at this time
+  const kind = QUANT[S.q][1], L = lmaxAt(kind), s = M.streams.get(kind + "/" + S.axis + "/" + L);
+  if (!s) return;
+  let x0 = null, x1 = null, y0 = null, y1 = null;
+  for (const f of s.values()) {
+    const i = recordAt(f, S.t); if (i < 0 || M.tomb[i]) continue;
+    if (x0 === null || f.ku < x0) x0 = f.ku; if (x1 === null || f.ku > x1) x1 = f.ku;
+    if (y0 === null || f.kv < y0) y0 = f.kv; if (y1 === null || f.kv > y1) y1 = f.kv;
+  }
+  if (x0 === null) return;
+  const size = BigInt(man.B) << (FR - BigInt(L));
+  S.cx = (x0 + x1 + 1n) * size / 2n; S.cy = (y0 + y1 + 1n) * size / 2n;
+  const cells = Math.max(Number(x1 - x0 + 1n), Number(y1 - y0 + 1n)) * man.B / Math.pow(2, L);   // level-0 cells
+  S.ppc = Math.min(canvas.width, canvas.height) / (cells * 3); clampCam(); S.dirty = true;
+}
+// add a (double) offset in level-0 cells to a fixed-point coordinate without losing the low bits
+function addCells(c, d) {
+  if (d === 0) return c;
+  const e = Math.max(0, Math.min(Number(FR), 52 - Math.ceil(Math.log2(Math.abs(d) + 1e-300))));
+  return c + (BigInt(Math.round(d * Math.pow(2, e))) << (FR - BigInt(e)));
+}
+function canvasXY(ev) {
+  const r = canvas.getBoundingClientRect(), dpr = canvas.width / r.width;
+  return [(ev.clientX - r.left) * dpr, (r.bottom - ev.clientY) * dpr];
+}
+canvas.addEventListener("wheel", ev => {
+  ev.preventDefault(); if (!M) return;
+  const [x, y] = canvasXY(ev), W = canvas.width, H = canvas.height, old = S.ppc;
+  S.ppc *= Math.exp(-ev.deltaY * (ev.deltaMode ? 0.05 : 0.0015)); clampCam();
+  const k = 1 / old - 1 / S.ppc;
+  S.cx = addCells(S.cx, (x - W / 2) * k); S.cy = addCells(S.cy, (y - H / 2) * k); S.dirty = true;
+}, { passive: false });
+let drag = null;
+canvas.addEventListener("pointerdown", ev => { drag = canvasXY(ev); canvas.setPointerCapture(ev.pointerId); canvas.classList.add("drag"); });
+canvas.addEventListener("pointermove", ev => {
+  if (!drag || !M) return; const p = canvasXY(ev);
+  S.cx = addCells(S.cx, -(p[0] - drag[0]) / S.ppc); S.cy = addCells(S.cy, -(p[1] - drag[1]) / S.ppc); drag = p; S.dirty = true;
+});
+canvas.addEventListener("pointerup", () => { drag = null; canvas.classList.remove("drag"); });
+canvas.addEventListener("dblclick", ev => {
+  if (!M) return; const [x, y] = canvasXY(ev), W = canvas.width, H = canvas.height, old = S.ppc;
+  S.ppc *= 2; clampCam(); const k = 1 / old - 1 / S.ppc;
+  S.cx = addCells(S.cx, (x - W / 2) * k); S.cy = addCells(S.cy, (y - H / 2) * k); S.dirty = true;
+});
+
+// ───────────────────────────────────────────────────────────────── UI
+function setTime(t) { S.t = Math.min(M.t1, Math.max(M.t0, t)); $("time").value = (S.t - M.t0) / (M.t1 - M.t0); S.dirty = true; }
+function bindUI() {
+  const q = $("quantity"); QUANT.forEach((x, i) => { const o = document.createElement("option"); o.value = i; o.textContent = x[0]; q.appendChild(o); });
+  q.onchange = () => { S.q = +q.value; S.lastAuto = 0; S.dirty = true; drawColorbar(); };
+  $("axis").onchange = () => { S.axis = +$("axis").value; home(); S.lastAuto = 0; };
+  $("cmap").onchange = () => { setLut($("cmap").value); S.dirty = true; };
+  $("lo").onchange = $("hi").onchange = () => { S.lo = +$("lo").value; S.hi = +$("hi").value; S.auto = $("auto").checked = false; drawColorbar(); S.dirty = true; };
+  $("auto").onchange = () => { S.auto = $("auto").checked; S.lastAuto = 0; S.dirty = true; };
+  $("lmin").oninput = () => { S.lmin = +$("lmin").value; $("lminv").textContent = S.lmin; S.lastAuto = 0; S.dirty = true; };
+  $("time").oninput = () => { S.playing = false; $("play").textContent = "▶"; setTime(M.t0 + +$("time").value * (M.t1 - M.t0)); };
+  $("play").onclick = togglePlay; $("find").onclick = findZoom; $("home").onclick = home;
+  $("reload").onclick = () => load(src, true);
+  window.addEventListener("keydown", ev => {
+    if (ev.target.tagName === "INPUT" && ev.target.type !== "range") return;
+    if (ev.key === " ") { ev.preventDefault(); togglePlay(); }
+    else if (ev.key === "f") findZoom(); else if (ev.key === "r") home();
+  });
+  window.addEventListener("resize", resize);
+}
+function togglePlay() {
+  if (!M) return; S.playing = !S.playing; $("play").textContent = S.playing ? "❚❚" : "▶";
+  if (S.playing && S.t >= M.t1) setTime(M.t0);
+}
+let lastFrame = 0;
+function frame(now) {
+  const dt = (now - lastFrame) / 1000; lastFrame = now;
+  if (M) {
+    if (S.playing) {
+      const t = S.t + (M.t1 - M.t0) * Math.min(dt, 0.1) / +$("dur").value;
+      if (t >= M.t1) { setTime(M.t1); S.playing = false; $("play").textContent = "▶"; } else setTime(t);
+    }
+    if (S.dirty) draw();
+  }
+  requestAnimationFrame(frame);
+}
+
+// ───────────────────────────────────────────────────────────────── loading
+async function load(source, keepView) {
+  src = source;
+  man = JSON.parse(new TextDecoder().decode(await src.whole_("manifest.json")));
+  if (man.format !== "zoommovie") throw new Error("not a zoom movie (manifest.format)");
+  if (man.version !== 1) throw new Error("movie format version " + man.version + " — this player reads version 1");
+  src.chunks.clear(); src.whole.clear(); CHUNKDATA.clear();
+  for (const e of ST.values()) gl.deleteTexture(e.tex); ST.clear();
+  CHUNKS = parseChunks(await src.whole_("chunks.bin"));
+  M = parseIndex(await src.whole_("index.bin"));
+  if (!M.n) throw new Error("the movie has no records yet");
+  $("lmin").max = M.lmax; $("msg").classList.add("hidden");
+  resize();
+  if (!keepView) {
+    const P = new URLSearchParams(location.search);
+    if (P.has("q")) { S.q = +P.get("q"); $("quantity").value = S.q; }
+    if (P.has("axis")) { S.axis = +P.get("axis"); $("axis").value = S.axis; }
+    if (P.has("cmap")) $("cmap").value = P.get("cmap");
+    if (P.has("lmin")) { S.lmin = +P.get("lmin"); $("lmin").value = S.lmin; $("lminv").textContent = S.lmin; }
+    setLut($("cmap").value);
+    setTime(M.t0 + (P.has("t") ? +P.get("t") : 0) * (M.t1 - M.t0));
+    home();
+    if (P.has("find")) findZoom();
+    if (P.has("x")) { S.cx = addCells(0n, +P.get("x") * boxCells()); S.cy = addCells(0n, +P.get("y") * boxCellsV()); }
+    if (P.has("zoom")) { S.ppc = canvas.width / boxCells() * +P.get("zoom"); clampCam(); }
+    if (P.has("lo")) { S.lo = +P.get("lo"); S.hi = +P.get("hi"); S.auto = $("auto").checked = false; $("lo").value = S.lo; $("hi").value = S.hi; drawColorbar(); }
+  } else setTime(S.t);
+  S.dirty = true;
+}
+function askFolder(text) {
+  $("msgtext").textContent = text; $("msg").classList.remove("hidden");
+  $("pick").classList.remove("hidden");
+  $("pick").onclick = () => $("dir").click();
+  $("dir").onchange = () => {
+    const files = new Map(); for (const f of $("dir").files) files.set(f.name, f);
+    if (!files.has("manifest.json")) { $("msgtext").textContent = "That folder has no manifest.json — pick the movie directory itself."; return; }
+    load(new Source("", files)).catch(fail);
+  };
+}
+(async function main() {
+  try {
+    initGL(); bindUI(); requestAnimationFrame(frame);
+    const P = new URLSearchParams(location.search);
+    if (location.protocol === "file:" && !P.has("dir")) {
+      askFolder("This page was opened from disk. Choose the movie folder (the one holding manifest.json); nothing is uploaded.");
+      return;
+    }
+    let base = P.get("dir") || "./"; if (!base.endsWith("/")) base += "/";
+    try { await load(new Source(base, null)); }
+    catch (e) { askFolder("No movie found next to this page (" + e.message + "). Choose a movie folder instead."); }
+  } catch (e) { fail(e); }
+})();
+</script>
+</body>
+</html>

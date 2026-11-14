@@ -282,6 +282,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         na = grow_level!(hier, l, g.pol; jeans_coef = g.jc, jeans_efix = g.ef,
                          on_newlevel = get(g, :dump, nothing))
         _toc(lev.be, :growregrid, l, _t)
+        na > 0 && ZOOMMOVIE[] !== nothing && _zoommovie_regrid_hook!(hier, l)
         na > 0 && get(ENV, "BAM_GROWVERB", "0") == "1" &&
             (println("GROW L$(l + 1) +$na blocks (substep $(Int(hier.nstep[l + 1])) of L$l)"); flush(stdout))
         # Enzo "outputNow" analog: touch the trigger file in the run directory
@@ -467,6 +468,8 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         evict_level!(hier.levels[l + 2])
     end
     hier.nstep[l + 1] += 1
+    # zoom movie: this level and all its descendants are synchronized HERE
+    ZOOMMOVIE[] === nothing || _zoommovie_hook!(hier, l)
     return nothing
 end
 
