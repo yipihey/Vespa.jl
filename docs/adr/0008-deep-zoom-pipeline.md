@@ -869,6 +869,35 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 - **P13b:** the universe, the search hierarchy and the 10 M☉ layout. P13a and P13b run in parallel.
 - **P13c:** select, set up, run and analyse.
 
+### P13a and P13b results and decisions (2026-11-15)
+**Repository:**
+- The shared tree `~/Projects/Vespa.jl` was switched to `blockamr-zoom-movie` by another session on 2026-11-13 at 06:37, so P12/P13 commits landed there.
+- **Decision (T. Abel):** `zoom-lpt-outside` was fast-forwarded to 4298e8d7 (it now contains the zoom-movie commit e5e12591, an ancestor). P13b's branch is merged.
+- **All further ZoomLPT work happens in the dedicated worktree `~/Projects/Vespa.jl-zoomlpt` (branch `zoom-lpt-outside`).**
+
+**P13a, the peak-patch finder** (`ZoomLPT.PeakPatch`; report `P13a_peakpatch.md`):
+- Method: top-hat ladder via StreamFFT; Bond–Myers ellipsoid, third-axis freeze 0.178; Bond–Myers exclusion; 2LPT infall predictor.
+- **As frozen it fails (a) and (b):** it under-counts and under-masses by 3–5×.
+- **With a post-hoc barrier scale b = 0.8 (chosen from T4, disclosed), it passes the mass function and matching on both parents:** 80–96 % matched, offsets ≤ 0.41 R_p, M good to ~1.5×, 16–84 % spread 2.5–3.
+- **Infall region:** recall ≥ 0.97 for 3 of 5 targets; fails for T005 (the patch holds 27 % of the FoF mass). There is a ~200-particle floor.
+- **P12 stress test:** the full-field tide reproduces the coherent ~75–100 R_L collapse.
+- **GPU cost:** ~1 ns per cell per radius.
+
+**P13b, the universe and layout** (`P13b_universe_layout.md`):
+- **Universe:** `[Panph1,L12,(3668,1732,3177),S1,CH-999,VESPA_P13_L16384]`, L = 16384 h⁻¹Mpc, MUSIC levels up to 38. Nothing assumes a power-of-two L in Mpc/h.
+- **Finding:** MUSIC's internal CLASS route normalises to d_tot (photons and ν included), which is 4–6 % low in power against δ_m. P13 uses a CLASS δ_m camb_file instead (P ratio 1.000 ± 0.005). Earlier T4/P10/P4a fields carry that low amplitude; their parent-to-zoom validations are unaffected.
+- **Search patch:** levels 9–23, 2 h⁻¹Mpc at 1.95 kpc/h, δ and T_ij from DeepDisp, format `vespa-p13b-search/1`. 0.81 h to build.
+- **Decision (T. Abel): fine level 25,** 0.488 kpc/h cells, m_p = 10.0 M☉/h = 14.8 M☉.
+- **Unit correction:** 1e6 M☉ has R_L = 12.3 kpc/h (the earlier 14 kpc/h is for 1e6 M☉/h). That gives 25 particles per R_L and 6.8e4 particles in the halo.
+- **Generic 3σ layout:** z_c ≈ 17.5; z_end = 15; R_T = r_τ(0.4) = 34 R_L; R_f = 3 R_L; 4 tiers; 1.2e7 particles. All hard rules pass. Estimated 15–45 GPU-min.
+- **Placeholder dry run** (7 tiers): ⟨p′⟩ 1.6e-14; ⟨g′⟩/|g_f| = 8.9e-3 (gate 4e-3); the S6 tile fraction fails in the outer tiers when h_top = 2.5 R_L.
+
+**Next (P13c):**
+1. Run the finder on the search patch.
+2. Select a ν ≈ 3, 1e6 M☉, isolated target.
+3. Build the 4-tier zoom (level 25 fine) with the region from the predicted infall plus a buffer and the R_f ≥ 2.6 R_L rule.
+4. Freeze criteria, run, and analyse.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
