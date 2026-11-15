@@ -1,0 +1,165 @@
+# P13c: run the prepared 3-sigma 1e6 Msun zoom (prepare13c.jl; adapted from p12/run_p12.jl) in BlockAMR's HybridZoom on the GPU, ALL-MATTER Poisson source (DM-only, lin_option(bg, :all)):
+#   spherical particle tiers, isolated topgrid, tier-following static AMR (one level per tier, B = 8, marg_fac 3 trim), lattice hole, gradient = :fd4amr (ng = 3), cube-averaged coarse softening,
+#   compensated (double-float) drift, dynamic refinement on tier-0 particles beyond the static levels (P13C_NDYN levels), table Phi_ext + zone-S shell + frame force, periodic-dipole term OFF.
+#   JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB julia -t 8 --project=lib/ZoomLPT/scripts/p10 run13c.jl <workdir> [MAXSTEPS=0 (full)] [TAG=run]
+# env: P13C_NDYN (2), P13C_ETA (0.05), P13C_DLNA_MAX (0.02), P13C_DLNA_MIN (2e-4), P13C_NREF (8 tier-0 particles per cell), P13C_RESTART (checkpoint file), P13C_NOAMR=1 (topgrid only)
+using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates
+const BA = BlockAMR; const ZL = ZoomLPT
+wd = ARGS[1]; maxsteps = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 0; TAG = length(ARGS) >= 3 ? ARGS[3] : "run"
+NDYN = parse(Int, get(ENV, "P13C_NDYN", "2")); ETA = parse(Float64, get(ENV, "P13C_ETA", "0.05")); DMAX = parse(Float64, get(ENV, "P13C_DLNA_MAX", "0.02")); DMIN = parse(Float64, get(ENV, "P13C_DLNA_MIN", "2e-4"))
+NREF = parse(Float64, get(ENV, "P13C_NREF", "8")); BBLK = 8; NBUF = parse(Int, get(ENV, "P13C_NBUF", "2"))
+out = joinpath(wd, TAG); mkpath(out)
+logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
+cfg = TOML.parsefile(joinpath(wd, get(ENV, "P13C_RUNTOML", "run.toml"))); be = BA.backend(:cuda)
+tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
+tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
+LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
+a0 = cfg["a_start"]; a_end = cfg["a_end"]; a_end_tol = cfg["a_end"] * (1 + 1e-6)
+zout = [30.0, 25.0, 20.0, 18.0, 17.0, 16.0, 15.0]; ATOL = 1e-6   # P11 fix: outputs matched with a relative tolerance 1e-6 (P11 used 1e-9 against a_end rounding) and the last step lands on the output exactly
+zout = [z for z in zout if 1 / (1 + z) <= a_end * (1 + ATOL)]; aout = [1 / (1 + z) for z in zout]
+if !isempty(aout) && abs(aout[end] / a_end - 1) < ATOL; a_end = aout[end]; end   # a_end snaps to the last output
+n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
+d_tier = tier_h5.d
+lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + (get(ENV, "P13C_NOAMR", "0") == "1" ? -lstat : NDYN)
+spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(LT.bg, :all))      # P13: ALL-MATTER Poisson source
+restart = get(ENV, "P13C_RESTART", "")
+xrel0 = ic.xrel; prel0 = ic.prel; astart = a0; step0 = 0
+if !isempty(restart)
+    h5open(restart, "r") do h; global xrel0 = read(h["xrel"]); global prel0 = read(h["prel"]); global astart = read(HDF5.attributes(h)["a"]); global step0 = Int(read(HDF5.attributes(h)["step"])); end
+    say("RESTART from $restart at a = $astart (z = $(1/astart - 1)), step $step0")
+end
+hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = 3, B = BBLK, backend = :cuda, T = Float32, nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
+init_base_level!(hier); build_level_tables!(hier, 0)
+it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
+pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = NREF / 8.0^lstat, nbuf = NBUF, every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)
+t0 = time()
+hz = HybridZoom(hier, spec, it; x_rel = xrel0, p_rel = prel0, V = ic.V, a0 = astart, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
+                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true)
+BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
+if lmax > 0
+    BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+end
+BA.set_lattice_hole!(hz, ic.q)
+lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
+w0 = ic.V ./ sum(ic.V)
+D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
+A_ = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+ID_PP = norm(prel0 * w0) / norm(collect(pf_)); ID_GG = norm(A_ * w0) / norm(collect(gf_))
+isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(A_ * w0)))
+if get(ENV, "P13C_DECOMP", "0") == "1"      # mean acceleration at a_start by component (P6c/P10d method)
+    gfv = collect(gf_)
+    function meanacc(; ext, hole, shell, frame)
+        hz.use_ext = ext; hz.use_hole = hole; hz.use_shell = shell
+        BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
+        A = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+        frame || (A .-= gfv); return A * w0
+    end
+    lat = BA._LATHOLE[hz]
+    T = Dict("self" => meanacc(ext = false, hole = false, shell = false, frame = false), "shell" => meanacc(ext = false, hole = false, shell = true, frame = false),
+             "ext" => meanacc(ext = true, hole = false, shell = false, frame = false), "total" => meanacc(ext = true, hole = true, shell = true, frame = true))
+    say(@sprintf("DECOMP |g_f| %.4e frame force %s", norm(gfv), string(round.(gfv, sigdigits = 4))))
+    for k in ("self", "shell", "ext"); d = k == "self" ? T[k] : T[k] .- T["self"]; say(@sprintf("DECOMP %-6s %s |.|/|g_f| = %.3e", k, string(round.(d, sigdigits = 4)), norm(d) / norm(gfv))); end
+    say(@sprintf("DECOMP TOTAL  %s |.|/|g_f| = %.3e", string(round.(T["total"], sigdigits = 4)), norm(T["total"]) / norm(gfv)))
+    al1 = ZL.table_eval(tab, D_); say("DECOMP table l=1 (y,z,x) ", string(round.(al1[1][2:4], sigdigits = 4)))
+    hz.use_ext = true; hz.use_hole = true; hz.use_shell = true
+    get(ENV, "P13C_DECOMP_ONLY", "0") == "1" && exit(0)
+end
+get(ENV, "P13C_G0", "0") == "1" && (BA.set_zero_mean_accel!(hz); say("P13C_G0: mean acceleration forced to zero at every force evaluation (post-hoc frame fix, as P11 g0; SEPARATE run, declared in the criteria)"))
+live = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]
+efc = BA.ext_footprint_check(hz)
+say(@sprintf("HybridZoom: %d particles, tiers %s, NB %d, L_dom %.4e (%.0f R_L), h_top %.3e, static levels %d + dynamic %d (finest cell %.4e = %.4f R_L), live blocks %s, setup %.1f s, Phi_ext footprint R_union %.3e / R_valid %.3e (ratio %.3f)",
+             n, string([count(==(Int8(t)), mtier) for t in 0:J-1]), NB, L, L / RL, h_top, lstat, NDYN, h_top / 2.0^lmax, h_top / 2.0^lmax / RL, string(live), time() - t0, efc.R_union, efc.R_valid, efc.ratio))
+if isempty(restart) && lmax > 0
+    v0 = BA.tier_refine_violations(hz)
+    say(@sprintf("S6 refinement restriction at a_start: tier-j particles in too-fine tiles: frac per tier %s (max %.4f; gate 0.02); count %s", string(round.(v0.frac, digits = 4)), maximum(v0.frac), string(v0.count)))
+end
+RCORE = 1.0RL     # P13c: 25.9 particles per R_L: the core = tier-0 particles with Lagrangian s < R_L (~7e4)
+coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE))
+coredev = BA.to_device(be, Int32.(coreidx), Int32); t0dev = BA.to_device(be, Int32.(tier0), Int32)
+say("core (tier 0, Lagrangian s < R_L): $(length(coreidx)) particles; tier 0: $(length(tier0))")
+msum(h) = sum(Float64, h.rho) / NB^3
+BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize(); m0 = msum(hz)
+function core_state(hz)
+    px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev]))
+    cx, cy, cz = median(px), median(py), median(pz)
+    r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
+    rh = r[max(2, length(r) ÷ 2)]; r10 = r[max(2, length(r) ÷ 10)]
+    return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3)
+end
+dlna_of(a, st) = clamp(ETA * ZL.lt_E(LT, a) / sqrt(1.5 * Ωc * a^-3 * max(1.0, st.ρ10)), DMIN, DMAX)
+function snapshot_full(hz, name)
+    x = Float32.(hybrid_positions_rel(hz; to = :frame)); p = Float32.(hybrid_momenta_rel(hz))
+    h5open(joinpath(out, name * ".tmp"), "w") do h
+        h["xrel"] = x; h["prel"] = p; h["V"] = ic.V; h["tier"] = tier_h5.tier; h["qrel"] = Float32.(ic.q); h["ids"] = Int32.(0:length(ic.V)-1)
+        a = HDF5.attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; a["R_L"] = RL; a["R_T"] = R_T; a["x_c"] = collect(hz.xc); a["frame"] = "xrel = x - x_c(a) [h^-1 Mpc]; prel = p - p_f (canonical)"
+    end
+    mv(joinpath(out, name * ".tmp"), joinpath(out, name); force = true); return x
+end
+function snapshot_fine(hz, name)
+    x = Float32.(hybrid_positions_rel(hz; to = :frame)[:, tier0])
+    h5open(joinpath(out, name), "w") do h; h["xrel"] = x; h["ids"] = Int32.(tier0); a = HDF5.attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; end
+end
+function checkpoint(hz, step)
+    h5open(joinpath(out, "ckpt.tmp"), "w") do h
+        h["xrel"] = hybrid_positions_rel(hz; to = :frame); h["prel"] = hybrid_momenta_rel(hz)
+        a = HDF5.attributes(h); a["a"] = hz.a; a["step"] = step
+    end
+    mv(joinpath(out, "ckpt.tmp"), joinpath(out, "ckpt_latest.h5"); force = true)
+end
+ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "step,a,z,dlna,rh_core,r10_core,rho10,wall_step,wall_total,nlive")
+fine_z = [z for z in vcat(collect(60.0:-4.0:40.0), collect(38.0:-1.0:15.0)) if 1 / (1 + z) <= a_end_tol]; nextfine = 1
+while nextfine <= length(fine_z) && 1 / (1 + fine_z[nextfine]) <= astart * (1 + 1e-9); global nextfine += 1; end
+nxt = 1; while nxt <= length(aout) && aout[nxt] <= astart * (1 + ATOL); global nxt += 1; end
+st = core_state(hz); step = step0; a = astart; tws = Float64[]; mass = Float64[]; comrel = Float64[]; chk = NamedTuple[]
+T0 = time()
+say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
+function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
+try
+    while a < a_end * (1 - 1e-12) && (maxsteps == 0 || step - step0 < maxsteps)
+        dl = dlna_of(a, st); an = a * exp(dl)
+        for tgt in (nxt <= length(aout) ? aout[nxt] : Inf, nextfine <= length(fine_z) ? 1 / (1 + fine_z[nextfine]) : Inf)
+            an > tgt * (1 - 1e-12) && (an = min(an, tgt))
+        end
+        an = min(an, a_end)
+        ts = time(); BA.hybrid_step!(hz, an); CUDA.synchronize(); dt = time() - ts; push!(tws, dt)
+        global a = hz.a; global step += 1
+        push!(mass, msum(hz) / m0)
+        (step % 4 == 0 || step == 1) && (global st = core_state(hz))
+        nl = sum(length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1))
+        @printf(ioc, "%d,%.8f,%.4f,%.5f,%.4e,%.4e,%.4e,%.3f,%.1f,%d\n", step, a, 1 / a - 1, dl, st.rh, st.r10, st.ρ10, dt, time() - T0, nl); step % 10 == 0 && flush(ioc)
+        if nextfine <= length(fine_z) && abs(a - 1 / (1 + fine_z[nextfine])) < 1e-9 * a
+            snapshot_fine(hz, @sprintf("fine_z%05.1f.h5", fine_z[nextfine])); global nextfine += 1
+        end
+        if nxt <= length(aout) && abs(a - aout[nxt]) < ATOL * a
+            x = snapshot_full(hz, @sprintf("snap_z%03d.h5", round(Int, zout[nxt])))
+            c = vec(sum(x .* ic.V'; dims = 2)) ./ sum(ic.V); push!(comrel, norm(c) / R_T)
+            u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+            push!(chk, (; z = 1 / a - 1, umin = minimum(u), umax = maximum(u), mass = mass[end] - 1, com = comrel[end]))
+            ef = BA.ext_footprint_check(hz)
+            say(@sprintf("SNAPSHOT z=%.2f step %d: core r_h %.3e (%.3f R_L) r10 %.3e rho10 %.3e ; CoM-x_c = %.3e R_T (S5 gate 0.02) ; mass drift %.2e ; u in [%.4f, %.4f] ; live blocks %s ; Phi_ext footprint ratio %.3f", 1 / a - 1, step, st.rh, st.rh / RL, st.r10, st.ρ10, comrel[end], mass[end] - 1,
+                         minimum(u), maximum(u), string([length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]), ef.ratio))
+            checkpoint(hz, step); global nxt += 1
+        end
+        step % 25 == 0 && say(@sprintf("  step %d a=%.5f z=%.2f dlna=%.4f rho10=%.2e  %.3f s/step (avg last 25: %.3f)  wall %.0f s, GPU %.1f GiB", step, a, 1 / a - 1, dl, st.ρ10, dt, mean(tws[max(1, end-24):end]), time() - T0, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+        step % 150 == 0 && checkpoint(hz, step)
+    end
+catch err
+    fail_save(err); rethrow()
+end
+close(ioc)
+wall = time() - T0
+u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+bad = count(!isfinite, u)
+fr = norm(hz.xc .- ZL.table_eval(tab, ZL.lt_D(LT, hz.a))[2])
+say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))
+if lmax > 0
+    v = BA.tier_refine_violations(hz); say(@sprintf("tier-in-too-fine-tile at the end (reported): frac per tier %s", string(round.(v.frac, digits = 3))))
+end
+open(joinpath(out, "summary.toml"), "w") do io
+    TOML.print(io, Dict("steps" => step, "wall_s" => wall, "mean_s_per_step" => mean(tws), "final_z" => 1 / a - 1, "identity_pp" => ID_PP, "identity_gg" => ID_GG, "mass_drift_max" => maximum(abs.(mass .- 1)),
+                        "u_min" => minimum(u), "u_max" => maximum(u), "nonfinite" => bad, "frame_err" => fr, "com_over_RT" => comrel, "ndyn" => NDYN, "lstat" => lstat, "n_particles" => n,
+                        "gpu_gib" => (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+end
