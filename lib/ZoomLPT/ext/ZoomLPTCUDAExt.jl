@@ -1886,5 +1886,6 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
 end
 
 include("pm_stream.jl")
+include("peakpatch_gpu.jl")
 
 end # module

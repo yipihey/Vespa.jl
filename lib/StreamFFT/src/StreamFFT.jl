@@ -28,9 +28,11 @@ which axis is the r2c half axis and of the Hermitian completion (the standard tr
 The forward transform is normalised by 1/prod(P) in every case (so :id with P == Q reproduces the input).
 """
 struct Mult
-    kind::Symbol; a::Int; b::Int; coef::Float64; zeronyq::Bool
+    kind::Symbol; a::Int; b::Int; coef::Float64; zeronyq::Bool; win::Float64
 end
-Mult(kind::Symbol=:id, a::Int=0, b::Int=0; coef::Real=1.0, zeronyq::Bool=true) = Mult(kind, a, b, Float64(coef), zeronyq)
+Mult(kind::Symbol, a::Int, b::Int, coef::Float64, zeronyq::Bool) = Mult(kind, a, b, coef, zeronyq, 0.0)
+"`win` (keyword, P13a): additionally multiply by the spherical top-hat window W(k win), k = 2 pi |q| / h physical (win = 0: none).  Supported on Path A and the CPU path only."
+Mult(kind::Symbol=:id, a::Int=0, b::Int=0; coef::Real=1.0, zeronyq::Bool=true, win::Real=0.0) = Mult(kind, a, b, Float64(coef), zeronyq, Float64(win))
 
 """
     Out(dest; mult=Mult(), Q=nothing, off=(0,0,0))
@@ -108,6 +110,14 @@ qtab(P::Int, half::Bool) = half ? [i / P for i in 0:P÷2] : [(i <= P ÷ 2 ? i : 
         return complex(coef * qa * qb * inv)
     end
 end
+
+"spherical top-hat window W(x) = 3 (sin x - x cos x) / x^3 at x = 2 pi |q| win / h (series for small x); q in cycles/sample"
+@inline function tophat(::Type{T}, win::T, h::T, q1::T, q2::T, q3::T) where {T}
+    win == 0 && return one(T)
+    x = T(2π) * sqrt(q1 * q1 + q2 * q2 + q3 * q3) * win / h
+    x < T(0.05) && return one(T) - x * x / 10
+    return 3 * (sin(x) - x * cos(x)) / (x * x * x)
+end
 multcode(m::Mult) = m.kind === :id ? 0 : m.kind === :grad ? 1 : m.kind === :tide ? 2 : error("unknown Mult kind $(m.kind)")
 "multiplier coefficient incl. the 1/prod(P) forward normalisation and h/2pi for the gradient"
 multcoef(m::Mult, P, h) = (m.kind === :id ? 1.0 : m.kind === :grad ? m.coef * h / (2π) : m.coef) / prod(P)
@@ -174,6 +184,7 @@ function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},
     end
     real_in = eltype(src) <: Real
     path = choose_path(e, P, n, length(outs); Q=maximum_grid(outs, P), m=maxsize(outs), real=real_in)
+    path == :B && any(o.mult.win != 0 for o in outs) && error("StreamFFT: Mult(win=...) is not supported on Path B")
     e.last = path
     if path == :cpu
         return cpu_apply!(e, src, outs, P, off, h, filter)
@@ -207,7 +218,7 @@ function cpu_apply!(e::Engine{T}, src, outs, P, off, h, filter) where {T}
     for o in outs
         Q = o.Q === nothing ? P : o.Q; m = o.mult
         coef = T(multcoef(m, P, h)); code = multcode(m)
-        G = [mulfac(T, code, m.a, m.b, coef, T(q[1][i]), T(q[2][j]), T(q[3][k]), m.zeronyq) for i in eachindex(q[1]), j in eachindex(q[2]), k in eachindex(q[3])]
+        G = [mulfac(T, code, m.a, m.b, coef, T(q[1][i]), T(q[2][j]), T(q[3][k]), m.zeronyq) * tophat(T, T(m.win), T(h), T(q[1][i]), T(q[2][j]), T(q[3][k])) for i in eachindex(q[1]), j in eachindex(q[2]), k in eachindex(q[3])]
         Y = F .* G
         pr = (kept_pairs(P[1], Q[1], real_in), kept_pairs(P[2], Q[2], false), kept_pairs(P[3], Q[3], false))
         Z = zeros(Complex{T}, real_in ? Q[1] ÷ 2 + 1 : Q[1], Q[2], Q[3])

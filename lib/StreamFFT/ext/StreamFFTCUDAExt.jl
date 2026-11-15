@@ -10,7 +10,7 @@
 module StreamFFTCUDAExt
 using CUDA, StreamFFT, LinearAlgebra, Printf
 using CUDA.CUFFT
-import StreamFFT: Blocked, Engine, Mult, Out, kept_pairs, qtab, mulfac, multcode, multcoef, copyconv!, addstat!, pinned_array
+import StreamFFT: tophat, Blocked, Engine, Mult, Out, kept_pairs, qtab, mulfac, multcode, multcoef, copyconv!, addstat!, pinned_array
 const SF = StreamFFT
 
 # ---------------------------------------------------------------------------------------- memory helpers
@@ -117,8 +117,8 @@ function apply_A!(e::Engine{T}, src, outs, P, off, h, filter) where {T}
     end
     CUDA.synchronize(); t2 = time_ns()
     for o in outs
-        Q = o.Q === nothing ? P : o.Q; m = o.mult; coef = T(multcoef(m, P, h)); code = multcode(m); ma = m.a; mb = m.b; zn = m.zeronyq
-        f = (x, a, b, c) -> x * mulfac(T, code, ma, mb, coef, a, b, c, zn)
+        Q = o.Q === nothing ? P : o.Q; m = o.mult; coef = T(multcoef(m, P, h)); code = multcode(m); ma = m.a; mb = m.b; zn = m.zeronyq; wn = T(m.win); hT = T(h)
+        f = (x, a, b, c) -> x * mulfac(T, code, ma, mb, coef, a, b, c, zn) * tophat(T, wn, hT, a, b, c)
         Q1h = real_in ? Q[1] ÷ 2 + 1 : Q[1]
         pr = (kept_pairs(P[1], Q[1], real_in), kept_pairs(P[2], Q[2], false), kept_pairs(P[3], Q[3], false))
         y = (P == Q) ? nothing : CUDA.zeros(Complex{T}, Q1h, Q[2], Q[3])
