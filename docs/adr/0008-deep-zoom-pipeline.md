@@ -848,6 +848,27 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 * Particles within 1 R_L of the peak at z = 28 come from |q| = 87 / 110 / 152 / 514 R_L (50/90/99/100 %, count) and 95 / 215 / 462 / 514 R_L (mass); 99 %-mass ellipsoid 517 x 387 x 322 R_L; coarse tiers carry 29 % of the mass at 1 R_L, 72 % at 10 R_L. R_f = 115 R_L was ~4x too small in radius for the mass.
 * **No uniform fine region over this Lagrangian region fits the 44 GiB card** at >= 2.5 particles per R_L (1e9-1e12 particles); the card holds ~7e7, i.e. a spherical R_f of 145 / 72 / 36 / 18 / 9 R_L at 1.26 / 2.5 / 5 / 10 / 20 per R_L. The choice of production strategy is open (T. Abel).
 
+### P13. New target (2026-11-15, T. Abel): a 3σ 1e6 M☉ halo in a 16192 h⁻¹Mpc PANPHASIA universe, 10 M☉ particles in the finest region
+"Let's move to a 3sigma 1e6 solar masses which may be easier to set up. Otherwise the same goal."
+
+**Scales:**
+- R_L(1e6 M☉) ≈ 14 kpc/h.
+- 10 M☉ = 6.8 M☉/h gives d₀ ≈ 0.43 kpc/h, i.e. ~33 particles per R_L and ~1e5 particles in the halo.
+- d₀ ≈ L/3.8e7, so the fine level is ≈ 25 (MUSIC2-deep plus DeepDisp beyond level 20).
+
+**Choices (proposed; T. Abel may redirect):**
+- **Box length 16192 h⁻¹Mpc exactly as specified.** It may be a typo for 16384 = 2¹⁴.
+- **Physics:** DM-only with all-matter clustering. This keeps inside dynamics and the outside law consistent; the all-matter ODE tracks CLASS δ_m to ~0.5 %. The smooth-baryon mode is invalid above the Jeans mass. The two-fluid run is the follow-up.
+- **z_start = 200** with radiation-aware E(a) and θ velocities.
+- **Target definition:** a peak patch, found by LPT with ellipsoidal collapse, with ν = δ_ec/σ(R_patch) ≈ 3 at its own scale, M ≈ 1e6 M☉, isolated (cloud-in-cloud).
+- **Zoom region:** from the LPT-predicted infall region plus a buffer, subject to the P10 rules (R_f ≥ 2.6 R_L).
+- **R_T** = r_τ(0.4, z_end).
+
+**Stages:**
+- **P13a:** a GPU LPT peak-patch finder, validated against the FoF catalogues of the P10 1024³ and T4 512³ parents.
+- **P13b:** the universe, the search hierarchy and the 10 M☉ layout. P13a and P13b run in parallel.
+- **P13c:** select, set up, run and analyse.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
