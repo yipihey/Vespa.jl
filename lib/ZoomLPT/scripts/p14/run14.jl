@@ -30,8 +30,19 @@ spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(LT.bg, :all))  
 restart = get(ENV, "P13C_RESTART", "")
 xrel0 = ic.xrel; prel0 = ic.prel; astart = a0; step0 = 0
 if !isempty(restart)
-    h5open(restart, "r") do h; global xrel0 = read(h["xrel"]); global prel0 = read(h["prel"]); global astart = read(HDF5.attributes(h)["a"]); global step0 = Int(read(HDF5.attributes(h)["step"])); end
+    h5open(restart, "r") do h
+        global xrel0 = read(h["xrel"]); global prel0 = read(h["prel"]); global astart = read(HDF5.attributes(h)["a"]); global step0 = Int(read(HDF5.attributes(h)["step"]))
+        at = HDF5.attributes(h)
+        if haskey(at, "xd")           # P14: the checkpoint of a dynamic-frame run holds x, p relative to the DYNAMIC frame; re-express them about the table frame (HybridZoom is built there)
+            global XD_CK = read(at["xd"]); global PD_CK = read(at["pd"])
+        end
+    end
     say("RESTART from $restart at a = $astart (z = $(1/astart - 1)), step $step0")
+end
+if @isdefined(XD_CK)
+    _D, _xcq, _pf = BA._frame(spec, astart)
+    global xrel0 = xrel0 .+ (XD_CK .- collect(_xcq)); global prel0 = prel0 .+ (PD_CK .- collect(_pf))
+    say(@sprintf("restart from a dynamic-frame checkpoint: frame offset from the table frame %.3e h^-1Mpc (%.2e R_T)", norm(XD_CK .- collect(_xcq)), norm(XD_CK .- collect(_xcq)) / R_T))
 end
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = 3, B = BBLK, backend = :cuda, T = Float32, nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
 init_base_level!(hier); build_level_tables!(hier, 0)
@@ -125,6 +136,7 @@ function checkpoint(hz, step)
     h5open(joinpath(out, "ckpt.tmp"), "w") do h
         h["xrel"] = hybrid_positions_rel(hz; to = :frame); h["prel"] = hybrid_momenta_rel(hz)
         a = HDF5.attributes(h); a["a"] = hz.a; a["step"] = step
+        d = BA.dynamic_frame_state(hz); if d !== nothing; a["xd"] = d.xd; a["pd"] = d.pd; end
     end
     mv(joinpath(out, "ckpt.tmp"), joinpath(out, "ckpt_latest.h5"); force = true)
 end

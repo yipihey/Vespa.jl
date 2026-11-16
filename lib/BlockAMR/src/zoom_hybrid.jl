@@ -347,7 +347,7 @@ function dynamic_frame_state(hz::HybridZoom)
 end
 
 # expansion centre relative to the window (box units): the table frame; for a dynamic frame the window follows the dynamic frame
-_expansion_cb(hz::HybridZoom) = (d = get(_DYNFRAME, hz, nothing); ntuple(c -> ((d === nothing ? hz.xcq[c] : d.xtab[c]) - hz.Wq[c]) / hz.L, 3))
+_expansion_cb(hz) = (d = get(_DYNFRAME, hz, nothing); ntuple(c -> ((d === nothing ? hz.xcq[c] : d.xtab[c]) - hz.Wq[c]) / hz.L, 3))
 
 "Frame KDK half step: kick with g(a) (`kf` = 1.5 Ωm ∫da/(a²E)), then drift with the half-step momentum (`df` = ∫da/(a³E)): p += kf g, x += df p."
 function _dyn_kick_drift!(d::DynFrame, kf::Real, df::Real)
@@ -356,7 +356,7 @@ function _dyn_kick_drift!(d::DynFrame, kf::Real, df::Real)
     return d
 end
 
-function _dyn_external_accel!(hz::HybridZoom, d::DynFrame, D)
+function _dyn_external_accel!(hz, d::DynFrame, D)
     if d.source === :l1
         al = hz.spec.alm_at(D)
         return [-al[4], -al[2], -al[3]]                         # g = −∇(a₁,₋₁ y + a₁₀ z + a₁₁ x)
