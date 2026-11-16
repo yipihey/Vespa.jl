@@ -397,6 +397,7 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
     dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)                  # second half kick with g(a_next) (set by the force evaluation just made)
     hz.a = a_next
+    HYBRIDMOVIE[] === nothing || _hybrid_movie_hook!(hz)         # opt-in zoom movie (zoommovie_writer.jl): one Ref test when off
     return hz
 end
 

@@ -89,6 +89,7 @@ mutable struct ZoomMovieWriter
     kbytes  :: Vector{Int}             # uncompressed payload bytes: gas, dm
     timeline :: Vector{NTuple{3,Float64}}
     meta    :: Dict{String,Any}
+    axes    :: Vector{Int}             # line-of-sight axes that are streamed (default 1:3)
 end
 
 """
@@ -113,7 +114,8 @@ The browser player is copied into `dir` as `index.html`.
 """
 function ZoomMovieWriter(dir::AbstractString, mv::ZoomMovie, hier::AMRHierarchy;
                          eps_gas::Real = 0.01, eps_dm::Real = 0.05, mstep::Integer = 4,
-                         burst::Integer = 3, shift::Real = 0.0, t0::Real = 0.0, segment_bytes::Integer = 256 << 20)
+                         burst::Integer = 3, shift::Real = 0.0, t0::Real = 0.0, segment_bytes::Integer = 256 << 20,
+                         axes = 1:3, box_length::Real = 1.0, length_unit::AbstractString = "box")
     mkpath(dir)
     for f in readdir(dir)
         (startswith(f, "seg_") || f in ("index.bin", "chunks.bin", "manifest.json")) &&
@@ -128,7 +130,8 @@ function ZoomMovieWriter(dir::AbstractString, mv::ZoomMovie, hier::AMRHierarchy;
                         open(joinpath(dir, "seg_00000.bin"), "w"), 0, Int(segment_bytes),
                         IOBuffer(), 0, 0, Int[], Int[], Int[], Int[], 0, [0, 0], NTuple{3,Float64}[],
                         Dict{String,Any}("B" => hier.B, "nbase" => collect(hier.nbase),
-                                         "box" => hier.box))
+                                         "box" => hier.box, "box_length" => Float64(box_length),
+                                         "length_unit" => String(length_unit)), collect(Int, axes))
     mv.ontap = (m, h, l) -> _zm_ontap(w, h, l)
     mv.onregrid = (m, h, l) -> _zm_onregrid(w, h, l)
     player = joinpath(@__DIR__, "..", "tools", "zoommovie", "player.html")
@@ -371,7 +374,7 @@ function _zm_write_level!(w::ZoomMovieWriter, hier::AMRHierarchy, l::Int, t::Flo
     kstep = hier.nstep[l + 1]
     A = Matrix{Int32}(undef, npl, B2); τ = Matrix{Int32}(undef, npl, B2)
     res = Vector{Int16}(undef, B2); rec = IOBuffer()
-    for a in 1:3
+    for a in w.axes
         vw = zl.views[a]
         nfp = length(vw.keys)
         E = reshape(to_host(dm ? vw.Ed : vw.E), nch, B2, nfp)
@@ -476,6 +479,67 @@ function zoommovie_keyframe!(w::ZoomMovieWriter, hier::AMRHierarchy)
     return w
 end
 
+# ── HybridZoom (global KDK, no subcycling) ───────────────────────────────────
+# HybridZoom steps every level together on one clock and never calls advance_level_w!, so the
+# stepping.jl hooks do not fire there.  `hybrid_step!` calls `_hybrid_movie_hook!` at its end
+# instead (installed by `zoommovie_hybrid_attach!`; one Ref test per step when off).  DM only:
+# the gas layers are skipped (gravity_only hierarchies have no gas), and the NGP deposit weights
+# every particle by its own tier mass (`hz.mass`), so coarse tiers carry their true surface density.
+# Time stamp of a record: t = ln(a/a0) (uniform in ln a, monotone); the timeline carries a.
+
+mutable struct HybridMovieTap
+    w       :: ZoomMovieWriter
+    a0      :: Float64
+    every   :: Int                 # tap every `every`-th step ...
+    dlna    :: Float64             # ... and at least this far (in ln a) from the previous tap
+    nstep   :: Int
+    last    :: Float64             # ln a at the last tap
+    ntap    :: Int
+    secs    :: Float64             # wall time spent in taps
+end
+
+"The attached HybridZoom movie tap (or `nothing`): called by `hybrid_step!` after every global step."
+const HYBRIDMOVIE = Ref{Any}(nothing)
+
+"""
+    zoommovie_hybrid_tap!(w, hz; a0 = ...)
+
+One DM tap of a HybridZoom-like state `hz` (needs `hz.hier`, `hz.parts`, `hz.mass`, `hz.a`): stamps the writer with
+t = ln(a/a0), re-projects every level's NGP mass-weighted DM layers and streams what moved outside the error budget.
+"""
+function zoommovie_hybrid_tap!(w::ZoomMovieWriter, hz; a0::Real = get(w.meta, "a0", hz.a))
+    w.t_root = log(hz.a / Float64(a0))
+    w.mv.root += 1
+    zoommovie_mark!(w; a = hz.a)
+    zoommovie_dm!(w, hz.hier, hz.parts; mass_code = hz.mass)
+    push!(w.timeline, (Float64(w.mv.root), w.t_root, hz.a))
+    return w
+end
+
+"""
+    zoommovie_hybrid_attach!(w, a0; every = 1, dlna = 0.0)
+
+Install `w` as the movie of every following `hybrid_step!`.  `every`/`dlna` thin the cadence (a tap happens when
+`every` steps AND `dlna` in ln a have passed).  Returns the tap record (timing in `.secs`); `zoommovie_hybrid_detach!()` removes it.
+"""
+function zoommovie_hybrid_attach!(w::ZoomMovieWriter, a0::Real; every::Integer = 1, dlna::Real = 0.0)
+    w.meta["a0"] = Float64(a0)
+    HYBRIDMOVIE[] = HybridMovieTap(w, Float64(a0), Int(every), Float64(dlna), 0, -Inf, 0, 0.0)
+    return HYBRIDMOVIE[]
+end
+zoommovie_hybrid_detach!() = (HYBRIDMOVIE[] = nothing; nothing)
+
+function _hybrid_movie_hook!(hz)
+    tp = HYBRIDMOVIE[]::HybridMovieTap
+    tp.nstep += 1
+    la = log(hz.a)
+    (tp.nstep % tp.every == 0 && la - tp.last >= tp.dlna) || return nothing
+    t0 = time()
+    zoommovie_hybrid_tap!(tp.w, hz; a0 = tp.a0)
+    tp.last = la; tp.ntap += 1; tp.secs += time() - t0
+    return nothing
+end
+
 _zm_json(x::AbstractString) = "\"" * escape_string(x) * "\""
 _zm_json(x::Real) = isfinite(x) ? string(x) : "null"
 _zm_json(x::Union{AbstractVector,Tuple}) = "[" * join((_zm_json(y) for y in x), ",") * "]"
@@ -492,6 +556,7 @@ function Base.flush(w::ZoomMovieWriter)
         println(io, "  \"step\": ", ZM_STEP, ", \"record_bytes\": ", _ZM_REC, ", \"chunk_record_bytes\": 20,")
         println(io, "  \"gas_channels\": ", _zm_json(["D1", "D2", "D3", "T1", "T2", "T3"]), ",")
         println(io, "  \"dm_channels\": ", _zm_json(String.(collect(ZM_DM_CHANNELS))), ",")
+        println(io, "  \"axes\": ", _zm_json(w.axes), ", \"box_length\": ", w.meta["box_length"], ", \"length_unit\": ", _zm_json(w.meta["length_unit"]), ",")
         println(io, "  \"eps_gas\": ", w.eps_gas, ", \"eps_dm\": ", w.eps_dm, ", \"mstep\": ", w.mstep, ", \"burst\": ", w.burst, ", \"shift\": ", w.shift, ",")
         println(io, "  \"nrec\": ", w.nrec, ", \"nchunks\": ", w.nchunk, ", \"nsegments\": ", w.segid + 1, ",")
         println(io, "  \"timeline\": ", _zm_json(w.timeline))

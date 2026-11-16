@@ -530,10 +530,13 @@ function hud(L) {
     `\nlevel shown ${S.p} of ${L}   zoom ×${fmt(1 / viewBox)}` +
     (S.missing ? `\nloading ${S.missing} footprints…` : "");
   // scale bar: a round fraction of the box, ≤ 1/4 of the view
-  const target = viewBox / 4, e = Math.floor(Math.log10(target)), mant = target / Math.pow(10, e);
+  // optional physical length unit: manifest.box_length (box edge in `length_unit`, e.g. 1.5 for comoving h^-1 Mpc); else fractions of the box
+  const BL = man.box_length || 1, phys = man.length_unit && man.length_unit !== "box";
+  const target = viewBox * BL / 4, e = Math.floor(Math.log10(target)), mant = target / Math.pow(10, e);
   const nice = (mant >= 5 ? 5 : mant >= 2 ? 2 : 1) * Math.pow(10, e);
-  const sc = $("scale"); sc.firstElementChild.style.width = (nice / viewBox * W / dpr) + "px";
-  sc.lastElementChild.textContent = (nice >= 1e-3 ? String(+nice.toPrecision(1)) : nice.toExponential(0)) + " × box";
+  const sc = $("scale"); sc.firstElementChild.style.width = (nice / BL / viewBox * W / dpr) + "px";
+  if (phys && /Mpc/.test(man.length_unit) && nice < 1) sc.lastElementChild.textContent = String(+(nice * 1e3).toPrecision(1)) + " " + man.length_unit.replace("Mpc", "kpc");
+  else sc.lastElementChild.textContent = (nice >= 1e-3 ? String(+nice.toPrecision(1)) : nice.toExponential(0)) + (phys ? " " + man.length_unit : " × box");
 }
 
 // ───────────────────────────────────────────────────────────────── camera
@@ -639,6 +642,15 @@ async function load(source, keepView) {
   CHUNKS = parseChunks(await src.whole_("chunks.bin"));
   M = parseIndex(await src.whole_("index.bin"));
   if (!M.n) throw new Error("the movie has no records yet");
+  // movies that stream a subset (dark matter only, one line-of-sight axis): offer only what exists, start on it
+  if (!keepView) {
+    let hasGas = false, hasDm = false; for (let i = 0; i < M.n; i++) { if (M.kind[i] === 0) hasGas = true; else if (M.kind[i] === 1) hasDm = true; if (hasGas && hasDm) break; }
+    if (!hasGas && hasDm) { S.q = 6; $("quantity").value = 6; }
+    if (man.axes && man.axes.length) {
+      for (const o of $("axis").options) o.disabled = !man.axes.includes(+o.value);
+      if (!man.axes.includes(S.axis)) { S.axis = man.axes[0]; $("axis").value = S.axis; }
+    }
+  }
   $("lmin").max = M.lmax; $("msg").classList.add("hidden");
   resize();
   if (!keepView) {

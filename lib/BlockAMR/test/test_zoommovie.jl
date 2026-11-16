@@ -414,3 +414,81 @@ end
     end
 end
 end # for BE
+
+# ── HybridZoom path (P15): global-KDK tap, tier-mass-weighted NGP DM, DM only ──────────────────
+for BE in BACKENDS
+@testset "zoom movie: HybridZoom tap, mass-weighted DM equals a direct projection, mass conserved [$BE]" begin
+    hier = zm_three_level(; backend = BE, T = Float32, nsp = 0)
+    be = hier.be
+    # three "tiers" of very different particle mass (a fine tier in the refined core, coarse tiers outside)
+    np = 5000
+    lcg = let s = UInt32(777); () -> (s = s * 0x0019660d + 0x3c6ef35f; Float32(s >> 8) / Float32(2^24)); end
+    xs = Float32[]; ys = Float32[]; zs = Float32[]; ms = Float32[]
+    for p in 1:np
+        t = p % 3
+        if t == 0         # fine: inside the level-2 core
+            push!(xs, 0.52f0 + 0.1f0 * lcg()); push!(ys, 0.52f0 + 0.1f0 * lcg()); push!(zs, 0.52f0 + 0.2f0 * lcg()); push!(ms, 1.0f-7)
+        elseif t == 1     # intermediate: level-1 region
+            push!(xs, 0.3f0 + 0.4f0 * lcg()); push!(ys, 0.3f0 + 0.4f0 * lcg()); push!(zs, 0.3f0 + 0.4f0 * lcg()); push!(ms, 8.0f-7)
+        else              # coarse: anywhere
+            push!(xs, lcg()); push!(ys, lcg()); push!(zs, lcg()); push!(ms, 6.4f-6)
+        end
+    end
+    xs .= min.(xs, prevfloat(1.0f0)); ys .= min.(ys, prevfloat(1.0f0)); zs .= min.(zs, prevfloat(1.0f0))
+    dev(a) = ZBA.to_device(be, a, Float32)
+    parts = (px = dev(xs), py = dev(ys), pz = dev(zs), vx = dev(zeros(Float32, np)), vy = dev(zeros(Float32, np)), vz = dev(zeros(Float32, np)))
+    hz = (; hier, parts, mass = dev(ms), a = 0.02)            # the fields the tap reads from a HybridZoom
+    dir = mktempdir()
+    mv = ZoomMovie()
+    w = ZoomMovieWriter(dir, mv, hier; eps_dm = 0.05)
+    tp = zoommovie_hybrid_attach!(w, 0.01)
+    try
+        @test ZBA.HYBRIDMOVIE[] === tp
+        ZBA._hybrid_movie_hook!(hz)                          # what hybrid_step! calls
+        @test tp.ntap == 1 && w.timeline[end][3] == 0.02 && isapprox(w.timeline[end][2], log(2.0); rtol = 1e-12)
+        mtot = sum(Float64, ms)
+        N0 = 32
+        for a in 1:3
+            # the level-0 subtree layer S_0 is the whole column at level-0 pixel resolution (D1 = mass per pixel area)
+            lay = zoommovie_layers(mv, 0, a; dm = true)
+            (u, v) = zm_axes(a)
+            ref = zeros(N0, N0)
+            for p in 1:np
+                c = (unsafe_trunc(Int, xs[p] * Float32(N0)), unsafe_trunc(Int, ys[p] * Float32(N0)), unsafe_trunc(Int, zs[p] * Float32(N0)))
+                ref[c[u] + 1, c[v] + 1] += Float64(ms[p])
+            end
+            dx0 = ZBA.level_dx(hier, 0)
+            B = hier.B; err = 0.0; tot = 0.0
+            for (f, key) in enumerate(lay.keys), pv in 1:B, pu in 1:B
+                gu = Int(key[1]) * B + pu; gv = Int(key[2]) * B + pv
+                got = lay.S[1, pu, pv, f] * dx0^2          # D1 = ∫ρ dl, ρ = m/dx³ per cell, dl = dx per cell: = column mass / dx0² (reduced units)
+                err = max(err, abs(got - ref[gu, gv]) / max(ref[gu, gv], 1e-12))
+                tot += got
+            end
+            @test err < 1e-4                                  # f32 atomic sums only
+            @test isapprox(tot, mtot; rtol = 1e-5)            # mass conserved through the E/S restriction over all levels
+        end
+        # the tier masses matter: an unweighted count would differ by the mass ratio
+        S0 = zoommovie_layers(mv, 0, 3; dm = true).S[1, :, :, :]
+        @test maximum(S0) > 5 * minimum(filter(>(0), S0))
+        # a second tap after the particles moved: new time stamp, timeline grows, stream within the DM budget
+        hz2 = (; hier, parts = (; parts..., px = dev(mod.(xs .+ 0.013f0, 1f0))), mass = hz.mass, a = 0.04)
+        ZBA._hybrid_movie_hook!(hz2)
+        @test tp.ntap == 2 && length(w.timeline) == 2 && w.timeline[2][2] > w.timeline[1][2]
+        flush(w)
+        ed = zoommovie_stream_error(dir, mv; dm = true)
+        @test ed.nfoot > 0 && ed.D < 0.05
+        # cadence thinning
+        zoommovie_hybrid_attach!(w, 0.01; every = 3)
+        for _ in 1:6; ZBA._hybrid_movie_hook!(hz2); end
+        @test ZBA.HYBRIDMOVIE[].ntap == 2
+        # a HybridZoom-like step with the tap detached does nothing
+        zoommovie_hybrid_detach!()
+        @test ZBA.HYBRIDMOVIE[] === nothing
+    finally
+        zoommovie_hybrid_detach!()
+        close(w)
+        rm(dir; recursive = true, force = true)
+    end
+end
+end
