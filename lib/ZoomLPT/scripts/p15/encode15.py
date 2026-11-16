@@ -8,11 +8,23 @@ from matplotlib import cm, font_manager
 from PIL import Image, ImageDraw, ImageFont
 ap = argparse.ArgumentParser(); ap.add_argument("params"); ap.add_argument("out"); ap.add_argument("--fps", type=float, default=24); ap.add_argument("--lo", type=float, default=3.6); ap.add_argument("--hi", type=float, default=7.4)
 ap.add_argument("--poster", default=""); ap.add_argument("--W", type=int, default=1920); ap.add_argument("--H", type=int, default=1080); ap.add_argument("--crf", type=int, default=20); ap.add_argument("--cmap", default="inferno")
-ap.add_argument("--title", default="3-sigma 10^6 Msun halo: dark matter, 14.8 Msun particles, BlockAMR hybrid zoom (Vespa.jl)"); ap.add_argument("--maxframes", type=int, default=0)
-ap.add_argument("--box_note", default="")
+ap.add_argument("--title", default="3-sigma 10^6 Msun minihalo, dark matter: BlockAMR hybrid zoom in a 16384 Mpc/h PANPHASIA universe (14.8 Msun particles)"); ap.add_argument("--maxframes", type=int, default=0)
+ap.add_argument("--box_note", default=""); ap.add_argument("--N", type=int, default=0)
 A = ap.parse_args(); W, H = A.W, A.H
-rows = list(csv.DictReader(open(A.params))); N = len(rows) if not A.maxframes else min(A.maxframes, len(rows))
-lut = (cm.get_cmap(A.cmap)(np.linspace(0, 1, 1024))[:, :3] * 255).astype(np.uint8)
+import time, os
+N = A.N                                  # number of frames (render15.jl writes the params file row by row as it renders)
+while not os.path.exists(A.params): time.sleep(0.5)
+pf = open(A.params); header = None; rows = []
+def getrow(k):                            # rows are appended by the renderer; wait for row k
+    global header
+    while len(rows) <= k:
+        line = pf.readline()
+        if not line.endswith("\n"):
+            time.sleep(0.05); pf.seek(pf.tell() - len(line)) if line else None; continue
+        if header is None: header = line.strip().split(","); continue
+        rows.append(dict(zip(header, line.strip().split(","))))
+    return rows[k]
+lut = (matplotlib.colormaps[A.cmap](np.linspace(0, 1, 1024))[:, :3] * 255).astype(np.uint8)
 fp = font_manager.findfont("DejaVu Sans"); fpb = font_manager.findfont("DejaVu Sans:bold")
 F = lambda s, b=False: ImageFont.truetype(fpb if b else fp, s)
 f_big, f_med, f_sm = F(44, True), F(28), F(21)
@@ -35,6 +47,8 @@ def draw_overlay(img, r, k):
         if 8 < rp < H:
             d.ellipse([W / 2 - rp, H / 2 - rp, W / 2 + rp, H / 2 + rp], outline=(120, 255, 200, 200), width=2)
             d.text((W / 2 + rp * 0.72 + 6, H / 2 - rp * 0.72 - 26), "R₂₀₀ₘ", font=f_sm, fill=(120, 255, 200, 255), stroke_width=1, stroke_fill=(0, 0, 0, 255))
+    dk = float(r["depth_kpc"]); dtxt = "line of sight: whole region (+-%d ckpc/h)" % round(dk) if dk >= 700 else "line of sight: +-%d ckpc/h about the halo" % round(dk)
+    d.text((24, H - 128), dtxt, font=f_sm, fill=(230, 230, 230, 255), stroke_width=1, stroke_fill=(0, 0, 0, 255))
     # scale bar (comoving)
     sp = float(r["scale_px"]); sk = float(r["scale_kpc"]); x0, y0 = 40, H - 70
     d.rectangle([x0, y0, x0 + sp, y0 + 8], fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
@@ -58,8 +72,8 @@ for k in range(N):
     if len(buf) < nbytes: sys.exit("short read at frame %d" % k)
     x = np.frombuffer(buf, dtype=np.float32).reshape(H, W)
     t = np.clip((x - A.lo) / (A.hi - A.lo), 0, 1); rgb = lut[(t * 1023).astype(np.int32)]
-    rgb[x < -20] = 0
-    img = Image.fromarray(rgb); draw_overlay(img, rows[k], k)
+    rgb[x < 2.0] = 0
+    img = Image.fromarray(rgb); draw_overlay(img, getrow(k), k)
     ff.stdin.write(np.asarray(img).tobytes()); last = img
 ff.stdin.close(); ff.wait()
 if A.poster and last is not None: last.save(A.poster, optimize=True)
