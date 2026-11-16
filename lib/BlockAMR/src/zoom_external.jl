@@ -99,14 +99,19 @@ function deposit_shell!(rho, sh::ShellData, D::Real, offset_phys, L::Real, N::In
     return rho
 end
 
+# evaluation radius² as a host scalar or a 1-element device array (ADR-0009 S1: Rmax never leaves the device)
+@inline _r2v(x::Float32) = x
+@inline _r2v(a) = @inbounds a[1]
+
 # ── real solid harmonics, per-node accumulation Σ a_lm R_lm (no scratch: recurrence in l at fixed m) ──
 @kernel function _ext_pot_k!(φ, @Const(atil), @Const(ca), @Const(cb), @Const(fm), @Const(km),
                              N::Int32, h::Float32, c1::Float32, c2::Float32, c3::Float32,
-                             invrho::Float32, Rev2::Float32, lmin::Int32, lmax::Int32)
+                             invrho::Float32, Rev2v, lmin::Int32, lmax::Int32)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
     i = t0 % N; j = (t0 ÷ N) % N; k = t0 ÷ (N * N)
     @inbounds begin
+        Rev2 = _r2v(Rev2v)
         px = (Float32(i) + 0.5f0) * h - c1; py = (Float32(j) + 0.5f0) * h - c2; pz = (Float32(k) + 0.5f0) * h - c3
         if px * px + py * py + pz * pz <= Rev2
             x = px * invrho; y = py * invrho; z = pz * invrho
@@ -201,6 +206,23 @@ function add_external_potential!(φ, N::Int, ef::ExternalField, c_box, Rev::Real
                                 Float32(c_box[1]), Float32(c_box[2]), Float32(c_box[3]),
                                 Float32(ef.L / ef.rho0), Float32(Rev^2), Int32(ef.lmin), Int32(ef.lmax); ndrange = N^3)
     return φ
+end
+"Device-radius variant: `rev2` is a 1-element device Float32 array holding Float32(Rev²) (computed by `_rev2_k!`)."
+function add_external_potential!(φ, N::Int, ef::ExternalField, c_box, rev2::AbstractVector{Float32})
+    _ext_pot_k!(get_backend(φ))(φ, ef.atil, ef.ca, ef.cb, ef.fm, ef.km, Int32(N), Float32(1 / N),
+                                Float32(c_box[1]), Float32(c_box[2]), Float32(c_box[3]),
+                                Float32(ef.L / ef.rho0), rev2, Int32(ef.lmin), Int32(ef.lmax); ndrange = N^3)
+    return φ
+end
+
+# Rev² on the device, with the host arithmetic of hybrid_compute_accel! (Float64 sqrt of the Float32 max, + 4/N,
+# max with the refined-union term, Float32 of the square): bit-identical to the host path.
+@kernel function _rev2_k!(rev2, @Const(r2max), add::Float64, rb::Float64, hasrb::Bool)
+    @inbounds begin
+        R = sqrt(Float64(r2max[1])) + add
+        hasrb && (R = max(R, rb))
+        rev2[1] = Float32(R^2)
+    end
 end
 
 # ── taper-profile hole: potential (tabulated on the band, closed form inside/outside) and density ──

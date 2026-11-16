@@ -42,6 +42,7 @@ A particle is softened (ns ≥ 2) iff its block ≥ `ns_min_ratio`·h_top.
 function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = nothing, drive = nothing, soften::Bool = true, nsmax::Int = 4, ns_min_ratio::Real = 1.5)
     be = hz.hier.be; L = hz.L; N = hz.N; n = length(tier)
     n == length(hz.ax) || error("set_tiers!: $n tiers for $(length(hz.ax)) particles")
+    invalidate_mass_cache!(hz)
     Vh = Float64.(to_host(hz.mass)) .* L^3                  # per-particle volume
     tr = collect(Int8.(tier))
     if block === nothing
@@ -85,7 +86,7 @@ function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = not
     _TIERS[hz] = ParticleTiers(tr, blk, soften, groups, mass_main, nsoft, ns_of_tier)
     return hz
 end
-clear_tiers!(hz::HybridZoom) = (delete!(_TIERS, hz); hz)
+clear_tiers!(hz::HybridZoom) = (delete!(_TIERS, hz); invalidate_mass_cache!(hz); hz)
 "Registered tiers of `hz` or `nothing`."
 get_tiers(hz::HybridZoom) = get(_TIERS, hz, nothing)
 
@@ -281,6 +282,7 @@ function tier_regrid!(hz::HybridZoom)
 end
 function _do_regrid!(hz, tref)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
+    kw = merge(kw, (defer_tables = overlap(:asyncregrid),))     # HybridZoom: every level solve is init = :parent (see regrid_async.jl)
     if hz.fine_idx === nothing
         regrid!(hz.hier, hz.policy; parts = hz.parts, mass_code = hz.mass, kw...)
     else

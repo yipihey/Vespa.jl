@@ -53,6 +53,7 @@ export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, cap
 export update_scales!, encode_from_host!
 export grav_kick_level!, sync_block_geometry!
 export enable_timers!, reset_timers!, timer_report
+export enable_instrumentation!, reset_instrumentation!, instrumentation, instrumentation_delta, instrumentation_report, profile_device
 export chem_level!
 export solve_gravity_level!, solve_gravity_level_mg!, solve_gravity_level_mg2!, phi_from_global!, grav_kick_level_pool!
 export deposit_particles_level!, dm_from_parent!, gather_accel_particles!, particles_kick!, particles_drift!, build_block_lookup!, particle_levels!
@@ -71,6 +72,7 @@ export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_l
 export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!, HYBRIDMOVIE
 export ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
+export set_overlap!, overlap_mode, hybrid_check!, invalidate_mass_cache!
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
 
@@ -147,16 +149,19 @@ device_zeros(::CPU, ::Type{T}, dims::Dims) where {T} = zeros(T, dims)
 "Copy host array `a` onto backend `be`, converting to element type `T`."
 function to_device(be, a::AbstractArray, ::Type{T} = eltype(a)) where {T}
     d = device_zeros(be, T, size(a))
+    _h2d!(d, length(a) * sizeof(T))
     copyto!(d, convert(Array{T}, a))
     return d
 end
 
 "`to_host(a)` — a plain host `Array` copy of a device array; synchronizes first."
 function to_host(a::AbstractArray)
+    _hwa!(:to_host, a, length(a) * sizeof(eltype(a)))
     KA.synchronize(KA.get_backend(a))
     return Array(a)
 end
 
+include("instrument.jl")   # ADR-0009 S0: opt-in host-wait / transfer counters (+ profile_device, CUDA ext)
 include("topology.jl")     # exact-integer origins, wrapped intervals, BlockMeta
 include("pool.jl")         # Level block pool, slot alloc/free/grow, AMRHierarchy
 include("tables.jl")       # RectJobTable + sibling/prolong/restrict builders
@@ -166,7 +171,9 @@ include("kernels_ctu.jl")  # tiled single-pass CTU (GPU) + per-cell oracle
 include("reflux.jl")       # C/F face registry + recompute capture/apply
 include("stepping.jl")     # hierarchy integrator + conservation diagnostics
 include("scales.jl")       # per-block power-of-two f32 scale maintenance (f16)
+include("overlap.jl")      # ADR-0009 S1: overlap switches, pinned lagged reads, device-resident reductions
 include("regrid.jl")       # dynamic refinement: flag → cluster → rebuild
+include("regrid_async.jl") # ADR-0009 S1: regrid host table builds on CPU threads
 include("gravity.jl")      # KDK half-kicks from the topgrid potential
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
 include("particles.jl")    # DM particles: per-level deposit + finest-level accel gather
@@ -178,5 +185,7 @@ include("zoom_tiers.jl")       # OPT-IN (ADR-0008 P9): particle tiers (refinemen
 include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (per-level additive E/S images, gas moments + NGP DM)
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
+
+__init__() = _overlap_from_env!()
 
 end # module BlockAMR

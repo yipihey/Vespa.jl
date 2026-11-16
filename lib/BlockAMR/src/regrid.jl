@@ -283,6 +283,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
                      Float32(pol.jeans_rho_floor2),
                      Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                      ndrange = length(lev.live) * lev.B^3)
+    _hwa!(:rg_flagcount, count, 4 * length(count))
     return flags, Array(count)
 end
 
@@ -368,7 +369,8 @@ tables and C/F registers are rebuilt.
 """
 function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool = true,
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
-                 static_parts = nothing, static_mass_code = 0.0)
+                 static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false)
+    _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
     Ltarget = min(pol.lmax, hier.Lcap)
     nbuf = pol.nbuf
     @assert nbuf <= hier.ng "nbuf=$nbuf > ng=$(hier.ng): device dilation reads the ghost frame"
@@ -376,6 +378,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     Bh = hier.B ÷ 2
     ltop = min(Ltarget - 1, length(hier.levels) - 1)   # deepest level that clusters
     _t0 = time()
+    _tt = _tic(hier.be)
     # 1) criterion flags on device, levels 0..Ltarget−1 (the deepest level's
     #    flags have no children to force and are never consumed)
     Fd  = Dict{Int,Any}()
@@ -432,6 +435,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         o = device_zeros(lev.be, UInt8, (8 * nb,))
         _octant_any_k!(lev.be)(o, G, lev.live_d, Int32(lev.B), Int32(lev.ng),
                                Int32(lev.nd), Int32(lev.stride); ndrange = 8 * nb)
+        _hwa!(:rg_octants, o, length(o))
         ho = Array(o)
         bits = zeros(UInt8, nb)
         for bi in 1:nb, oo in 0:7
@@ -445,6 +449,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # :pro/:res/:cf also depend on its PARENT, so a change at l dirties l and
     # l+1; level 0 never changes here — its sibling table, the largest,
     # survives every regrid).
+    _toc(hier.be, :rg_flag, 0, _tt); _tt = _tic(hier.be)
     tFLAG = time() - _t0; _t1 = time()
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
     for lc in 1:Ltarget
@@ -574,6 +579,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             delete!(_LEV_BORN, lc)
         end
     end
+    _toc(hier.be, :rg_rebuild, 0, _tt); _tt = _tic(hier.be)
     tRB = time() - _t1
     # Morton slot compaction of the churned levels, coarse→fine (parent remaps
     # cascade), BEFORE the table rebuild — every table references slot ids, and
@@ -590,17 +596,29 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # dominates the regrid (~90% of the tables phase at deep DM refinement: ~4 s of
     # a ~4.4 s tables phase at 100k blocks; regrid ~5-6× faster with it skipped).
     grav_only = isempty(hier.levels[1].Do)
+    _toc(hier.be, :rg_compact, 0, _tt); _tt = _tic(hier.be)
+    # ADR-0009 S1 (:asyncregrid, gravity-only callers that opt in): the dirty levels' host builds go to CPU threads
+    # and are installed lazily (regrid_async.jl); the regrid-time φ ring refresh is then superseded by the caller's
+    # per-evaluation refresh + :parent seed (HybridZoom), so it is skipped.
+    defer = defer_tables && grav_only
     tTB = @elapsed for l in 0:length(hier.levels)-1
         if changed[l + 1] || (l >= 1 && changed[l])
-            build_level_tables!(hier, l)
-            (l >= 1 && !grav_only) && build_cf_register!(hier, l)
+            if defer
+                _defer_level_tables!(hier, l)
+            else
+                build_level_tables!(hier, l)
+                (l >= 1 && !grav_only) && build_cf_register!(hier, l)
+            end
         end
     end
     # φ ring maintenance, coarse→fine (children prolong from refreshed parent
     # rings) — see refresh_phi_ghosts! for why this cannot wait for the solves.
+    _toc(hier.be, :rg_tables, 0, _tt); _tt = _tic(hier.be)
     tPH = @elapsed for l in 0:length(hier.levels)-1
+        defer && break
         (changed[l + 1] || (l >= 1 && changed[l])) && refresh_phi_ghosts!(hier, l)
     end
+    _toc(hier.be, :rg_phi, 0, _tt)
     _prof && (println("  regrid phases: flag=$(round(tFLAG,digits=2)) rebuild=$(round(tRB,digits=2)) compact=$(round(tCP,digits=2)) tables=$(round(tTB,digits=2)) phi=$(round(tPH,digits=2)) s"); flush(stdout))
     return nothing
 end
@@ -630,6 +648,7 @@ the collapse interior where walls form); edge candidates wait for `regrid!`.
 function grow_level!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
                      jeans_coef::Real = 0.0, jeans_efix::Real = 0.0,
                      on_newlevel = nothing)
+    _ensure_all_tables!(hier)
     Ltarget = min(pol.lmax, hier.Lcap)
     l + 1 <= Ltarget || return 0
     l >= pol.must_refine_lmax || return 0     # static IC mesh: root cadence only

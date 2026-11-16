@@ -278,6 +278,14 @@ subcycled fast path — a warm-started φ under 2:1 subcycling is usually alread
 near-converged (`res/‖rhs‖ < restol` on entry ⇒ zero sweeps), so a fixed sweep
 budget is wasted work.
 """
+function _proint_table!(lev, plev)
+    t = get(lev.tabs, :proint, nothing)
+    t === nothing || return t
+    t = to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true))
+    lev.tabs[:proint] = t
+    return t
+end
+
 function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
                               nsweep::Int = 60, rho_ext = nothing,
                               rho_mean::Real = 0, init::Symbol = :warm,
@@ -314,7 +322,9 @@ function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
         _run_copy!(lev.be, sib, lev.phi, lev.phi, lev.nd, lev.stride)
     end
     if init === :parent && l >= 1                          # interior seed
-        tab = to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true))
+        # ADR-0009 S1 (:cache): the interior-seed table is topology-keyed (build_level_tables! deletes :proint) —
+        # building + uploading it on EVERY solve was a host pass + pageable upload per level per force evaluation
+        tab = overlap(:cache) ? _proint_table!(lev, plev) : to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true))
         _run_prolong!(lev.be, tab, lev.phi, bcφ, bcφ, 0.0f0,
                       lev.nd, lev.stride)
     end
@@ -453,6 +463,7 @@ function max_accel(hier::AMRHierarchy, l::Int)
     _max_accel_k!(lev.be)(out, lev.phi, lev.live_d, inv2h, Int32(lev.B),
                           Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                           ndrange = n)
+    _hwa!(:max_accel, out, 4)
     return Float64(maximum(out))
 end
 
@@ -790,6 +801,33 @@ end
     end
 end
 
+const _MGFUSE_WG = 512
+# the coarsest-level smoother of `_mgd_vcycle!` fused: one workgroup strides over the grid, `@synchronize` between the
+# colour passes (global writes of a pass are visible to the whole workgroup after the barrier)
+@kernel function _mgd_coarse_k!(φd, @Const(rhsd), @Const(maskd), nx::Int32, ny::Int32, nz::Int32, nsweep::Int32)
+    li = @index(Local, Linear)
+    n = nx * ny * nz
+    for _ in Int32(1):nsweep
+        for parity in Int32(0):Int32(1)
+            t0 = Int32(li) - Int32(1)
+            while t0 < n
+                i = t0 % nx; j = (t0 ÷ nx) % ny; k = t0 ÷ (nx * ny)
+                @inbounds if i > Int32(0) && i < nx - Int32(1) && j > Int32(0) && j < ny - Int32(1) &&
+                             k > Int32(0) && k < nz - Int32(1) &&
+                             ((i + j + k) & Int32(1)) == parity
+                    g = k * (nx * ny) + j * nx + i + Int32(1)
+                    if maskd[g] != 0.0f0
+                        φd[g] = (φd[g-Int32(1)] + φd[g+Int32(1)] + φd[g-nx] + φd[g+nx] +
+                                 φd[g-nx*ny] + φd[g+nx*ny] - rhsd[g]) * (1.0f0 / 6.0f0)
+                    end
+                end
+                t0 += Int32(_MGFUSE_WG)
+            end
+            @synchronize
+        end
+    end
+end
+
 @kernel function _mgd_relax_k!(φd, @Const(rhsd), @Const(maskd), parity::Int32,
                                nx::Int32, ny::Int32, nz::Int32)
     t = @index(Global)
@@ -901,6 +939,13 @@ function _mgd_vcycle!(be, pyr, lvl::Int, nu1::Int, nu2::Int, nub::Int; ω::Float
     nx, ny, nz = Int32.(dims)
     n = prod(dims)
     if lvl == length(pyr)                       # coarsest: smooth hard
+        if overlap(:mgfuse) && !(be isa KA.CPU)
+            # ADR-0009 S1 (:mgfuse): all 2·nub red-black passes in ONE single-workgroup launch (barrier between colours).
+            # The coarsest grid is tiny (min dim ≤ 6) — the 160 launches it cost per V-cycle were ~2/3 of all MG launches
+            # and the step is launch-bound there.  Same updates in the same colour order: bit-identical.
+            _mgd_coarse_k!(be, _MGFUSE_WG)(φ, rhs, m, nx, ny, nz, Int32(nub); ndrange = _MGFUSE_WG)
+            return nothing
+        end
         for _ in 1:nub
             _mgd_relax_k!(be)(φ, rhs, m, Int32(0), nx, ny, nz; ndrange = n)
             _mgd_relax_k!(be)(φ, rhs, m, Int32(1), nx, ny, nz; ndrange = n)
@@ -925,6 +970,245 @@ function _mgd_vcycle!(be, pyr, lvl::Int, nu1::Int, nu2::Int, nub::Int; ω::Float
         _mgd_relax_k!(be)(φ, rhs, m, Int32(1), nx, ny, nz; ndrange = n)
     end
     return nothing
+end
+
+# ── ADR-0009 S1 (:mgpipe): the convergence test without draining the device ─────────────────────────────────
+# Same decisions, same arithmetic, same bits as the reference loop in `solve_gravity_level_mg!` (tolerance mode):
+# the reductions of cycle block i land in a device buffer and are read back asynchronously while block i+1 —
+# launched speculatively behind a D2D snapshot of φ — already runs.  When the test of block i says "stop", the
+# snapshot is restored and block i+1's work is discarded.  Cost: one φ-sized copy per block + one wasted block per
+# solve; gain: the device never idles for a test.  The entry residual and the rhs norm come back in ONE read,
+# overlapped with the (speculative) first block.
+_absfin_inf(x) = isfinite(x) ? abs(x) : Inf32
+_maskabs2(r, m) = m > 0.0f0 ? abs2(r) : 0.0f0
+function _discard!(lr::LaggedRead)
+    lr.pending = false; lr.ev = nothing           # the copy may still land in host — never read before a new issue!/fetch!
+    return lr
+end
+function _mgpipe_bufs(lev, n::Int)
+    pp = get(lev.tabs, :mgpipe, nothing)
+    if pp === nothing
+        pp = (E = LaggedRead(lev.be, Float32, 4), A = LaggedRead(lev.be, Float32, 3), B = LaggedRead(lev.be, Float32, 3))
+        lev.tabs[:mgpipe] = pp
+    end
+    bk = get(lev.tabs, :mgbk, nothing)
+    if bk === nothing || length(bk) < n
+        bk = device_zeros(lev.be, Float32, (n,))
+        lev.tabs[:mgbk] = bk
+    end
+    return pp, bk
+end
+function _mg_cluster_pipe!(lev, pyr, dims, livesub, relsub, nown::Int, nall::Int, l::Int;
+                           mgeps::Real, ncycle::Int, nu1::Int, nu2::Int, nub::Int, ω::Real, eps2::Float32, εrel::Float32)
+    be = lev.be
+    φd, rhsd, maskd, rd, _ = pyr[1]
+    nx, ny, nz = Int32.(dims); n = prod(dims)
+    pp, bk = _mgpipe_bufs(lev, n)
+    bkv = view(bk, 1:n)
+    mgchk = max(parse(Int, get(ENV, "BAM_MGCHECK", "1")), 1)
+    maxcyc = mgeps > 0 ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
+    # entry: r0 = ‖rd‖∞, ‖rhs‖∞ (+ the L2 legs) → one buffer, one read
+    _mgd_resid_k!(be)(rd, φd, rhsd, maskd, nx, ny, nz; ndrange = n)
+    E = pp.E.dev
+    _devreduce!(view(E, 1:1), abs, max, rd)
+    _devreduce!(view(E, 2:2), abs, max, rhsd)
+    if eps2 > 0.0f0
+        _devreduce!(view(E, 3:3), _maskabs2, +, rhsd, maskd)
+        _devreduce!(view(E, 4:4), abs2, +, rd)
+    end
+    issue!(pp.E)
+    function block!(buf)                     # mgchk V-cycles + the test reductions of their result, async
+        for _ in 1:mgchk
+            _mgd_vcycle!(be, pyr, 1, nu1, nu2, nub; ω = Float32(ω))
+        end
+        V = buf.dev
+        _devreduce!(view(V, 1:1), _absfin_inf, max, φd; init = 0.0f0)
+        _mgd_resid_k!(be)(rd, φd, rhsd, maskd, nx, ny, nz; ndrange = n)
+        _devreduce!(view(V, 2:2), abs, max, rd)
+        eps2 > 0.0f0 && _devreduce!(view(V, 3:3), abs2, +, rd)
+        issue!(buf)
+        return buf
+    end
+    cur = block!(pp.A); nxt = pp.B           # speculative: the entry test is read while block 1 runs
+    e, _ = fetch!(pp.E; site = :mg_pipe_entry)
+    r0 = e[1]
+    if mgeps > 0 && isfinite(r0) && r0 <= mgeps * e[2]
+        _discard!(cur); return r0, false
+    end
+    tol = mgeps > 0 ? Float32(mgeps) * e[2] : 0.0f0
+    rhs2 = eps2 > 0.0f0 ? e[3] : 0.0f0
+    tol2 = eps2 * eps2 * rhs2
+    r0_2 = eps2 > 0.0f0 ? e[4] : Inf32
+    conv = (ri, r2i) -> (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0)
+    if (mgeps > 0 && r0 <= tol) || (eps2 > 0.0f0 && r0_2 <= tol2)
+        _discard!(cur); return r0, false
+    end
+    ndone = mgchk; r1 = r0; okc = true; mxφ = 0.0f0
+    while true
+        spec = ndone < maxcyc                # the reference loops again (if not converged) — launch it now
+        if spec
+            copyto!(bkv, φd)                 # φ after block `cur` (stream-ordered snapshot)
+            block!(nxt)
+        end
+        v, _ = fetch!(cur; site = :mg_pipe_cycle)
+        mxφ = v[1]
+        okc = mxφ < 1.0f8
+        if okc
+            r1 = v[2]
+            okc = isfinite(r1) && (r1 <= r0 * 1.001f0 || (mgeps > 0 && r1 <= tol))
+        end
+        if okc && !conv(r1, eps2 > 0.0f0 ? v[3] : Inf32) && spec
+            ndone += mgchk; cur, nxt = nxt, cur
+            continue
+        end
+        if spec                              # stop at `cur`: drop the speculative block, restore φ of `cur`
+            _discard!(nxt)
+            okc && copyto!(φd, bkv)
+        end
+        break
+    end
+    if okc
+        _mgd_scatter_k!(be)(lev.phi, φd, livesub, relsub, nx, ny,
+                            Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
+                            Int32(lev.stride); ndrange = nown * lev.B^3)
+        return r1, true
+    end
+    get(ENV, "BAM_NANSTAGE", "0") == "1" &&
+        (println("MGDIAG REVERT l=$l dims=$dims nall=$nall: r0=$r0 r1=$r1 max|φ|=$mxφ"); flush(stdout))
+    return isfinite(r0) ? r0 : 0.0f0, false
+end
+
+"""
+    _mgd_clusters_host(lev) -> Vector of (livesub, nall, nown, dims, relsub, pyramid dims)
+
+HOST part of the masked-MG union geometry (pure function of the level topology + ENV budget): connected clusters,
+over-budget bisection with overlap, per-cluster relative origins.  Split from the device allocation so a regrid
+worker thread can build it (ADR-0009 S1 asynchronous tables); `_mgd_clusters_device` uploads/allocates.
+"""
+function _mgd_clusters_host(lev)
+    P = Int128(lev.P[1])
+    anc = lev.meta[lev.live[1]].origin
+    nlive = length(lev.live)
+    rel = Matrix{Int64}(undef, 3, nlive)
+    for (n_, s) in enumerate(lev.live)
+        m = lev.meta[s]
+        for d in 1:3
+            rel[d, n_] = Int64(mod(Int128(m.origin[d]) - Int128(anc[d]) + P ÷ 2, P) - P ÷ 2)
+        end
+    end
+    # union-find over blocks, linked when within 2B cells (grid-hash buckets)
+    parent = collect(1:nlive)
+    find(i) = (while parent[i] != i; parent[i] = parent[parent[i]]; i = parent[i]; end; i)
+    link = 2 * lev.B
+    buck = Dict{NTuple{3,Int64},Vector{Int}}()
+    for n_ in 1:nlive
+        k = ntuple(d -> fld(rel[d, n_], link), 3)
+        push!(get!(buck, k, Int[]), n_)
+    end
+    for n_ in 1:nlive
+        k = ntuple(d -> fld(rel[d, n_], link), 3)
+        for dz in -1:1, dy in -1:1, dx in -1:1
+            nb = get(buck, (k[1]+dx, k[2]+dy, k[3]+dz), nothing)
+            nb === nothing && continue
+            for m_ in nb
+                if maximum(abs.(rel[:, n_] .- rel[:, m_])) <= link
+                    ra = find(n_); rb = find(m_)
+                    ra != rb && (parent[ra] = rb)
+                end
+            end
+        end
+    end
+    groups = Dict{Int,Vector{Int}}()
+    for n_ in 1:nlive
+        push!(get!(groups, find(n_), Int[]), n_)
+    end
+    # Over-budget connected clusters are RECURSIVELY BISECTED (median block
+    # along the longest bbox axis) into shrink-wrapped sub-clusters — a
+    # union that percolates across the whole zoom sphere (haloA: L2 at
+    # 850×1010×818, 5% fill → 14 GiB dense; L3 would be ~90 GiB) cannot get
+    # one dense pyramid.  Each part is its own Dirichlet solve WITH
+    # OVERLAP: it also gathers (and masks as interior) the component's
+    # blocks within `ovl` cells of its own bbox, but scatters ONLY its own
+    # blocks — overlapping Schwarz.  The 1-cell halo alone converges at
+    # ~0.9/pass (useless); a ~B-cell overlap contracts strongly, and the
+    # per-substep warm start makes the seam lag a small multiple of the
+    # per-substep φ drift.  Ring cells outside the overlap take the
+    # neighbor part's pre-solve φ via the sibling ghost exchange.
+    # Budget: BAM_MGCLUSTER_GIB (default 24, own-bbox) — splitting is a
+    # LAST-RESORT scaling fallback: the seam rings lag the neighbor part's
+    # φ by one substep, which measurably perturbs a fast-deepening
+    # potential (haloA: split-MG shifted L7 formation z=24.75→24.55 and
+    # fed the λ-ratchet); prefer one dense pyramid whenever it fits
+    # (managed memory pages it).  Overlap: BAM_MGOVERLAP cells (default B).
+    # rel origins are PER-CLUSTER, indexed by list position (a slot can be
+    # a member of several parts).
+    clusters = Vector{Tuple{Vector{Int32},Int,Int,NTuple{3,Int},Vector{Int32},Vector{NTuple{3,Int}}}}()
+    budget = Int64(round(parse(Float64, get(ENV, "BAM_MGCLUSTER_GIB", "24.0")) * (Int64(1) << 30)))
+    ovl = clamp(parse(Int, get(ENV, "BAM_MGOVERLAP", string(lev.B))), 0, 4 * lev.B)
+    for g0 in values(groups)
+        stack = Vector{Vector{Int}}([g0])
+        while !isempty(stack)
+            mem = pop!(stack)
+            lo = ntuple(d -> minimum(rel[d, n_] for n_ in mem), 3)
+            hi = ntuple(d -> maximum(rel[d, n_] for n_ in mem) + lev.B, 3)
+            dims = ntuple(d -> Int(hi[d] - lo[d]) + 2, 3)
+            if prod(dims) * 4 * 5 > budget && length(mem) > 1
+                ax = argmax(dims)
+                srt = sort(mem; by = n_ -> rel[ax, n_])
+                h = length(srt) ÷ 2
+                push!(stack, srt[1:h]); push!(stack, srt[h+1:end])
+                continue
+            end
+            # overlap borrow: component blocks whose extent intersects the
+            # own bbox grown by ovl (skip when the part IS the component)
+            ext = Int[]
+            if length(mem) < length(g0) && ovl > 0
+                inmem = BitSet(mem)
+                for n_ in g0
+                    n_ in inmem && continue
+                    hit = true
+                    for d in 1:3
+                        (rel[d, n_] < hi[d] + ovl && rel[d, n_] + lev.B > lo[d] - ovl) ||
+                            (hit = false; break)
+                    end
+                    hit && push!(ext, n_)
+                end
+            end
+            all_ = isempty(ext) ? mem : vcat(mem, ext)
+            glo = ntuple(d -> minimum(rel[d, n_] for n_ in all_), 3)
+            ghi = ntuple(d -> maximum(rel[d, n_] for n_ in all_) + lev.B, 3)
+            gdims = ntuple(d -> Int(ghi[d] - glo[d]) + 2, 3)
+            relsub = Vector{Int32}(undef, 3 * length(all_))
+            for (i_, n_) in enumerate(all_), d in 1:3
+                relsub[3*(i_-1)+d] = Int32(rel[d, n_] - glo[d])
+            end
+            livesub = Int32[lev.live[n_] for n_ in all_]
+            pdims = NTuple{3,Int}[]
+            dd = gdims
+            while true
+                push!(pdims, dd)
+                minimum(dd) <= 6 && break
+                dd = ntuple(d -> cld(dd[d] - 2, 2) + 2, 3)   # halve interior, keep halo
+            end
+            push!(clusters, (livesub, length(all_), length(mem), gdims, relsub, pdims))
+        end                                   # while !isempty(stack)
+    end                                       # for g0
+    return clusters
+end
+
+function _mgd_clusters_device(lev, hc)
+    out = Vector{Tuple{Any,Int,Int,NTuple{3,Int},Any,Vector{Any}}}()
+    for (livesub, nall, nown, gdims, relsub, pdims) in hc
+        pyr = Vector{Any}()
+        for dd in pdims
+            push!(pyr, (device_zeros(lev.be, Float32, (prod(dd),)),
+                        device_zeros(lev.be, Float32, (prod(dd),)),
+                        device_zeros(lev.be, Float32, (prod(dd),)),
+                        device_zeros(lev.be, Float32, (prod(dd),)), dd))
+        end
+        push!(out, (to_device(lev.be, livesub, Int32), nall, nown, gdims, to_device(lev.be, relsub, Int32), pyr))
+    end
+    return out
 end
 
 """
@@ -958,119 +1242,12 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
     # Dirichlet problems — solving them separately IS the one-way scheme.
     cache = get(lev.tabs, :mgd, nothing)
     if cache === nothing
-        P = Int128(lev.P[1])
-        anc = lev.meta[lev.live[1]].origin
-        nlive = length(lev.live)
-        rel = Matrix{Int64}(undef, 3, nlive)
-        for (n_, s) in enumerate(lev.live)
-            m = lev.meta[s]
-            for d in 1:3
-                rel[d, n_] = Int64(mod(Int128(m.origin[d]) - Int128(anc[d]) + P ÷ 2, P) - P ÷ 2)
-            end
-        end
-        # union-find over blocks, linked when within 2B cells (grid-hash buckets)
-        parent = collect(1:nlive)
-        find(i) = (while parent[i] != i; parent[i] = parent[parent[i]]; i = parent[i]; end; i)
-        link = 2 * lev.B
-        buck = Dict{NTuple{3,Int64},Vector{Int}}()
-        for n_ in 1:nlive
-            k = ntuple(d -> fld(rel[d, n_], link), 3)
-            push!(get!(buck, k, Int[]), n_)
-        end
-        for n_ in 1:nlive
-            k = ntuple(d -> fld(rel[d, n_], link), 3)
-            for dz in -1:1, dy in -1:1, dx in -1:1
-                nb = get(buck, (k[1]+dx, k[2]+dy, k[3]+dz), nothing)
-                nb === nothing && continue
-                for m_ in nb
-                    if maximum(abs.(rel[:, n_] .- rel[:, m_])) <= link
-                        ra = find(n_); rb = find(m_)
-                        ra != rb && (parent[ra] = rb)
-                    end
-                end
-            end
-        end
-        groups = Dict{Int,Vector{Int}}()
-        for n_ in 1:nlive
-            push!(get!(groups, find(n_), Int[]), n_)
-        end
-        # Over-budget connected clusters are RECURSIVELY BISECTED (median block
-        # along the longest bbox axis) into shrink-wrapped sub-clusters — a
-        # union that percolates across the whole zoom sphere (haloA: L2 at
-        # 850×1010×818, 5% fill → 14 GiB dense; L3 would be ~90 GiB) cannot get
-        # one dense pyramid.  Each part is its own Dirichlet solve WITH
-        # OVERLAP: it also gathers (and masks as interior) the component's
-        # blocks within `ovl` cells of its own bbox, but scatters ONLY its own
-        # blocks — overlapping Schwarz.  The 1-cell halo alone converges at
-        # ~0.9/pass (useless); a ~B-cell overlap contracts strongly, and the
-        # per-substep warm start makes the seam lag a small multiple of the
-        # per-substep φ drift.  Ring cells outside the overlap take the
-        # neighbor part's pre-solve φ via the sibling ghost exchange.
-        # Budget: BAM_MGCLUSTER_GIB (default 24, own-bbox) — splitting is a
-        # LAST-RESORT scaling fallback: the seam rings lag the neighbor part's
-        # φ by one substep, which measurably perturbs a fast-deepening
-        # potential (haloA: split-MG shifted L7 formation z=24.75→24.55 and
-        # fed the λ-ratchet); prefer one dense pyramid whenever it fits
-        # (managed memory pages it).  Overlap: BAM_MGOVERLAP cells (default B).
-        # rel origins are PER-CLUSTER, indexed by list position (a slot can be
-        # a member of several parts).
-        clusters = Vector{Tuple{Any,Int,Int,NTuple{3,Int},Any,Vector{Any}}}()
-        budget = Int64(round(parse(Float64, get(ENV, "BAM_MGCLUSTER_GIB", "24.0")) * (Int64(1) << 30)))
-        ovl = clamp(parse(Int, get(ENV, "BAM_MGOVERLAP", string(lev.B))), 0, 4 * lev.B)
-        for g0 in values(groups)
-            stack = Vector{Vector{Int}}([g0])
-            while !isempty(stack)
-                mem = pop!(stack)
-                lo = ntuple(d -> minimum(rel[d, n_] for n_ in mem), 3)
-                hi = ntuple(d -> maximum(rel[d, n_] for n_ in mem) + lev.B, 3)
-                dims = ntuple(d -> Int(hi[d] - lo[d]) + 2, 3)
-                if prod(dims) * 4 * 5 > budget && length(mem) > 1
-                    ax = argmax(dims)
-                    srt = sort(mem; by = n_ -> rel[ax, n_])
-                    h = length(srt) ÷ 2
-                    push!(stack, srt[1:h]); push!(stack, srt[h+1:end])
-                    continue
-                end
-                # overlap borrow: component blocks whose extent intersects the
-                # own bbox grown by ovl (skip when the part IS the component)
-                ext = Int[]
-                if length(mem) < length(g0) && ovl > 0
-                    inmem = BitSet(mem)
-                    for n_ in g0
-                        n_ in inmem && continue
-                        hit = true
-                        for d in 1:3
-                            (rel[d, n_] < hi[d] + ovl && rel[d, n_] + lev.B > lo[d] - ovl) ||
-                                (hit = false; break)
-                        end
-                        hit && push!(ext, n_)
-                    end
-                end
-                all_ = isempty(ext) ? mem : vcat(mem, ext)
-                glo = ntuple(d -> minimum(rel[d, n_] for n_ in all_), 3)
-                ghi = ntuple(d -> maximum(rel[d, n_] for n_ in all_) + lev.B, 3)
-                gdims = ntuple(d -> Int(ghi[d] - glo[d]) + 2, 3)
-                relsub = Vector{Int32}(undef, 3 * length(all_))
-                for (i_, n_) in enumerate(all_), d in 1:3
-                    relsub[3*(i_-1)+d] = Int32(rel[d, n_] - glo[d])
-                end
-                livesub = to_device(lev.be, Int32[lev.live[n_] for n_ in all_], Int32)
-                relsub_d = to_device(lev.be, relsub, Int32)
-                pyr = Vector{Any}()
-                dd = gdims
-                while true
-                    push!(pyr, (device_zeros(lev.be, Float32, (prod(dd),)),
-                                device_zeros(lev.be, Float32, (prod(dd),)),
-                                device_zeros(lev.be, Float32, (prod(dd),)),
-                                device_zeros(lev.be, Float32, (prod(dd),)), dd))
-                    minimum(dd) <= 6 && break
-                    dd = ntuple(d -> cld(dd[d] - 2, 2) + 2, 3)   # halve interior, keep halo
-                end
-                push!(clusters, (livesub, length(all_), length(mem), gdims, relsub_d, pyr))
-            end                                   # while !isempty(stack)
-        end                                       # for g0
-        cache = clusters
+        _t = _tic(lev.be)
+        hc = pop!(lev.tabs, :mgd_host, nothing)          # prebuilt by an asynchronous-regrid worker (ADR-0009 S1)
+        hc === nothing && (hc = _mgd_clusters_host(lev))
+        cache = _mgd_clusters_device(lev, hc)
         lev.tabs[:mgd] = cache
+        _toc(lev.be, :mg_cache, lev.l, _t)
     end
     clusters = cache
     defect = 0.0f0
@@ -1084,6 +1261,15 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
         _mgd_gather_ring_k!(lev.be)(φd, maskd, lev.phi, livesub, relsub, nx, ny, nz,
                                     Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
                                     Int32(lev.stride); ndrange = nall * lev.nd^3)
+        if overlap(:mgpipe)                  # ADR-0009 S1: same decisions/bits, no device drain per test
+            e2p = Float32(parse(Float64, get(ENV, "BAM_MGEPS2", "0"))); erp = Float32(parse(Float64, get(ENV, "BAM_MGEPSREL", "0")))
+            if mgeps > 0 || e2p > 0.0f0 || erp > 0.0f0
+                d_, _ = _mg_cluster_pipe!(lev, pyr, dims, livesub, relsub, nown, nall, l; mgeps, ncycle, nu1, nu2, nub, ω,
+                                          eps2 = e2p, εrel = erp)
+                defect = max(defect, d_)
+                continue
+            end
+        end
         # MONOTONICITY GUARD: on spongy percolated unions (thousands of
         # scattered Jeans-driven blocks) the masked V-cycle correction can
         # AMPLIFY instead of contract — a slow, silent divergence (haloA: φ
@@ -1103,7 +1289,9 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
         # and skip the cycles (and the scatter — the pool already holds this
         # φd) when r0 ≤ ε·max|rhs|.  mgeps=0 disables (always cycle).
         _mgd_resid_k!(lev.be)(rd, φd, rhsd, maskd, nx, ny, nz; ndrange = prod(dims))
+        _hwa!(:mg_r0, rd, 4)
         r0 = maximum(abs, rd)
+        mgeps > 0 && isfinite(r0) && _hwa!(:mg_rhsmax, rd, 4)
         if mgeps > 0 && isfinite(r0) && r0 <= mgeps * maximum(abs, rhsd)
             defect = max(defect, r0)
             continue
@@ -1117,6 +1305,7 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
         # underdense C/F rims).  mgeps = 0 keeps the historic single fixed batch.
         # MONOTONICITY GUARD (contract-or-freeze) checked every batch.
         maxcyc = mgeps > 0 ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
+        mgeps > 0 && _hwa!(:mg_rhsmax, rd, 4)
         tol = mgeps > 0 ? Float32(mgeps) * maximum(abs, rhsd) : 0.0f0
         # RAMSES-conform per-solve economics (rteyssie/mini-ramses 8fafc20 +
         # multigrid_fine_commons.f90):
@@ -1139,6 +1328,7 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
         # don't accumulate — the next substep re-attacks the remainder.  The
         # absolute legs (∞ and L2/RHS) bound cold post-regrid solves.
         εrel = Float32(parse(Float64, get(ENV, "BAM_MGEPSREL", "0")))
+        eps2 > 0.0f0 && (_hwa!(:mg_l2, rd, 4); _hwa!(:mg_l2, rd, 4))
         rhs2 = eps2 > 0.0f0 ?
                mapreduce((r, m) -> m > 0.0f0 ? abs2(r) : 0.0f0, +, rhsd, maskd) : 0.0f0
         tol2 = eps2 * eps2 * rhs2                # compare against ‖r‖₂² (no sqrt)
@@ -1158,10 +1348,12 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
                 _mgd_vcycle!(lev.be, pyr, 1, nu1, nu2, nub; ω = Float32(ω))
                 ndone += 1
             end
+            _hwa!(:mg_phimax, φd, 4)
             mxφ = mapreduce(x -> isfinite(x) ? abs(x) : Inf32, max, φd; init = 0.0f0)
             okc = mxφ < 1.0f8                   # nonfinite folded to Inf → fails
             okc || break
             _mgd_resid_k!(lev.be)(rd, φd, rhsd, maskd, nx, ny, nz; ndrange = prod(dims))
+            _hwa!(:mg_r1, rd, 4); eps2 > 0.0f0 && _hwa!(:mg_l2, rd, 4)
             r1 = maximum(abs, rd)
             # accept at/below tol; NO wider grace — the fs15 lesson: a 10×tol
             # acceptance loosened production deep φ into the rim-piston regime

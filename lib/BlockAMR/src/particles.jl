@@ -310,13 +310,7 @@ well-sampled field keeps ∇²φ = coef·(gas + DM − ρ̄) complete at every l
 (the vacuum-minus-mean repulsion bug needs the DM SOURCE PRESENT — this
 supplies it at its physically meaningful resolution).
 """
-function dm_from_parent!(hier::AMRHierarchy, l::Int)
-    @assert l >= 1
-    lev = hier.levels[l + 1]; plev = hier.levels[l]
-    isempty(lev.live) && return nothing
-    @assert length(plev.dm) >= plev.cap * plev.stride "parent dm pool not deposited"
-    length(lev.dm) < lev.cap * lev.stride &&
-        (lev.dm = device_zeros(lev.be, Float32, (lev.cap * lev.stride,)))
+function _dminj_host(lev)
     nlive = length(lev.live)
     par = Vector{Int32}(undef, nlive); off = Vector{Int32}(undef, 3 * nlive)
     for (n_, s) in enumerate(lev.live)
@@ -326,8 +320,25 @@ function dm_from_parent!(hier::AMRHierarchy, l::Int)
         off[3*(n_-1)+2] = Int32(m.offset[2])
         off[3*(n_-1)+3] = Int32(m.offset[3])
     end
-    par_d = to_device(lev.be, par, Int32)
-    off_d = to_device(lev.be, off, Int32)
+    return par, off
+end
+
+function dm_from_parent!(hier::AMRHierarchy, l::Int)
+    @assert l >= 1
+    lev = hier.levels[l + 1]; plev = hier.levels[l]
+    isempty(lev.live) && return nothing
+    @assert length(plev.dm) >= plev.cap * plev.stride "parent dm pool not deposited"
+    length(lev.dm) < lev.cap * lev.stride &&
+        (lev.dm = device_zeros(lev.be, Float32, (lev.cap * lev.stride,)))
+    nlive = length(lev.live)
+    # ADR-0009 S1 (:cache): parent/offset tables are topology-keyed (deleted by build_level_tables!)
+    inj = overlap(:cache) ? get(lev.tabs, :dminj, nothing) : nothing
+    if inj === nothing
+        par, off = _dminj_host(lev)
+        inj = (to_device(lev.be, par, Int32), to_device(lev.be, off, Int32))
+        overlap(:cache) && (lev.tabs[:dminj] = inj)
+    end
+    par_d, off_d = inj
     _dm_inject_k!(lev.be)(lev.dm, plev.dm, lev.live_d, par_d, off_d,
                           Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
                           Int32(lev.stride); ndrange = nlive * lev.B^3)

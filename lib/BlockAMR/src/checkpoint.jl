@@ -73,6 +73,7 @@ a root-step boundary only.  `extra` carries driver state (particles, `a`, …).
 """
 function save_checkpoint(path::AbstractString, hier::AMRHierarchy;
                          extra = NamedTuple())
+    _ensure_all_tables!(hier)
     tmp = path * ".tmp"
     Serialization.serialize(tmp, checkpoint_state(hier; extra))
     mv(tmp, path; force = true)                # crash-safe: never a torn file

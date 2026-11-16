@@ -450,7 +450,10 @@ function build_level_tables!(hier::AMRHierarchy, l::Int)
     sync_block_geometry!(lev)
     delete!(lev.tabs, :pkey); delete!(lev.tabs, :pslot)   # particle lookup: lazy rebuild
     delete!(lev.tabs, :proint)                            # MG interior-prolong: lazy rebuild
+    delete!(lev.tabs, :dminj)                             # dm_from_parent! parent/offset tables: lazy rebuild
+    delete!(lev.tabs, :mgbk)                              # MG pipeline φ snapshot (sized by the largest cluster)
     delete!(lev.tabs, :mgd)                               # MG dense-pyramid cache: topology-keyed
+    delete!(lev.tabs, :mgd_host)                          # (its host part, prebuilt by an async-regrid worker)
     delete!(lev.tabs, :mg2)                               # MG2 block-topology cache: topology-keyed
     delete!(lev.tabs, :covmask)                           # leaf-chem coverage mask: topology-keyed
     l >= 1 && delete!(hier.levels[l].tabs, :covmask)      # parent's mask depends on THIS level

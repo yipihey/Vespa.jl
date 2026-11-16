@@ -342,6 +342,7 @@ function max_signal(lev::Level, γ::Real)
                            lev.Dsc, lev.Ssc, lev.Gsc,
                            Float32(γ), Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
                            Int32(lev.stride); ndrange = n)
+    _hwa!(:max_signal, out, 4)
     return maximum(out)                       # device reduction
 end
 

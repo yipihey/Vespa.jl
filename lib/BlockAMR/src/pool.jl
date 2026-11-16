@@ -485,6 +485,7 @@ grand total — the Phase-0 lens on where the GPU's memory goes at each redshift
 Returns the grand total in bytes.
 """
 function memory_report(hier::AMRHierarchy; io = stdout)
+    _ensure_all_tables!(hier)
     GB = 1 / 2^30
     tot = (gas = 0, species = 0, gravity = 0, scales = 0, tables = 0, total = 0)
     println(io, "── BlockAMR memory report (mode=$(memory_mode())) ──")

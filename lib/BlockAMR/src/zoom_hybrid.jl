@@ -183,7 +183,8 @@ One force evaluation at scale factor `a`: frame update, topgrid source, isolated
 `:frame` mode).
 """
 function hybrid_compute_accel!(hz::HybridZoom, a::Real)
-    sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier
+    sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier; be = hier.be
+    _t = _tic(be)
     D, xcq, pf, gf, dq = _frame(sp, a)
     dyn = get(_DYNFRAME, hz, nothing)                      # P14 (opt-in): dynamic frame; the window and the frame momentum follow the integrated frame, the expansion centre stays at the table's x_c(D)
     xwin = dyn === nothing ? xcq : Tuple(dyn.xd)
@@ -199,20 +200,35 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
     push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
     cb = ((xcq[1] - Wn[1]) / L, (xcq[2] - Wn[2]) / L, (xcq[3] - Wn[3]) / L)
+    _toc(be, :hz_frame, 0, _t); _t = _tic(be)
     # largest particle radius about the expansion centre (+4 cells): the Φ_ext evaluation ball
-    pxx = parts.px; Rmax = sqrt(Float64(maximum((pxx .- Float32(cb[1])) .^ 2 .+ (parts.py .- Float32(cb[2])) .^ 2 .+
-                                                   (parts.pz .- Float32(cb[3])) .^ 2)))
-    Rev = Rmax + 4 / N
+    nw = overlap(:nowait)
+    nb_ = _hz_bufs(hz)
+    if nw && hz.use_ext                      # ADR-0009 S1: the max stays on the device; the kernel reads Rev² from there
+        pxx = parts.px
+        _devreduce!(nb_.r2max, identity, max, (pxx .- Float32(cb[1])) .^ 2 .+ (parts.py .- Float32(cb[2])) .^ 2 .+ (parts.pz .- Float32(cb[3])) .^ 2)
+        Rev = NaN
+    elseif nw
+        Rev = NaN                            # Φ_ext off: the radius is never used
+    else
+        _hwa!(:hz_rmax, parts.px, 4)
+        pxx = parts.px; Rmax = sqrt(Float64(maximum((pxx .- Float32(cb[1])) .^ 2 .+ (parts.py .- Float32(cb[2])) .^ 2 .+
+                                                       (parts.pz .- Float32(cb[3])) .^ 2)))
+        Rev = Rmax + 4 / N
+    end
+    Rbterm = -Inf
     # P6c: the refined levels take their Dirichlet rings from the topgrid φ, so Φ_ext must be evaluated out to the farthest corner of the refined union too
     # (it was only evaluated within the particles' radius: blocks reaching beyond the particles then carried a ring WITHOUT Φ_ext, which removed the whole
     # l >= 1 outside force from every particle gathered at a refined level -> the CoM lagged the frame, ADR-0008 P6c)
     if hz.amr_levels > 0 && length(hier.levels) > 1 && !isempty(hier.levels[2].live)
         Rb = refined_union_radius(hier, cb)
-        Rev = max(Rev, Rb + 4 / N)
+        Rev = max(Rev, Rb + 4 / N); Rbterm = Rb + 4 / N
         # ADR-0008 P9c: Φ_ext is an interior multipole expansion, valid only inside the sphere free of explicit sources (≈ the taper's inner radius).  A refined union that reaches beyond it puts the
         # divergent series into the Dirichlet rings of the refined levels (observed: bulk force errors of 1e-2 and runaway particles).  Keep the level-1 footprint inside `hole.rl`.
         Rb > sp.hole.rl && !get(_ALLOW_BAD_EXT, hz, false) && error("HybridZoom: the refined union reaches r = $(round(Rb * L, sigdigits = 4)) from the expansion centre but Φ_ext is valid only to $(round(sp.hole.rl * L, sigdigits = 4)) (hole.rl): refined-level forces are WRONG; reduce the refined footprint (larger topgrid resolution / fewer AMR levels, policy zoom_r), or pass allow_invalid_ext = true to HybridZoom for debugging (ADR-0008 P9c)")
     end
+    _toc(be, :hz_rmax, 0, _t); _t = _tic(be)
+    nw && _hz_check_bad!(hz)                 # the PREVIOUS evaluation's edge counter (lagged read)
     fill!(hz.bad, Int32(0))
     tiers = get(_TIERS, hz, nothing)                     # ADR-0008 P9 (opt-in): cube-averaged force of the coarse tiers
     if tiers !== nothing && tiers.nsoft > 0
@@ -220,14 +236,21 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     else
         deposit_topgrid!(hz.rho, parts, hz.mass, N, hz.bad)
     end
+    _toc(be, :hz_deposit_top, 0, _t); _t = _tic(be)
     if sp.shell !== nothing && hz.use_shell
         off = (dq[1] + cb[1] * L, dq[2] + cb[2] * L, dq[3] + cb[3] * L)
         deposit_shell!(hz.rhos, sp.shell, D, off, L, N, hz.bad)
     else
         fill!(hz.rhos, 0.0f0)
     end
-    nb = Int(Array(hz.bad)[1])
-    nb > 0 && error("HybridZoom: $nb particle/shell element(s) within 2 cells of the box edge at a = $a (enlarge the box)")
+    if nw                                    # lagged: copied now, read (and errored on) at the next evaluation / output
+        copyto!(nb_.bad.dev, hz.bad); issue!(nb_.bad, Float64(a))
+    else
+        _hwa!(:hz_bad, hz.bad, 4)
+        nb = Int(Array(hz.bad)[1])
+        nb > 0 && error("HybridZoom: $nb particle/shell element(s) within 2 cells of the box edge at a = $a (enlarge the box)")
+    end
+    _toc(be, :hz_shell_bad, 0, _t); _t = _tic(be)
     hz.rhoext .= hz.rho .+ hz.rhos
     lat = get(_LATHOLE, hz, nothing)                     # ADR-0008 P9b (opt-in): lattice hole
     if lat !== nothing
@@ -236,13 +259,20 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     end
     gh = get(_GASHOOK, hz, nothing)                       # ADR-0008 P7c (opt-in): gas density + no-table background in the topgrid source
     gh === nothing || _gas_topgrid_source!(hz, gh)
+    _toc(be, :hz_lathole, 0, _t); _t = _tic(be)
     isolated_solve!(hz.iso, hz.φ, hz.rhoext)
     hz.use_hole && add_hole_potential!(hz.φ, N, sp.hole, cb)
     if hz.use_ext
         set_external_coefficients!(sp.ext, sp.alm_at(D))
-        add_external_potential!(hz.φ, N, sp.ext, cb, Rev)
+        if nw
+            _rev2_k!(be)(nb_.rev2, nb_.r2max, Float64(4 / N), Float64(Rbterm), isfinite(Rbterm); ndrange = 1)
+            add_external_potential!(hz.φ, N, sp.ext, cb, nb_.rev2)
+        else
+            add_external_potential!(hz.φ, N, sp.ext, cb, Rev)
+        end
     end
     phi_from_global!(hier, hz.φ)
+    _toc(be, :hz_topsolve, 0, _t)
     amr = hz.amr_levels > 0 && length(hier.levels) > 1
     if amr
         hz.rhoext .= hz.rhos
@@ -251,22 +281,30 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         gh === nothing || _gas_level_background!(hz, gh)
         for l in 1:min(hz.amr_levels, length(hier.levels) - 1)
             isempty(hier.levels[l+1].live) && continue
+            _ensure_tables!(hier, l)         # ADR-0009 S1: this level's async-regrid tables (no-op unless pending)
+            _t = _tic(be)
             refresh_phi_ghosts!(hier, l)
             if l <= hz.ldm
                 deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
             else
                 dm_from_parent!(hier, l)
             end
+            _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
             solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
                                     init = :parent, hz.mg...)
+            _toc(be, :hz_lsolve, l, _t)
         end
     end
+    _ensure_all_tables!(hier)
+    _t = _tic(be)
     if hz.gradient === :fd4
         gather_topgrid_fd4!(hz.ax, hz.ay, hz.az, parts, hz.φ, N, hz.g1, hz.g2, hz.g3)
     else
         gather_accel_particles!(hier, parts, hz.ax, hz.ay, hz.az; lmax_dm = amr ? hz.amr_levels : 0, order = hz.gradient === :fd4amr ? 4 : 2)
     end
+    _toc(be, :hz_gather, 0, _t); _t = _tic(be)
     tiers !== nothing && tiers.nsoft > 0 && _tier_gather!(hz, tiers, amr)
+    _toc(be, :hz_tiergather, 0, _t); _t = _tic(be)
     if hz.mode === :frame && dyn === nothing
         hz.ax .+= Float32(gf[1] / L); hz.ay .+= Float32(gf[2] / L); hz.az .+= Float32(gf[3] / L)
     end
@@ -285,8 +323,9 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         hz.ax .-= Float32(g[1] / L); hz.ay .-= Float32(g[2] / L); hz.az .-= Float32(g[3] / L)
     end
     if get(_MEANACC, hz, false)      # ADR-0008 P11 (opt-in): remove the net (mass-weighted mean) acceleration, so the particle set's centre of mass stays on the table frame (identity <g'> = 0 enforced)
-        _zero_mean_accel!(hz.ax, hz.ay, hz.az, hz.mass)
+        _zero_mean_accel!(hz)
     end
+    _toc(be, :hz_frameforce, 0, _t)
     hz.acc_valid = true
     return nothing
 end
@@ -361,6 +400,17 @@ function _dyn_external_accel!(hz, d::DynFrame, D)
         al = hz.spec.alm_at(D)
         return [-al[4], -al[2], -al[3]]                         # g = −∇(a₁,₋₁ y + a₁₀ z + a₁₁ x)
     end
+    if overlap(:nowait) && hz isa HybridZoom   # ADR-0009 S1: cached Σm, the three dot products on the device, ONE read
+        wsum = _mass_sum(hz)
+        nb_ = _hz_bufs(hz)
+        for (c, a) in enumerate((hz.ax, hz.ay, hz.az))
+            _devreduce!(view(nb_.g3.dev, c:c), (u, v) -> Float64(u) * Float64(v), +, a, hz.mass)
+        end
+        issue!(nb_.g3)
+        G, _ = fetch!(nb_.g3; site = :hz_dyn_g)
+        return [hz.L * G[c] / wsum for c in 1:3]
+    end
+    _hwa!(:hz_dyn_wsum, hz.mass, 8); for _ in 1:3; _hwa!(:hz_dyn_mean, hz.mass, 8); end
     wsum = sum(Float64, hz.mass)
     return [hz.L * mapreduce((u, v) -> Float64(u) * Float64(v), +, a, hz.mass) / wsum for a in (hz.ax, hz.ay, hz.az)]      # Float64 products and sums (no Float32 temporary)
 end
@@ -368,12 +418,71 @@ end
 const _MEANACC = IdDict{Any,Bool}()
 "Opt-in: enforce <g'> = 0 (mass-weighted mean particle acceleration, frame force included) at every force evaluation.  Used when the table's l = 1 field and its frame force are inconsistent at the % level (DeepDisp smooth-part accuracy)."
 set_zero_mean_accel!(hz::HybridZoom, on::Bool = true) = (on && haskey(_DYNFRAME, hz) && error("set_zero_mean_accel!: incompatible with the dynamic frame"); _MEANACC[hz] = on; hz.acc_valid = false; hz)
+function _zero_mean_accel!(hz::HybridZoom)
+    overlap(:nowait) || return _zero_mean_accel!(hz.ax, hz.ay, hz.az, hz.mass)
+    wsum = _mass_sum(hz); nb_ = _hz_bufs(hz)        # ADR-0009 S1: no read at all — the mean is subtracted on the device
+    for (c, a) in enumerate((hz.ax, hz.ay, hz.az))
+        _devreduce!(view(nb_.g3.dev, c:c), Float64, Base.add_sum, a .* hz.mass)
+    end
+    for (c, a) in enumerate((hz.ax, hz.ay, hz.az))
+        _sub_mean_k!(hz.hier.be)(a, nb_.g3.dev, Int32(c), wsum; ndrange = length(a))
+    end
+    return nothing
+end
+@kernel function _sub_mean_k!(a, @Const(S), c::Int32, wsum::Float64)
+    i = @index(Global)
+    @inbounds a[i] -= Float32(S[c] / wsum)
+end
 function _zero_mean_accel!(ax, ay, az, mass)
+    _hwa!(:hz_zm_wsum, mass, 8)
     wsum = sum(Float64, mass)
     for a in (ax, ay, az)
+        _hwa!(:hz_zm_mean, mass, 8)
         mu = sum(Float64, a .* mass) / wsum
         a .-= Float32(mu)
     end
+    return nothing
+end
+
+# ── ADR-0009 S1: per-HybridZoom device scalars + lagged reads ──────────────────────────────────────────────────────────
+const _HZBUF = IdDict{Any,Any}()
+function _hz_bufs(hz::HybridZoom)
+    b = get(_HZBUF, hz, nothing)
+    b === nothing || return b
+    be = hz.hier.be
+    b = (r2max = device_zeros(be, Float32, (1,)), rev2 = device_zeros(be, Float32, (1,)),
+         bad = LaggedRead(be, Int32, 1), g3 = LaggedRead(be, Float64, 3))
+    _HZBUF[hz] = b
+    return b
+end
+const _MASSSUM = IdDict{Any,Any}()
+"Σ m (Float64) of the particle masses, cached per HybridZoom (one read ever; `invalidate_mass_cache!` after editing `hz.mass`)."
+function _mass_sum(hz::HybridZoom)
+    c = get(_MASSSUM, hz, nothing)
+    (c !== nothing && c[1] === hz.mass && c[2] == length(hz.mass)) && return c[3]
+    _hwa!(:hz_mass_sum, hz.mass, 8)
+    w = sum(Float64, hz.mass)
+    _MASSSUM[hz] = (hz.mass, length(hz.mass), w)
+    return w
+end
+"Drop the cached particle-mass sum (call after changing `hz.mass` in place)."
+invalidate_mass_cache!(hz::HybridZoom) = (delete!(_MASSSUM, hz); hz)
+
+"""
+    hybrid_check!(hz) -> hz
+
+Read the pending lagged edge check (`:nowait`): errors if the last force evaluation found particles/shell elements
+within 2 cells of the box edge.  Called automatically at the next force evaluation and by the output readers.
+"""
+function hybrid_check!(hz::HybridZoom)
+    _hz_check_bad!(hz); return hz
+end
+function _hz_check_bad!(hz)
+    b = get(_HZBUF, hz, nothing)
+    (b === nothing || !b.bad.pending) && return nothing
+    h, a = fetch!(b.bad; site = :hz_bad_lagged)
+    nb = Int(h[1])
+    nb > 0 && error("HybridZoom: $nb particle/shell element(s) within 2 cells of the box edge at a = $a (enlarge the box; detected one force evaluation late, ADR-0009 S1 lagged check)")
     return nothing
 end
 
@@ -382,22 +491,32 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     a = hz.a; sp = hz.spec
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
+    be = hz.hier.be
     if hz.policy !== nothing && hz.nstep % hz.regrid_every == 0
+        _t = _tic(be)
         _do_regrid!(hz, get(_TIERREF, hz, nothing))
+        _toc(be, :hz_regrid, 0, _t)
     end
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
     dyn = get(_DYNFRAME, hz, nothing)
     kf1 = k * sp.kick_factor(a, am); df = sp.drift_factor(a, a_next)
+    _t = _tic(be)
     particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
     dyn === nothing || _dyn_kick_drift!(dyn, kf1, df)             # the frame is a KDK particle: half kick with g(a), drift with the half-step momentum
+    _toc(be, :hz_kick, 0, _t); _t = _tic(be)
     particles_drift!(hz.hier, hz.parts, df)
+    _toc(be, :hz_drift, 0, _t)
     hybrid_compute_accel!(hz, a_next)
     kf2 = k * sp.kick_factor(am, a_next)
+    _t = _tic(be)
     particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
     dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)                  # second half kick with g(a_next) (set by the force evaluation just made)
+    _toc(be, :hz_kick, 0, _t)
     hz.a = a_next
-    HYBRIDMOVIE[] === nothing || _hybrid_movie_hook!(hz)         # opt-in zoom movie (zoommovie_writer.jl): one Ref test when off
+    _t = _tic(be)
+    HYBRIDMOVIE[] === nothing || _hybrid_movie_hook!(hz)
+    _toc(be, :hz_movie, 0, _t)         # opt-in zoom movie (zoommovie_writer.jl): one Ref test when off
     return hz
 end
 
@@ -407,11 +526,13 @@ function hybrid_run!(hz::HybridZoom, a_list; callback = nothing)
         hybrid_step!(hz, an)
         callback === nothing || callback(hz, i)
     end
+    _hz_check_bad!(hz)
     return hz
 end
 
 "Domain-fraction positions (Float64, 3-tuple): px (+ cx when the drift is compensated)."
 function _upos(hz::HybridZoom)
+    _hz_check_bad!(hz)
     P = hz.parts; u = (Float64.(to_host(P.px)), Float64.(to_host(P.py)), Float64.(to_host(P.pz)))
     hasproperty(P, :cx) && (u = (u[1] .+ Float64.(to_host(P.cx)), u[2] .+ Float64.(to_host(P.cy)), u[3] .+ Float64.(to_host(P.cz))))
     return u
