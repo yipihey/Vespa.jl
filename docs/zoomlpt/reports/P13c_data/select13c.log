@@ -1,0 +1,33 @@
+scan: 37 radii 3.00..47.55 cells, 1622738 candidates
+sigma(R): universe vs patch rms about the patch mean (cells | R kpc/h | sigma_univ | sigma_patch):
+      3.0     5.86    9.771    9.361  (ratio 0.958)
+      4.8     9.29    9.022    8.569  (ratio 0.950)
+      7.5    14.72    8.282    7.778  (ratio 0.939)
+     11.9    23.33    7.559    6.992  (ratio 0.925)
+     18.9    36.97    6.855    6.212  (ratio 0.906)
+     30.0    58.59    6.172    5.440  (ratio 0.882)
+     47.5    92.86    5.512    4.688  (ratio 0.851)
+boundary mask: candidates with distance to every face >= R + 4 cells kept: 1564703 of 1622738 (target further requires >= 2 R_max + 16 = 111 cells from every face; R_max = 47.5 cells)
+catalogue (all-matter Deff at k = 203 h/Mpc, z_end = 15, barrier_scale 0.80): 116403 patches (708801 rejected by exclusion), max M = 2.29e+08 Msun/h, isolated 65926
+patches with M in [6.7e+05, 1.5e+06] Msun and >= 111 cells from every face: 5737
+  and nu (universe sigma) in [2.8, 3.2]: 548
+  and z_c in [16, 19]: 210
+  and isolated (no larger patch overlapping, nearest larger patch >= 2 of its radii): 6
+  and environment typical (|conditional z of the 20 R_p mean| <= 1.5, sphere >= 90 % inside the patch): 6
+  (z_c of the nu in [2.8,3.2] set: min 15.00 median 16.07 max 22.07)
+
+CHOICE RULE: among isolated, typical-environment patches passing all cuts, minimise chi2 = (ln(M/1e6)/ln 1.5)^2 + ((nu-3)/0.2)^2 + ((z_c-17.5)/1.5)^2 + (cond. env z/1.5)^2
+TOP 5 CANDIDATES (z_end = 15, b = 0.8):
+  rank  idx    M[Msun]   R_p[kpc/h]  nu    z_c   delta_R(D=1)  lam1,lam2,lam3(T_R)      isolated  dlarger  env5   env20  cond-z  uncond-z  face[cells]   chi2   q[Mpc/h]
+  1   7898  1.070e+06    12.62   2.91  16.30    24.82    15.30   7.03   2.49   true    2.16    4.85   6.25  -0.20   1.50     140    0.89  (1.36816, 1.72754, 0.55176)
+  2   7935  1.070e+06    12.62   2.87  16.08    24.46    14.96   7.05   2.46   true    2.17    9.38   6.30  -0.15   1.51     228    1.37  (0.67676, 0.82520, 0.44629)
+  3   7945  1.070e+06    12.62   2.82  16.03    24.07    12.73   8.94   2.39   true    3.34    8.86   6.01  -0.20   1.44     112    1.79  (1.38379, 1.18457, 1.78223)
+  4  10114  8.498e+05    11.69   2.82  16.07    24.37    14.03   7.96   2.38   true    2.43   10.50   5.67  -0.35   1.33     166    1.96  (0.52051, 0.32520, 1.63379)
+  5   7904  1.070e+06    12.62   2.82  16.26    24.08    13.21   8.19   2.68   true    2.61   13.71  10.74   1.17   2.57     326    2.11  (1.36426, 1.25488, 1.02832)
+  candidate 1: allmatter_k100: nearest patch at 0.00 R_p, M 1.35e+06, z_c 15.18, isolated true | allmatter_k1000: nearest patch at 0.00 R_p, M 8.50e+05, z_c 15.08, isolated true | lcdm: nearest patch at 0.00 R_p, M 1.35e+06, z_c 15.94, isolated true
+  candidate 2: allmatter_k100: nearest patch at 0.00 R_p, M 1.35e+06, z_c 15.21, isolated true | allmatter_k1000: nearest patch at 0.31 R_p, M 6.75e+05, z_c 15.63, isolated true | lcdm: nearest patch at 0.00 R_p, M 1.35e+06, z_c 15.98, isolated true
+  candidate 3: allmatter_k100: nearest patch at 0.31 R_p, M 1.35e+06, z_c 15.16, isolated true | allmatter_k1000: nearest patch at 0.00 R_p, M 6.75e+05, z_c 15.53, isolated true | lcdm: nearest patch at 0.31 R_p, M 1.35e+06, z_c 15.92, isolated true
+  candidate 4: allmatter_k100: nearest patch at 0.00 R_p, M 1.07e+06, z_c 15.24, isolated true | allmatter_k1000: nearest patch at 0.33 R_p, M 5.36e+05, z_c 15.87, isolated true | lcdm: nearest patch at 0.00 R_p, M 1.07e+06, z_c 16.00, isolated true
+  candidate 5: allmatter_k100: nearest patch at 0.00 R_p, M 1.07e+06, z_c 16.51, isolated true | allmatter_k1000: nearest patch at 0.00 R_p, M 8.50e+05, z_c 15.15, isolated true | lcdm: nearest patch at 0.00 R_p, M 1.35e+06, z_c 15.75, isolated true
+
+CHOSEN: candidate index 7898, M = 1.070e+06 Msun, R_p = 12.624 kpc/h, nu = 2.91, z_c = 16.30; q (crop frame) = [1.368164, 1.727539, 0.551758] Mpc/h; true box frame q = [14432.338867, 2691.487305, 364.500977] Mpc/h; lattice (level 23) = [7.3893575e6, 1.3780415e6, 186624.5]

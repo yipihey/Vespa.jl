@@ -63,6 +63,13 @@ if band.sum() >= 3:
     cf = np.polyfit(lr[band], lrho[band], 1, w=np.sqrt(P["n"][band])); out["slope_rconv_to_0.1R200"] = float(-cf[0])
 band2 = (P["r"] >= rconv) & (P["r"] <= 0.3 * R200)
 if band2.sum() >= 3: out["slope_rconv_to_0.3R200"] = float(-np.polyfit(lr[band2], lrho[band2], 1, w=np.sqrt(P["n"][band2]))[0])
+r_res = max(rconv, 2.5 * hfin) if np.isfinite(rconv) else 2.5 * hfin
+out["r_conv"] = float(rconv); out["h_finest_cell"] = float(hfin); out["r_resolved"] = float(r_res)
+for nm, lo, hi in (("slope_resolved_to_0.5R200", r_res, 0.5 * R200), ("slope_resolved_to_0.25R200", r_res, 0.25 * R200), ("slope_0.5_to_1R200", 0.5 * R200, R200)):
+    b_ = (P["r"] >= lo) & (P["r"] <= hi)
+    if b_.sum() >= 3: out[nm] = float(-np.polyfit(lr[b_], lrho[b_], 1, w=np.sqrt(P["n"][b_]))[0])
+np.savetxt(os.path.join(od, "profile_z%d.csv" % z), np.column_stack([P["r"], P["rho"], P["n"], P["Menc"], P["Nenc"], kap, slope]), header="r_hMpc rho_over_rhom n Menc_hMsun Nenc kappa_power slope", delimiter=",")
+print("resolved radius max(r_conv, 2.5 finest cells) = %.3f kpc/h = %.3f R200; slopes: %s" % (r_res * 1e3, r_res / R200, {k: v for k, v in out.items() if k.startswith("slope")}))
 print("z=%d: r_conv = %.3f kpc/h (%.3f R200), force resolution (finest AMR cell) %.3f kpc/h; fits %s; slope(r_conv..0.1R200) %s" % (z, rconv * 1e3, rconv / R200, hfin * 1e3, json.dumps(fits), out.get("slope_rconv_to_0.1R200")))
 # ---------------------------------------------------------------- shape (reduced inertia tensor, iterative, particles within the ellipsoid of major axis r)
 def shape(x, w, c, r, niter=30):
@@ -149,10 +156,10 @@ ax[0].loglog(rr_, P["rho"] * (P["r"] / R200) ** 2, "ko", label="simulation (all 
 rf = np.geomspace(P["r"][0], P["r"][-1], 200)
 if "nfw" in fits: ax[0].loglog(rf * 1e3, nfw(rf, fits["nfw"]["rs"], fits["nfw"]["rhos"]) * (rf / R200) ** 2, "r-", label="NFW c=%.1f (chi2/dof %.1f/%d)" % (fits["nfw"]["c"], fits["nfw"]["chi2"], fits["nfw"]["dof"]))
 if "einasto" in fits: ax[0].loglog(rf * 1e3, ein(rf, fits["einasto"]["r2"], fits["einasto"]["rho2"], fits["einasto"]["alpha"]) * (rf / R200) ** 2, "b--", label="Einasto a=%.2f c=%.1f (chi2/dof %.1f/%d)" % (fits["einasto"]["alpha"], fits["einasto"]["c"], fits["einasto"]["chi2"], fits["einasto"]["dof"]))
-for v, lbl, col in ((rconv, "Power r_conv", "g"), (hfin, "finest cell", "gray"), (R200, "R200", "orange")): ax[0].axvline(v * 1e3, color=col, ls=":", label=lbl)
+for v, lbl, col in ((rconv, "Power r_conv", "g"), (hfin, "finest cell", "gray"), (r_res, "resolved radius max(r_conv, 2.5 cells)", "purple"), (R200, "R200", "orange")): ax[0].axvline(v * 1e3, color=col, ls=":", label=lbl)
 ax[0].set_xlabel("r [comoving kpc/h]"); ax[0].set_ylabel("rho(r)/rho_m (r/R200)^2"); ax[0].legend(fontsize=8); ax[0].set_title("density profile, z=%d" % z)
 ax[1].semilogx(rr_, slope, "ko-"); ax[1].axhline(1, color="r", ls="--", label="NFW inner -1"); ax[1].axhline(1.5, color="b", ls="--", label="Moore -1.5"); ax[1].axhline(3, color="gray", ls="--")
-for v, col in ((rconv, "g"), (hfin, "gray"), (R200, "orange")): ax[1].axvline(v * 1e3, color=col, ls=":")
+for v, col in ((rconv, "g"), (hfin, "gray"), (r_res, "purple"), (R200, "orange")): ax[1].axvline(v * 1e3, color=col, ls=":")
 ax[1].set_ylim(-1, 4.5); ax[1].set_xlabel("r [comoving kpc/h]"); ax[1].set_ylabel("-dln rho/dln r"); ax[1].legend(); ax[1].set_title("local slope (finite difference of log-binned profile)")
 fig.savefig(os.path.join(od, "P13c_profile_slope.png"), dpi=130, bbox_inches="tight"); plt.close(fig)
 # mass history

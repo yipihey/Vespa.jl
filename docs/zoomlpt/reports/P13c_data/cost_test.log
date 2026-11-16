@@ -1,0 +1,10 @@
+[15:27:36] S1 IDENTITY a_start: <p'>/|p_f| = 4.373e-15  <g'>/|g_f| = 1.020e-02  (|p_f| = 1.7378e-03 |g_f| = 4.3578e-02 |<g'>| = 4.444e-04)
+[15:27:37] HybridZoom: 6936252 particles, tiers [3541632, 1617384, 942121, 551222, 283893], NB 192, L_dom 1.5000e+00 (119 R_L), h_top 7.812e-03, static levels 4 + dynamic 2 (finest cell 1.2207e-04 = 0.0097 R_L), live blocks [13824, 872, 1096, 1774, 3232, 0, 0], setup 46.4 s, Phi_ext footprint R_union 2.359e-01 / R_valid 5.558e-01 (ratio 0.425)
+[15:27:40] S6 refinement restriction at a_start: tier-j particles in too-fine tiles: frac per tier [0.0, 0.0, 0.0, 0.0, 0.0003] (max 0.0003; gate 0.02); count [0, 0, 0, 0, 75]
+[15:27:40] core (tier 0, Lagrangian s < R_L): 72264 particles; tier 0: 3541632
+[15:27:44] run: a 0.004975 -> 0.062500 (z 200.0 -> 15.00), outputs z = [30.0, 25.0, 20.0, 18.0, 17.0, 16.0, 15.0], ETA 0.050 dlna in [2.0e-04, 2.0e-02], dynamic dthresh 1.953e-03 (8 tier-0 particle masses per cell)
+[15:28:06]   step 25 a=0.00820 z=120.91 dlna=0.0200 rho10=1.45e+00  0.833 s/step (avg last 25: 0.872)  wall 23 s, GPU 4.9 GiB
+[15:28:24]   step 50 a=0.01352 z=72.94 dlna=0.0200 rho10=1.89e+00  0.688 s/step (avg last 25: 0.696)  wall 41 s, GPU 4.9 GiB
+[15:28:25] RUN steps=50 (this run 50), wall 40.5 s, mean 0.784 s/step (median 0.811, last 20 mean 0.664), last a=0.01352 z=72.944, GPU mem 4.93 GiB
+[15:28:25] S2(b) grid mass drift max |M/M0-1| = 1.62e-09 (gate 1e-4) ; S3 u range [0.2731, 0.7297], non-finite 0 ; frame |x_c(hz) - table| = 3.52e-11
+[15:28:26] tier-in-too-fine-tile at the end (reported): frac per tier [0.0, 0.0, 0.0, 0.0, 0.002]

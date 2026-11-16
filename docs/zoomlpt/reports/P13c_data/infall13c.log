@@ -1,0 +1,9 @@
+target q_crop = [1.3681640625, 1.7275390625, 0.5517578125] Mpc/h = cell [700.5, 884.5, 282.5] ; cube cells [572, 756, 154] .. [827, 1011, 409] ; R_p = 12.624 kpc/h = 6.46 cells ; D_eff(z_end=15) = 0.07492
+cube mean delta(D=1) = 5.547, rms = 12.348
+sign check at the centre cell: d psi_x/dx = -10.2488   -T_cube,11 = -8.6410   (psi = -grad Phi => dpsi/dq = -T)
+external tide T_ext (D=1 units): eigenvalues [-1.261, 0.869, 5.939], trace 5.547, |T_ext| = 6.133 ; variation over +-6 cells: max 0.267 ; local T_full at centre eigenvalues [2.111, 14.922, 18.464]
+order 2, region_factor 3.0, ext tide true cells    1941  mass 1.836e+06 Msun  |q|[kpc/h] p50 12.51 p90 21.84 p99 27.20 max 29.81  (R_p units p99 2.15)  semi-axes sqrt(5 eig) [kpc/h] 27.0 13.7 9.8 ; centre offset <q> = [3.03, -0.31, -1.03] kpc/h
+order 2, region_factor 3.0, ext tide false cells    1419  mass 1.342e+06 Msun  |q|[kpc/h] p50 10.70 p90 15.00 p99 17.88 max 19.92  (R_p units p99 1.42)  semi-axes sqrt(5 eig) [kpc/h] 17.1 14.5 10.4 ; centre offset <q> = [1.94, -0.18, -0.63] kpc/h
+order 1, region_factor 3.0, ext tide true cells    1740  mass 1.646e+06 Msun  |q|[kpc/h] p50 12.35 p90 21.13 p99 25.47 max 27.27  (R_p units p99 2.02)  semi-axes sqrt(5 eig) [kpc/h] 26.9 13.4 9.1 ; centre offset <q> = [2.33, -0.24, -0.79] kpc/h
+order 2, region_factor 2.0, ext tide true cells     893  mass 8.447e+05 Msun  |q|[kpc/h] p50 10.15 p90 18.63 p99 23.19 max 24.78  (R_p units p99 1.84)  semi-axes sqrt(5 eig) [kpc/h] 23.1 11.6 6.8 ; centre offset <q> = [2.92, -0.62, -0.7] kpc/h
+order 2, region_factor 4.0, ext tide true cells    3150  mass 2.980e+06 Msun  |q|[kpc/h] p50 14.35 p90 24.86 p99 31.37 max 33.43  (R_p units p99 2.49)  semi-axes sqrt(5 eig) [kpc/h] 31.1 15.7 11.9 ; centre offset <q> = [3.37, -0.28, -1.4] kpc/h

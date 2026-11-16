@@ -1,0 +1,49 @@
+[14:12:59] loaded T11  mean 2.17604  rms 5.6212554
+[14:13:04] loaded T22  mean 1.1052139  rms 5.5872
+[14:13:08] loaded T33  mean 0.69775057  rms 5.5023084
+[14:13:12] loaded T12  mean -0.034011632  rms 3.2494698
+[14:13:16] loaded T13  mean -0.8235191  rms 3.2861135
+[14:13:21] loaded T23  mean -0.12772079  rms 3.2650523
+[14:13:25] loaded 6 components (cropped to 1024^3) in 30 s; mean trace 3.979, rms trace 12.538
+[14:13:35] R_L(1e6 Msun) = 12.3427 kpc/h = 6.32 cells; k_eff = 202.5 h/Mpc; Deff(z=15) = 0.0749 (D_LCDM(15) = 0.0796), Deff(z=17.5) = 0.0649, Deff(z=0) = 0.9282
+[14:13:37] collapse table ready
+[14:13:37] ladder: 37 radii, 3.0 .. 47.546795773833395 cells
+[14:14:18]   R = 92.8648 kpc/h (47.5 cells)  Q = 64  rms delta_R (patch) = 6.149  mean = 3.979  candidates 25
+[14:14:18]   R = 86.0039 kpc/h (44.0 cells)  Q = 64  rms delta_R (patch) = 6.244  mean = 3.979  candidates 36
+[14:14:18]   R = 79.6498 kpc/h (40.8 cells)  Q = 64  rms delta_R (patch) = 6.34  mean = 3.979  candidates 46
+[14:14:22]   R = 73.7652 kpc/h (37.8 cells)  Q = 128  rms delta_R (patch) = 6.438  mean = 3.979  candidates 71
+[14:14:22]   R = 68.3153 kpc/h (35.0 cells)  Q = 128  rms delta_R (patch) = 6.537  mean = 3.979  candidates 89
+[14:14:22]   R = 63.2681 kpc/h (32.4 cells)  Q = 128  rms delta_R (patch) = 6.638  mean = 3.979  candidates 113
+[14:14:26]   R = 58.5938 kpc/h (30.0 cells)  Q = 128  rms delta_R (patch) = 6.74  mean = 3.979  candidates 153
+[14:14:26]   R = 54.2648 kpc/h (27.8 cells)  Q = 128  rms delta_R (patch) = 6.844  mean = 3.979  candidates 207
+[14:14:26]   R = 50.2556 kpc/h (25.7 cells)  Q = 128  rms delta_R (patch) = 6.948  mean = 3.979  candidates 278
+[14:14:29]   R = 46.5427 kpc/h (23.8 cells)  Q = 128  rms delta_R (patch) = 7.054  mean = 3.979  candidates 351
+[14:14:29]   R = 43.1040 kpc/h (22.1 cells)  Q = 128  rms delta_R (patch) = 7.161  mean = 3.979  candidates 461
+[14:14:29]   R = 39.9195 kpc/h (20.4 cells)  Q = 128  rms delta_R (patch) = 7.268  mean = 3.979  candidates 574
+[14:14:34]   R = 36.9702 kpc/h (18.9 cells)  Q = 256  rms delta_R (patch) = 7.377  mean = 3.979  candidates 964
+[14:14:34]   R = 34.2388 kpc/h (17.5 cells)  Q = 256  rms delta_R (patch) = 7.487  mean = 3.979  candidates 1226
+[14:14:34]   R = 31.7092 kpc/h (16.2 cells)  Q = 256  rms delta_R (patch) = 7.597  mean = 3.979  candidates 1560
+[14:14:39]   R = 29.3664 kpc/h (15.0 cells)  Q = 256  rms delta_R (patch) = 7.708  mean = 3.979  candidates 2010
+[14:14:39]   R = 27.1968 kpc/h (13.9 cells)  Q = 256  rms delta_R (patch) = 7.82  mean = 3.979  candidates 2598
+[14:14:39]   R = 25.1875 kpc/h (12.9 cells)  Q = 256  rms delta_R (patch) = 7.932  mean = 3.979  candidates 3238
+[14:14:44]   R = 23.3266 kpc/h (11.9 cells)  Q = 256  rms delta_R (patch) = 8.045  mean = 3.979  candidates 4007
+[14:14:44]   R = 21.6032 kpc/h (11.1 cells)  Q = 256  rms delta_R (patch) = 8.159  mean = 3.979  candidates 4947
+[14:14:44]   R = 20.0071 kpc/h (10.2 cells)  Q = 256  rms delta_R (patch) = 8.273  mean = 3.979  candidates 6088
+[14:14:53]   R = 18.5290 kpc/h (9.5 cells)  Q = 512  rms delta_R (patch) = 8.388  mean = 3.979  candidates 10281
+[14:14:54]   R = 17.1600 kpc/h (8.8 cells)  Q = 512  rms delta_R (patch) = 8.504  mean = 3.979  candidates 12885
+[14:14:55]   R = 15.8922 kpc/h (8.1 cells)  Q = 512  rms delta_R (patch) = 8.62  mean = 3.979  candidates 16027
+[14:15:04]   R = 14.7181 kpc/h (7.5 cells)  Q = 512  rms delta_R (patch) = 8.737  mean = 3.979  candidates 19824
+[14:15:05]   R = 13.6307 kpc/h (7.0 cells)  Q = 512  rms delta_R (patch) = 8.854  mean = 3.979  candidates 24703
+[14:15:06]   R = 12.6236 kpc/h (6.5 cells)  Q = 512  rms delta_R (patch) = 8.972  mean = 3.979  candidates 30451
+[14:15:16]   R = 11.6910 kpc/h (6.0 cells)  Q = 512  rms delta_R (patch) = 9.09  mean = 3.979  candidates 37362
+[14:15:17]   R = 10.8272 kpc/h (5.5 cells)  Q = 512  rms delta_R (patch) = 9.209  mean = 3.979  candidates 45881
+[14:15:18]   R = 10.0273 kpc/h (5.1 cells)  Q = 512  rms delta_R (patch) = 9.328  mean = 3.979  candidates 56549
+[14:16:07]   R = 9.2865 kpc/h (4.8 cells)  Q = 1024  rms delta_R (patch) = 9.448  mean = 3.979  candidates 94381
+[14:16:15]   R = 8.6004 kpc/h (4.4 cells)  Q = 1024  rms delta_R (patch) = 9.568  mean = 3.979  candidates 116851
+[14:16:24]   R = 7.9650 kpc/h (4.1 cells)  Q = 1024  rms delta_R (patch) = 9.688  mean = 3.979  candidates 143636
+[14:17:22]   R = 7.3765 kpc/h (3.8 cells)  Q = 1024  rms delta_R (patch) = 9.808  mean = 3.979  candidates 176599
+[14:17:31]   R = 6.8315 kpc/h (3.5 cells)  Q = 1024  rms delta_R (patch) = 9.929  mean = 3.979  candidates 216726
+[14:17:41]   R = 6.3268 kpc/h (3.2 cells)  Q = 1024  rms delta_R (patch) = 10.05  mean = 3.979  candidates 265868
+[14:18:11]   R = 5.8594 kpc/h (3.0 cells)  Q = 1024  rms delta_R (patch) = 10.17  mean = 3.979  candidates 325672
+[14:18:11] scan done: 320 s total (fft 189 s, kernels 53 s), 1622738 candidates; GPU peak used 38.4 GiB
+[14:18:13] wrote scan13c.h5

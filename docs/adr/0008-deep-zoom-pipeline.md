@@ -898,6 +898,14 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 3. Build the 4-tier zoom (level 25 fine) with the region from the predicted infall plus a buffer and the R_f ≥ 2.6 R_L rule.
 4. Freeze criteria, run, and analyse.
 
+### P13c result (2026-11-15, `docs/zoomlpt/reports/P13c_minihalo.md`; criteria frozen in `P13c_criteria_frozen.md` before any BlockAMR step)
+**Target:** found by the P13a finder (barrier 0.8) on the non-periodic P13b search patch (stored T_ij smoothed with the top-hat, face-masked): M_p = 1.07e6 Msun, nu = 2.91 (universe sigma), finder z_c = 16.3, isolated, conditional environment z = -0.2; 6 of 210 candidates in the mass/nu/z_c window are isolated. Infall region from the finder plus the linear external tide (without it the region is 27 % too small).
+**Layout:** R_f = 1.2 max(3 R_L, p99) = 3.60 R_L; R_T = 27.6 R_L from the LAST crossing of the scale-matched r_tau profile (the profile is non-monotonic: the first crossing, 4.4 R_L, is meaningless; deviation from the ADR wording recorded); 5 tiers (levels 25..21), 6.94e6 particles, NB = 192; J = 6 fails the S6 tile rule (0.51), J = 4 and 5 pass.
+**Run:** 436 steps, 0.69 GPU-h, 25.6 GiB (preparation 0.41 GPU-h). **Frozen criteria all pass except <g'>/|g_f| = 1.0e-2 (4e-3; failure stated beforehand).** Zero coarse particles within 3 R_200 at all outputs; the frame check passes without the zero-mean option (2.4e-3 R_T).
+**Halo (z = 15):** M_200m = M_FoF = 1.46e6 Msun, R_200 = 2.39 comoving kpc/h, 98.8k particles; patch collapse (178 rho_m inside the half-mass radius) at z = 17.2; **not relaxed** (c/a = 0.28, centre offset 0.10 R_200, NFW chi2/dof ~ 80): no concentration. The profile is converged between two force resolutions (finest cell 0.122 and 0.244 kpc/h) only for r >= 0.40 kpc/h = 0.17 R_200, slope 1.43 there; inside, the density depends on the finest cell by factors 2-6, and the Power et al. radius (0.078 kpc/h) is smaller than the finest cell, so it is not the limit. No inner slope or cusp statement is possible; no second mass resolution was made.
+**Finder vs simulation:** mass within 37 % (M_200m reaches M_p at z = 15), infall region recall 0.88 and Jaccard 0.64, z_c 16.3 against the simulated 17.2.
+**Findings:** the cost test at a_start underestimates the late step cost by ~10x (dynamic refinement); gate at collapse next time. A z_end of ~10 (table valid to D_max = 0.105) is needed to study a relaxed halo.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.

@@ -1,0 +1,31 @@
+[16:14:01] S1 IDENTITY a_start: <p'>/|p_f| = 4.373e-15  <g'>/|g_f| = 1.020e-02  (|p_f| = 1.7378e-03 |g_f| = 4.3578e-02 |<g'>| = 4.444e-04)
+[16:14:02] HybridZoom: 6936252 particles, tiers [3541632, 1617384, 942121, 551222, 283893], NB 192, L_dom 1.5000e+00 (119 R_L), h_top 7.812e-03, static levels 4 + dynamic 1 (finest cell 2.4414e-04 = 0.0193 R_L), live blocks [13824, 872, 1096, 1774, 3232, 0], setup 46.0 s, Phi_ext footprint R_union 2.359e-01 / R_valid 5.558e-01 (ratio 0.425)
+[16:14:04] S6 refinement restriction at a_start: tier-j particles in too-fine tiles: frac per tier [0.0, 0.0, 0.0, 0.0, 0.0003] (max 0.0003; gate 0.02); count [0, 0, 0, 0, 75]
+[16:14:05] core (tier 0, Lagrangian s < R_L): 72264 particles; tier 0: 3541632
+[16:14:08] run: a 0.004975 -> 0.062500 (z 200.0 -> 15.00), outputs z = [30.0, 25.0, 20.0, 18.0, 17.0, 16.0, 15.0], ETA 0.050 dlna in [2.0e-04, 2.0e-02], dynamic dthresh 1.953e-03 (8 tier-0 particle masses per cell)
+[16:14:26]   step 25 a=0.00820 z=120.91 dlna=0.0200 rho10=1.45e+00  0.696 s/step (avg last 25: 0.692)  wall 18 s, GPU 4.5 GiB
+[16:14:42]   step 50 a=0.01352 z=72.94 dlna=0.0200 rho10=1.89e+00  0.627 s/step (avg last 25: 0.642)  wall 34 s, GPU 4.5 GiB
+[16:15:03]   step 75 a=0.02167 z=45.15 dlna=0.0200 rho10=3.15e+00  0.818 s/step (avg last 25: 0.737)  wall 55 s, GPU 4.5 GiB
+[16:15:50]   step 100 a=0.03116 z=31.09 dlna=0.0140 rho10=1.05e+01  2.165 s/step (avg last 25: 1.752)  wall 102 s, GPU 4.9 GiB
+[16:16:01] SNAPSHOT z=30.00 step 104: core r_h 5.447e-03 (0.431 R_L) r10 2.518e-03 rho10 1.261e+01 ; CoM-x_c = 1.133e-03 R_T (S5 gate 0.02) ; mass drift -2.26e-09 ; u in [0.2769, 0.7250] ; live blocks [13824, 876, 1197, 2412, 5590, 2652] ; Phi_ext footprint ratio 0.425
+[16:16:49]   step 125 a=0.03831 z=25.10 dlna=0.0061 rho10=4.53e+01  2.477 s/step (avg last 25: 2.142)  wall 161 s, GPU 7.5 GiB
+[16:16:51] SNAPSHOT z=25.00 step 126: core r_h 4.472e-03 (0.354 R_L) r10 1.644e-03 rho10 4.527e+01 ; CoM-x_c = 1.398e-03 R_T (S5 gate 0.02) ; mass drift -3.47e-09 ; u in [0.2783, 0.7234] ; live blocks [13824, 893, 1305, 2725, 7078, 6299] ; Phi_ext footprint ratio 0.457
+[16:17:41]   step 150 a=0.04254 z=22.51 dlna=0.0032 rho10=1.61e+02  1.800 s/step (avg last 25: 2.014)  wall 213 s, GPU 8.6 GiB
+[16:18:37]   step 175 a=0.04537 z=21.04 dlna=0.0023 rho10=3.32e+02  1.979 s/step (avg last 25: 2.193)  wall 269 s, GPU 8.9 GiB
+[16:19:26] SNAPSHOT z=20.00 step 198: core r_h 3.038e-03 (0.241 R_L) r10 8.225e-04 rho10 3.616e+02 ; CoM-x_c = 1.785e-03 R_T (S5 gate 0.02) ; mass drift -9.41e-09 ; u in [0.2804, 0.7208] ; live blocks [13824, 895, 1400, 3003, 8104, 10188] ; Phi_ext footprint ratio 0.457
+[16:19:29]   step 200 a=0.04783 z=19.91 dlna=0.0022 rho10=3.62e+02  1.552 s/step (avg last 25: 2.003)  wall 321 s, GPU 10.1 GiB
+[16:20:18]   step 225 a=0.05041 z=18.84 dlna=0.0020 rho10=4.14e+02  2.701 s/step (avg last 25: 1.940)  wall 370 s, GPU 11.2 GiB
+[16:21:03] SNAPSHOT z=18.00 step 250: core r_h 2.160e-03 (0.171 R_L) r10 6.566e-04 rho10 7.107e+02 ; CoM-x_c = 2.001e-03 R_T (S5 gate 0.02) ; mass drift -1.41e-08 ; u in [0.2816, 0.7194] ; live blocks [13824, 958, 1474, 3159, 8492, 11432] ; Phi_ext footprint ratio 0.493
+[16:21:03]   step 250 a=0.05263 z=18.00 dlna=0.0015 rho10=7.11e+02  1.592 s/step (avg last 25: 1.749)  wall 416 s, GPU 12.2 GiB
+[16:21:48]   step 275 a=0.05450 z=17.35 dlna=0.0013 rho10=9.89e+02  1.549 s/step (avg last 25: 1.780)  wall 460 s, GPU 12.2 GiB
+[16:22:16] SNAPSHOT z=17.00 step 291: core r_h 1.738e-03 (0.138 R_L) r10 5.480e-04 rho10 1.222e+03 ; CoM-x_c = 2.129e-03 R_T (S5 gate 0.02) ; mass drift -2.36e-08 ; u in [0.2821, 0.7185] ; live blocks [13824, 958, 1477, 3165, 8606, 11992] ; Phi_ext footprint ratio 0.493
+[16:22:32]   step 300 a=0.05611 z=16.82 dlna=0.0011 rho10=1.59e+03  1.389 s/step (avg last 25: 1.703)  wall 504 s, GPU 12.6 GiB
+[16:23:16]   step 325 a=0.05744 z=16.41 dlna=0.0009 rho10=2.16e+03  2.820 s/step (avg last 25: 1.737)  wall 548 s, GPU 12.6 GiB
+[16:23:53]   step 350 a=0.05871 z=16.03 dlna=0.0009 rho10=2.10e+03  1.214 s/step (avg last 25: 1.469)  wall 585 s, GPU 12.6 GiB
+[16:23:59] SNAPSHOT z=16.00 step 353: core r_h 1.470e-03 (0.116 R_L) r10 4.724e-04 rho10 1.909e+03 ; CoM-x_c = 2.273e-03 R_T (S5 gate 0.02) ; mass drift -3.05e-08 ; u in [0.2825, 0.7175] ; live blocks [13824, 958, 1472, 3251, 8747, 12413] ; Phi_ext footprint ratio 0.493
+[16:24:33]   step 375 a=0.06014 z=15.63 dlna=0.0011 rho10=1.46e+03  1.210 s/step (avg last 25: 1.520)  wall 625 s, GPU 13.1 GiB
+[16:25:08]   step 400 a=0.06189 z=15.16 dlna=0.0012 rho10=1.28e+03  1.103 s/step (avg last 25: 1.393)  wall 660 s, GPU 13.1 GiB
+[16:25:23] SNAPSHOT z=15.00 step 409: core r_h 1.297e-03 (0.103 R_L) r10 5.279e-04 rho10 1.368e+03 ; CoM-x_c = 2.436e-03 R_T (S5 gate 0.02) ; mass drift -3.02e-08 ; u in [0.2831, 0.7163] ; live blocks [13824, 958, 1478, 3240, 8857, 12566] ; Phi_ext footprint ratio 0.493
+[16:25:24] RUN steps=409 (this run 409), wall 675.3 s, mean 1.590 s/step (median 1.493, last 20 mean 1.405), last a=0.06250 z=15.000, GPU mem 13.15 GiB
+[16:25:24] S2(b) grid mass drift max |M/M0-1| = 4.78e-08 (gate 1e-4) ; S3 u range [0.2831, 0.7163], non-finite 0 ; frame |x_c(hz) - table| = 2.04e-12
+[16:25:25] tier-in-too-fine-tile at the end (reported): frac per tier [0.776, 0.466, 0.153, 0.096, 0.129]

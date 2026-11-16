@@ -21,7 +21,7 @@ def Omz(z): return Om * (1 + z) ** 3 / E2(z)
 
 def fof(x, link, minn=20):
     """friends-of-friends of points x (n,3) with linking length `link`; returns labels (-1 for unlinked/small) and group sizes"""
-    t = cKDTree(x); cnt = t.query_ball_point(x, link, return_length=True, workers=-1)
+    t = cKDTree(x); cnt = t.query_ball_point(x, link, return_length=True, workers=16)
     sel = np.where(cnt >= 2)[0]
     if len(sel) == 0: return np.full(len(x), -1), []
     ts = cKDTree(x[sel]); pr = ts.query_pairs(link, output_type="ndarray")
@@ -38,6 +38,13 @@ def shrinking_sphere(x, w, c0, r0, frac=0.9, nmin=200):
         if m.sum() < nmin: break
         c = np.average(x[m], axis=0, weights=w[m]); r *= frac
     return c, r
+
+def so_index(rho, D, nmin=200):
+    """spherical-overdensity index: the FIRST index >= nmin (enclosed particles) at which the mean enclosed density drops below D after having been above it (robust to neighbours at larger radius); None if never above"""
+    r = rho[nmin:]
+    if len(r) == 0 or not (r >= D).any(): return None
+    j0 = int(np.argmax(r >= D)); below = np.where(r[j0:] < D)[0]
+    return nmin + j0 + (int(below[0]) - 1 if len(below) else len(r) - j0 - 1)
 
 def load_snap(path, tier0_only=False):
     with h5py.File(path, "r") as h:
@@ -76,9 +83,9 @@ def analyse_full(path):
     d = np.linalg.norm(x - c, axis=1); o = np.argsort(d); ds = d[o]; cm = np.cumsum(w[o]); rho = cm / (4 / 3 * np.pi * np.maximum(ds, 1e-12) ** 3) / RHOM
     out = {"z": z, "a": s["a"], "nfof": int(len(sz)), "fof_N": int(sz[gp]), "fof_M_hMsun": float(sz[gp] * mp0), "fof_M_Msun": float(sz[gp] * mp0 / hh), "fof_largest_N": int(sz[main]), "centre": c.tolist(), "centre_shrink_final_r": float(rs)}
     for lbl, Dl in (("200m", 200.0), ("178m", 178.0), ("200c", 200.0 / Omz(z))):
-        ok = np.where((rho >= Dl) & (ds > 20 * d0))[0]
-        if len(ok) == 0: out["R" + lbl] = None; continue
-        i = ok[-1]; out["R" + lbl] = float(ds[i]); out["M" + lbl + "_hMsun"] = float(cm[i]); out["M" + lbl + "_Msun"] = float(cm[i] / hh)
+        i = so_index(rho, Dl)
+        if i is None: out["R" + lbl] = None; continue
+        out["R" + lbl] = float(ds[i]); out["M" + lbl + "_hMsun"] = float(cm[i]); out["M" + lbl + "_Msun"] = float(cm[i] / hh)
     R200 = out.get("R200m")
     if R200:
         for f, nm in ((1.0, "R200"), (2.0, "2R200"), (3.0, "3R200")):
@@ -100,7 +107,7 @@ for p in full:
           out.get("ncoarse_R200"), out.get("ncoarse_2R200"), out["min_dist_coarse_kpc"], out.get("min_dist_coarse_over_R200", np.nan)))
 
 # fine (tier-0 only) snapshots: mass history, collapse redshift of the finder patch
-fine = sorted(glob.glob(os.path.join(rd, "fine_z*.h5")), reverse=True) + [f for f in full]
+fine = sorted(glob.glob(os.path.join(rd, "fine_z*.h5")), reverse=True)
 hist = []
 tier0_ids = np.where(tier_i == 0)[0]
 for p in sorted(set(fine), key=lambda q: -float(h5py.File(q, "r").attrs["z"])):
@@ -121,8 +128,7 @@ for p in sorted(set(fine), key=lambda q: -float(h5py.File(q, "r").attrs["z"])):
     c, rs = shrinking_sphere(x[mem], w[mem], np.average(x[mem], axis=0), np.max(np.linalg.norm(x[mem] - np.average(x[mem], axis=0), axis=1)))
     # M200 from tier-0 particles (valid while uncontaminated; checked at the full snapshots)
     d = np.linalg.norm(x - c, axis=1); o = np.argsort(d); ds = d[o]; cm = np.arange(1, len(ds) + 1) * mp0; rho = cm / (4 / 3 * np.pi * np.maximum(ds, 1e-12) ** 3) / RHOM
-    ok = np.where((rho >= 200) & (ds > 20 * d0))[0]
-    M200 = cm[ok[-1]] if len(ok) else np.nan; R200 = ds[ok[-1]] if len(ok) else np.nan
+    i = so_index(rho, 200.0); M200 = cm[i] if i is not None else np.nan; R200 = ds[i] if i is not None else np.nan
     # collapse of the finder patch: 50 % mass radius of the patch particles about their own centre
     xp = x[kp]; cp, _ = shrinking_sphere(xp, np.ones(len(xp)), np.median(xp, axis=0), 2 * np.max(np.linalg.norm(xp - np.median(xp, axis=0), axis=1)), frac=0.9, nmin=len(xp) // 4)
     dp = np.sort(np.linalg.norm(xp - cp, axis=1)); rh = dp[len(dp) // 2]; rho_h = 0.5 * len(dp) * mp0 / (4 / 3 * np.pi * rh ** 3) / RHOM

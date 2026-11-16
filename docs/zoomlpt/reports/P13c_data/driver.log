@@ -1,0 +1,42 @@
+== prepare13 /zpool/nvme/data/tabel_scratch/deepzoom/p13c/prep target q = [14432.3388671875, 2691.4873046875, 364.5009765625] nu = 2.910540057602332 R_L = 0.012623640761905568 z_end = 15.0
+transfer: sigma_8conf(z=200 amplitude) 5.412313e-03 -> sigma_8 key inside 0.853824 (Din 0.00633891); outside k_c 4.9087e-02 h/Mpc sigma_8 key 0.155858 ; CLASS kmax 2.617e+04
+law (all-matter ODE, rank 2): D_eff(kref=6434): a0 6.33891e-03 -> z=15 7.34803e-02 (x11.59); err vs CLASS delta_m 2.73e-01 (physics: baryon pressure, two-fluid)
+layout: 5 tiers, lmax 25 dx_f 4.8828e-04 (25.85 cells/R_L), R_f 3.60 R_L, design R_T 33.0 R_L, h_top 7.8125e-03 = 0.6 R_L (NB 224, L_dom 1.7500e+00), E_f 5.568 R_L, MUSIC padding 67, 2*G[2] = 4288.0 (<= L/2 = 8192)
+MUSIC inside   487.7 s
+[time] music_inside: 498.3 s
+finest patch centre offset from the target: [0.0, 0.0, 0.0] h^-1Mpc = [0.0, 0.0, 0.0] finest cells; levels 9..25
+[time] rtau: 6.5 s
+r_tau variants [R_L]: scale-matched D: first crossing 4.4, LAST crossing 27.7 (USED) ; fine-Nyquist D: first 4.3, last 26.5 ; max y beyond the last crossing out to 8 R_T0: 0.398
+r_tau(0.40, z_end=15) on the embedded field (last crossing, scale-matched D) = 3.4907e-01 h^-1Mpc = 27.7 R_L (design R_T = 33.0 R_L); D_eff(Nyquist)(z_end)/D_eff(z_start) = 11.592
+stage rtau done
+== prepare13 /zpool/nvme/data/tabel_scratch/deepzoom/p13c/prep target q = [14432.3388671875, 2691.4873046875, 364.5009765625] nu = 2.910540057602332 R_L = 0.012623640761905568 z_end = 15.0
+transfer: sigma_8conf(z=200 amplitude) 5.412313e-03 -> sigma_8 key inside 0.853824 (Din 0.00633891); outside k_c 4.9087e-02 h/Mpc sigma_8 key 0.155858 ; CLASS kmax 2.617e+04
+law (all-matter ODE, rank 2): D_eff(kref=6434): a0 6.33891e-03 -> z=15 7.34803e-02 (x11.59); err vs CLASS delta_m 2.73e-01 (physics: baryon pressure, two-fluid)
+layout: 5 tiers, lmax 25 dx_f 4.8828e-04 (25.85 cells/R_L), R_f 3.60 R_L, design R_T 33.0 R_L, h_top 7.8125e-03 = 0.6 R_L (NB 224, L_dom 1.7500e+00), E_f 5.568 R_L, MUSIC padding 67, 2*G[2] = 4288.0 (<= L/2 = 8192)
+MUSIC inside   0.6 s (cached)
+[time] music_inside: 11.8 s
+finest patch centre offset from the target: [0.0, 0.0, 0.0] h^-1Mpc = [0.0, 0.0, 0.0] finest cells; levels 9..25
+[time] rtau: 6.8 s
+r_tau variants [R_L]: scale-matched D: first crossing 4.4, LAST crossing 27.7 (USED) ; fine-Nyquist D: first 4.3, last 26.5 ; max y beyond the last crossing out to 8 R_T0: 0.398
+r_tau(0.40, z_end=15) on the embedded field (last crossing, scale-matched D) = 3.4907e-01 h^-1Mpc = 27.7 R_L (design R_T = 33.0 R_L); D_eff(Nyquist)(z_end)/D_eff(z_start) = 11.592
+FINAL R_T = r_tau = 27.60 R_L (3.4841e-01 h^-1Mpc); R_S = 5.7140e-01 (45.3 R_L), taper t = 3.125e-02, Rcov = 47.1 R_L, NB 192, L_dom 1.5000e+00 (119 R_L); tier boundaries [R_L]: 3.6 6.0 10.0 16.6 27.6
+level  rin[R_L]  rout[R_L]  : 25:0.0/3.6  24:3.6/6.0  23:6.0/10.0  22:10.0/16.6  21:16.6/47.1  20:47.1/111.9  19:111.9/223.5  18:223.5/446.8  17:446.8/893.4  16:893.4/1786.6  15:1786.6/3572.9  14:3572.9/7145.6  13:7145.6/14290.9  12:14290.9/28581.5  11:28581.5/57162.8  10:57162.8/114325.4  9:114325.4/NaN
+rules: tier_shell_check OK (ok = true, min_width = 0.030175258937940104, required = 0.00830078125)
+rules: coarse_tile_check OK (ok = true, R_union = 0.17044510674286004, R_valid = 0.5401464754468936)
+rules: ext_validity_check OK (ok = true, R_union = 0.10825317547305482, R_valid = 0.5557714754468936)
+rule R_f >= 2.6 R_L: R_f = 3.60 R_L OK ; marg_fac = 3 ; B = 8
+[time] deepdisp_in: 698.9 s
+inside sources: 7067983 cells in s < 30 R_L
+MUSIC outside  464.7 s
+[time] music_outside: 469.6 s
+[time] deepdisp_out: 609.6 s
+outside sources: 173617340 elements, tiling err 0.00e+00 (sum V / L^3 - 1); per level own cells: [133814057, 2825686, 2825723, 2826271, 2825003, 2826102, 2826757, 2826805, 2827700, 2829606, 2833591, 3005383, 1872297, 551222, 942121, 1617384, 3541632]
+max used/inscribed over levels: 0.699 
+bulk psi (out - in): [5.71 5.48 1.02; 0.827 0.795 0.465; -13.1 -12.6 -2.23]
+nested_setup info: (n_total = 173617340, n_N = 6936252, n_S = 1405427, n_inner = 74485033, n_rem = 104569925, per_level_own = [133814057, 2825686, 2825723, 2826271, 2825003, 2826102, 2826757, 2826805, 2827700, 2829606, 2833591, 3005383, 1872297, 551222, 942121, 1617384, 3541632], per_level_S = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1405427, 0, 0, 0, 0], per_level_inner = [42754500, 2825686, 2825723, 2826271, 2825003, 2826102, 2826757, 2826805, 2827700, 2829606, 2833591, 3005383, 451906, 0, 0, 0, 0], per_level_rem = [104569925, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], n_rem_nonroot = 0, tiling_err = 0.0)
+zone S: R_S = 5.7140e-01, table valid to D_max = 0.10468 ; D(z_end) = 0.07348 -> D_run = 0.07363 (z = 14.97)
+S2(a) partition: 6936252 particles = table zone-N elements, sum V ratio - 1 = 0.00e+00
+particles per tier: t0:3541632 t1:1617384 t2:942121 t3:551222 t4:283893 ; total 6936252 ; |p_f0| 3.885e-03
+[time] table: 124.3 s
+table: D in [0.00615, 0.07363], shell 1405427 elements (order 3)
+PREP DONE in 2186.1 s wall (0.61 h)
