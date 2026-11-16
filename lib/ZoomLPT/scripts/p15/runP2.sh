@@ -5,5 +5,5 @@ export JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB P14_FRAME=dyn P14_CKPT_EVERY=100 FFTW_
 D=/zpool/nvme/data/tabel_scratch/deepzoom/p15; cd $(dirname $0)
 ND=${1:-1}; TAG=${2:-runN1}
 nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && { echo "GPU busy"; exit 1; }
-P13C_NDYN=$ND P15_MOVIE=$D/movie2_ndyn$ND $HOME/.juliaup/bin/julia -t 8 --project=../p10 run15.jl $D/prep 0 $TAG > $D/prep/$TAG.out 2>&1
+P13C_NDYN=$ND P15_MOVIE=${P15_MOVIE_DIR-$D/movie2_ndyn$ND} $HOME/.juliaup/bin/julia -t 8 --project=../p10 run15.jl $D/prep 0 $TAG > $D/prep/$TAG.out 2>&1
 echo DONE > $D/prep/$TAG.done

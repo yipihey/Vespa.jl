@@ -1,0 +1,6 @@
+R_f = 59.080 kpc/h = 4.680 R_L ; R_200 = 3.368 kpc/h
+within 1 R200: N=275006, max |q|/R_f = 0.936 (4.382 R_L), 99.9% 0.896 R_f, tier>=1: 0
+within 2 R200: N=453325, max |q|/R_f = 1.487 (6.959 R_L), 99.9% 1.346 R_f, tier>=1: 1075
+within 3 R200: N=710614, max |q|/R_f = 1.552 (7.263 R_L), 99.9% 1.465 R_f, tier>=1: 8097
+nearest tier>=1 particle: 1.231 R200 ; tier>=1 |q|_min = 4.726 R_L = 1.010 R_f
+tier>=1 within 3 R200: 8097, their |q|: min 1.011 R_f, median 1.233 R_f
