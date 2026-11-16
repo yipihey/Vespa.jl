@@ -362,7 +362,7 @@ function _dyn_external_accel!(hz, d::DynFrame, D)
         return [-al[4], -al[2], -al[3]]                         # g = −∇(a₁,₋₁ y + a₁₀ z + a₁₁ x)
     end
     wsum = sum(Float64, hz.mass)
-    return [hz.L * sum(Float64, a .* hz.mass) / wsum for a in (hz.ax, hz.ay, hz.az)]
+    return [hz.L * mapreduce((u, v) -> Float64(u) * Float64(v), +, a, hz.mass) / wsum for a in (hz.ax, hz.ay, hz.az)]      # Float64 products and sums (no Float32 temporary)
 end
 
 const _MEANACC = IdDict{Any,Bool}()

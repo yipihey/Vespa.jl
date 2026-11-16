@@ -12,7 +12,7 @@ for (lev, Rf, lab) in ((25, Rf0, "P13c (level 25)"), (26, Rf0, "level 26, same R
         try
             lay = ZL.many_level_layout(; R_f = Rf, R_T = RT, dx_f = L / 2.0^lev, L, R_L = RL, levelmin = 9, w_factor = 0.64, n_tiers = J)
             @printf("%-60s J=%d lmax %d levels %d..%d particles %.3e (m_p %.2f Msun)  h_top %.3f kpc/h  NB %d  L_dom %.3f  tiers n = %s\n", lab, J, lay.lmax, lay.lowest_tier_level, lay.lmax, lay.n_total, RHO_M * lay.dx_f^3 / H13, lay.h_top * 1e3, lay.NB, lay.L_dom,
-                    string([round(t.n / 1e6, digits = 2) for t in lay.tiers]))
+                    string([round(t.n_part / 1e6, digits = 2) for t in lay.tiers]))
         catch e
             @printf("%-60s J=%d: %s\n", lab, J, first(split(sprint(showerror, e), '\n')))
         end
