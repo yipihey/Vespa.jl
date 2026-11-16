@@ -185,13 +185,17 @@ One force evaluation at scale factor `a`: frame update, topgrid source, isolated
 function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier
     D, xcq, pf, gf, dq = _frame(sp, a)
-    Wn = _window(hz, xcq)
+    dyn = get(_DYNFRAME, hz, nothing)                      # P14 (opt-in): dynamic frame; the window and the frame momentum follow the integrated frame, the expansion centre stays at the table's x_c(D)
+    xwin = dyn === nothing ? xcq : Tuple(dyn.xd)
+    pwin = dyn === nothing ? pf : Tuple(dyn.pd)
+    Wn = _window(hz, xwin)
     if hz.mode === :cells && any(Wn .!= hz.Wq)
         sh = (hz.Wq .- Wn) ./ L
         shift_particles!(parts, sh)
     end
-    hz.Wq .= Wn; hz.xcq .= xcq; hz.pf .= pf; hz.D = D
-    hz.W .= hz.q_c .+ Wn; hz.xc .= hz.q_c .+ collect(Float64.(xcq))                     # absolute: bookkeeping only
+    hz.Wq .= Wn; hz.xcq .= xwin; hz.pf .= pwin; hz.D = D
+    dyn === nothing || (dyn.xtab .= collect(Float64.(xcq)))
+    hz.W .= hz.q_c .+ Wn; hz.xc .= hz.q_c .+ collect(Float64.(xwin))                     # absolute: bookkeeping only
     push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
     push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
     cb = ((xcq[1] - Wn[1]) / L, (xcq[2] - Wn[2]) / L, (xcq[3] - Wn[3]) / L)
@@ -263,7 +267,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         gather_accel_particles!(hier, parts, hz.ax, hz.ay, hz.az; lmax_dm = amr ? hz.amr_levels : 0, order = hz.gradient === :fd4amr ? 4 : 2)
     end
     tiers !== nothing && tiers.nsoft > 0 && _tier_gather!(hz, tiers, amr)
-    if hz.mode === :frame
+    if hz.mode === :frame && dyn === nothing
         hz.ax .+= Float32(gf[1] / L); hz.ay .+= Float32(gf[2] / L); hz.az .+= Float32(gf[3] / L)
     end
     pd = get(_PERDIP, hz, nothing)
@@ -275,6 +279,11 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         gd = pd.coef .* p ./ pd.L_box^3
         hz.ax .+= Float32(gd[1] / L); hz.ay .+= Float32(gd[2] / L); hz.az .+= Float32(gd[3] / L)
     end
+    if dyn !== nothing           # P14: dynamic frame — the frame accelerates with the external force on the particle set (see `set_dynamic_frame!`)
+        g = _dyn_external_accel!(hz, dyn, D)
+        dyn.g .= g
+        hz.ax .-= Float32(g[1] / L); hz.ay .-= Float32(g[2] / L); hz.az .-= Float32(g[3] / L)
+    end
     if get(_MEANACC, hz, false)      # ADR-0008 P11 (opt-in): remove the net (mass-weighted mean) acceleration, so the particle set's centre of mass stays on the table frame (identity <g'> = 0 enforced)
         _zero_mean_accel!(hz.ax, hz.ay, hz.az, hz.mass)
     end
@@ -282,9 +291,83 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     return nothing
 end
 
+
+# ── P14: dynamic frame ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+mutable struct DynFrame
+    source::Symbol            # :gathered | :l1
+    xd::Vector{Float64}       # frame position relative to q_c (Float64, h^-1 Mpc)
+    pd::Vector{Float64}       # frame canonical momentum p_f (physical units)
+    g::Vector{Float64}        # external (frame) acceleration of the last force evaluation, physical (h^-1 Mpc units, as the table's g = -grad Phi_hat)
+    xtab::Vector{Float64}     # the table's frame x_c(D) at the last evaluation, relative to q_c: the multipole EXPANSION CENTRE (Phi_ext, hole and shell are defined about it)
+end
+const _DYNFRAME = IdDict{Any,Any}()
+
+"""
+    set_dynamic_frame!(hz; source = :gathered)
+
+Opt-in DYNAMIC frame (ADR-0008 P14).  The frame is one more KDK particle: it starts at the table frame `x_c(a0)`, `p_f(a0)` (which is the particles' mean position and momentum by construction of the ICs)
+and is kicked with the *external force on the particle set*, instead of the table's d²x_c/dt² (`frame_force`).  Each force evaluation the frame acceleration is
+
+* `source = :gathered` (default): the mass-weighted mean over all (= zone-N) particles of the gathered acceleration before any fictitious force (table l = 1 + zone-S net force + l ≥ 2 + hole + the
+  mesh's own self-force residual).  Then <g′> = 0 and <p′> = 0 hold to roundoff, and the frame IS the centre of mass of the particle set;
+* `source = :l1`: the table's own l = 1 field, g = −(a₁₁, a₁,₋₁, a₁₀)(D) (exactly the uniform external field the particles feel; the zone-S net force is ≈ 1e-7 of it and the mean of the l ≥ 2 tide over a
+  set centred on the frame vanishes to first order).  Then <g′> is the mesh's self/shell residual (≈ 1e-3 |g_f|), not zero.
+
+The window (box), the particle coordinates and the output follow the dynamic frame; the expansion centre of Φ_ext, the hole and the shell stays at the TABLE frame x_c(D) (the multipoles are defined
+about it), so the particles sit at `x′ + (x_dyn − x_c,table)` from it.  This differs from `set_zero_mean_accel!` (post hoc): that one subtracts the same mean acceleration but keeps the window and the
+momentum reference on the table frame, pinning the centre of mass to x_c(D) even if the modelled external force would move it; here the CoM follows the modelled force, the drift x_dyn − x_c(D) is a
+result (`dynamic_frame_state`), and the particles are evaluated at their true offset from the expansion centre.  Mutually exclusive with `set_zero_mean_accel!` and with `:cells` mode.
+"""
+function set_dynamic_frame!(hz::HybridZoom; source::Symbol = :gathered, xd0 = nothing, pd0 = nothing)
+    source in (:gathered, :l1) || error("set_dynamic_frame!: source must be :gathered or :l1")
+    hz.mode === :frame || error("set_dynamic_frame!: needs mode = :frame")
+    get(_MEANACC, hz, false) && error("set_dynamic_frame!: incompatible with set_zero_mean_accel!")
+    hz.nstep == 0 || error("set_dynamic_frame!: call before the first step")
+    # xd0 / pd0 (relative to q_c, physical): initial frame position and momentum, default the table's x_c(a0), p_f(a0).  For a RESTART from a run that used another frame, pass the particle set's mass-weighted
+    # mean position / momentum (x_c + <x′>, p_f + <p′>): the window and the particle coordinates are re-expressed about it so that <x′> = <p′> = 0 holds from the first step (true positions unchanged).
+    xt = copy(hz.xcq); pt = copy(hz.pf)
+    x0 = xd0 === nothing ? xt : Float64.(collect(xd0)); p0 = pd0 === nothing ? pt : Float64.(collect(pd0))
+    δx = x0 .- xt; δp = p0 .- pt
+    if any(!iszero, δx) || any(!iszero, δp)
+        P = hz.parts; L = hz.L
+        P.px .-= Float32(δx[1] / L); P.py .-= Float32(δx[2] / L); P.pz .-= Float32(δx[3] / L)
+        P.vx .-= Float32(δp[1] / L); P.vy .-= Float32(δp[2] / L); P.vz .-= Float32(δp[3] / L)
+        hz.Wq .+= δx
+    end
+    hz.xcq .= x0; hz.pf .= p0
+    _DYNFRAME[hz] = DynFrame(source, copy(x0), copy(p0), zeros(3), xt)
+    hz.acc_valid = false
+    return hz
+end
+
+"`(; xd, pd, xtab, drift, g)` of the dynamic frame (relative to q_c; `drift` = x_dyn − x_c,table), or `nothing`."
+function dynamic_frame_state(hz::HybridZoom)
+    d = get(_DYNFRAME, hz, nothing); d === nothing && return nothing
+    return (; xd = copy(d.xd), pd = copy(d.pd), xtab = copy(d.xtab), drift = d.xd .- d.xtab, g = copy(d.g))
+end
+
+# expansion centre relative to the window (box units): the table frame; for a dynamic frame the window follows the dynamic frame
+_expansion_cb(hz::HybridZoom) = (d = get(_DYNFRAME, hz, nothing); ntuple(c -> ((d === nothing ? hz.xcq[c] : d.xtab[c]) - hz.Wq[c]) / hz.L, 3))
+
+"Frame KDK half step: kick with g(a) (`kf` = 1.5 Ωm ∫da/(a²E)), then drift with the half-step momentum (`df` = ∫da/(a³E)): p += kf g, x += df p."
+function _dyn_kick_drift!(d::DynFrame, kf::Real, df::Real)
+    d.pd .+= kf .* d.g
+    d.xd .+= df .* d.pd
+    return d
+end
+
+function _dyn_external_accel!(hz::HybridZoom, d::DynFrame, D)
+    if d.source === :l1
+        al = hz.spec.alm_at(D)
+        return [-al[4], -al[2], -al[3]]                         # g = −∇(a₁,₋₁ y + a₁₀ z + a₁₁ x)
+    end
+    wsum = sum(Float64, hz.mass)
+    return [hz.L * sum(Float64, a .* hz.mass) / wsum for a in (hz.ax, hz.ay, hz.az)]
+end
+
 const _MEANACC = IdDict{Any,Bool}()
 "Opt-in: enforce <g'> = 0 (mass-weighted mean particle acceleration, frame force included) at every force evaluation.  Used when the table's l = 1 field and its frame force are inconsistent at the % level (DeepDisp smooth-part accuracy)."
-set_zero_mean_accel!(hz::HybridZoom, on::Bool = true) = (_MEANACC[hz] = on; hz.acc_valid = false; hz)
+set_zero_mean_accel!(hz::HybridZoom, on::Bool = true) = (on && haskey(_DYNFRAME, hz) && error("set_zero_mean_accel!: incompatible with the dynamic frame"); _MEANACC[hz] = on; hz.acc_valid = false; hz)
 function _zero_mean_accel!(ax, ay, az, mass)
     wsum = sum(Float64, mass)
     for a in (ax, ay, az)
@@ -304,10 +387,15 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     end
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
-    particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, k * sp.kick_factor(a, am))
-    particles_drift!(hz.hier, hz.parts, sp.drift_factor(a, a_next))
+    dyn = get(_DYNFRAME, hz, nothing)
+    kf1 = k * sp.kick_factor(a, am); df = sp.drift_factor(a, a_next)
+    particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+    dyn === nothing || _dyn_kick_drift!(dyn, kf1, df)             # the frame is a KDK particle: half kick with g(a), drift with the half-step momentum
+    particles_drift!(hz.hier, hz.parts, df)
     hybrid_compute_accel!(hz, a_next)
-    particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, k * sp.kick_factor(am, a_next))
+    kf2 = k * sp.kick_factor(am, a_next)
+    particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+    dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)                  # second half kick with g(a_next) (set by the force evaluation just made)
     hz.a = a_next
     return hz
 end

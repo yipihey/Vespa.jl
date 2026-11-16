@@ -329,7 +329,7 @@ end
 
 "`(; R_union, R_valid, ratio)` in h⁻¹Mpc: the refined level-1 union against the validity radius of Φ_ext; ratio > 1 means the refined-level forces are wrong."
 function ext_footprint_check(hz::HybridZoom)
-    cb = ntuple(c -> (hz.xcq[c] - hz.Wq[c]) / hz.L, 3)
+    cb = _expansion_cb(hz)
     Ru = (length(hz.hier.levels) > 1 && !isempty(hz.hier.levels[2].live)) ? refined_union_radius(hz.hier, cb) * hz.L : 0.0
     Rv = Float64(hz.spec.hole.rl) * hz.L
     return (; R_union = Ru, R_valid = Rv, ratio = Ru / Rv)
