@@ -194,6 +194,14 @@ end
 
 @testset "deepzoom P9: many_level_layout, tier_softening, merged_lattice_tiling" begin
     ZL = ZoomLPT
+    # P16 regression: the finest tier's r_out = R_f equals used_frac*G[end] analytically; rounding must not make the padding loop run away (P15, R_f = 59.0786 kpc/h)
+    let nbad = 0
+        for Rf in range(0.04, 0.07; length=400), lev in (25, 26)
+            try; ZL.many_level_layout(; R_f=Rf, R_T=0.3484124850285937, dx_f=16384.0 / 2.0^lev, L=16384.0, R_L=0.01262, levelmin=9, w_factor=0.64, n_tiers=lev == 25 ? 5 : 6); catch e; occursin("half the box", sprint(showerror, e)) && (nbad += 1); end
+        end
+        @test nbad == 0
+        @test ZL.many_level_layout(; R_f=0.0590786, R_T=0.3484124850285937, dx_f=16384.0 / 2.0^25, L=16384.0, R_L=0.01262, levelmin=9, w_factor=0.64, n_tiers=5).padding < 200
+    end
     # doubling tiers: R_T/R_f = 16 -> 5 tiers, constant particles per tier (7/8 of the fine count) for the exact-doubling case
     lay = ZL.many_level_layout(; R_f=1.0, R_T=16.0, dx_f=1.0 / 32, L=100.0, mode=:geometric, growth=2.0)
     @test lay.J == 5 && lay.lmax == 12 && isapprox(lay.growth, 2.0; rtol=1e-12)
