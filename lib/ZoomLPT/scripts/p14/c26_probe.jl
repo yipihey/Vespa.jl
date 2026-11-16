@@ -12,7 +12,7 @@ be = BA.backend(:cuda); tab = ZL.read_table("/zpool/nvme/data/tabel_scratch/deep
 d0 = lay.dx_f; NB = lay.NB; L = lay.L_dom; htop = lay.h_top; rout = [t.r_out for t in lay.tiers]
 x = Float64[]; tiers = Int8[]; blk = Float64[]
 for t in lay.tiers
-    d = t.d; n = ceil(Int, t.r_out / d) + 1; sizehint!(x, length(x) + 3 * round(Int, 1.1 * t.n)); sizehint!(tiers, length(tiers) + round(Int, 1.1 * t.n)); sizehint!(blk, length(blk) + round(Int, 1.1 * t.n))
+    d = t.d; n = ceil(Int, t.r_out / d) + 1; sizehint!(x, length(x) + 3 * round(Int, 1.1 * t.n_part)); sizehint!(tiers, length(tiers) + round(Int, 1.1 * t.n_part)); sizehint!(blk, length(blk) + round(Int, 1.1 * t.n_part))
     for k in -n:n-1, jj in -n:n-1, i in -n:n-1
         c = ((i + 0.5) * d, (jj + 0.5) * d, (k + 0.5) * d); r2 = c[1]^2 + c[2]^2 + c[3]^2
         (r2 >= t.r_in^2 && r2 < t.r_out^2) || continue
@@ -41,7 +41,7 @@ ef = BA.ext_footprint_check(hz); @printf("Phi_ext footprint: R_union %.3e / R_va
 mem() = (GC.gc(); CUDA.reclaim(); (CUDA.total_memory() - CUDA.free_memory()) / 2^30)
 @printf("after setup: GPU mem %.2f GiB, %d particles\n", mem(), n)
 if NSTEP > 0
-    a = 1 / 201.0; ts = Float64[]
-    for i in 1:NSTEP; an = a * exp(0.02); t = @elapsed (BA.hybrid_step!(hz, an); CUDA.synchronize()); push!(ts, t); a = an; end
+    ts = Float64[]; a_ = Ref(1 / 201.0)
+    for i in 1:NSTEP; an = a_[] * exp(0.02); t = @elapsed (BA.hybrid_step!(hz, an); CUDA.synchronize()); push!(ts, t); a_[] = an; end
     @printf("hybrid steps (psi = 0 lattice at rest, no table terms): %s s ; GPU mem %.2f GiB\n", string(round.(ts, digits = 2)), mem())
 end

@@ -117,9 +117,10 @@ function core_state(hz)
     cx, cy, cz = median(px), median(py), median(pz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     rh = r[max(2, length(r) ÷ 2)]; r10 = r[max(2, length(r) ÷ 10)]
-    return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3)
+    return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3, ρh = 0.5 * (RCORE / rh)^3)
 end
-dlna_of(a, st) = clamp(ETA * ZL.lt_E(LT, a) / sqrt(1.5 * Ωc * a^-3 * max(1.0, st.ρ10)), DMIN, DMAX)
+STEPRULE = get(ENV, "P14_STEPRULE", "rho10")      # rho10 (P13c: density at the radius enclosing 10 % of the core, ~2-3 finest cells late: unresolved) | rhoh (density at the core half-mass radius)
+dlna_of(a, st) = clamp(ETA * ZL.lt_E(LT, a) / sqrt(1.5 * Ωc * a^-3 * max(1.0, STEPRULE == "rhoh" ? st.ρh : st.ρ10)), DMIN, DMAX)
 function snapshot_full(hz, name)
     x = Float32.(hybrid_positions_rel(hz; to = :frame)); p = Float32.(hybrid_momenta_rel(hz))
     h5open(joinpath(out, name * ".tmp"), "w") do h
@@ -140,12 +141,13 @@ function checkpoint(hz, step)
     end
     mv(joinpath(out, "ckpt.tmp"), joinpath(out, "ckpt_latest.h5"); force = true)
 end
-ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "step,a,z,dlna,rh_core,r10_core,rho10,wall_step,wall_total,nlive")
+ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "step,a,z,dlna,rh_core,r10_core,rho10,wall_step,wall_total,nlive,rhoh")
 fine_z = [z for z in vcat(collect(60.0:-4.0:40.0), collect(38.0:-1.0:10.0)) if 1 / (1 + z) <= a_end_tol]; nextfine = 1
 while nextfine <= length(fine_z) && 1 / (1 + fine_z[nextfine]) <= astart * (1 + 1e-9); global nextfine += 1; end
 nxt = 1; while nxt <= length(aout) && aout[nxt] <= astart * (1 + ATOL); global nxt += 1; end
 st = core_state(hz); step = step0; a = astart; tws = Float64[]; mass = Float64[]; comrel = Float64[]; chk = NamedTuple[]
 T0 = time()
+say("step rule: ", STEPRULE)
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
 try
@@ -160,7 +162,7 @@ try
         push!(mass, msum(hz) / m0)
         (step % 4 == 0 || step == 1) && (global st = core_state(hz))
         nl = sum(length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1))
-        @printf(ioc, "%d,%.8f,%.4f,%.5f,%.4e,%.4e,%.4e,%.3f,%.1f,%d\n", step, a, 1 / a - 1, dl, st.rh, st.r10, st.ρ10, dt, time() - T0, nl); step % 10 == 0 && flush(ioc)
+        @printf(ioc, "%d,%.8f,%.4f,%.5f,%.4e,%.4e,%.4e,%.3f,%.1f,%d,%.4e\n", step, a, 1 / a - 1, dl, st.rh, st.r10, st.ρ10, dt, time() - T0, nl, st.ρh); step % 10 == 0 && flush(ioc)
         if nextfine <= length(fine_z) && abs(a - 1 / (1 + fine_z[nextfine])) < 1e-9 * a
             snapshot_fine(hz, @sprintf("fine_z%05.1f.h5", fine_z[nextfine])); global nextfine += 1
         end

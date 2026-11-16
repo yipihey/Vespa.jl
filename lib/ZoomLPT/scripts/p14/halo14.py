@@ -135,7 +135,7 @@ for rad in (2, 3, 5, 8):
 env["lagrangian_tide_from_ICs (mu_i, displacement-gradient eigenvalues at z_start frame)"] = tide
 env["finder"] = dict(lam_T_Rp=tg["lam"], delta_Rp_D1=tg["delta_R_D1"], env5=tg["env5"], env20=tg["env20"], condz=tg["condz"], dlarger=tg["dlarger"])
 out["environment"] = env
-json.dump(out, open(os.path.join(od, "p14_halo.json"), "w"), indent=1, default=float)
+json.dump(out, open(os.path.join(od, "p14_halo_z%d.json" % z), "w"), indent=1, default=float)
 # ---------------------------------------------------------------- figures
 fig, ax = plt.subplots(1, 3, figsize=(16, 5.2))
 def proj(ax, S, c, half, w_, title, tiers=None):
@@ -149,7 +149,7 @@ im = proj(ax[0], S, c, cfg["R_T"] * 0.5 if False else 3 * cfg["R_f"] / 1.2 * 0.0
 proj(ax[1], S, c, cfg["R_f"], w_, "z=%d: +-R_f = %.0f kpc/h" % (z, cfg["R_f"] * 1e3))
 proj(ax[2], S, c, 4 * R200, w_, "z=%d: +-4 R200 = %.1f kpc/h" % (z, 4 * R200 * 1e3))
 for a_ in ax: a_.plot(0, 0, "c+", ms=10)
-fig.colorbar(im, ax=ax, shrink=0.8, label="projected density / mean (slab average)"); fig.savefig(os.path.join(od, "P14_density_projection.png"), dpi=130, bbox_inches="tight"); plt.close(fig)
+fig.colorbar(im, ax=ax, shrink=0.8, label="projected density / mean (slab average)"); fig.savefig(os.path.join(od, "P14_density_projection_z%d.png" % z), dpi=130, bbox_inches="tight"); plt.close(fig)
 # profile + slope
 fig, ax = plt.subplots(1, 2, figsize=(12, 5)); rr_ = P["r"] * 1e3
 ax[0].loglog(rr_, P["rho"] * (P["r"] / R200) ** 2, "ko", label="simulation (all particles)")
@@ -161,7 +161,7 @@ ax[0].set_xlabel("r [comoving kpc/h]"); ax[0].set_ylabel("rho(r)/rho_m (r/R200)^
 ax[1].semilogx(rr_, slope, "ko-"); ax[1].axhline(1, color="r", ls="--", label="NFW inner -1"); ax[1].axhline(1.5, color="b", ls="--", label="Moore -1.5"); ax[1].axhline(3, color="gray", ls="--")
 for v, col in ((rconv, "g"), (hfin, "gray"), (r_res, "purple"), (R200, "orange")): ax[1].axvline(v * 1e3, color=col, ls=":")
 ax[1].set_ylim(-1, 4.5); ax[1].set_xlabel("r [comoving kpc/h]"); ax[1].set_ylabel("-dln rho/dln r"); ax[1].legend(); ax[1].set_title("local slope (finite difference of log-binned profile)")
-fig.savefig(os.path.join(od, "P14_profile_slope.png"), dpi=130, bbox_inches="tight"); plt.close(fig)
+fig.savefig(os.path.join(od, "P14_profile_slope_z%d.png" % z), dpi=130, bbox_inches="tight"); plt.close(fig)
 # mass history
 H = [h for h in A["history"] if h.get("N", 0) > 0]; zh = np.array([h["z"] for h in H])
 fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
@@ -170,7 +170,7 @@ ax[0].axhline(tg["M_Msun"], color="b", ls="--", label="finder M_p (z_end=15) = %
 if np.isfinite(A.get("z_collapse_patch_178", np.nan)): ax[0].axvline(A["z_collapse_patch_178"], color="g", ls=":", label="simulated patch collapse z = %.2f" % A["z_collapse_patch_178"])
 ax[0].invert_xaxis(); ax[0].set_xlabel("z"); ax[0].set_ylabel("M [Msun]"); ax[0].legend(fontsize=8); ax[0].set_title("main-halo mass history")
 ax[1].semilogy(zh, [h.get("patch_rho_h", np.nan) for h in H], "ko-"); ax[1].axhline(178, color="r", ls="--"); ax[1].invert_xaxis(); ax[1].set_xlabel("z"); ax[1].set_ylabel("density inside half-mass radius of the finder patch / rho_m"); ax[1].set_title("collapse of the finder's Lagrangian patch")
-fig.savefig(os.path.join(od, "P14_mass_history.png"), dpi=130, bbox_inches="tight"); plt.close(fig)
+fig.savefig(os.path.join(od, "P14_mass_history_z%d.png" % z), dpi=130, bbox_inches="tight"); plt.close(fig)
 # Lagrangian region
 fig, ax = plt.subplots(1, 3, figsize=(16, 5.2)); pairs = [(0, 1, "x", "y"), (0, 2, "x", "z"), (1, 2, "y", "z")]
 sub = np.where(mem & t0)[0]; sub = sub[:: max(1, len(sub) // 20000)]
@@ -179,11 +179,11 @@ for a_, (i, j, ni, nj) in zip(ax, pairs):
     a_.scatter(qt[sub, i] * 1e3, qt[sub, j] * 1e3, s=0.6, c="crimson", alpha=0.5, label="actual: R200 members at z=%d" % z, rasterized=True)
     th = np.linspace(0, 2 * np.pi, 200); a_.plot(Rp * 1e3 * np.cos(th), Rp * 1e3 * np.sin(th), "k-", lw=1, label="finder R_p")
     a_.set_xlabel("q_%s - q_c [kpc/h]" % ni); a_.set_ylabel("q_%s - q_c [kpc/h]" % nj); a_.set_aspect("equal")
-ax[0].legend(fontsize=8, loc="upper right"); fig.suptitle("Lagrangian region: predicted (finder + external tide) vs actual halo particles"); fig.savefig(os.path.join(od, "P14_lagrangian_region.png"), dpi=130, bbox_inches="tight"); plt.close(fig)
+ax[0].legend(fontsize=8, loc="upper right"); fig.suptitle("Lagrangian region: predicted (finder + external tide) vs actual halo particles"); fig.savefig(os.path.join(od, "P14_lagrangian_region_z%d.png" % z), dpi=130, bbox_inches="tight"); plt.close(fig)
 # contamination
 sn = [(v["z"], v) for k, v in A["snapshots"].items() if v.get("R200m")]; sn.sort(key=lambda t: -t[0])
 fig, ax = plt.subplots(1, 2, figsize=(11, 4.4))
 ax[0].plot([t[0] for t in sn], [t[1]["min_dist_coarse_over_R200"] for t in sn], "ko-"); ax[0].axhline(1, color="r", ls="--", label="R200"); ax[0].axhline(2, color="orange", ls="--", label="2 R200"); ax[0].set_yscale("log"); ax[0].invert_xaxis(); ax[0].set_xlabel("z"); ax[0].set_ylabel("nearest coarse-tier particle / R200"); ax[0].legend()
 ax[1].plot([t[0] for t in sn], [t[1]["ncoarse_R200"] for t in sn], "ko-", label="within R200"); ax[1].plot([t[0] for t in sn], [t[1]["ncoarse_2R200"] for t in sn], "s-", c="orange", label="within 2 R200"); ax[1].plot([t[0] for t in sn], [t[1]["ncoarse_3R200"] for t in sn], "^-", c="gray", label="within 3 R200")
-ax[1].set_yscale("symlog", linthresh=1); ax[1].invert_xaxis(); ax[1].set_xlabel("z"); ax[1].set_ylabel("number of tier>=1 particles"); ax[1].legend(); fig.savefig(os.path.join(od, "P14_contamination.png"), dpi=130, bbox_inches="tight"); plt.close(fig)
+ax[1].set_yscale("symlog", linthresh=1); ax[1].invert_xaxis(); ax[1].set_xlabel("z"); ax[1].set_ylabel("number of tier>=1 particles"); ax[1].legend(); fig.savefig(os.path.join(od, "P14_contamination_z%d.png" % z), dpi=130, bbox_inches="tight"); plt.close(fig)
 print("figures written")
