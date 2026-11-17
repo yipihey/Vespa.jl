@@ -19,6 +19,7 @@ say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", arg
 NB, S1, S2_ = size_ == "fit" ? (512, 448, 448) : size_ == "over" ? (512, 512, 768) : size_ == "big" ? (256, 512, 1024) :
               size_ == "tiny" ? (128, 128, 128) : error("size")
 S2 = parse(Int, get(ENV, "BENCH_S2", string(S2_)))
+PSORT = get(ENV, "BENCH_PSORT", "0") == "1"
 NP = parse(Int, get(ENV, "BENCH_NP", size_ == "tiny" ? "1000000" : "32000000"))
 BA.set_memory_mode!(MODE)
 MODE === :managed && BA.disable_kernel_prefetch!()
@@ -109,6 +110,9 @@ marks = Tuple{String,Float64,Float64}[]
 function root_step!()
     ts = time(); be = hier.be
     _t = BA._tic(be)
+    if PSORT                                           # ADR-0009 S2: BENCH_PSORT=1 — particles sorted by owner block; the streamed level deposits / gathers one range per chunk
+        BA.psort_particles!(hier, parts); BA._toc(be, :ooc_psort, 0, _t); _t = BA._tic(be)
+    end
     for l in 0:2; deposit_particles_level!(hier, l, parts; mass_code); end
     BA._toc(be, :ooc_deposit, 0, _t); _t = BA._tic(be)
     λ = BA.compute_lambda!(hier)

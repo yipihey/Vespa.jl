@@ -191,7 +191,42 @@ Counting-sort the particles of `hz` by owner-block ordinal now (positions as the
 """
 function psort!(hz::HybridZoom)
     st = _PSORT[hz]
-    hier = hz.hier; be = hier.be; parts = hz.parts
+    parts = hz.parts
+    perms = Any[getfield(parts, f) for f in keys(parts)]
+    push!(perms, hz.mass, st.ids)
+    remaps = Any[]
+    tr = get(_TIERS, hz, nothing)
+    if tr !== nothing
+        push!(perms, tr.mass_main)
+        for g in tr.groups; push!(remaps, g.idx); end       # index-valued: old slot -> new slot
+    end
+    hz.fine_idx === nothing || push!(remaps, hz.fine_idx)
+    tb = get(_TIMEBINS, hz, nothing)
+    tb === nothing || push!(perms, tb.bin)
+    lat = get(_LATHOLE, hz, nothing)
+    lat === nothing || foreach(f -> push!(perms, getfield(lat.qparts, f)), keys(lat.qparts))
+    _psort_core!(st, hz.hier, parts, perms, remaps)
+    st.inv_ok = false
+    return hz
+end
+
+"""
+    psort_particles!(hier, parts; extra = (), fetch_cum = true) -> parts
+
+Hierarchy-level sort for particle SoAs that are not a `HybridZoom` (the synthetic W-cycle benchmark, `deposit_particles_level!` users):
+sorts every array of the NamedTuple `parts` (and the arrays in `extra`, all particle-valued) by owner block, in place, and registers
+the ranges for the streamed deposit / gather.  Call at the positions the deposit and gather will see.
+"""
+function psort_particles!(hier::AMRHierarchy, parts; extra = (), fetch_cum::Bool = true)
+    st = get!(_PSORT, parts.px) do
+        PSortState(nothing, nothing, nothing, false, 0, 0.0, Dict{Any,Any}(), fetch_cum)
+    end
+    _psort_core!(st, hier, parts, Any[getfield(parts, f) for f in keys(parts)], Any[]; extra_perms = collect(Any, extra))
+    return parts
+end
+
+function _psort_core!(st::PSortState, hier::AMRHierarchy, parts, perms, remaps; extra_perms = Any[])
+    be = hier.be
     np = length(parts.px)
     t0 = time()
     plan = st.plan
@@ -214,36 +249,20 @@ function psort!(hz::HybridZoom)
     pos = incl .- cnt                                   # exclusive scan = the start of each ordinal's range (0-based)
     dest = device_zeros(be, Int32, (np,))
     _psort_dest_k!(be)(dest, ordp, pos; ndrange = np)
-    # particle-valued state: permute in place
-    for f in keys(parts)
-        _psort_permute!(st, be, getfield(parts, f), dest)
-    end
-    _psort_permute!(st, be, hz.mass, dest)
-    _psort_permute!(st, be, st.ids, dest)
-    tr = get(_TIERS, hz, nothing)
-    if tr !== nothing
-        _psort_permute!(st, be, tr.mass_main, dest)
-        for g in tr.groups                              # index-valued: old slot -> new slot
-            _psort_remap!(be, g.idx, dest)
-        end
-    end
-    hz.fine_idx === nothing || _psort_remap!(be, hz.fine_idx, dest)
-    tb = get(_TIMEBINS, hz, nothing)
-    tb === nothing || _psort_permute!(st, be, tb.bin, dest)
-    lat = get(_LATHOLE, hz, nothing)
-    lat === nothing || foreach(f -> _psort_permute!(st, be, getfield(lat.qparts, f), dest), keys(lat.qparts))
-    st.inv_ok = false
+    for A in perms; _psort_permute!(st, be, A, dest); end            # particle-valued state: permuted in place
+    for A in extra_perms; _psort_permute!(st, be, A, dest); end
+    for A in remaps; _psort_remap!(be, A, dest); end
     if st.fetch_cum
         os_ = get!(st.scratch, :ord_sorted) do; similar(ordp); end
         length(os_) == np || (os_ = st.scratch[:ord_sorted] = similar(ordp))
         _psort_scatter_k!(be)(os_, ordp, dest; ndrange = np)          # the ordinal of every SLOT (compact format, tests)
-        c = Array(incl)                                 # one small D2H per force evaluation (nord + 1 Int32)
+        c = Array(incl)                                 # one small D2H per sort (nord + 1 Int32)
         plan.cum = vcat(Int32(0), c)
     end
     plan.px = parts.px; plan.np = np
     _PSORTPLAN[hier] = plan
     st.nsort += 1; st.secs += time() - t0
-    return hz
+    return nothing
 end
 
 function _psort_remap!(be, idx::AbstractVector{Int32}, dest)

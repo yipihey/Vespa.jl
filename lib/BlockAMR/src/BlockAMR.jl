@@ -71,7 +71,7 @@ export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, 
 export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_layers, zoommovie_composite, zoommovie_dump, set_zoommovie_units!
 export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!, HYBRIDMOVIE
 export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_particle
-export enable_psort!, disable_psort!, psort!, psort_state
+export psort_particles!, enable_psort!, disable_psort!, psort!, psort_state
 export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
