@@ -122,7 +122,8 @@ DM-only hybrid zoom state.  Particles at scale factor `a0` are given EITHER
 """
 function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x = nothing, p = nothing, x_rel = nothing, p_rel = nothing, V, a0,
                     mode::Symbol = :frame, gradient::Symbol = :native, amr_levels::Int = 0, mg::NamedTuple = (;),
-                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing, allow_invalid_ext::Bool = false, compensated::Bool = false)
+                    phase = (0.0, 0.0, 0.0), policy = nothing, regrid_every::Int = 4, ldm::Int = amr_levels, fine_idx = nothing, allow_invalid_ext::Bool = false, compensated::Bool = false,
+                    pstream = nothing)
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
     gradient in (:native, :fd4, :fd4amr) || error("gradient must be :native, :fd4 (topgrid only) or :fd4amr (FD4 on every AMR level, needs hier.ng >= 3)")
     N = hier.nbase[1]; L = spec.L; be = hier.be
@@ -130,9 +131,11 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
     (x === nothing) == (p === nothing) || error("HybridZoom: x and p must be given in the same form (world or relative)")
     n = size(x_rel === nothing ? x : x_rel, 2)
     z = () -> device_zeros(be, Float32, (N^3,))
-    hz = HybridZoom(hier, nothing, to_device(be, Float32.(V ./ L^3), Float32), spec, iso, N, L, mode, gradient,
+    pst = pstream !== nothing             # ADR-0009 S7: particles born in pinned host memory (`enable_particle_stream!` keywords)
+    nd_ = pst ? 0 : n
+    hz = HybridZoom(hier, nothing, pst ? device_zeros(be, Float32, (0,)) : to_device(be, Float32.(V ./ L^3), Float32), spec, iso, N, L, mode, gradient,
                     z(), z(), z(), z(), z(), z(), z(),
-                    device_zeros(be, Float32, (n,)), device_zeros(be, Float32, (n,)), device_zeros(be, Float32, (n,)),
+                    device_zeros(be, Float32, (nd_,)), device_zeros(be, Float32, (nd_,)), device_zeros(be, Float32, (nd_,)),
                     device_zeros(be, Int32, (1,)), Float64(a0), zeros(3), zeros(3), zeros(3), 0.0, false, false,
                     true, true, true, amr_levels, collect(Float64.(phase)), mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm,
                     collect(Float64.(spec.q_c)), zeros(3), zeros(3), zeros(3), NTuple{4,Float64}[])
@@ -145,10 +148,27 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
     pr = p_rel === nothing ? (p .- (mode === :frame ? collect(pf) : zeros(3))) : (mode === :frame ? p_rel : p_rel .+ collect(pf))
     v = pr ./ L
     dev(a) = to_device(be, Float32.(a), Float32)
+    phost = nothing
+    if pst
+        hostf(a) = (h = _st_host_alloc(be, Float32, n); @inbounds for i in 1:n; h[i] = Float32(a[i]); end; h)
+        phost = Dict{Symbol,Any}(:px => hostf(view(u, 1, :)), :py => hostf(view(u, 2, :)), :pz => hostf(view(u, 3, :)),
+                                 :vx => hostf(view(v, 1, :)), :vy => hostf(view(v, 2, :)), :vz => hostf(view(v, 3, :)))
+        e0() = device_zeros(be, Float32, (0,))
+        parts = (px = e0(), py = e0(), pz = e0(), vx = e0(), vy = e0(), vz = e0())
+        if compensated
+            for (c, k, kc) in ((1, :px, :cx), (2, :py, :cy), (3, :pz, :cz))
+                h = phost[k]; phost[kc] = hostf([u[c, j] - Float64(h[j]) for j in 1:n])
+            end
+            parts = merge(parts, (cx = e0(), cy = e0(), cz = e0()))
+        end
+        phost[:mass] = hostf(V ./ L^3)
+        for k in (:ax, :ay, :az); phost[k] = _st_host_alloc(be, Float32, n); end
+    else
     parts = (px = dev(u[1, :]), py = dev(u[2, :]), pz = dev(u[3, :]), vx = dev(v[1, :]), vy = dev(v[2, :]), vz = dev(v[3, :]))
     if compensated    # ADR-0008 P11: low parts of the positions (true position = px + cx): the Float32 fraction of a 1e4-fold zoom domain is too coarse for per-step increments
         lo(a, h) = dev(a .- Float64.(Array(h)))
         parts = merge(parts, (cx = lo(u[1, :], parts.px), cy = lo(u[2, :], parts.py), cz = lo(u[3, :], parts.pz)))
+    end
     end
     hz.Wq .= Wq; hz.xcq .= xq0; hz.x0q .= xq0
     hz.W .= hz.q_c .+ Wq; hz.pf .= pf; hz.xc .= hz.q_c .+ xq0; hz.D = D; hz.started = true
@@ -157,6 +177,7 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
                       amr_levels, hz.phase, mg, NTuple{4,Float64}[], NTuple{4,Float64}[], policy, regrid_every, 0, fine_idx, ldm,
                       hz.q_c, hz.Wq, hz.xcq, hz.x0q, NTuple{4,Float64}[])
     allow_invalid_ext && (_ALLOW_BAD_EXT[hz2] = true)
+    pst && _ps_new!(hz2, phost, n; pstream...)
     return hz2
 end
 
@@ -372,7 +393,13 @@ function set_dynamic_frame!(hz::HybridZoom; source::Symbol = :gathered, xd0 = no
     xt = copy(hz.xcq); pt = copy(hz.pf)
     x0 = xd0 === nothing ? xt : Float64.(collect(xd0)); p0 = pd0 === nothing ? pt : Float64.(collect(pd0))
     δx = x0 .- xt; δp = p0 .- pt
-    if any(!iszero, δx) || any(!iszero, δp)
+    if (any(!iszero, δx) || any(!iszero, δp)) && haskey(_PSTREAM, hz)      # ADR-0009 S7: the same arithmetic as deferred ops
+        L = hz.L; ps = _PSTREAM[hz]
+        push!(ps.pend, (:shift, (-Float32(δx[1] / L), -Float32(δx[2] / L), -Float32(δx[3] / L))))
+        push!(ps.pend, (:vshift, (-Float32(δp[1] / L), -Float32(δp[2] / L), -Float32(δp[3] / L))))
+        _ps_flush!(ps)
+        hz.Wq .+= δx
+    elseif any(!iszero, δx) || any(!iszero, δp)
         P = hz.parts; L = hz.L
         P.px .-= Float32(δx[1] / L); P.py .-= Float32(δx[2] / L); P.pz .-= Float32(δx[3] / L)
         P.vx .-= Float32(δp[1] / L); P.vy .-= Float32(δp[2] / L); P.vz .-= Float32(δp[3] / L)
@@ -518,6 +545,7 @@ restores the global KDK.  Call between steps; positions of bin-b particles are s
 `hz.nstep` (counted from this call) is a multiple of 2^b.
 """
 function set_time_bins!(hz::HybridZoom, bins::AbstractVector{<:Integer})
+    haskey(_PSTREAM, hz) && return _ps_set_time_bins!(hz, bins)
     length(bins) == length(hz.parts.px) || error("set_time_bins!: one bin per particle")
     all(b -> 0 <= b <= 7, bins) || error("set_time_bins!: bins are 0 … 7")
     bmax = maximum(bins; init = 0)

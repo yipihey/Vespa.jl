@@ -128,3 +128,56 @@ end
     end
 end
 end
+
+for BE in BACKENDS
+@testset "S7 particles born in host memory (HybridZoom(...; pstream)) ≡ device-resident setup [$BE]" begin
+    # the same setup calls on a HybridZoom whose particles never existed on the device
+    function hostbuilt(BE, streamed; tiers = true, lathole = true, tref = true, dyn = true, bins = false)
+        be = BA.backend(BE)
+        hier = AMRHierarchy(; nbase = (32, 32, 32), ng = 3, B = 8, backend = BE, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3,
+                            Lcap = 2, scheme = :ctu, gravity_only = true)
+        BA.init_base_level!(hier); BA.build_level_tables!(hier, 0)
+        x, p, V = _fake_ic(; n = 6000)
+        pol = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = 2, dm_criterion = true)
+        kw = streamed ? (pstream = (tile = 1000, K = 2),) : (;)
+        hz = HybridZoom(hier, _fake_spec(be), _fake_iso(be, 32); x_rel = x, p_rel = p, V, a0 = 0.02, mode = :frame, gradient = :fd4amr,
+                        amr_levels = 2, policy = pol, regrid_every = 2, mg = (ncycle = 12, mgeps = 1e-5), compensated = true, kw...)
+        for _ in 1:3; BA.tier_regrid!(hz); end
+        np = 6000; tier = [mod(i, 3) for i in 1:np]
+        if tiers
+            BA.set_tiers!(hz, tier; drive = tier .== 0)
+            bins && BA.set_time_bins!(hz; tier, bmax = 1, tmin = 2)
+        end
+        lathole && BA.set_lattice_hole!(hz, BA.hybrid_positions_rel(hz; to = :frame))
+        if tref
+            htop = hz.L / hz.N
+            hz.policy = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = 2, dm_criterion = true, must_refine_lmax = 1)
+            BA.set_tier_refinement!(hz, [htop / 1.5, 2htop, 4htop]; rtier = Int8.(tier))
+            BA.tier_regrid!(hz); BA.tier_regrid!(hz)
+        end
+        dyn && BA.set_dynamic_frame!(hz; source = :gathered, xd0 = collect(hz.xcq) .+ [1e-4, -2e-4, 5e-5], pd0 = collect(hz.pf) .+ [1e-5, 0, -1e-5])
+        a = 0.02
+        for _ in 1:5; a *= 1.02; BA.hybrid_step!(hz, a); end
+        d = BA.dynamic_frame_state(hz)
+        return (; x = BA.hybrid_positions(hz), p = BA.hybrid_momenta(hz), ax = Float64.(BA._hz_host(hz, :ax)),
+                xd = d === nothing ? zeros(3) : copy(d.xd), live = [copy(l.live) for l in hz.hier.levels], hz)
+    end
+    BA.set_overlap!(:s1)
+    for cfg in ((dyn = false, bins = true), (dyn = true,))
+        r0 = hostbuilt(BE, false; cfg...)
+        rs = hostbuilt(BE, true; cfg...)
+        @test rs.live == r0.live
+        @test length(rs.hz.parts.px) == 0 && BA.is_particle_streamed(rs.hz)
+        if _deterministic(BE) && !cfg.dyn
+            ok = rs.x == r0.x && rs.p == r0.p && rs.ax == r0.ax
+            ok || @info "host-built vs device (CPU)" cfg _pst_dif(r0, rs)
+            @test ok
+        else
+            r1 = hostbuilt(BE, false; cfg...)
+            sp = _pst_dif(r0, r1); d = _pst_dif(r0, rs)
+            d <= max(10sp, 1e-5) || @info "host-built vs device" BE cfg d sp
+            @test d <= max(10sp, 1e-5)
+        end
+    end
+end
+end

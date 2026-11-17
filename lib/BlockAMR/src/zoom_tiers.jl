@@ -40,6 +40,7 @@ refinement (default all tier-0); `hz.fine_idx` is set to them.  `soften = false`
 A particle is softened (ns ≥ 2) iff its block ≥ `ns_min_ratio`·h_top.
 """
 function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = nothing, drive = nothing, soften::Bool = true, nsmax::Int = 4, ns_min_ratio::Real = 1.5)
+    haskey(_PSTREAM, hz) && return _ps_set_tiers!(hz, tier; block, drive, soften, nsmax, ns_min_ratio)    # ADR-0009 S7
     be = hz.hier.be; L = hz.L; N = hz.N; n = length(tier)
     n == length(hz.ax) || error("set_tiers!: $n tiers for $(length(hz.ax)) particles")
     invalidate_mass_cache!(hz)
@@ -195,6 +196,7 @@ centre (`ic.q`); the shell comes from the spec.  `:frame` mode only.  The analyt
 """
 function set_lattice_hole!(hz::HybridZoom, qrel::AbstractMatrix; keep_analytic::Bool = false)
     hz.mode === :frame || error("set_lattice_hole!: :frame mode only")
+    haskey(_PSTREAM, hz) && return _ps_set_lattice_hole!(hz, qrel; keep_analytic)    # ADR-0009 S7
     be = hz.hier.be; L = hz.L; n = size(qrel, 2); n == length(hz.ax) || error("set_lattice_hole!: $n positions for $(length(hz.ax)) particles")
     dev(a) = to_device(be, Float32.(a), Float32)
     qp = (px = dev(_slot_host(hz, qrel[1, :] ./ L .+ 0.5)), py = dev(_slot_host(hz, qrel[2, :] ./ L .+ 0.5)), pz = dev(_slot_host(hz, qrel[3, :] ./ L .+ 0.5)))
@@ -245,6 +247,7 @@ end
 """
 function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("set_tier_refinement!: call set_tiers! first")
+    haskey(_PSTREAM, hz) && return _ps_set_tier_refinement!(hz, d_tier; rtier, r_out, nbuf, marg_fac)    # ADR-0009 S7
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))      # refinement tier: the radial shell a particle sits in (skin singles carry the tier of their shell)
     be = hz.hier.be; htop = hz.L / hz.N
     lj = [max(0, ceil(Int, log2(htop / d) - 1e-9)) for d in d_tier]

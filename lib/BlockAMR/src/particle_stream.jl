@@ -80,14 +80,18 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     eng = ps.eng; K = ps.K; be = ps.be
     _t = _tic(be)
     keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores)))
+    # tile buffers are created BEFORE the pass begins: their zero fill runs on the compute stream, which the copy
+    # streams only wait for at `_st_pass_begin!` (a buffer born inside the pass raced its own first H2D)
+    for set in ps.bufs, (i, key) in enumerate(keys_)
+        T = eltype(st.host[key])
+        haskey(set, (T, i)) || (set[(T, i)] = device_zeros(be, T, (ps.tile,)))
+    end
     _st_pass_begin!(eng)
     for (k, r) in enumerate(_ps_ranges(st.n, ps.tile))
         s = mod1(k, K); set = ps.bufs[s]; n = length(r)
         t = Dict{Symbol,Any}()
         for (i, key) in enumerate(keys_)
-            h = st.host[key]
-            b = get!(() -> device_zeros(be, eltype(h), (ps.tile,)), set, (eltype(h), i))
-            t[key] = view(b, 1:n)
+            t[key] = view(set[(eltype(st.host[key]), i)], 1:n)
         end
         if !isempty(loads)
             _st_h2d_begin!(eng, s)
@@ -151,6 +155,8 @@ function _ps_pend_classes(ps::PStream)
             ps.comp && (append!(L, _PS_C); append!(S, _PS_C))
         elseif k === :shift
             append!(L, _PS_X); append!(S, _PS_X)
+        elseif k === :vshift
+            append!(L, _PS_V); append!(S, _PS_V)
         else
             error("particle stream: unknown pending op $k")
         end
@@ -180,6 +186,9 @@ function _ps_apply_pending!(ps::PStream, t, n::Int)
         elseif k === :shift
             s = op[2]
             _pshift_k!(be)(t[:px], t[:py], t[:pz], s[1], s[2], s[3]; ndrange = n)
+        elseif k === :vshift
+            s = op[2]
+            _pshift_k!(be)(t[:vx], t[:vy], t[:vz], s[1], s[2], s[3]; ndrange = n)
         end
     end
     return nothing
@@ -210,10 +219,12 @@ end
 
 Move the particles of `hz` (and every per-particle array of its tiers, lattice hole, static tier refinement and time
 bins) to pinned host memory; the force evaluations and steps then stream them through `K` device tile slot sets of
-`tile` particles (device residency O(K·tile), not O(N_part)).  Call AFTER the setup calls (`set_tiers!`,
-`set_lattice_hole!`, `set_tier_refinement!` + `tier_regrid!`, `set_dynamic_frame!`, `set_time_bins!`); bind the run to
-the GPU's NUMA node (`numactl --cpunodebind=6 --preferred=6`).  Residency debug (`stream_debug!(true)` before this
-call): the particle arrays of `hz` become NaN-poisoned and are verified untouched after every pass.
+`tile` particles (device residency O(K·tile), not O(N_part)).  Either call it after the setup calls (`set_tiers!`,
+`set_lattice_hole!`, `set_tier_refinement!` + `tier_regrid!`, `set_dynamic_frame!`, `set_time_bins!`), or build the
+HybridZoom with `pstream = (tile = …, K = …)`: the particles are then born in host memory and every setup call works
+on the host store (nothing O(N_part) ever exists on the device).  Bind the run to the GPU's NUMA node
+(`numactl --cpunodebind=6 --preferred=6`).  Residency debug (`stream_debug!(true)` before this call): the particle
+arrays of `hz` become NaN-poisoned and are verified untouched after every pass.
 """
 function enable_particle_stream!(hz::HybridZoom; tile::Int = 1 << 22, K::Int = 3)
     haskey(_PSTREAM, hz) && return _PSTREAM[hz]
@@ -221,31 +232,14 @@ function enable_particle_stream!(hz::HybridZoom; tile::Int = 1 << 22, K::Int = 3
         error("enable_particle_stream!: sorted particles (enable_psort!) together with streamed particles are not supported (ADR-0009 S7)")
     be = hz.hier.be; KA.synchronize(be)
     n = length(hz.parts.px)
-    tile = clamp(tile, 1, max(n, 1)); nt = cld(n, tile)
     host = Dict{Symbol,Any}()
     for k in keys(hz.parts); host[k] = _ps_hostcopy(be, getfield(hz.parts, k), n); end
     host[:mass] = _ps_hostcopy(be, hz.mass, n)
     host[:ax] = _ps_hostcopy(be, hz.ax, n); host[:ay] = _ps_hostcopy(be, hz.ay, n); host[:az] = _ps_hostcopy(be, hz.az, n)
-    comp = haskey(host, :cx)
     wsum = _mass_sum(hz)                                    # the reference's value (device Float64 sum)
     tiers = get(_TIERS, hz, nothing); soft = tiers !== nothing && tiers.nsoft > 0
-    groups = [Any[] for _ in 1:nt]; rhog = Any[]
-    if soft
-        host[:mmain] = _ps_hostcopy(be, tiers.mass_main, n)
-        for (gi, g) in enumerate(tiers.groups)
-            idx = Int.(Array(g.idx)); sc = Array(g.mass_sub[1]); ms = Array(g.mass_sub[2])
-            tk = (idx .- 1) .÷ tile .+ 1
-            for k in sort(unique(tk))
-                sel = findall(==(k), tk)
-                push!(groups[k], (gi = gi, idl = to_device(be, Int32.(idx[sel] .- (k - 1) * tile), Int32),
-                                  sc = to_device(be, sc[sel], Float32), ms = to_device(be, ms[sel], Float32),
-                                  offx = g.offx, offy = g.offy, offz = g.offz))
-            end
-            push!(rhog, device_zeros(be, Float32, (hz.N^3,)))
-        end
-    end
-    fine = hz.fine_idx !== nothing
-    if fine
+    soft && (host[:mmain] = _ps_hostcopy(be, tiers.mass_main, n))
+    if hz.fine_idx !== nothing
         mf = _st_host_alloc(be, Float32, n)
         fi = Int.(Array(hz.fine_idx)); m = host[:mass]
         @inbounds for i in fi; mf[i] = m[i]; end
@@ -256,37 +250,28 @@ function enable_particle_stream!(hz::HybridZoom; tile::Int = 1 << 22, K::Int = 3
         host[:bin] = _ps_hostcopy(be, tb.bin, n)
         _TIMEBINS[hz] = merge(tb, (bin = similar(tb.bin, 0),))
     end
-    # lattice hole: the particle part (fixed Lagrangian positions) is cached once
-    qdep = nothing
     lat = get(_LATHOLE, hz, nothing)
     if lat !== nothing
-        bad0 = device_zeros(be, Int32, (1,))
-        if soft
-            h2 = (parts = lat.qparts, N = hz.N, rho = lat.tmp, rhoext = lat.tmp2, bad = bad0)
-            _tier_deposit!(h2, tiers)
-        else
-            deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, bad0)
-        end
-        Int(Array(bad0)[1]) > 0 && error("enable_particle_stream!: lattice-hole positions within 2 cells of the box edge")
-        qdep = copy(lat.tmp)
+        host[:qx] = _ps_hostcopy(be, lat.qparts.px, n); host[:qy] = _ps_hostcopy(be, lat.qparts.py, n); host[:qz] = _ps_hostcopy(be, lat.qparts.pz, n)
         lat.qparts = map(a -> similar(a, 0), lat.qparts)
     end
-    ps = PStream(be, tile, K, _st_engine(be, K), [Dict{Any,Any}() for _ in 1:K], PStore(n, host), Dict{Int,PStore}(),
-                 Any[], groups, rhog, device_zeros(be, Float32, (max(nt, 1),)), device_zeros(be, Float64, (3 * max(nt, 1),)),
-                 wsum, qdep, comp, soft ? :mmain : :mass, fine, _ST_DEBUG[], Any[],
-                 Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0))
-    # static tier refinement: the frozen selections → pinned stores, deposited by streaming
+    # the frozen static selections (the reference's lazily cached device copies) → pinned stores
+    subs = Dict{Int,PStore}()
     tref = get(_TIERREF, hz, nothing)
     if tref !== nothing
         lmr = hz.policy === nothing ? 0 : hz.policy.must_refine_lmax
         for l in 0:max(tref.lstatic, lmr) - 1
-            s = tref.static_parts(l); m = tref.static_mass(l); ns = length(s.px)
-            ps.subs[l] = PStore(ns, Dict{Symbol,Any}(:px => _ps_hostcopy(be, s.px, ns), :py => _ps_hostcopy(be, s.py, ns),
-                                                       :pz => _ps_hostcopy(be, s.pz, ns), :mass => _ps_hostcopy(be, m, ns)))
+            sp_ = tref.static_parts(l); m = tref.static_mass(l); ns = length(sp_.px)
+            subs[l] = PStore(ns, Dict{Symbol,Any}(:px => _ps_hostcopy(be, sp_.px, ns), :py => _ps_hostcopy(be, sp_.py, ns),
+                                                  :pz => _ps_hostcopy(be, sp_.pz, ns), :mass => _ps_hostcopy(be, m, ns)))
         end
         tref.cache === nothing || empty!(tref.cache.cache)
-        subs = ps.subs
-        _TIERREF[hz] = TierRefinement(tref.lj, l -> (haskey(subs, l) ? PSel(ps, subs[l], _PS_X, :mass) : nothing),
+    end
+    ps = _ps_new!(hz, host, n; tile, K, wsum)
+    soft && _ps_groups!(ps, tiers, [(Int.(Array(g.idx)), Array(g.mass_sub[1]), Array(g.mass_sub[2])) for g in tiers.groups])
+    if tref !== nothing
+        merge!(ps.subs, subs)
+        _TIERREF[hz] = TierRefinement(tref.lj, l -> (haskey(ps.subs, l) ? PSel(ps, ps.subs[l], _PS_X, :mass) : nothing),
                                       l -> 0.0, tref.lstatic, tref.rtier, nothing)
     end
     # the device arrays go: zero-length (or NaN-poisoned full size in the residency-debug mode)
@@ -294,16 +279,183 @@ function enable_particle_stream!(hz::HybridZoom; tile::Int = 1 << 22, K::Int = 3
     hz.parts = map(rep, hz.parts)
     hz.mass = rep(hz.mass); hz.ax = rep(hz.ax); hz.ay = rep(hz.ay); hz.az = rep(hz.az)
     hz.fine_idx = nothing
-    if soft
-        tiers.mass_main = similar(tiers.mass_main, 0)
-        tiers.groups = TierGroup[TierGroup(similar(g.idx, 0), g.ns, g.offx, g.offy, g.offz,
-                                           (similar(g.mass_sub[1], 0), similar(g.mass_sub[2], 0))) for g in tiers.groups]
-    end
-    delete!(_MASSSUM, hz)
-    _PSTREAM[hz] = ps
+    soft && _ps_drop_device_tiers!(tiers)
     KA.synchronize(be)
     GC.gc(false)
     return ps
+end
+
+function _ps_new!(hz::HybridZoom, host::Dict{Symbol,Any}, n::Int; tile::Int = 1 << 22, K::Int = 3, wsum = nothing)
+    be = hz.hier.be
+    tile = clamp(tile, 1, max(n, 1)); nt = cld(n, tile)
+    ws = wsum === nothing ? sum(Float64, host[:mass]) : Float64(wsum)
+    ps = PStream(be, tile, K, _st_engine(be, K), [Dict{Any,Any}() for _ in 1:K], PStore(n, host), Dict{Int,PStore}(),
+                 Any[], [Any[] for _ in 1:nt], Any[], device_zeros(be, Float32, (max(nt, 1),)),
+                 device_zeros(be, Float64, (3 * max(nt, 1),)), ws, nothing, haskey(host, :cx), :mass, haskey(host, :mfine),
+                 _ST_DEBUG[], Any[], Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0))
+    delete!(_MASSSUM, hz)
+    _PSTREAM[hz] = ps
+    return ps
+end
+
+# the softened tier groups split per tile (tile-local indices; the order inside each group is kept)
+function _ps_groups!(ps::PStream, tiers, ghost)
+    be = ps.be; tile = ps.tile
+    for v in ps.groups; empty!(v); end
+    empty!(ps.rhog)
+    for (gi, (idx, sc, ms)) in enumerate(ghost)
+        g = tiers.groups[gi]
+        tk = (idx .- 1) .÷ tile .+ 1
+        for k in sort(unique(tk))
+            sel = findall(==(k), tk)
+            push!(ps.groups[k], (gi = gi, idl = to_device(be, Int32.(idx[sel] .- (k - 1) * tile), Int32),
+                                 sc = to_device(be, Float32.(sc[sel]), Float32), ms = to_device(be, Float32.(ms[sel]), Float32),
+                                 offx = g.offx, offy = g.offy, offz = g.offz))
+        end
+        push!(ps.rhog, device_zeros(be, Float32, (0,)))          # sized N³ at the first evaluation
+    end
+    ps.massk = isempty(ghost) ? :mass : :mmain
+    ps.qdep = nothing                                        # the lattice-hole cache depends on the tiers
+    return ps
+end
+function _ps_drop_device_tiers!(tiers)
+    tiers.mass_main = similar(tiers.mass_main, 0)
+    tiers.groups = TierGroup[TierGroup(similar(g.idx, 0), g.ns, g.offx, g.offy, g.offz,
+                                       (similar(g.mass_sub[1], 0), similar(g.mass_sub[2], 0))) for g in tiers.groups]
+    return tiers
+end
+
+# ── setup calls on a streamed HybridZoom (the reference: zoom_tiers.jl / zoom_hybrid.jl) ──────────────────────────────
+function _ps_set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = nothing, drive = nothing, soften::Bool = true,
+                        nsmax::Int = 4, ns_min_ratio::Real = 1.5)
+    ps = _PSTREAM[hz]; be = hz.hier.be; L = hz.L; N = hz.N; n = length(tier)
+    n == ps.main.n || error("set_tiers!: $n tiers for $(ps.main.n) particles")
+    _ps_flush!(ps); _ps_sync!(ps)
+    mass_o = Float64.(ps.main.host[:mass])
+    Vh = mass_o .* L^3
+    tr = collect(Int8.(tier))
+    if block === nothing
+        hf = any(==(0), tr) ? minimum(Vh[tr .== 0])^(1 / 3) : minimum(Vh)^(1 / 3)
+        block = [hf * 2.0^t for t in tr]
+    end
+    blk = collect(Float64.(block))
+    h_top = L / N
+    fi = drive === nothing ? findall(==(0), tr) : drive isa AbstractVector{Bool} ? findall(drive) : collect(Int.(drive))
+    if !isempty(fi)
+        mf = _st_host_alloc(be, Float32, n); m = ps.main.host[:mass]
+        @inbounds for i in fi; mf[i] = m[i]; end
+        ps.main.host[:mfine] = mf; ps.fine = true
+    end
+    groups = TierGroup[]; ns_of_tier = Dict{Int,Int}(); ghost = Any[]
+    nsoft = 0
+    if soften
+        nsp = [blk[i] >= ns_min_ratio * h_top ? clamp(round(Int, blk[i] / h_top), 2, nsmax) : 1 for i in 1:n]
+        for ns in sort(unique(nsp)); ns >= 2 || continue
+            ids = findall(==(ns), nsp); isempty(ids) && continue
+            nsoft += length(ids)
+            ns3 = ns^3; c = ((0:ns-1) .+ 0.5) ./ ns .- 0.5
+            ox = Float32[]; oy = Float32[]; oz = Float32[]
+            for k in c, j in c, i in c
+                push!(ox, Float32(i)); push!(oy, Float32(j)); push!(oz, Float32(k))
+            end
+            ms = Float32.(mass_o[ids] ./ ns3)
+            push!(groups, TierGroup(similar(hz.rho, Int32, 0), ns, to_device(be, ox, Float32), to_device(be, oy, Float32),
+                                    to_device(be, oz, Float32), (similar(hz.rho, 0), similar(hz.rho, 0))))
+            push!(ghost, (ids, Float32.(blk[ids] ./ L), ms))
+            for i in ids; ns_of_tier[Int(tr[i])] = ns; end
+        end
+        if nsoft > 0
+            mm = _st_host_alloc(be, Float32, n); copyto!(mm, ps.main.host[:mass])
+            for (ids, _, _) in ghost, i in ids; mm[i] = 0.0f0; end
+            ps.main.host[:mmain] = mm
+        end
+    end
+    _TIERS[hz] = ParticleTiers(tr, blk, soften, groups, similar(hz.rho, 0), nsoft, ns_of_tier)
+    _ps_groups!(ps, _TIERS[hz], nsoft > 0 ? ghost : Any[])
+    return hz
+end
+
+function _ps_set_lattice_hole!(hz::HybridZoom, qrel::AbstractMatrix; keep_analytic::Bool = false)
+    ps = _PSTREAM[hz]; be = hz.hier.be; L = hz.L; n = size(qrel, 2)
+    n == ps.main.n || error("set_lattice_hole!: $n positions for $(ps.main.n) particles")
+    hq(c) = (h = _st_host_alloc(be, Float32, n); @inbounds for j in 1:n; h[j] = Float32(qrel[c, j] / L + 0.5); end; h)
+    ps.main.host[:qx] = hq(1); ps.main.host[:qy] = hq(2); ps.main.host[:qz] = hq(3)
+    sh = hz.spec.shell
+    sh0 = sh === nothing ? nothing : ShellData(sh.qrel, zero(sh.psi), sh.vw, sh.nS, sh.nord, nothing)
+    z = () -> device_zeros(be, Float32, (hz.N^3,))
+    e0 = similar(hz.rho, 0)
+    _LATHOLE[hz] = LatticeHole((px = e0, py = e0, pz = e0), sh0, z(), z(), z(), keep_analytic)
+    keep_analytic || (hz.use_hole = false)
+    ps.qdep = nothing
+    return hz
+end
+
+# the lattice hole's particle part: the deposit of the fixed Lagrangian positions (main mass + softened sub-points),
+# exactly `_lattice_hole!`'s `tmp` (its own bad counter: an error, as the reference's at the first evaluation)
+function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
+    be = ps.be; N = hz.N
+    bad0 = device_zeros(be, Int32, (1,))
+    qdep = device_zeros(be, Float32, (N^3,))
+    rg = [device_zeros(be, Float32, (N^3,)) for _ in ps.rhog]
+    _ps_pass!(ps, ps.main, [:qx, :qy, :qz, ps.massk], Symbol[]; tag = :ps_lathole) do t, r, k
+        _cic_top_k!(be)(qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], Float32(N)^3, Int32(N), bad0; ndrange = length(r))
+        for g in ps.groups[k]
+            tq = Dict{Symbol,Any}(:px => t[:qx], :py => t[:qy], :pz => t[:qz])
+            spt, msub = _ps_group_points(tq, g)
+            _cic_top_k!(be)(rg[g.gi], spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), bad0; ndrange = length(msub))
+        end
+    end
+    for g in rg; qdep .+= g; end
+    Int(Array(bad0)[1]) > 0 && error("HybridZoom: lattice-hole positions within 2 cells of the box edge")
+    ps.qdep = qdep
+    return qdep
+end
+
+function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2,
+                                  marg_fac::Real = 3.0)
+    ps = _PSTREAM[hz]; tr = _TIERS[hz]
+    rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))
+    be = hz.hier.be; htop = hz.L / hz.N
+    lj = [max(0, ceil(Int, log2(htop / d) - 1e-9)) for d in d_tier]
+    lst = maximum(lj)
+    if r_out !== nothing
+        hfin = htop / 2.0^lst; req = (2 * hz.hier.B + 1) * hfin
+        ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]; bad = findall(<(req * (1 - 1e-12)), ws)
+        isempty(bad) || error("set_tier_refinement!: tier shell(s) $bad are $(round.(ws[bad] ./ hfin, digits = 1)) finest cells wide; the rule needs >= 2B+1 = $(2 * hz.hier.B + 1) (B = $(hz.hier.B)): refined tiles would reach into coarser tiers (ADR-0008 P10c)")
+    end
+    _ps_flush!(ps; positions = true); _ps_sync!(ps)
+    H = ps.main.host
+    pxh = copy(H[:px]); pyh = copy(H[:py]); pzh = copy(H[:pz])
+    function sel(l)
+        haskey(ps.subs, l) && return PSel(ps, ps.subs[l], _PS_X, :mass)
+        ids = findall(t -> lj[Int(t)+1] >= l + 1, rt)
+        isempty(ids) && (ids = findall(==(0), rt))
+        if r_out !== nothing
+            jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+            rad = [sqrt((Float64(pxh[i]) - 0.5)^2 + (Float64(pyh[i]) - 0.5)^2 + (Float64(pzh[i]) - 0.5)^2) * hz.L for i in ids]
+            keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
+            any(keep) && (ids = ids[keep])
+        end
+        _ps_flush!(ps; positions = true); _ps_sync!(ps)        # frozen at the first use: the CURRENT positions (as the reference)
+        ns = length(ids)
+        g(k) = (h = _st_host_alloc(be, Float32, ns); src = H[k]; @inbounds for (a, i) in enumerate(ids); h[a] = src[i]; end; h)
+        ps.subs[l] = PStore(ns, Dict{Symbol,Any}(:px => g(:px), :py => g(:py), :pz => g(:pz), :mass => g(:mass)))
+        return PSel(ps, ps.subs[l], _PS_X, :mass)
+    end
+    _TIERREF[hz] = TierRefinement(lj, sel, l -> 0.0, lst, rt, nothing)
+    return (; lj, lstatic = lst)
+end
+
+function _ps_set_time_bins!(hz::HybridZoom, bins::AbstractVector{<:Integer})
+    ps = _PSTREAM[hz]
+    length(bins) == ps.main.n || error("set_time_bins!: one bin per particle")
+    all(b -> 0 <= b <= 7, bins) || error("set_time_bins!: bins are 0 … 7")
+    bmax = maximum(bins; init = 0)
+    h = _st_host_alloc(ps.be, UInt8, ps.main.n); h .= UInt8.(bins)
+    ps.main.host[:bin] = h
+    _TIMEBINS[hz] = (bin = device_zeros(ps.be, UInt8, (0,)), bmax = Int(bmax), n0 = hz.nstep,
+                     amid = zeros(Float64, 8), astart = zeros(Float64, 8), counts = [count(==(b), bins) for b in 0:7])
+    return _TIMEBINS[hz]
 end
 
 "Transfer counters of the particle stream of `hz`: (h2d, d2h) bytes, copies, passes, tiles, device tile bytes."
@@ -405,7 +557,12 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         _dm_prepare!(hier, l)
     end
     fill!(hz.rho, 0.0f0)
-    for g in ps.rhog; fill!(g, 0.0f0); end
+    for i in eachindex(ps.rhog)
+        length(ps.rhog[i]) == N^3 || (ps.rhog[i] = device_zeros(be, Float32, (N^3,)))
+        fill!(ps.rhog[i], 0.0f0)
+    end
+    latc = get(_LATHOLE, hz, nothing)
+    (latc !== nothing && ps.qdep === nothing) && _ps_qdep!(hz, ps, latc)
     # ── pass A: deferred ops (K2 of the previous step, K1, drift, shift) + Rmax + topgrid / tier / level deposits ──
     L_, S_ = _ps_pend_classes(ps)
     loads = unique(vcat(L_, collect(_PS_X), [ps.massk], isempty(dlev) ? Symbol[] : [:mass]))
