@@ -22,10 +22,14 @@
 #              single-workgroup launch instead of 2·nub launches (S0 found the MG launch-bound: ~250 launches per V-cycle,
 #              160 of them on the ≤ 6-cell-thick coarsest grid).
 
-const _OVL = Dict{Symbol,Bool}(:nowait => true, :cache => true, :mgpipe => true, :asyncregrid => true, :mgfuse => true)
+#   :fastcompact (default ON, bit-identical; ADR-0009 S2)  `compact_level!` renumbers the block registries (tilemap / byorigin)
+#              in place instead of clearing and re-registering every block: the host half of the Morton compaction was
+#              1.0 s of the 1.15 s per four regrids on N1 (0.25 s per regrid, single-threaded Dict work).
+
+const _OVL = Dict{Symbol,Bool}(:nowait => true, :cache => true, :mgpipe => true, :asyncregrid => true, :mgfuse => true, :fastcompact => true)
 
 """
-    set_overlap!(; nowait, cache, mgpipe, asyncregrid, mgfuse) -> Dict
+    set_overlap!(; nowait, cache, mgpipe, asyncregrid, mgfuse, fastcompact) -> Dict
 
 Toggle the ADR-0009 S1 overlap switches (see `overlap.jl`).  `set_overlap!(:ref)` turns everything off (the reference
 path); `set_overlap!(:s1)` restores the defaults.

@@ -303,8 +303,10 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
     n = length(lev.live)
     n == 0 && return false
+    _tc = _tic(lev.be)
     order = sort(lev.live; by = s -> _morton(lev.meta[s], lev.B))
     order == Int32.(1:n) && return false           # already dense + Morton
+    _toc(lev.be, :rg_cp_sort, l, _tc); _tc = _tic(lev.be)
     perm_d = to_device(lev.be, order, Int32)
     dfr = haskey(lev.tabs, :deferred) && isempty(lev.phi)      # ADR-0009 S3: pool-less (deferred) level: topology only
     # gravity_only (no O-twins): skip the gas/species permute entirely — D is 0 in
@@ -334,12 +336,14 @@ function compact_level!(hier::AMRHierarchy, l::Int)
         _permute_slots!(lev.be, lev.rhs, lev.dm, perm_d, n, lev.stride)
         lev.dm, lev.rhs = lev.rhs, lev.dm          # rhs ends as scratch garbage
     end
+    _toc(lev.be, :rg_cp_dev, l, _tc); _tc = _tic(lev.be)
     # per-block scales (host-side; power-of-two, so the move is exact)
     for f in (:Dsc, :Ssc, :Esc, :Gsc)
         h = Array(getfield(lev, f))
         hn = ones(Float32, lev.cap); hn[1:n] .= h[order]
         copyto!(getfield(lev, f), hn)
     end
+    _toc(lev.be, :rg_cp_scale, l, _tc); _tc = _tic(lev.be)
     # host topology: meta shuffle, dense live list, fresh registries
     old2new = zeros(Int32, lev.cap)
     for (i, s) in enumerate(order)
@@ -347,9 +351,20 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     end
     lev.meta = vcat(lev.meta[order], [BlockMeta() for _ in 1:lev.cap - n])
     lev.live = Int32.(1:n); empty!(lev.freelist)
-    empty!(lev.tilemap); empty!(lev.byorigin)
-    for s in Int32(1):Int32(n)
-        _register!(lev, s)
+    # ADR-0009 S2: the registries are renumbered IN PLACE (origins do not move): the reference's clear-and-re-register of every block (two
+    # UInt128-tuple Dict inserts per tile) was 80 % of the compaction, 0.25 s per regrid at 25 k blocks.  Each tile's vector stays sorted
+    # ascending, as the reference's insertion in slot order leaves it.
+    if overlap(:fastcompact)
+        for v in values(lev.tilemap)
+            for i in eachindex(v); v[i] = old2new[v[i]]; end
+            length(v) > 1 && sort!(v)
+        end
+        map!(s -> old2new[s], values(lev.byorigin))
+    else
+        empty!(lev.tilemap); empty!(lev.byorigin)
+        for s in Int32(1):Int32(n)
+            _register!(lev, s)
+        end
     end
     sync_live!(lev)
     if l + 2 <= length(hier.levels)
@@ -358,6 +373,7 @@ function compact_level!(hier::AMRHierarchy, l::Int)
             clev.meta[s].parent = old2new[clev.meta[s].parent]
         end
     end
+    _toc(lev.be, :rg_cp_host, l, _tc)
     return true
 end
 

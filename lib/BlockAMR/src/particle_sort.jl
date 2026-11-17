@@ -41,6 +41,8 @@ mutable struct PSortState
     nsort::Int
     secs::Float64
     scratch::Dict{Any,Any}
+    keep_ord::Bool                            # keep the per-slot ordinal array (compact format)
+    transient::Bool                           # free the sort's device temporaries after every sort (out-of-core runs live at the device limit)
     fetch_cum::Bool                           # read the per-ordinal counts back to the host after each sort (streamed levels need ranges)
 end
 
@@ -147,8 +149,10 @@ end
 
 "Permute `A` (particle-valued, length np) in place: A_new[dest[p]] = A_old[p]."
 function _psort_permute!(st::PSortState, be, A::AbstractVector{T}, dest) where {T}
-    tmp = get!(st.scratch, T) do; similar(A); end
-    length(tmp) == length(A) || (tmp = st.scratch[T] = similar(A))
+    tmp = get(st.scratch, T, nothing)
+    if tmp === nothing || length(tmp) != length(A)
+        tmp = st.scratch[T] = similar(A)
+    end
     _psort_scatter_k!(be)(tmp, A, dest; ndrange = length(A))
     copyto!(A, tmp)
     return A
@@ -160,10 +164,10 @@ end
 Sort `hz`'s particles by owner block at every force evaluation (see the file header).  `fetch_cum` also reads the per-ordinal counts back to
 the host after each sort (needed by streamed levels, which launch one particle range per chunk; the memory mode `:stream` sets it).
 """
-function enable_psort!(hz::HybridZoom; fetch_cum::Bool = false)
+function enable_psort!(hz::HybridZoom; fetch_cum::Bool = false, transient::Bool = false)
     n = length(hz.parts.px)
     be = hz.hier.be
-    _PSORT[hz] = PSortState(nothing, to_device(be, Int32.(1:n), Int32), nothing, false, 0, 0.0, Dict{Any,Any}(), fetch_cum)
+    _PSORT[hz] = PSortState(nothing, to_device(be, Int32.(1:n), Int32), nothing, false, 0, 0.0, Dict{Any,Any}(), fetch_cum, transient, fetch_cum)
     return hz
 end
 disable_psort!(hz::HybridZoom) = (delete!(_PSORT, hz); delete!(_PSORTPLAN, hz.hier); hz)
@@ -219,7 +223,7 @@ the ranges for the streamed deposit / gather.  Call at the positions the deposit
 """
 function psort_particles!(hier::AMRHierarchy, parts; extra = (), fetch_cum::Bool = true)
     st = get!(_PSORT, parts.px) do
-        PSortState(nothing, nothing, nothing, false, 0, 0.0, Dict{Any,Any}(), fetch_cum)
+        PSortState(nothing, nothing, nothing, false, 0, 0.0, Dict{Any,Any}(), false, true, fetch_cum)
     end
     _psort_core!(st, hier, parts, Any[getfield(parts, f) for f in keys(parts)], Any[]; extra_perms = collect(Any, extra))
     return parts
@@ -249,19 +253,33 @@ function _psort_core!(st::PSortState, hier::AMRHierarchy, parts, perms, remaps; 
     pos = incl .- cnt                                   # exclusive scan = the start of each ordinal's range (0-based)
     dest = device_zeros(be, Int32, (np,))
     _psort_dest_k!(be)(dest, ordp, pos; ndrange = np)
+    alias = false
+    if !st.keep_ord && st.transient && !haskey(st.scratch, Float32)  # the ordinals are dead after `dest`: their memory is the Float32 permutation scratch
+        st.scratch[Float32] = reinterpret(Float32, ordp); alias = true
+    end
     for A in perms; _psort_permute!(st, be, A, dest); end            # particle-valued state: permuted in place
     for A in extra_perms; _psort_permute!(st, be, A, dest); end
     for A in remaps; _psort_remap!(be, A, dest); end
-    if st.fetch_cum
+    if st.keep_ord
         os_ = get!(st.scratch, :ord_sorted) do; similar(ordp); end
         length(os_) == np || (os_ = st.scratch[:ord_sorted] = similar(ordp))
         _psort_scatter_k!(be)(os_, ordp, dest; ndrange = np)          # the ordinal of every SLOT (compact format, tests)
+    end
+    if st.fetch_cum
         c = Array(incl)                                 # one small D2H per sort (nord + 1 Int32)
         plan.cum = vcat(Int32(0), c)
     end
     plan.px = parts.px; plan.np = np
     _PSORTPLAN[hier] = plan
     st.nsort += 1; st.secs += time() - t0
+    if st.transient                                      # give the temporaries back (the out-of-core executor lives at the device limit)
+        for k in collect(keys(st.scratch))
+            k === :ord_sorted && continue
+            (alias && k === Float32) ? nothing : finalize(st.scratch[k])
+            delete!(st.scratch, k)
+        end
+        finalize(dest)
+    end
     return nothing
 end
 

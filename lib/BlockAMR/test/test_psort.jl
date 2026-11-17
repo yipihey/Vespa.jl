@@ -157,3 +157,26 @@ for BE in BACKENDS
     @test maximum(abs, xr .- xc) < 1e-4 && maximum(abs, pr .- pc) < 1e-2 * maximum(abs, pr)
 end
 end
+
+# ── :fastcompact — the in-place registry renumbering of compact_level! is the reference's clear-and-re-register ─────────────
+for BE in BACKENDS
+@testset "S2 fastcompact: registries after Morton compaction equal the re-registered ones [$BE]" begin
+    function regs(fast)
+        BA.set_overlap!(:s1); BA.set_overlap!(; fastcompact = fast)
+        try
+            hz = _make_hz(BE; dyn = false, n = 6000)
+            a = 0.02
+            for _ in 1:6; a *= 1.02; BA.hybrid_step!(hz, a); end
+            return [(copy(l.tilemap), copy(l.byorigin), copy(l.live), [m.origin for m in l.meta[l.live]], [m.parent for m in l.meta[l.live]]) for l in hz.hier.levels]
+        finally
+            BA.set_overlap!(:s1)
+        end
+    end
+    r0 = regs(false); r1 = regs(true)
+    @test length(r0) == length(r1) && length(r1) == 3
+    for (a, b) in zip(r0, r1)
+        @test a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+    end
+    @test !isempty(r1[3][3])
+end
+end
