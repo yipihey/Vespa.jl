@@ -251,3 +251,83 @@ The fine particles near the halo do not see the change (inside the run-to-run sp
 over 16 steps (z 12 → 11.88) — the size of the S5 sparse-vs-dense solver change (2.9·10⁻⁵), 10⁻⁴ of a topgrid cell.  Wall time is
 unchanged (6.6 vs 6.3 s per 16 steps): the kicks are cheap and every force evaluation still gathers all particles — the bins pay off only
 once S2/S6 skip the deposit/gather/stream of inactive tiers.  Not the default.
+
+## S2/S6: sorted + compact particles, asynchronous movie, regrid host work, cost model (16 Nov 2026)
+
+Raw logs and TOMLs: `/zpool/nvme/data/tabel_scratch/overlap/s2/` (N1/M1 `bench_*_final.*`, `compact_N1_compact.*`, `stream_over_*`).
+Run lines (all `numactl --cpunodebind=6 --preferred=6`, `JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB FFTW_NUM_THREADS=1`):
+
+```
+# (a) in-core, S2 features: async movie tap (BENCH_MOVIE_ASYNC=1), optional sorted particles (BENCH_PSORT=1)
+BENCH_MOVIE_ASYNC=1 BENCH_NP=4 julia -t 8 --project=lib/ZoomLPT/scripts/p10 lib/BlockAMR/bench/overlap/bench_incore.jl N1|M1 <outdir> <tag>
+BAM_RGPROF=1 ...            # + per-table host-build durations (regrid_async.jl)
+# accuracy study (sorted / compact vs reference vs run-to-run), 16 steps from the N1 restart
+BENCH_COMPACT=1 BENCH_MOVIE=0 julia -t 8 ... bench_incore.jl N1 <outdir> compact
+# (b) W-cycle, sorted particles in the streamed level's deposit / gather; cost model; auto-tuner
+BENCH_PSORT=1 | BENCH_AUTOTUNE=1  BENCH_CHUNK_GB=0.6 BENCH_NRES=0 [BENCH_K=2 BENCH_S2=960 BENCH_NP=16000000]  bench_stream.jl fit|over|big stream <outdir> 4
+```
+
+### (a) In-core, N1 / M1 (P15 restarts), plain wall per step, 8 steps, `-t 8`
+
+| | N1 | M1 |
+|---|---|---|
+| S0 reference | 2.44 | 10.8 |
+| S1 | 2.03 | 5.0 |
+| S5 (default device mode) | 0.648 (0.381 normal / 1.45 regrid) | 0.556 (0.361 / 1.14) |
+| S2: + async movie tap | 0.395 (0.192 / 1.01) | |
+| S2: + fast compaction + threaded table builds (final) | **0.326** (0.215 / 0.66) | **0.247** (0.161 / 0.51) |
+| GPU busy fraction (CUPTI), S5 → final | 0.32 → 0.60 | 0.26 → 0.60 |
+
+* **Movie tap** `hz_movie` 1.52 s per 8 steps → 0.10 s (the 12 readbacks are pinned async copies; the encoder runs on a worker).  The stream
+  is byte-identical (test).  Normal N1 steps 0.37 → 0.19 s.
+* **Regrid** (per regrid, N1; 4 regrids in the timer segment): compaction 0.29 → 0.09 s (`:fastcompact`: the registries were cleared and
+  re-registered, 1.0 of 1.15 s per four regrids was that Dict work), table await 0.24 → 0.065 s at `-t 8` (0.035 s at `-t 24`; chunked
+  threaded sibling / face / prolongation builds: the L5 prolongation table was a 0.33 s single-threaded straggler), rebuild 0.11 s and flags
+  0.03 s unchanged.  A regrid step costs +0.45 s over a normal step (S5: +1.07 s).  Not done: the topology change on a copy during the
+  previous step (see the ADR).
+* `BAM_RGPROF` table-build times at 8 threads (mean / max s): L5 prolong 0.33 / 0.57, L4 prolong 0.24 / 0.39, L5 sibf 0.15 / 0.27 (before chunking).
+
+### Sorted particles (opt-in) — in-core N1 (12.6 M particles) and the streamed W-cycle
+
+| | unsorted | sorted |
+|---|---|---|
+| N1 normal step | 0.192 s | 0.227 s |
+| `hz_psort` / `hz_ldeposit` / `hz_gather` (s per 8 steps) | — / 0.30 / 0.072 | 0.240 / 0.395 / 0.022 |
+| W-cycle 1.8× (32 M particles, 64 chunks): deposit + gather + sort | 0.57 s | 0.32 + 0.048 s |
+| W-cycle 1.8× root step | 14.78 s | 14.60 s |
+| W-cycle 1.8×, 16 M particles | 14.89 s (0.43 s deposit + gather) | 14.78 s (0.32 + 0.033) |
+
+In-core the sort costs 0.03 s per step and the deposit gets slower (sorted particles hit the same cells: device atomics collide) while the
+gather speeds up 3×: a net loss of 0.035 s/step, so sorting stays opt-in and is meant for streamed levels, where the per-chunk range cuts
+the particle visits from `nchunks × N` (64 × 32 M = 2·10⁹ per pass) to `N`.  The gain at 64 chunks is 0.2 s of 14.7 (the step is
+transfer-bound); it grows linearly with the chunk count.
+
+### Accuracy of the sorted and compact paths (N1 restart, 16 steps; |Δx| in h⁻¹Mpc against the reference; `ref2` = a second reference run)
+
+| set (n) | ref2 (run-to-run) rms / max | sorted rms / max | compact positions rms / max | compact f16 velocities: |Δx| rms / max, \|Δp\|/\|p\| rms | both |
+|---|---|---|---|---|---|
+| tier 0, r < R_L (72 264) | 6.6e-10 / 1.7e-9 | 7.2e-10 / 2.0e-9 | 5.9e-8 / 2.5e-7 | 5.2e-7 / 2.4e-6, 1.7e-3 | 5.3e-7 / 2.4e-6 |
+| tier 0 (7.7 M) | 5.6e-10 / 3.6e-9 | 5.6e-10 / 3.8e-9 | 7.3e-8 / 8.5e-7 | 8.3e-7 / 8.7e-6, 2.8e-3 | 8.4e-7 / 8.6e-6 |
+| tier 1 (2.7 M) | 4.9e-10 / 5.2e-9 | 4.8e-10 / 5.0e-9 | 3.3e-7 / 2.6e-6 | 8.5e-7 / 8.3e-6, 2.7e-3 | 9.1e-7 / 8.3e-6 |
+| tier 2 (1.3 M) | 3.8e-10 / 6.8e-9 | 3.7e-10 / 6.5e-9 | 1.1e-6 / 5.4e-6 | 8.5e-7 / 5.5e-6, 2.8e-3 | 1.4e-6 / 5.7e-6 |
+| tier ≥ 3 (0.9 M) | 1.8e-10 / 3.6e-9 | 1.8e-10 / 3.5e-9 | 3.5e-6 / 1.2e-5 | 9.1e-7 / 5.5e-6, 2.7e-3 | 3.6e-6 / 1.2e-5 |
+
+The compact state is applied after EVERY step (re-quantised each step: the worst case; a streamed SoA is re-read once per step).  The
+sorted path is inside the run-to-run spread everywhere.  The compact 16-bit positions are 2.4·10⁻⁴ of a covering-level cell (half of that
+as the rounding error) but their error is 10²× the run-to-run spread for the fine particles and 10³–10⁴× for the coarse tiers (whose
+blocks are the big level-0 cells); the f16 velocities (11 significand bits against the block's largest |v|) give 1.7–2.8·10⁻³ relative
+momentum error against a 2·10⁻⁶ spread.  Neither is below the spread: **compact stays opt-in, not the default.**
+
+### S6: the cost model (`stream_predict`), `:stream` W-cycle root steps, predicted vs measured
+
+| size | chunks (K, resident) | predicted | measured | error | H2D / D2H GB (model = executor) |
+|---|---|---|---|---|---|
+| fit 0.9× forced | 8 (3, 0) | 4.69 s | 4.03 s | +16 % | 34 / 19 |
+| over 1.8× | 64 (3, 0) | 15.09 s | 14.90 s | +1.2 % | 171 / 97 |
+| big 2.6× | 125 (2, 0) | 26.56 s | 27.44 s | −3.2 % | 334 / 190 |
+| over 1.8× autotuned (`BENCH_AUTOTUNE=1`) | 153 (2, 3) | 14.81 s | 15.13 s | −2.1 % | 168 / 96 |
+
+Constants (`STREAM_CAL`): kernel 21 µs per touch-weighted block (U = Σ blocks_l 2^l), 0.3865 / 0.2204 MB per L2 block-substep H2D / D2H
+(identical at all three sizes), 24.8 / 22.0 GB/s, 62 % of the copy time hidden, 55 % of the D2H time concurrent with H2D.  The 1.8× point
+calibrated the kernel constant (the 0.9× device run costs 18 µs per unit, which is the +16 %).  The auto-tuned plan (smaller chunks,
+K = 2, three resident chunks) is within 2 % of the hand-tuned plan: the optimum is flat.

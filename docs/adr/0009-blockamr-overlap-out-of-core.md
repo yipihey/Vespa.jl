@@ -1,6 +1,6 @@
 # ADR-0009: BlockAMR — overlap of transfer and compute, host memory as the capacity limit
 
-- Status: Accepted (implementation in progress, branch `blockamr-overlap`; S0, S1, S3, S4, S5 done)
+- Status: Accepted (implemented on branch `blockamr-overlap`; S0–S6 done, with the restrictions listed in the final summary)
 - Date: 2026-11-16
 - Deciders: T. Abel
 - Extends: ADR-0001 (architecture: fixed-point positions, single host), roadmap Track E (E0/E1), ADR-0008 (deep zooms: the first consumer)
@@ -332,3 +332,141 @@ What S2 and S6 need:
   transfer-bound: 7.2 s of H2D for 14.8 s), the fusions listed in S3, and the time-bin–aware particle residency.
 
 Full BlockAMR suite, CPU + CUDA (one thread): **1838/1838** (1781 at the end of S5; 57 new: test_stream.jl), 14.6 min.  GPU time used by S3+S4: ≈ 1.6 h (budget 3 h): tests ≈ 30 min, out-of-core benchmarks ≈ 45 min (four OOM restarts while sizing the resident set at 1.8× and 2.6×), in-core + time bins ≈ 20 min.
+
+
+### S2 — sorted and compact particles, asynchronous movie, regrid host work (16 Nov 2026)
+
+**What changed** (files in `lib/BlockAMR/src/`):
+- `particle_sort.jl` (new): **particles sorted by owner block**, opt-in `enable_psort!(hz)` (HybridZoom, `psort!` at line 196 runs inside
+  `hybrid_compute_accel!`, zoom_hybrid.jl:198) and `psort_particles!(hier, parts)` (hierarchy-level callers, the synthetic W-cycle).
+  Every particle gets the ordinal of the finest block covering it; ordinals number the blocks of all levels in pre-order of the octree
+  (Morton code of the origin on the finest lattice, coarser level first), so the particles inside ANY block at any level are one contiguous
+  range, and a chunk of a streamed level (a Morton-compacted slot range) is one range of the SoA.  A COUNTING sort (classification through
+  the existing per-level lookup tables, histogram, scan, scatter; no comparison sort) runs at every force evaluation from the final
+  positions — particles cross block boundaries every step, so a sort that is only refreshed at regrid would give wrong ranges — and
+  permutes every per-particle array IN PLACE (the same array objects stay valid for every holder of `hz.parts`).  `ids` keeps slot →
+  original index; `hybrid_positions*`, `hybrid_momenta*`, the tier diagnostics and `set_tiers!`/`set_time_bins!`/`set_lattice_hole!`/
+  `set_tier_refinement!` work in ORIGINAL indices (`_orig_host`, `_slot_host`, `_slots_of`); index-valued state (`fine_idx`, the tier groups)
+  is remapped through the sort's destination array, particle-valued state (mass, tier masses, time bins, lattice-hole positions) is permuted.
+  The streamed deposit and gather (`_stream_deposit!`, `_stream_gather!`, stream.jl:967, 992) launch ONE range per chunk
+  (`psort_slot_range`); the work of a pass is O(N_part) instead of O(N_part × N_chunks).  `transient = true` (used by `psort_particles!`)
+  frees the sort's device temporaries after each sort (the 1.8× benchmark runs within 0.3 GiB of the limit).
+- `particle_compact.jl` (new): the **compact format**, opt-in (`compact_pack`, `compact_unpack!`, `compact_roundtrip!`): per particle three
+  UInt16 block offsets (fixed point, the ADR-0001 form: block/65536) and three Float16 velocities with one power-of-two exponent per block
+  = **12 B** (the block id is the position in the sorted SoA: 0 B), against 36 B with the compensated drift.
+- `zoommovie_writer.jl`: **asynchronous movie tap** (`zoommovie_async!(w)`).  A level write is now a snapshot (`_zm_snapshot`: E/S of
+  every streamed axis as pinned-memory async copies with events, footprint keys, index, substep and root counters) plus the unchanged
+  encoder (`_zm_write_snap!`: tolerances, delta coding, zlib); the snapshots whose events are done are handed in order to ONE worker
+  task (`_zm_pump!`; workers never touch the device); `flush`, `close`, `zoommovie_sync!` and every synchronous write drain the queue.
+  The stream is byte-identical (test: segments, index, chunk table, manifest).
+- `regrid.jl`, `tables.jl`, `regrid_async.jl`: the regrid's host work.  **`:fastcompact`** (`overlap.jl`, default on, bit-identical):
+  `compact_level!` renumbers the tilemap/byorigin registries in place instead of clearing and re-registering every block.  **Chunked,
+  threaded table builds** (`_par_build`, tables.jl:100): the sibling, sibling-face and prolongation builders split the block list into
+  contiguous chunks built on CPU threads and concatenated in order (the tables are the serial ones entry for entry).  `BAM_RGPROF=1`
+  prints per-table build times and the compaction sub-timers `rg_cp_*`.
+
+**Results** (`bench/overlap/BASELINE.md`, S2/S6 section):
+- **In-core, N1 0.648 → 0.326 s/step, M1 0.556 → 0.247 s/step** (S5 numbers; plain mean over 8 steps incl. 2 regrids, `-t 8`; the S5 code
+  measured again at the start of S2 gave N1 0.566, the regrid steps being the noisy ones); GPU busy 0.32 → 0.60 and 0.26 → 0.60.  Of the
+  N1 gain, the asynchronous movie tap is 0.566 → 0.395 (the 12 readbacks and the zlib encoding are off the critical path: normal steps
+  0.37 → 0.19 s), the regrid host work 0.395 → 0.326 (a regrid step costs +0.45 s over a normal step, was +0.79 s; compaction 0.29 → 0.09 s
+  per regrid, table await 0.24 → 0.065 s).
+- **Sorted particles are not a win in-core** (12.6 M particles): the sort costs 0.03 s/step, the gather gets 3× faster (0.072 → 0.022 per 8
+  steps) and the deposit slower (0.30 → 0.395: neighbouring sorted particles hit the same cells, the device atomics collide; warp-aggregated
+  atomics would be the remedy, not tried), a net +0.035 s/step.  Opt-in.  In the streamed 1.8× W-cycle (64 chunks, 32 M particles) deposit +
+  gather fall from 0.57 to 0.32 s plus 0.048 s of sort: 14.78 → 14.60 s per root step (−1.2 %; the step is transfer-bound, the gain scales
+  with the chunk count).  Sorted ≡ unsorted within the run-to-run spread of the device atomics (N1 restart, 16 steps: 7.2·10⁻¹⁰ vs 6.6·10⁻¹⁰
+  h⁻¹Mpc rms for the fine core; ids and tier bookkeeping consistent: tests).
+- **Compact format: NOT the default.**  Positions in 16 bits are 2.4·10⁻⁴ of a cell of the covering level (rounding error half that), and
+  f16 velocities have 11 significand bits against the block's largest |v|.  Re-quantised after every step (N1 restart, 16 steps; table in
+  BASELINE.md): positions alone move the fine core by 5.9·10⁻⁸ h⁻¹Mpc rms (90× the 6.6·10⁻¹⁰ run-to-run spread), the coarse tiers (large
+  level-0 blocks) by 1–3.5·10⁻⁶; f16 velocities add 1.7–2.8·10⁻³ relative momentum error (spread: 2·10⁻⁶) and 5·10⁻⁷–10⁻⁶ in position.
+  The rule of the ADR (below the spread) is not met by one to three orders of magnitude; physically the fine core still moves by < 10⁻⁷
+  h⁻¹Mpc in 16 steps, but a production decision needs a longer comparison of halo properties (not done).  A cheaper intermediate that does
+  meet the rule is untested: keep f32 positions relative to the block (not the box) and f32 velocities, 24 B.
+
+**Not done, with reasons:**
+- *Regrid topology change on a copy during the previous step* (and with it hiding the whole ~0.45 s per regrid): `regrid!` is one 450-line
+  host algorithm that flags on the device, reads the octant bits back, and mutates the live hierarchy (slot allocation, parent
+  prolongation of new blocks, compaction) in place; a decision made at the end of step n cannot be applied before step n+1 starts, so
+  hiding it needs a lagged decision (flags from step n−1) plus a double-buffered topology and a split of `regrid!` into plan (host,
+  worker) and apply (device, main).  The part that was a measurable host straggler (compaction registries, table builds) is fixed;
+  what remains per regrid (N1): rebuild 0.11 s, compaction 0.09 s (sort 0.03 + the Morton order of 25 k blocks), flags 0.03 s, table
+  await 0.065 s (0.035 at `-t 24`), the first MG solves on new tables ≈ 0.15 s.
+- *Particles as a packed class of the streamed executor / the fused per-chunk deposit → solve → gather → kick/drift pass*: the ranges
+  exist (`psort_slot_range`), but the particle SoA stays device-resident (28 B × N: 0.9 GB at 32 M, negligible against a 40+ GiB hierarchy; it
+  matters from ~10⁹ particles).  A single fused pass is impossible across the solve: a chunk's φ needs the converged global MG, so deposit
+  and gather are separate passes by construction (both are O(N_part) now); only the kick/drift can be fused into the gather pass, and that
+  needs the particles on the host.
+- *Coalesced atomics / block-range check in-core*: the deposit got slower when sorted; not pursued (no measured win).
+
+### S6 — cost model, auto-tuning, and what was not lifted (16 Nov 2026)
+
+`stream_model.jl` (new): root-step time of a streamed W-cycle `T = K + X − η·min(X, K)` with `K = k_unit·U` (U = Σ blocks_l 2^l), copy
+time `X` from the byte counts (`h_unit·S`, `d_unit·S`, S = streamed block-substeps × (1 − resident fraction)) and the measured copy-engine
+rates, plus the pipeline ramp.  `stream_predict(hier; plan)`, `stream_predict_counts(blocks; …)`, `calibrate_stream!(hier, wall; …)`,
+`stream_autotune(hier; budget)` (chunk size × K scan, resident chunks from the remaining budget, 1 GiB safety margin because
+`stream_plan`'s resident estimate was 0.9 GiB low on the 1.8× case), and the predicted/measured line in `memory_report`
+(`stream_set_measured!`).
+
+**Validation** (fresh runs, 4 root steps each; bytes per block-substep identical at all sizes, so the model's byte counts equal the
+executor's counters): fit 0.9× forced 4.69 s predicted vs 4.03 measured (+16 %), over 1.8× 15.09 vs 14.90 (+1.2 %, the calibration
+point), big 2.6× 26.56 vs 27.44 (−3.2 %), auto-tuned 1.8× (153 chunks, K = 2, 3 resident) 14.81 vs 15.13 (−2.1 %) — within the 30 %
+target; the autotuned plan is within 2 % of the hand-tuned one (the optimum is flat: the step is transfer-bound at ~1.7× the kernel time
+hidden to 62 %).  Applies to the gas + DM W-cycle class; HybridZoom's global KDK has another pass structure.
+
+**Restrictions of S3 not lifted** (each needs more than a local change; none was needed for the P15 runs, which fit in 8.2 GiB):
+1. *Streaming parent levels* (the shallow static levels of a deep zoom): the executor assumes a resident parent (prolongation sources,
+   restriction targets and the Dirichlet rings come from the parent's device pool), a leaf (no child restriction into a streamed level), and
+   one set of compact MG vectors.  A streamed parent needs its children's ring/prolongation reads to go through chunked staging of the
+   parent's φ (two-level chunk dependency) and a chunked restriction target.  The cost model says what it buys: the W-cycle touch ranking
+   (L1 0.135 > L2 0.081 > L0 0.068 touches/GiB) would keep L1 and part of L2 resident and stream L0.
+2. *HybridZoom coverage*: a streamed leaf supports deposit, the `init = :parent` solve and the gather; the regrid of a streamed level
+   (topology is static, configure ≈ 18 s at 110 k blocks), gravk cadence, MG2, RK2, the movie tap and `dm_from_parent!` are not covered.
+3. *S3 traffic* (2.6× the ideal H2D, 1.5× D2H): fusing stage B into C with deeper φ halos and folding the restriction into stage C is a
+   change of the stencil footprints of the MG exit (K1 at the chunk's ghost cells needs φ two cells deeper) and of the restriction target;
+   by the model, removing B's gas round trip (49 KB per block-substep of ~155 KB H2D in the class counts) and the φ crossing would cut the
+   copy time ~30 % and the root step by ~8–10 % at 1.8×.  A prediction, not a measurement.
+
+### Final summary
+
+**What each stage achieved** (plain wall per step / per root step; baselines in `bench/overlap/BASELINE.md`):
+
+| | S0 | final | stage that did it |
+|---|---|---|---|
+| N1 in-core (12.6 M particles), s/step | 2.44 (1.73 normal / 4.56 regrid) | **0.326** (0.215 / 0.66) | S1 no host waits + async tables (2.03), S5 block-sparse MG (0.65), S2 async movie + regrid host work |
+| M1 in-core (6.9 M), s/step | 10.8 | **0.247** | S1 (5.0), S5 (0.56), S2 |
+| GPU busy, N1 / M1 | 0.58 / 0.29 | 0.60 / 0.60 | |
+| kernel launches per step, N1 / M1 | 37 k / 634 k | ≈ 2.3 k / 2.8 k (S5) | S1 mgfuse, S5 |
+| out-of-core W-cycle, 1.8× device memory | 83 s (`:managed`, 1.7 TB over PCIe) | **14.8 s** (`:stream`, 268 GB) | S3, S4 |
+| out-of-core 2.6× | not runnable | 27.4 s | S3 |
+| in-core, nothing to stream | — | no regression (executor bypassed) | S4 |
+
+**Remaining restrictions**: streamed levels are leaf levels with a resident parent and a static topology (regrid = unconfigure → regrid →
+configure); HybridZoom's streamed-leaf coverage is deposit / `init = :parent` solve / gather; particles stay device-resident; compact
+particles are opt-in and not accurate enough to be a default; the regrid is ~0.45 s per regrid exposed (host topology change not hidden);
+the gas W-cycle regrids synchronously; `:managed` remains as a legacy mode.  GPU results are not bit-reproducible (device atomics): every
+equivalence test on the device compares to the reference's own run-to-run spread.
+
+**How to use (production runs)**
+- Binding and threads: `numactl --cpunodebind=6 --preferred=6 julia -t 16 …` (the GPU's NUMA node; pinned host pools are first-touched by
+  the run's threads on that node; more threads shorten the asynchronous table builds and the movie encoder: `-t 8` → `-t 24` takes the
+  table await from 0.065 to 0.035 s per regrid).  `JULIA_CUDA_HARD_MEMORY_LIMIT=<device GiB - margin>`, `FFTW_NUM_THREADS=1`, never MKL.
+- Mode selection: everything fits (the planner says so) → `:device` (default; `:stream` selected costs nothing: the executor is bypassed).
+  Otherwise `BlockAMR.set_memory_mode!(:stream)`, build the oversized finest level pool-less (`defer_pools`) if it cannot exist on the
+  device, `plan = stream_autotune(hier; budget = …)`, `stream_apply!(hier, plan)`, `memory_report(hier)` for the plan and the predicted
+  step time; `stream_sync!(hier)` before reading streamed fields (`stream_field`).  `:managed` only for comparison.
+- In-core flags (all default on, bit-identical): `BAM_OVERLAP=ref|s1|-switch,…` (nowait, cache, mgpipe, asyncregrid, mgfuse, fastcompact);
+  `BAM_MGSOLVER=sparse|dense`; the asynchronous movie: `zoommovie_async!(w)` before `zoommovie_hybrid_attach!`; sorted particles
+  (streamed levels, opt-in): `enable_psort!(hz; fetch_cum = true, transient = true)` or `psort_particles!(hier, parts)` before each deposit;
+  compact particles: `compact_roundtrip!(hz)` (study only); time bins `set_time_bins!` (physics change, off).
+- Diagnostics: `enable_timers!`/`timer_report`, `enable_instrumentation!`/`instrumentation_report`, `profile_device(f)` (busy fraction, syncs,
+  copy/kernel overlap), `BAM_RGPROF=1`, `stream_stats`, `memory_report`.  Benchmarks: `bench/overlap/` (README in `BASELINE.md`).
+
+**Tests and GPU time (S2 + S6).**  Full BlockAMR suite, CPU + CUDA (one thread): **1940/1940** (1838 before; 102 new: `test_psort.jl` — sort
+permutation / order / ranges / original-order readers, sorted ≡ unsorted within the atomic spread with tiers, fine_idx and time bins,
+setup-after-sort bookkeeping, compact round trip and fixed point, `:fastcompact` registries, chunked table builds; `test_zoommovie.jl` —
+async tap byte-identical; `test_stream.jl` — sorted streamed deposit / gather with per-chunk ranges and the particle-visit bound, the cost
+model on the three benchmark sizes, calibration, the auto-tuner), 15.9 min.  GPU time used by S2 + S6 ≈ 2.8 h (budget 4 h): tests ≈ 45 min,
+in-core benchmarks and the accuracy study ≈ 1.2 h, out-of-core benchmarks ≈ 50 min (two OOMs from the 1 GiB margin: the sorted-particle
+temporaries, then the planner's 0.9 GiB under-estimate that the auto-tuner now carries as a margin).

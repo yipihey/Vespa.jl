@@ -32,6 +32,19 @@ Design contract:
 
   * **Backend by name.** `backend(:cpu)` always works; `backend(:cuda)` after
     `using CUDA` (extension). Allocation via `device_zeros`/`to_device`/`to_host`.
+
+Overlap and out-of-core (ADR-0009, `docs/adr/0009-blockamr-overlap-out-of-core.md`, "How to use"):
+
+  * **No host waits inside a step, concurrent regrid** (`set_overlap!`, `BAM_OVERLAP`): device-resident reductions read one step late,
+    asynchronous regrid table builds on CPU threads (run with `julia -t 16`), in-place compaction registries.
+  * **Block-sparse multigrid** (`set_mgsolver!(:sparse)`, the default) for the level solves.
+  * **Memory modes**: `set_memory_mode!(:device | :stream | :managed)`.  `:stream` keeps the streamed leaf level's pools in pinned host
+    memory (NUMA-bind the run to the GPU's node: `numactl --cpunodebind=6 --preferred=6`) and pipelines H2D / compute / D2H through K slot
+    sets; plan it with `stream_autotune(hier; budget)` (cost model `stream_predict`), apply with `stream_apply!`, inspect with `memory_report`.
+  * **Particles**: `enable_psort!(hz)` / `psort_particles!(hier, parts)` sort the SoA by owner block (a streamed chunk's particles are one
+    range); `compact_roundtrip!` is the 12 B/particle format (opt-in, study only); `zoommovie_async!(w)` moves the movie tap's readbacks and
+    compression off the step.
+  * Diagnostics: `enable_timers!`/`timer_report`, `enable_instrumentation!`, `profile_device`, `BAM_RGPROF=1`.
 """
 module BlockAMR
 
