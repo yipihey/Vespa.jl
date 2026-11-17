@@ -121,6 +121,28 @@ _st_unsupported(what) = error("$what is not supported on a streamed level (memor
     return getfield(cl, k)
 end
 _spk(q) = Symbol("sp", q); _spok(q) = Symbol("spo", q); _sprk(q) = Symbol("spr", q)
+# PACKED classes cross PCIe (and live on the host) as their B³ active cells only: their ghost frames are scratch that
+# every stage rewrites before reading (gas R/species: the ghost fill; dm: the deposit pass).  φ keeps its ghosts (the
+# K2 kick and the gather read the exit's φ ghosts).  At B = 16, ng = 2: 4096 of 8000 cells (1.95× less traffic).
+_st_packed(k::Symbol) = k !== :phi
+_pkk(k::Symbol) = Symbol(k, "_pk")
+const _ST_PACK = Ref(true)
+@kernel function _st_pack_k!(P, A, B::Int32, ng::Int32, nd::Int32, stride::Int32, unpack::Bool)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    B3 = B * B * B
+    b = t0 ÷ B3; c = t0 % B3
+    @inbounds begin
+        idx = b * stride + _lidx(c % B + ng, (c ÷ B) % B + ng, c ÷ (B * B) + ng, nd)
+        if unpack
+            A[idx] = P[t]
+        else
+            P[t] = A[idx]
+        end
+    end
+end
+_st_pack!(be, P, A, nblk::Int, B, ng, nd, stride; unpack::Bool) =
+    (nblk > 0 && _st_pack_k!(be)(P, A, Int32(B), Int32(ng), Int32(nd), Int32(stride), unpack; ndrange = nblk * B^3); nothing)
 
 function _st_bind!(cl, set::Dict{Symbol,Any}, ss::StreamLevel)
     if ss.gravity_only
@@ -262,9 +284,10 @@ _sx_import_sc!(be, A, fb, scg, tab::RectJobTable, nd, stride) =
 "Bytes of one chunk slot set per block (all classes a stage may touch, R + O twins, species, φ, dm)."
 function _st_set_bytes_per_block(lev::Level)
     T = eltype(lev.D); go = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
-    b = go ? sizeof(T) : 12 * sizeof(T)
-    b += lev.nsp * (2 * sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
-    return b * lev.stride
+    b = go ? sizeof(T) : 6 * sizeof(T)                       # R (the O twins are shared by the streaming sets)
+    b += lev.nsp * (sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
+    bp = (go ? 0 : 6 * sizeof(T)) + lev.nsp * (sizeof(UInt16) + sizeof(Float32)) + sizeof(Float32)   # packed staging
+    return b * lev.stride + bp * lev.B^3
 end
 "Device bytes of a level if it were resident (projected for pool-less deferred and for streamed levels)."
 function _st_device_bytes(lev::Level)
@@ -277,8 +300,9 @@ end
 function _st_host_bytes(lev::Level)
     T = eltype(lev.D); go = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
     b = go ? 0 : 6 * sizeof(T)
-    b += lev.nsp * (sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
-    return b * lev.stride * length(lev.live)
+    b += lev.nsp * (sizeof(UInt16) + sizeof(Float32)) + sizeof(Float32)
+    cells = _ST_PACK[] ? lev.B^3 : lev.stride
+    return (b * cells + sizeof(Float32) * lev.stride) * length(lev.live)
 end
 
 """
@@ -323,17 +347,28 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     go || append!(hostkeys, _ST_GAS)
     for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); end
     push!(hostkeys, :phi, :dm)
-    n_el = nb * stride
+    pack = _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1"
+    pk(k) = pack && _st_packed(k)
+    n_el = nb * stride; n_pk = nb * B^3
+    hlen(k) = pk(k) ? n_pk : n_el
     host = Dict{Symbol,Any}()
     eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 :
               startswith(String(k), "sp") ? UInt16 : Float32)
-    hb = sum(eltp(k) === T ? sizeof(T) : sizeof(eltp(k)) for k in hostkeys) * n_el
+    hb = sum(sizeof(eltp(k)) * hlen(k) for k in hostkeys)
     lim = parse(Float64, get(ENV, "BAM_STREAM_PINNED_GB", "400")) * 1e9
     hb <= lim || error("stream_level!: $(round(hb / 1e9; digits = 1)) GB of pinned host pools exceeds BAM_STREAM_PINNED_GB")
     for k in hostkeys
         src = _st_arr(lev, k)
-        h = _st_host_alloc(be, eltp(k), n_el)
-        length(src) >= n_el && copyto!(h, 1, src, 1, n_el)
+        h = _st_host_alloc(be, eltp(k), hlen(k))
+        if length(src) >= n_el
+            if pk(k)
+                tmp = device_zeros(be, eltp(k), (n_pk,))
+                _st_pack!(be, tmp, src, nb, B, ng, nd, stride; unpack = false)
+                copyto!(h, 1, tmp, 1, n_pk); finalize(tmp)
+            else
+                copyto!(h, 1, src, 1, n_el)
+            end
+        end
         host[k] = h
     end
     # ── slot sets ──
@@ -345,11 +380,26 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     for q in 1:nsp; push!(setkeys, _spk(q), _spok(q), _sprk(q)); end
     push!(setkeys, :phi, :dm)
+    isO(k) = k in _ST_GASO || startswith(String(k), "spo")
     mkset() = Dict{Symbol,Any}(k => device_zeros(be, eltp(k), (cmax * stride,)) for k in setkeys)
+    oshared = Dict{Symbol,Any}()
+    function mkstream()
+        d = Dict{Symbol,Any}()
+        for k in setkeys
+            if isO(k) && pack                     # O twins: compute-only once the new R is packed → shared
+                haskey(oshared, k) || (oshared[k] = device_zeros(be, eltp(k), (cmax * stride,)))
+                d[k] = oshared[k]
+            else
+                d[k] = device_zeros(be, eltp(k), (cmax * stride,))
+                (pk(k) && !isO(k)) && (d[_pkk(k)] = device_zeros(be, eltp(k), (cmax * B^3,)))
+            end
+        end
+        return d
+    end
     nres = clamp(nresident, 0, nch)
     nstream = nch - nres
-    sets = [mkset() for _ in 1:(nstream > 0 ? max(1, min(K, nstream)) : 0)]
-    shared = Dict{Symbol,Any}(:rhs => device_zeros(be, Float32, (cmax * stride,)),
+    sets = [mkstream() for _ in 1:(nstream > 0 ? max(1, min(K, nstream)) : 0)]
+    shared = Dict{Symbol,Any}(:pack => pack, :rhs => device_zeros(be, Float32, (cmax * stride,)),
                               :mx => device_zeros(be, Float32, (cmax * B^3,)),
                               :covmask => device_zeros(be, UInt8, (cmax * stride,)))
     if nsp >= 2
@@ -460,7 +510,13 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         ch.resident || continue
         _st_bind!(ch.cl, ch.set, ss)
         for k in hostkeys
-            copyto!(_st_arr(ch.cl, k), 1, host[k], (ch.s0 - 1) * stride + 1, ch.n * stride)
+            if pk(k)
+                tmp = device_zeros(be, eltp(k), (ch.n * B^3,))
+                copyto!(tmp, 1, host[k], (ch.s0 - 1) * B^3 + 1, ch.n * B^3)
+                _st_pack!(be, tmp, _st_arr(ch.cl, k), ch.n, B, ng, nd, stride; unpack = true); finalize(tmp)
+            else
+                copyto!(_st_arr(ch.cl, k), 1, host[k], (ch.s0 - 1) * stride + 1, ch.n * stride)
+            end
         end
     end
     # the level's own pools: freed (zero-length), or NaN-poisoned full-size arrays in residency-debug mode
@@ -502,7 +558,7 @@ One pipelined pass over the chunks of a streamed level: H2D the `loads` classes 
 Resident chunks are computed in place without transfers.
 """
 function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing)
-    eng = ss.eng; K = length(ss.sets); st = ss.stride
+    eng = ss.eng; K = length(ss.sets); st = ss.stride; pack = ss.shared[:pack]::Bool
     lev_be = ss.chunks[1].cl.be
     _t = _tic(lev_be)
     _st_pass_begin!(eng)
@@ -516,26 +572,36 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
             continue
         end
         k += 1; s = mod1(k, K); set = ss.sets[s]
-        off = (ch.s0 - 1) * st + 1; n = ch.n * st
+        cl = ch.cl; B = cl.B; B3 = B^3
+        ispk(key) = pack && _st_packed(key)
+        offk(key) = ispk(key) ? (ch.s0 - 1) * B3 + 1 : (ch.s0 - 1) * st + 1
+        nk(key) = ispk(key) ? ch.n * B3 : ch.n * st
         if !isempty(loads)
             _st_h2d_begin!(eng, s)
             for key in loads
-                h = ss.host[key]
-                _st_h2d!(eng, set[key], 1, h, off, n)
+                h = ss.host[key]; n = nk(key)
+                _st_h2d!(eng, ispk(key) ? set[_pkk(key)] : set[key], 1, h, offk(key), n)
                 ss.stats[:h2d] += n * sizeof(eltype(h)); ss.stats[:h2d_n] += 1
                 _h2d!(set[key], n * sizeof(eltype(h)))
             end
             _st_h2d_end!(eng, s)
         end
         _st_comp_begin!(eng, s, !isempty(loads))
-        _st_bind!(ch.cl, set, ss)
+        _st_bind!(cl, set, ss)
         if ss.poison
             for key in ss.setkeys
-                (key in loads || (ss.gravity_only && key === :D)) && continue
+                (ss.gravity_only && key === :D) && continue
+                (key in loads && !ispk(key)) && continue      # packed loads: their ghost frames must not be read either
                 _st_poison!(set[key])
             end
         end
-        f(ch, ch.cl)
+        for key in loads
+            ispk(key) && _st_pack!(cl.be, set[_pkk(key)], set[key], ch.n, B, cl.ng, cl.nd, st; unpack = true)
+        end
+        f(ch, cl)
+        for key in stores
+            ispk(key) && _st_pack!(cl.be, set[_pkk(key)], _st_arr(cl, key), ch.n, B, cl.ng, cl.nd, st; unpack = false)
+        end
         xs = xd2h === nothing ? () : xd2h(ch)
         _st_comp_end!(eng, s, !isempty(stores) || !isempty(xs))
         if !isempty(stores) || !isempty(xs)
@@ -545,8 +611,8 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
                 ss.stats[:d2h] += nx_ * sizeof(eltype(h)); ss.stats[:d2h_n] += 1
             end
             for key in stores
-                h = ss.host[key]
-                _st_d2h!(eng, h, off, _st_arr(ch.cl, key), 1, n)
+                h = ss.host[key]; n = nk(key)
+                _st_d2h!(eng, h, offk(key), ispk(key) ? set[_pkk(key)] : _st_arr(cl, key), 1, n)
                 ss.stats[:d2h] += n * sizeof(eltype(h)); ss.stats[:d2h_n] += 1
                 if _INSTR[]
                     lock(_ILOCK) do
@@ -973,23 +1039,34 @@ function stream_unconfigure!(hier::AMRHierarchy, l::Int)
     ss = _stream(lev); be = lev.be
     stream_sync!(hier)
     st = ss.stride; n_el = lev.cap * st
+    pack = ss.shared[:pack]::Bool; B = lev.B
+    function fromhost!(a, k)
+        h = ss.host[k]
+        if pack && _st_packed(k)
+            tmp = device_zeros(be, eltype(a), (ss.nb * B^3,)); copyto!(tmp, 1, h, 1, ss.nb * B^3)
+            _st_pack!(be, tmp, a, ss.nb, B, lev.ng, lev.nd, st; unpack = true); finalize(tmp)
+        else
+            copyto!(a, 1, h, 1, ss.nb * st)
+        end
+        return a
+    end
     for (k, ko) in zip(_ST_GAS, _ST_GASO)
         if ss.gravity_only
             k === :D && setfield!(lev, :D, device_zeros(be, eltype(lev.D), (n_el,)))
             continue
         end
         ET = eltype(lev.D)
-        a = device_zeros(be, ET, (n_el,)); copyto!(a, 1, ss.host[k], 1, ss.nb * st)
+        a = fromhost!(device_zeros(be, ET, (n_el,)), k)
         setfield!(lev, k, a); setfield!(lev, ko, device_zeros(be, ET, (n_el,)))
     end
     for q in 1:ss.nsp
-        a = device_zeros(be, UInt16, (n_el,)); copyto!(a, 1, ss.host[_spk(q)], 1, ss.nb * st); lev.sp[q] = a
+        lev.sp[q] = fromhost!(device_zeros(be, UInt16, (n_el,)), _spk(q))
         lev.spo[q] = device_zeros(be, UInt16, (n_el,))
-        a = device_zeros(be, Float32, (n_el,)); copyto!(a, 1, ss.host[_sprk(q)], 1, ss.nb * st); lev.spr[q] = a
+        lev.spr[q] = fromhost!(device_zeros(be, Float32, (n_el,)), _sprk(q))
     end
-    lev.phi = device_zeros(be, Float32, (n_el,)); copyto!(lev.phi, 1, ss.host[:phi], 1, ss.nb * st)
+    lev.phi = fromhost!(device_zeros(be, Float32, (n_el,)), :phi)
     lev.rhs = device_zeros(be, Float32, (n_el,))
-    lev.dm = device_zeros(be, Float32, (n_el,)); copyto!(lev.dm, 1, ss.host[:dm], 1, ss.nb * st)
+    lev.dm = fromhost!(device_zeros(be, Float32, (n_el,)), :dm)
     for ch in ss.chunks                                   # resident chunks: the device copy is the state
         ch.resident || continue
         off = (ch.s0 - 1) * st + 1; nn = ch.n * st
@@ -1020,13 +1097,20 @@ function stream_map!(f, hier::AMRHierarchy, l::Int, loads, stores)
     return nothing
 end
 
-"Copy of the host (or resident-chunk) state of field `k` of a streamed level (tests/diagnostics)."
+"Copy of the host state of field `k` of a streamed level (tests/diagnostics): packed classes as B³ actives per block."
 function stream_field(hier::AMRHierarchy, l::Int, k::Symbol)
     lev = hier.levels[l + 1]; ss = _stream(lev); stream_sync!(hier)
     h = copy(ss.host[k])
     for ch in ss.chunks
         ch.resident || continue
-        copyto!(h, (ch.s0 - 1) * ss.stride + 1, Array(_st_arr(ch.cl, k)), 1, ch.n * ss.stride)
+        a = _st_arr(ch.cl, k); B = lev.B
+        if ss.shared[:pack]::Bool && _st_packed(k)
+            tmp = device_zeros(lev.be, eltype(a), (ch.n * B^3,))
+            _st_pack!(lev.be, tmp, a, ch.n, B, lev.ng, lev.nd, ss.stride; unpack = false)
+            copyto!(h, (ch.s0 - 1) * B^3 + 1, Array(tmp), 1, ch.n * B^3)
+        else
+            copyto!(h, (ch.s0 - 1) * ss.stride + 1, Array(a), 1, ch.n * ss.stride)
+        end
     end
     return h
 end
