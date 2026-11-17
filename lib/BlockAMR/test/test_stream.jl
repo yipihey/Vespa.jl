@@ -251,3 +251,31 @@ for BE in BACKENDS
         end
     end
 end
+
+# ADR-0009 S4 (opt-in physics change): per-tier power-of-two time bins in HybridZoom
+function _st_bins_run(BE, bins; nsteps = 4)
+    hz = _make_hz(BE; dyn = false)
+    x0 = Array(hz.parts.px)
+    bins === nothing || BA.set_time_bins!(hz, bins(length(x0)))
+    a = 0.02
+    for _ in 1:nsteps; a *= 1.02; BA.hybrid_step!(hz, a); end
+    return (Array(hz.parts.px), Array(hz.parts.py), Array(hz.parts.pz)), x0
+end
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "time bins: all-zero bins ≡ global KDK; bins ≥ 1 are a small, synchronised change [$BE]" begin
+        ref, x0 = _st_bins_run(BE, nothing)
+        z, _ = _st_bins_run(BE, n -> zeros(Int, n))
+        if _st_det(BE)
+            @test all(ref .== z)
+        else
+            ref2, _ = _st_bins_run(BE, nothing)
+            sp = maximum(maximum(abs, ref[c] .- ref2[c]) for c in 1:3)
+            @test maximum(maximum(abs, ref[c] .- z[c]) for c in 1:3) <= max(10sp, 1.0f-6)
+        end
+        b, _ = _st_bins_run(BE, n -> [i % 3 == 0 ? 2 : i % 3 == 1 ? 1 : 0 for i in 1:n])
+        disp = maximum(abs, ref[1] .- x0)
+        d = maximum(maximum(abs, ref[c] .- b[c]) for c in 1:3)
+        @test 0 < d < 0.05 * disp
+    end
+end

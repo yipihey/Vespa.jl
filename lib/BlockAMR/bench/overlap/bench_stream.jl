@@ -16,8 +16,9 @@ size_ = ARGS[1]; MODE = Symbol(ARGS[2]); outdir = ARGS[3]; NROOT = length(ARGS) 
 mkpath(outdir); tag = "$(size_)_$(MODE)" * get(ENV, "BENCH_TAG", "")
 logio = open(joinpath(outdir, "stream_$tag.log"), "w")
 say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
-NB, S1, S2 = size_ == "fit" ? (512, 448, 448) : size_ == "over" ? (512, 512, 768) : size_ == "big" ? (256, 512, 1024) :
+NB, S1, S2_ = size_ == "fit" ? (512, 448, 448) : size_ == "over" ? (512, 512, 768) : size_ == "big" ? (256, 512, 1024) :
               size_ == "tiny" ? (128, 128, 128) : error("size")
+S2 = parse(Int, get(ENV, "BENCH_S2", string(S2_)))
 NP = parse(Int, get(ENV, "BENCH_NP", size_ == "tiny" ? "1000000" : "32000000"))
 BA.set_memory_mode!(MODE)
 MODE === :managed && BA.disable_kernel_prefetch!()
@@ -123,7 +124,7 @@ function root_step!()
     return time() - ts
 end
 summary = Dict{String,Any}("size" => size_, "mode" => string(MODE), "blocks" => [length(l.live) for l in hier.levels], "np" => NP,
-                           "pool_GiB" => sum(BA.level_bytes(l).total for l in hier.levels) / 2^30)
+                           "pool_GiB" => sum(BA._st_device_bytes(l) for l in hier.levels) / 2^30)
 if plan !== nothing && plan.streamed !== nothing
     lev2 = hier.levels[plan.streamed + 1]
     summary["plan"] = Dict("streamed" => plan.streamed, "nchunks" => plan.nchunks, "chunk_blocks" => plan.chunk_blocks,

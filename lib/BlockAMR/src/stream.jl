@@ -439,6 +439,9 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     hc = _bsmg_host(lev)
     hc === nothing && error("stream_level!: level $l is not B-aligned (block-sparse MG required under :stream)")
     lev.tabs[:bsmg] = _bsmg_device(lev, hc)
+    # the shared fine MG work vectors, sized for this (largest) level NOW: growing them later from a smaller level's size
+    # leaves the freed pieces fragmenting a nearly full device
+    _BSMG_BE[] = be; let pr = _bsmg_params(2, 2); _bs_scratch(be, nb * B^3, (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)); end
     # proxy hierarchy: levels 0..l−1 are the real (resident) levels, level l is the chunk Level of the moment
     LT = typeof(lev)
     proxy = AMRHierarchy{LT}(vcat(hier.levels[1:l], [lev]), hier.B, hier.ng, hier.nbase, hier.box, hier.Lcap, hier.be,

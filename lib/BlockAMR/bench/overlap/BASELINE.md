@@ -179,3 +179,75 @@ cap), so the device-mode W-cycle is slower, not faster.  Under `:managed` memory
 
 Full suite CPU + CUDA: **1781/1781** (1689 at the end of S1, 92 new: test_bsmg.jl), 7.5 min.  GPU time used by S5: ≈ 1.5 h (dumps 8 min, N1/M1 benchmarks and variants 25 min,
 production EQUIV 7 min, W-cycle 50 min, tests).
+
+## S3/S4: the pinned staging executor (16 Nov 2026)
+
+Raw logs, TOML summaries, dmon traces: `/zpool/nvme/data/tabel_scratch/overlap/s3/` (`run_*.out`, `stream_<size>_<mode>.{log,toml,dmon}`,
+`a/` for the in-core restarts).
+
+```
+# (b) the synthetic DM + gas W-cycle under :device | :managed | :stream (bench_stream.jl; bench_ooc.jl's hierarchy, Morton-compacted
+#     L1/L2 in every mode, stationary V-cycle in every mode = BAM_BSMG_KRYLOV=0)
+numactl --cpunodebind=6 --preferred=6 env BAM_BSMG_KRYLOV=0 JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB FFTW_NUM_THREADS=1 \
+    julia -t 8 --project=lib/ZoomLPT/scripts/p10 lib/BlockAMR/bench/overlap/bench_stream.jl fit|over|big device|managed|stream <outdir> 4
+#   stream: BENCH_BUDGET (GiB, default 44) for the S4 plan, BENCH_FORCE=1 stream L2 although it fits, BENCH_CHUNK_GB (1), BENCH_K (3),
+#   BENCH_NRES (resident chunks), BENCH_NP particles (32 M), BENCH_S2 the L2 side; over/big build L2 pool-less (defer_pools)
+# (a) in-core no-regression: BENCH_MEM=stream bench_incore.jl N1|M1 <outdir> <tag>  (the plan finds that everything fits)
+# time bins: BENCH_EQUIV=1 BENCH_EQUIV_SOLVER=bins BENCH_NE=16 BENCH_MOVIE=0 bench_incore.jl N1 <outdir> bins
+```
+
+### (b) W-cycle, s per root step (root steps 2–4; CUPTI on root step 3)
+
+Sizes (all pools as if device-resident, 12 f32 gas + φ/rhs/dm): fit 39 GiB (0.9× of 44 GiB; S0 called it 0.8×), over 79 GiB (1.8×; S0's
+"1.9×" with the dense pyramids), big = L0 256³, L1 512 (all), L2 960: 113 GiB (2.6×; L2 side 1024 = 3.0× does not fit: the resident set
++ the 3 compact MG vectors of a 262 k-block level exceed 44 GiB).  `:stream` streams L2 (the leaf) with the plan's chunking (0.6 GiB of
+classes per chunk → 1737 blocks), L0/L1 resident; 16 M particles in big (32 M elsewhere).
+
+| size | mode | s / root | PCIe per root H2D / D2H (GB) | ideal per direction | achieved GB/s (H2D / D2H, active) | GPU busy | copies hidden behind kernels |
+|---|---|---|---|---|---|---|---|
+| fit 0.9× | device | **2.94** | — | — | — | 0.998 | — |
+| fit 0.9× | managed | 6.85 | 27–54 / 18–40 (NVML) | — | — | 0.52 | — |
+| fit 0.9× | stream (plan: fits → bypassed) | **2.94** | 0 | — | — | 0.998 | — |
+| fit 0.9× | stream, forced (13 chunks) | 3.96 | 33.9 / 19.4 | 12.9 | 24.8 / 22.2 | 0.81 | 0.59 |
+| over 1.8× | device | does not fit | | | | | |
+| over 1.8× | managed | 78.5 | 949–986 / 605 (NVML) | | 12.1 / 7.7 (NVML average) | 0.68 | — |
+| over 1.8× | **stream** (64 chunks) | **14.8** | 171 / 97.5 | 64.9 | 24.7 / 22.0 | 0.77 | 0.62 |
+| big 2.6× | stream (125 chunks, K = 2) | **27.4** | 334 / 190 | 126.7 | 24.8 / 22.2 | 0.74 | 0.61 |
+
+* "ideal per direction" = every streamed pinned host pool (L2: 6 gas + φ + dm, gas/dm packed to their B³ actives) crossing once per L2
+  substep (4 per root step).  The executor moves 2.6× that H2D and 1.5× D2H: per L2 substep the gas crosses twice (stage B for the K1
+  kick + face export, stage C for the hydro), φ three times (A, B, C), and the restriction (stage D, 2 per root step) reloads the gas.
+* Managed at 1.8× is 78.5 s here (124 s in S5): the Morton compaction this benchmark now applies in every mode helps the pager.
+  `:stream` is **5.3× faster than `:managed`** at 1.8× and moves 3.4× fewer bytes (268 vs ~1560 GB per root step).
+* The copy engines run at the PCIe ceiling while active (24.8 GB/s H2D, 22 GB/s D2H, pinned, NUMA node 6); both directions are busy at
+  the same time for ~1/3 of the copy time.  The streamed root step is transfer-bound: H2D active 7.2 s of 14.8 s at 1.8×.
+* The S1/S5 "ideal" of 228 GB per direction (all of every level once per substep, unpacked) is beaten in D2H and matched in H2D at 1.8×.
+
+Phase times at 1.8× (timer root step, s): L2 gravity 7.9 (stage A 1.2, stage B 2.6, the resident MG iterations ≈ 4.1), L2 hydro stage C
+4.2, restriction stage D 0.8, deposit 0.2 + fold 0.09, gather 0.13; device mode at 0.9× spends 0.91 s in L2 gravity and 0.15 s in L2 hydro.
+
+### (a) In-core no-regression (P15 restarts, `BENCH_MEM=stream`: the S4 plan finds everything fits, nothing streams)
+
+| | N1 device | N1 `:stream` | M1 device | M1 `:stream` |
+|---|---|---|---|---|
+| plain mean s/step (normal / regrid) | 0.653 (0.370 / 1.50) | 0.586 (0.383 / 1.20) | 0.566 (0.382 / 1.12) | 0.543 (0.362 / 1.08) |
+| profiled kernels / launches / syncs per 8 steps | 19 170 / 18 135 / 767 | 19 170 / 18 135 / 767 | 23 472 / 21 997 / 964 | 23 472 / 21 997 / 961 |
+| H2D / D2H MB per 8 steps | 398 / 88 | 398 / 88 | 322 / 104 | 322 / 104 |
+
+Identical launch, sync and transfer counts: the executor is bypassed (one `haskey` per level op); the wall-time differences are the
+box's run-to-run noise on the regrid steps (S5 measured 0.648 / 0.556 for the same restarts).
+
+### Per-tier time bins (opt-in, HybridZoom; N1 restart, 16 steps; bins: tier 0 → 0, tier 1 → 1 (2 steps), tier ≥ 2 → 2 (4 steps))
+
+| particles | n | \|Δx\| bins vs reference: rms / max (h⁻¹Mpc) | reference vs reference (run-to-run): rms / max |
+|---|---|---|---|
+| tier 0 inside R_L (the halo region) | 72 264 | 6.8·10⁻¹⁰ / 1.7·10⁻⁹ | 6.6·10⁻¹⁰ / 1.8·10⁻⁹ |
+| all tier 0 | 7 702 976 | 1.4·10⁻⁸ / 1.2·10⁻⁶ | 5.6·10⁻¹⁰ / 3.7·10⁻⁹ |
+| tier 1 (bin 1) | 2 717 248 | 2.0·10⁻⁷ / 4.3·10⁻⁶ | 4.8·10⁻¹⁰ / 4.8·10⁻⁹ |
+| tier 2 (bin 2) | 1 303 489 | 7.4·10⁻⁷ / 2.4·10⁻⁵ | 3.8·10⁻¹⁰ / 4.3·10⁻⁹ |
+| tier ≥ 3 (bin 2) | 893 333 | 3.6·10⁻⁷ / 1.6·10⁻⁵ | 1.8·10⁻¹⁰ / 3.3·10⁻⁹ |
+
+The fine particles near the halo do not see the change (inside the run-to-run spread); the coarse tiers move by up to 2.4·10⁻⁵ h⁻¹Mpc
+over 16 steps (z 12 → 11.88) — the size of the S5 sparse-vs-dense solver change (2.9·10⁻⁵), 10⁻⁴ of a topgrid cell.  Wall time is
+unchanged (6.6 vs 6.3 s per 16 steps): the kicks are cheap and every force evaluation still gathers all particles — the bins pay off only
+once S2/S6 skip the deposit/gather/stream of inactive tiers.  Not the default.

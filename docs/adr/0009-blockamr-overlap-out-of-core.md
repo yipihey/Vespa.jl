@@ -1,6 +1,6 @@
 # ADR-0009: BlockAMR — overlap of transfer and compute, host memory as the capacity limit
 
-- Status: Accepted (implementation in progress, branch `blockamr-overlap`)
+- Status: Accepted (implementation in progress, branch `blockamr-overlap`; S0, S1, S3, S4, S5 done)
 - Date: 2026-11-16
 - Deciders: T. Abel
 - Extends: ADR-0001 (architecture: fixed-point positions, single host), roadmap Track E (E0/E1), ADR-0008 (deep zooms: the first consumer)
@@ -238,3 +238,97 @@ What S2–S4 need from the gravity side:
 - Remaining host waits: one entry read + one lagged read per iteration (overlapped with the next iteration); none in fixed-cycle mode.
 
 Full BlockAMR suite, CPU + CUDA: **1781/1781** (1689 at the end of S1; 92 new).  GPU time used by S5: ≈ 1.5 h (budget 2.5 h).
+
+### S3 — the pinned staging executor (16 Nov 2026)
+
+Design (`lib/BlockAMR/src/stream.jl`; memory mode `set_memory_mode!(:stream)`, `:device` and `:managed` unchanged):
+- **A streamed level** (`stream_level!(hier, l; chunk_blocks, K, nresident)`, or the S4 plan `stream_apply!(hier, stream_plan(...))`)
+  keeps its pools in **pinned host memory** (`_st_host_alloc`: allocated, first-touched by the run's threads, `CUDA.pin`; bind the run
+  with `numactl --cpunodebind=6 --preferred=6`, the GPU's node).  The level is Morton-compacted first (`compact_level!`: live = 1:n),
+  so a **chunk** = a contiguous slot range = one DMA per class.  `defer_pools(f)` builds a level's topology/tables without device
+  pools, so a level larger than the device is born on the host (`stream_map!` fills it).
+- **Chunk Levels**: every chunk carries a `Level` of its own (chunk-local slots 1:n, chunk-local scales, every job table remapped:
+  intra-chunk sibling copies, ghost/interior prolongation and restriction against the resident parent, geometry, particle lookup,
+  C/F register entries + their global indices, the block-sparse MG face table).  The existing level functions (`fill_ghosts!`,
+  `ctu_level!`, `capture_fine!`, `grav_kick_level_pool!`, `chem_level!`, `restrict_level!`, `deposit_particles_level!`, the MG pre-pass
+  of `solve_gravity_level!`) run unchanged on a proxy hierarchy whose level l is the chunk Level — **the arithmetic is the reference's**.
+- **Pipeline** (`_st_pass!`; CUDA engine `StEngine` in the extension): K slot sets; H2D on one stream, compute on the task stream,
+  D2H on a third, ordered by per-set events (H2D(i+1) | compute(i) | D2H(i−1)); no host synchronisation inside a pass.  A pass loads
+  only the classes its phase reads and writes back only the classes it modified (gravity passes never move the gas they do not kick;
+  the MG never stores rhs; the hydro stage never loads O).  **Packed transfers**: gas, species and dm cross PCIe (and live on the host)
+  as their B³ active cells (4096 of 8000 at B = 16): their ghost frames are scratch every stage rewrites before reading.  φ keeps
+  its ghosts.  The O twins are shared by the streaming sets (compute-only once the new R is packed).
+- **Cross-chunk data** goes through device-resident face buffers holding exactly the sibling rectangles whose source lies in another
+  chunk: exported from the source chunk while it is resident, imported into the destination's ghosts (scaled with the level's global
+  per-block scales: the arithmetic of `_rect_copy_sc_k!`).  Gas faces are exported after K1 (stage B) and read by the hydro stage C
+  (ping-pong only for gravity-free hydro); φ faces are exported at every MG exit (ping-pong; the exit adds the neighbour's correction
+  `+ e` from the resident compact vector, i.e. the reference's `φ += e` then copy); the dm fold's cross half is a second pass.  The
+  block-sparse MG's face table points cross-chunk faces at the block's own ghost, which holds exactly the neighbour's value.
+- **Stages** of a streamed (leaf) level's W-cycle substep: A gravity entry (rhs, ring, [seed], entry defect into the resident compact
+  r; the defect is parked chunk-wise in pinned memory on the D2H stream for the guard); the MG iterations on the resident compact
+  vectors and coarse MG levels (unchanged S5 code); B gravity exit + K1 + gas face export; C ghost fill, CTU, fine capture (register
+  gathered/scattered by entry index), swap, K2, chem, max signal (cached for the next `compute_lambda!`); D the restriction into the
+  resident parent (the parent's substep).  Particles: deposit (deposit + intra fold; cross fold), gather.
+- **Residency debug** (`stream_debug!(true)`): the streamed level's own pools become NaN-poisoned full-size arrays and are verified
+  untouched after every pass; every class a pass does not load — and the ghost frames of the packed classes — is poisoned before each
+  compute.  Operations that bypass the executor (`fill_ghosts!`, `ctu_level!`, `capture_fine!`, `chem_level!`, `update_scales!`,
+  `swap_buffers!`, `regrid!`, `dm_from_parent!`, `solve_gravity_level!` red-black) error on a streamed level.
+- **Coverage / limits of S3**: a streamed level is l ≥ 1, a leaf with a resident parent, CTU, block-sparse MG (B-aligned), static
+  topology while streamed (`stream_unconfigure!` → regrid → `stream_level!`).  HybridZoom: deposit, the `init = :parent` solve and the
+  gather on a streamed leaf (`refresh_phi_ghosts!` is a no-op there: every ghost it writes is rewritten by the solve).  Not covered:
+  streamed parents (the shallow static zoom levels — S6), gravk cadence, MG2, RK2, the zoom-movie tap, `dm_from_parent!`, topgrid-φ kicks.
+
+Tests (`test/test_stream.jl`, chunks of 3–6 blocks, K = 2–3, one resident chunk): **bit-identical (`==`) to `:device` on CPU and CUDA**
+for the gravity-free hydro W-cycle, the gas + self-gravity W-cycle (stationary and CG MG, reflux, 3 levels subcycled, two chunkings),
+the chemistry W-cycle, the residency-debug run, a pool-less (deferred) level; DM deposit + gather W-cycle and the HybridZoom
+deposit/solve/gather within the reference's atomic run-to-run spread (the dm fold adds the cross-chunk half after the in-chunk half);
+the residency plan; per-tier time bins (all-zero bins ≡ global KDK; bins ≥ 1 a small change).
+
+Results (`bench/overlap/BASELINE.md`, S3/S4 section; synthetic DM + gas W-cycle, stationary V-cycle in every mode):
+
+| size (pools as if resident) | `:device` | `:managed` | `:stream` | PCIe per root, stream (H2D / D2H) vs ideal per direction | GB/s active | busy | hidden |
+|---|---|---|---|---|---|---|---|
+| fit, 39 GiB (0.9×) | 2.94 s | 6.85 s | 2.94 (bypassed) / 3.96 forced | 34 / 19 GB vs 13 | 24.8 / 22.2 | 0.81 | 0.59 |
+| over, 79 GiB (1.8×) | — | 78.5 s | **14.8 s** | 171 / 98 GB vs 65 | 24.7 / 22.0 | 0.77 | 0.62 |
+| big, 113 GiB (2.6×) | — | (not run) | **27.4 s** | 334 / 190 GB vs 127 | 24.8 / 22.2 | 0.74 | 0.61 |
+
+- **`:stream` is 5.3× faster than `:managed` at 1.8×** (and 1.35× slower than `:device` when everything would fit but is forced to
+  stream); the copy engines run at the measured PCIe ceiling (24.8 GB/s H2D, 22 GB/s D2H); ~60 % of the copy time is hidden behind
+  kernels; the streamed step is transfer-bound.  Scaling 1.8× → 2.6× (×1.95 L2 blocks) costs ×1.85 in time.
+- The traffic is 2.6× the ideal H2D (1.5× D2H): gas crosses twice per substep (B for K1 + face export, C for the hydro), φ three times
+  (A, B, C), and stage D reloads the gas twice per root step.  The next levers (S6): fuse B into C with deeper φ face halos (K1 at the
+  chunk's ghost cells), fold the restriction into the second substep's stage C (a resident L(l+1)/8 buffer), pack φ for A/B.
+- 2.6× is the largest W-cycle that fits this plan: at L2 side 1024 (3.0×) the resident L0+L1 plus the three compact MG vectors of a
+  262 k-block level exceed 44 GiB — streaming the compact MG vectors (or the coarse levels) is S6's job.
+- **In-core (P15 restarts, `:stream` selected, the plan finds everything fits): N1 0.586 s/step vs 0.653 device, M1 0.543 vs 0.566 —
+  identical launch, sync and transfer counts; no regression** (differences = regrid-step noise).
+
+### S4 — residency policy and per-tier time bins (16 Nov 2026)
+
+- **Plan** (`stream_plan(hier; budget, chunk_bytes, K, touches = :wcycle | :global)` → `stream_apply!`): levels ranked by touches per
+  byte (2^l per root step under the W-cycle, 1 under a global KDK); everything resident (executor bypassed, zero overhead) when the
+  hierarchy + MG work vectors fit; otherwise the finest level streams (S3's leaf restriction) and the remaining budget keeps chunks of
+  it resident (fractional residency at chunk granularity, `nresident`).  `memory_report` prints the plan (ranking, chunks, resident
+  chunks, slot sets, pinned host bytes, transfer counters).  For the 1.8× W-cycle the unconstrained ranking is L1 (0.135 touches/GiB) >
+  L2 (0.081) > L0 (0.068): an S6 cost model that can stream a parent would keep L1 and part of L2 resident and stream L0 instead.
+  On this box the plan's resident estimate is within ~1 GiB of the device at 1.8×, so the benchmark runs with no resident chunk.
+- **Per-tier time bins** (`set_time_bins!(hz; tier, bmax, tmin)` / `clear_time_bins!`, zoom_hybrid.jl; opt-in physics change, NOT the
+  default): a bin-b particle takes one KDK per 2^b base steps — first half kick at the start of its long step (kick factor to a predicted
+  midpoint, the long step's end extrapolated from the current adaptive base step), second half kick at its end (from the predicted
+  midpoint to the true end: the total kick factor is exact); it drifts every base step, which equals one drift at constant momentum, so
+  every force evaluation sees current positions.  All-zero bins ≡ the global KDK (test).  N1 restart, 16 steps, tier 1 → bin 1,
+  tier ≥ 2 → bin 2: the fine particles inside R_L move by 6.8·10⁻¹⁰ h⁻¹Mpc rms (the run-to-run spread, 6.6·10⁻¹⁰); the coarse tiers
+  by 2–7·10⁻⁷ rms, ≤ 2.4·10⁻⁵ max (the size of S5's solver change).  No wall-time gain yet (kicks are cheap; every evaluation still
+  deposits/gathers all particles): it becomes a lever once S2/S6 skip inactive tiers' particle traffic.
+
+What S2 and S6 need:
+- **S2 (sorted, compact particles; regrid hiding):** the streamed deposit and gather loop over ALL particles per chunk (the chunk-local
+  lookup rejects the others): fine at 32 M particles (0.2 s per root step at 64 chunks) but O(N_part × N_chunks).  Sorting by owner block
+  in Morton order makes a chunk's particles a contiguous range = one more packed class in the same pipeline.  Streamed topologies are
+  static: regrid of a streamed level needs a host-side (or chunked) slot compaction + the chunk-table rebuild on the async-regrid worker
+  (`stream_level!`'s table build is pure host work over the level topology, ≈ 18 s at 110 k blocks, single-threaded today).
+- **S6 (cost model):** stream parents (the shallow static zoom levels are the big ones in deep zooms; the W-cycle ranking above wants
+  L0 streamed), stream or shrink the compact MG vectors, choose chunk size/K from measured per-stage compute vs bytes (the 1.8× step is
+  transfer-bound: 7.2 s of H2D for 14.8 s), the fusions listed in S3, and the time-bin–aware particle residency.
+
+Full BlockAMR suite, CPU + CUDA (one thread): **1838/1838** (1781 at the end of S5; 57 new: test_stream.jl), 14.6 min.  GPU time used by S3+S4: ≈ 1.6 h (budget 3 h): tests ≈ 30 min, out-of-core benchmarks ≈ 45 min (four OOM restarts while sizing the resident set at 1.8× and 2.6×), in-core + time bins ≈ 20 min.

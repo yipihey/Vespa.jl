@@ -125,6 +125,8 @@ if get(ENV, "BENCH_EQUIV", "0") == "1"
         # BENCH_EQUIV=solver (ADR-0009 S5): the three runs are dense, dense, sparse (S1 switches on) instead of ref, ref, s1
         if get(ENV, "BENCH_EQUIV_SOLVER", "0") == "1"
             BA.set_overlap!(:s1); BA.set_mgsolver!(mode === :s1 ? :sparse : :dense)
+        elseif get(ENV, "BENCH_EQUIV_SOLVER", "0") == "bins"     # ADR-0009 S4: ref, ref, per-tier time bins (opt-in physics change)
+            BA.set_overlap!(:s1)
         elseif get(ENV, "BENCH_EQUIV_SOLVER", "0") == "tight"   # sparse, sparse, sparse at mgeps 1e-6 (is the 1e-5 solve converged?)
             BA.set_overlap!(:s1); BA.set_mgsolver!(:sparse); MGEPS[] = mode === :s1 ? 1e-6 : 1e-5
         else
@@ -133,12 +135,25 @@ if get(ENV, "BENCH_EQUIV", "0") == "1"
         global hz = nothing; global hier = nothing; GC.gc(true); CUDA.reclaim()
         h, hi = build()
         global hz = h; global hier = hi; global st = core_state(hz)
+        if get(ENV, "BENCH_EQUIV_SOLVER", "0") == "bins" && mode === :s1
+            BA.set_time_bins!(hz; tier = mtier, bmax = parse(Int, get(ENV, "BENCH_BMAX", "2")), tmin = parse(Int, get(ENV, "BENCH_BTMIN", "1")))
+            say("time bins: ", string(BA._TIMEBINS[hz].counts[1:4]), " particles in bins 0..3")
+        end
         ts = time(); for _ in 1:NE; an = hz.a * exp(dlna_of(hz.a, st)); BA.hybrid_step!(hz, an); end; CUDA.synchronize(); w = time() - ts
         x = BA.hybrid_positions_rel(hz; to = :target); p = BA.hybrid_momenta_rel(hz)
         say(@sprintf("EQUIV %s: %d steps in %.1f s, z -> %.4f, live %s", string(mode), NE, w, 1 / hz.a - 1, string(live())))
         return x, p, BA.dynamic_frame_state(hz)
     end
-    x0, p0, d0 = runN(:ref); x1, p1, d1 = runN(:ref); x2, p2, d2 = runN(:s1)
+    x0, p0, d0 = runN(get(ENV, "BENCH_EQUIV_SOLVER", "0") == "bins" ? :s1ref : :ref); x1, p1, d1 = runN(:ref); x2, p2, d2 = runN(:s1)
+    if get(ENV, "BENCH_EQUIV_SOLVER", "0") == "bins"     # per-tier position differences (fine particles in the core, coarse tiers)
+        for (nm, sel) in (("tier0 core (r < R_L)", coreidx), ("tier 0", findall(==(0), mtier)), ("tier 1", findall(==(1), mtier)),
+                          ("tier 2", findall(==(2), mtier)), ("tier >= 3", findall(>=(3), mtier)))
+            isempty(sel) && continue
+            dd = vec(sqrt.(sum(abs2, x0[:, sel] .- x2[:, sel]; dims = 1))); d1_ = vec(sqrt.(sum(abs2, x0[:, sel] .- x1[:, sel]; dims = 1)))
+            say(@sprintf("BINS %-22s n %8d: |dx| bins−ref rms %.3e max %.3e h^-1Mpc ; ref−ref rms %.3e max %.3e", nm, length(sel),
+                         sqrt(sum(abs2, dd) / length(dd)), maximum(dd), sqrt(sum(abs2, d1_) / length(d1_)), maximum(d1_)))
+        end
+    end
     dx(a, b) = maximum(abs, a .- b); rel(a, b) = maximum(abs, a .- b) / maximum(abs, a)
     say(@sprintf("EQUIV ref vs ref: max|dx| %.3e h^-1Mpc (rel %.2e), max|dp| %.3e, frame |dxd| %.3e ; identical bits: x %s p %s",
                  dx(x0, x1), rel(x0, x1), dx(p0, p1), maximum(abs, d0.xd .- d1.xd), x0 == x1, p0 == p1))

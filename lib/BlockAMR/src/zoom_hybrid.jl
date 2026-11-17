@@ -487,6 +487,66 @@ function _hz_check_bad!(hz)
 end
 
 "One KDK step to `a_next` (ZoomLPT's step!: half-kick to the geometric mid-point, drift, force, half-kick)."
+# ── ADR-0009 S4 (opt-in, a PHYSICS change): per-tier power-of-two time bins ──────────────────────────────────────────
+# A particle in bin b takes ONE KDK step per 2^b base steps: its first half kick at the start of the long step (with the
+# acceleration there and the kick factor to a PREDICTED midpoint — base steps are adaptive, so the long step's end is
+# predicted from the current base step: a_end ≈ a_s·(a_next/a)^(2^b)), its second half kick at the end (acceleration at the
+# end, kick factor from the predicted midpoint to the true end: the total kick factor over the long step is exact).
+# Between its kicks the momentum is constant, so drifting it every base step equals one drift over the long step — the
+# positions every force evaluation sees stay current.  Bin 0 is the ordinary KDK.  Not the default: see ADR-0009 S4.
+const _TIMEBINS = IdDict{Any,Any}()
+@kernel function _pkick_bin_k!(vx, vy, vz, @Const(ax), @Const(ay), @Const(az), @Const(bin), f::NTuple{8,Float32})
+    p = @index(Global)
+    @inbounds begin
+        dt = f[Int(bin[p]) + 1]
+        if dt != 0.0f0
+            vx[p] += ax[p] * dt; vy[p] += ay[p] * dt; vz[p] += az[p] * dt
+        end
+    end
+end
+"""
+    set_time_bins!(hz, bins)  /  set_time_bins!(hz; tier, bmax = 2, tmin = 1)
+
+Opt-in per-particle power-of-two time bins (0 … 7): `bins[i] = b` ⇒ particle i takes one KDK step per 2^b base steps.
+The keyword form bins by tier: tier t ≥ tmin → min(t − tmin + 1, bmax), finer tiers bin 0.  `clear_time_bins!(hz)`
+restores the global KDK.  Call between steps; positions of bin-b particles are synchronised (both kicks applied) when
+`hz.nstep` (counted from this call) is a multiple of 2^b.
+"""
+function set_time_bins!(hz::HybridZoom, bins::AbstractVector{<:Integer})
+    length(bins) == length(hz.parts.px) || error("set_time_bins!: one bin per particle")
+    all(b -> 0 <= b <= 7, bins) || error("set_time_bins!: bins are 0 … 7")
+    bmax = maximum(bins; init = 0)
+    _TIMEBINS[hz] = (bin = to_device(hz.hier.be, UInt8.(bins), UInt8), bmax = Int(bmax), n0 = hz.nstep,
+                     amid = zeros(Float64, 8), astart = zeros(Float64, 8), counts = [count(==(b), bins) for b in 0:7])
+    return _TIMEBINS[hz]
+end
+set_time_bins!(hz::HybridZoom; tier::AbstractVector{<:Integer}, bmax::Int = 2, tmin::Int = 1) =
+    set_time_bins!(hz, [t >= tmin ? min(t - tmin + 1, bmax) : 0 for t in tier])
+clear_time_bins!(hz::HybridZoom) = (delete!(_TIMEBINS, hz); nothing)
+
+function _binned_kick!(hz, tb, which::Symbol, a, a_next, am)
+    k = 1.5 * hz.spec.Ωm; sp = hz.spec; n = hz.nstep - tb.n0          # base steps completed before this one
+    f = zeros(Float32, 8)
+    for b in 0:tb.bmax
+        P = 1 << b
+        if which === :K1 && n % P == 0                                  # start of a long step of bin b
+            aend = b == 0 ? a_next : a * (a_next / a)^P
+            amid = b == 0 ? am : sqrt(a * aend)
+            tb.amid[b+1] = amid; tb.astart[b+1] = a
+            f[b+1] = Float32(k * sp.kick_factor(a, amid))
+        elseif which === :K2 && (n + 1) % P == 0                       # end of a long step of bin b
+            f[b+1] = Float32(k * sp.kick_factor(b == 0 ? am : tb.amid[b+1], a_next))
+        end
+    end
+    ft = ntuple(i -> f[i], 8)
+    P_ = hz.parts
+    for r in ptile_ranges(length(P_.px))
+        _pkick_bin_k!(hz.hier.be)(view(P_.vx, r), view(P_.vy, r), view(P_.vz, r), view(hz.ax, r), view(hz.ay, r),
+                                  view(hz.az, r), view(tb.bin, r), ft; ndrange = length(r))
+    end
+    return nothing
+end
+
 function hybrid_step!(hz::HybridZoom, a_next::Real)
     a = hz.a; sp = hz.spec
     a_next > a || error("hybrid_step!: a_next must exceed a")
@@ -502,7 +562,12 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     dyn = get(_DYNFRAME, hz, nothing)
     kf1 = k * sp.kick_factor(a, am); df = sp.drift_factor(a, a_next)
     _t = _tic(be)
-    particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+    tb = get(_TIMEBINS, hz, nothing)
+    if tb === nothing
+        particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+    else
+        hz.nstep -= 1; _binned_kick!(hz, tb, :K1, a, a_next, am); hz.nstep += 1
+    end
     dyn === nothing || _dyn_kick_drift!(dyn, kf1, df)             # the frame is a KDK particle: half kick with g(a), drift with the half-step momentum
     _toc(be, :hz_kick, 0, _t); _t = _tic(be)
     particles_drift!(hz.hier, hz.parts, df)
@@ -510,7 +575,11 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     hybrid_compute_accel!(hz, a_next)
     kf2 = k * sp.kick_factor(am, a_next)
     _t = _tic(be)
-    particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+    if tb === nothing
+        particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+    else
+        hz.nstep -= 1; _binned_kick!(hz, tb, :K2, a, a_next, am); hz.nstep += 1
+    end
     dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)                  # second half kick with g(a_next) (set by the force evaluation just made)
     _toc(be, :hz_kick, 0, _t)
     hz.a = a_next
