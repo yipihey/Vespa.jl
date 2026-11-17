@@ -10,6 +10,7 @@ ap = argparse.ArgumentParser(); ap.add_argument("params"); ap.add_argument("out"
 ap.add_argument("--poster", default=""); ap.add_argument("--W", type=int, default=1920); ap.add_argument("--H", type=int, default=1080); ap.add_argument("--crf", type=int, default=20); ap.add_argument("--cmap", default="inferno")
 ap.add_argument("--title", default="3-sigma 10^6 Msun minihalo, dark matter: BlockAMR hybrid zoom in a 16384 Mpc/h PANPHASIA universe (14.8 Msun particles)"); ap.add_argument("--maxframes", type=int, default=0)
 ap.add_argument("--box_note", default=""); ap.add_argument("--N", type=int, default=0)
+ap.add_argument("--poster_z", type=float, default=None)      # P16: poster = the first frame with z <= poster_z (e.g. the 1e6 Msun crossing) instead of the last frame
 A = ap.parse_args(); W, H = A.W, A.H
 import time, os
 N = A.N                                  # number of frames (render15.jl writes the params file row by row as it renders)
@@ -66,7 +67,7 @@ def draw_overlay(img, r, k):
 def cosmic_myr(a):          # flat LCDM, Om = 0.3099, h = 0.6774 (radiation neglected: < 1 % at z < 200 for the label)
     Om = 0.3099; h = 0.6774; H0 = 100 * h / 977.8 / 1e3   # 1/Myr
     x = (1 - Om) / Om * a ** 3; t = 2 / (3 * H0 * np.sqrt(1 - Om)) * np.arcsinh(np.sqrt(x)); return t
-nbytes = W * H * 4; last = None
+nbytes = W * H * 4; last = None; pz = None
 for k in range(N):
     buf = sys.stdin.buffer.read(nbytes)
     if len(buf) < nbytes: sys.exit("short read at frame %d" % k)
@@ -75,5 +76,7 @@ for k in range(N):
     rgb[x < 2.0] = 0
     img = Image.fromarray(rgb); draw_overlay(img, getrow(k), k)
     ff.stdin.write(np.asarray(img).tobytes()); last = img
+    if A.poster_z is not None and pz is None and float(getrow(k)["z"]) <= A.poster_z: pz = img.copy()
 ff.stdin.close(); ff.wait()
-if A.poster and last is not None: last.save(A.poster, optimize=True)
+if A.poster and last is not None:
+    (pz if pz is not None else last).save(A.poster, optimize=True)

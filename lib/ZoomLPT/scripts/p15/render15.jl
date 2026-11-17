@@ -64,7 +64,7 @@ end
 # The base level g rises (the far-field column of the coarse tiers is dropped) only while the WHOLE screen lies inside the region of level g (half-diagonal + centre offset < GATE x the half-extent of the
 # region), so the dropped column is a smooth function of position; g = 0 shows the full column through the isolated region.
 const GATE_IN = parse(Float64, get(ENV, "P15_GATE_IN", "0.6")); const GATE_OUT = parse(Float64, get(ENV, "P15_GATE_OUT", "0.9")); const GATE = get(ENV, "P15_GATE", "1") == "1"
-const SMOOTH = get(ENV, "P15_SMOOTH", "1") == "1"; const SIGMA = parse(Float64, get(ENV, "P15_SIGMA", "0.6"))   # level-pixel sigma at levels <= 4 (spacing = cell); 2^(l-4) x that above (spacing d_0 = 2^(l-4) cells)
+const SMOOTH = get(ENV, "P15_SMOOTH", "1") == "1"; const SIGMA = parse(Float64, get(ENV, "P15_SIGMA", "0.6")); const DLEV = parse(Int, get(ENV, "P15_DLEV", "4"))   # P16: DLEV = the level whose cell is d_0 (4 for level-25 particles, 5 for level 26)   # level-pixel sigma at levels <= 4 (spacing = cell); 2^(l-4) x that above (spacing d_0 = 2^(l-4) cells)
 # dense window of the S plane of level l covering the screen: Float32 values, -1 = no footprint (EMPTY inside a footprint is 0)
 function level_window(l, ulo, uhi, vlo, vhi)
     n0u = 2 * (floor(Int, ulo * 2.0^l) ÷ 2) - 2; n1u = ceil(Int, uhi * 2.0^l) + 2; n0v = 2 * (floor(Int, vlo * 2.0^l) ÷ 2) - 2; n1v = ceil(Int, vhi * 2.0^l) + 2
@@ -169,7 +169,7 @@ function compose!(img, cu, cv, wcells)          # camera centre (cu, cv) and wid
     for l in g0:p
         haskey(LEVEXT, l) || continue
         wn = level_window(l, pxl[1], pxl[end], pyl[end], pyl[1]); wn === nothing && continue
-        sg = SMOOTH ? SIGMA * (l >= 5 ? 2.0^(l - 4) : 1.0) : 0.0; wins[l] = (smooth_valid(wn[1], sg), wn[2], wn[3])
+        sg = SMOOTH ? SIGMA * (l > DLEV ? 2.0^(l - DLEV) : 1.0) : 0.0; wins[l] = (smooth_valid(wn[1], sg), wn[2], wn[3])
     end
     haskey(wins, g0) || return p, ppc, 0.0
     add_base!(img, wins[g0]..., g0, pxl, pyl, 1 - f)
