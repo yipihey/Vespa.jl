@@ -129,6 +129,8 @@ and all together vs `:ref` on a synthetic HybridZoom (dynamic regrid, masked MG,
 `BAM_MGEPSREL`, split clusters, `BAM_MGMAXCYC`), zero-mean acceleration, the cached mass sum, the lagged edge error, the managed guard, and an
 atomics-free MG fixture on which `:mgpipe`/`:mgfuse` are bit-identical on CPU and CUDA.  CPU (one thread) comparisons are `==`; GPU HybridZoom runs are
 compared within the reference's own run-to-run spread (the CIC deposits use device atomics, so two reference runs already differ in the last bits).
+Full BlockAMR suite, CPU + CUDA: 1547/1547 at the start of S0, **1689/1689** at the end of S1 (142 new).  GPU time used by S0+S1: ≈ 1.9 h (budget 1.5 h;
+the CUPTI processing of M1's 2.5 M kernel records and the longer suite took the excess); no nsys timeline was taken.
 
 Results (before → after, `bench/overlap/BASELINE.md`):
 - **N1: 2.44 → 2.03 s per step (−17 %)**; normal steps 1.73 → 1.64, regrid steps 4.56 → 3.19 (exposed host regrid 2.8 → 1.5 s per regrid);
