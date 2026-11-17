@@ -215,92 +215,144 @@ function _st_capture_coarse!(ss::StreamLevel, hier::AMRHierarchy, ch::StChunk, c
     return nothing
 end
 
-# per parent chunk: the restriction jobs of its children (dst chunk-local; src = child global slot for a resident
-# child, child-window-local for a streamed child) + the child window (streamed child)
+# ── stage D': the children's restriction + reflux into a streamed parent ─────────────────────────────────────────────
+# The restriction goes through a RESIDENT buffer of 1/8 of the children's actives (per child block (B/2)³ coarse cells
+# × (6 + nsp) fields, f32): (a) the children (resident, or streamed: one pass over their chunks) write the 2³ means
+# exactly as the reference kernels compute them before the final store (gas: acc·⅛·scs, species: the mass-weighted
+# fraction); (b) the parent's pass stores them into its chunk with the reference's last operation (÷scd + narrow,
+# encode).  Bit-identical to restrict_level!, and no child data is ever staged per parent chunk.
+@kernel function _st_rbuf_k!(rbuf, @Const(D), @Const(S1), @Const(S2), @Const(S3), @Const(Tau), @Const(Ge), sp,
+                             @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc), @Const(live_d), soff::Int32, nf::Int32,
+                             B::Int32, ng::Int32, nd::Int32, stride::Int32, gas::Bool, ::Val{NS}) where {NS}
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    Bh = B ÷ Int32(2); C3 = Bh * Bh * Bh
+    bi = t0 ÷ C3; c = t0 % C3
+    @inbounds begin
+        slot = live_d[bi + Int32(1)]
+        ri = c % Bh; rj = (c ÷ Bh) % Bh; rk = c ÷ (Bh * Bh)
+        sbase = (slot - Int32(1)) * stride
+        o = ((soff + bi) * C3 + c) * nf
+        if gas
+            for (f, A, scv) in ((1, D, Dsc), (2, S1, Ssc), (3, S2, Ssc), (4, S3, Ssc), (5, Tau, Esc), (6, Ge, Gsc))
+                acc = 0.0f0
+                for ck in Int32(0):Int32(1), cj in Int32(0):Int32(1), ci in Int32(0):Int32(1)
+                    acc += Float32(A[sbase + ((ng + 2rk + ck) * nd + (ng + 2rj + cj)) * nd + (ng + 2ri + ci) + Int32(1)])
+                end
+                rbuf[o + f] = acc * 0.125f0 * scv[slot]
+            end
+        end
+        for q in 1:NS
+            num = 0.0f0; den = 0.0f0
+            for ck in Int32(0):Int32(1), cj in Int32(0):Int32(1), ci in Int32(0):Int32(1)
+                sidx = sbase + ((ng + 2rk + ck) * nd + (ng + 2rj + cj)) * nd + (ng + 2ri + ci) + Int32(1)
+                ρ̂ = Float32(D[sidx])
+                num += ρ̂ * ChemistryKernels.decode_log2sp(Float32, sp[q][sidx])
+                den += ρ̂
+            end
+            rbuf[o + Int32(6) + Int32(q)] = num / max(den, 1.0f-30)
+        end
+    end
+end
+# (b) the parent chunk's covered cells from the buffer: per job = (child global index, parent local slot, offset)
+@kernel function _st_rstore_k!(D, S1, S2, S3, Tau, Ge, sp, @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc),
+                               @Const(rbuf), @Const(kid), @Const(pslot), @Const(poff), nf::Int32, B::Int32, ng::Int32,
+                               nd::Int32, stride::Int32, gas::Bool, ::Val{NS}) where {NS}
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    Bh = B ÷ Int32(2); C3 = Bh * Bh * Bh
+    j = t0 ÷ C3 + Int32(1); c = t0 % C3
+    @inbounds begin
+        ri = c % Bh; rj = (c ÷ Bh) % Bh; rk = c ÷ (Bh * Bh)
+        ps = pslot[j]
+        di = ng + poff[3j - 2] + ri; dj = ng + poff[3j - 1] + rj; dk = ng + poff[3j] + rk
+        idx = (ps - Int32(1)) * stride + (dk * nd + dj) * nd + di + Int32(1)
+        o = ((kid[j] - Int32(1)) * C3 + c) * nf
+        if gas
+            D[idx] = _narrow(eltype(D), rbuf[o + 1] / Dsc[ps])
+            S1[idx] = _narrow(eltype(S1), rbuf[o + 2] / Ssc[ps]); S2[idx] = _narrow(eltype(S2), rbuf[o + 3] / Ssc[ps])
+            S3[idx] = _narrow(eltype(S3), rbuf[o + 4] / Ssc[ps])
+            Tau[idx] = _narrow(eltype(Tau), rbuf[o + 5] / Esc[ps]); Ge[idx] = _narrow(eltype(Ge), rbuf[o + 6] / Gsc[ps])
+        end
+        for q in 1:NS
+            sp[q][idx] = ChemistryKernels.encode_log2sp(rbuf[o + Int32(6) + Int32(q)])
+        end
+    end
+end
+
+# per parent chunk: (child global index, parent local slot, offset) of the children under it
 function _st_child_res!(ss::StreamLevel, hier::AMRHierarchy)
     l = ss.l; clev = hier.levels[l + 2]
     c = get(ss.shared, :childres, nothing)
     (c !== nothing && c.key == (_topo_epoch(clev), length(clev.live))) && return c
-    cstr = _isstreamed(clev); be = clev.be; cb = ss.cb; Bh = clev.B ÷ 2
+    be = clev.be; cb = ss.cb
     chunk_of(s) = (Int(s) - 1) ÷ cb + 1
+    kidx = Dict{Int32,Int32}(s => Int32(i) for (i, s) in enumerate(clev.live))      # child slot → buffer index
     byc = [Int32[] for _ in ss.chunks]
-    for s in clev.live
-        push!(byc[chunk_of(clev.meta[s].parent)], s)
-    end
+    for s in clev.live; push!(byc[chunk_of(clev.meta[s].parent)], s); end
     per = Any[]
     for (k, ch) in enumerate(ss.chunks)
-        kids = sort!(byc[k])
-        acc = _JobAcc(length(kids))
-        runs = Tuple{Int,Int,Int}[]
-        if cstr
-            i = 1
-            while i <= length(kids)
-                j = i
-                while j < length(kids) && kids[j + 1] == kids[j] + 1; j += 1; end
-                push!(runs, (Int(kids[i]), i, j - i + 1)); i = j + 1
-            end
-        end
-        for (w, s) in enumerate(kids)
-            m = clev.meta[s]
-            _push_job!(acc, Int(m.parent) - ch.s0 + 1, cstr ? w : Int(s), ntuple(d -> ss.chunks[1].cl.ng + Int(m.offset[d]), 3),
-                       ntuple(_ -> clev.ng, 3), ntuple(_ -> Bh, 3))
-        end
-        wl = (cstr && !isempty(kids)) ? _st_sublevel(clev, kids) : nothing
-        push!(per, (res = to_device_table(be, _finish(acc)), nk = length(kids), runs, wl))
+        kids = byc[k]
+        push!(per, (n = length(kids), kid = to_device(be, isempty(kids) ? Int32[1] : Int32[kidx[s] for s in kids], Int32),
+                    pslot = to_device(be, isempty(kids) ? Int32[1] : Int32[clev.meta[s].parent - ch.s0 + 1 for s in kids], Int32),
+                    poff = to_device(be, isempty(kids) ? Int32[0, 0, 0] : Int32[clev.meta[s].offset[d] for s in kids for d in 1:3], Int32)))
     end
-    wbs = nothing
-    if cstr                                                    # child-window buffers: one set per slot set + resident
-        css = _stream(clev); nkmax = max(maximum(p -> p.nk, per; init = 0), 1)
-        T = eltype(clev.D); cpk = css.shared[:pack]::Bool
-        ks = vcat(css.gravity_only ? Symbol[] : collect(_ST_GAS), _st_spkeys(css))
-        function mk()
-            d = Dict{Symbol,Any}(k => device_zeros(be, k in _ST_GAS ? T : UInt16, (nkmax * clev.stride,)) for k in ks)
-            cpk && (d[:stage] = Dict{Symbol,Any}(k => device_zeros(be, k in _ST_GAS ? T : UInt16, (nkmax * clev.B^3,)) for k in ks))
-            return d
-        end
-        wbs = [mk() for _ in 1:(length(ss.sets) + 1)]
-    end
-    c = (key = (_topo_epoch(clev), length(clev.live)), per, wbs, cstr)
+    nf = 6 + clev.nsp
+    c = (key = (_topo_epoch(clev), length(clev.live)), per, nf, rbuf = device_zeros(be, Float32, (max(length(clev.live), 1) * (clev.B ÷ 2)^3 * nf,)))
     ss.shared[:childres] = c
     return c
+end
+
+# (a): the children's 2³ means into the buffer (child resident: one launch; streamed: one pass over its chunks)
+function _st_fill_rbuf!(hier::AMRHierarchy, l::Int, cr)
+    clev = hier.levels[l + 2]; NS = clev.nsp; B = clev.B
+    gas = !isempty(clev.Do) || (_isstreamed(clev) && !_stream(clev).gravity_only)
+    run(cl, soff, n) = n == 0 ? nothing :
+        _st_rbuf_k!(cl.be)(cr.rbuf, cl.D, cl.S1, cl.S2, cl.S3, cl.Tau, cl.Ge, ntuple(q -> cl.sp[q], NS), cl.Dsc, cl.Ssc, cl.Esc,
+                           cl.Gsc, cl.live_d, Int32(soff), Int32(cr.nf), Int32(B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride),
+                           gas, Val(NS); ndrange = n * (B ÷ 2)^3)
+    if _isstreamed(clev)
+        css = _stream(clev)
+        _st_pass!(css, vcat(_st_gaskeys(css), _st_spkeys(css)), Symbol[]; tag = :st_rbuf) do ch, cl
+            run(cl, ch.s0 - 1, ch.n)                       # compacted: buffer index = global slot
+        end
+    else
+        # the buffer index of a resident child is its position in `live` (= the kernel's block index)
+        run(clev, 0, length(clev.live))
+    end
+    return nothing
 end
 
 """
     _stream_restrict_reflux!(hier, l, λc)
 
-Stage D' of a streamed level `l` with children: one pass over its chunks — the restriction of level l+1 (resident, or
-streamed: its blocks under the chunk loaded as a child window) into the chunk, then the reflux of the l+1 register's
-entries that target the chunk.  The reference's `restrict_level!(l+1)` + `reflux_apply!(l+1, λc)`.
+Stage D' of a streamed level `l` with children: the children's restriction (through the resident buffer, see above) and
+the reflux of the l+1 register's entries that target each chunk, in one pass over the chunks.  The reference's
+`restrict_level!(l+1)` + `reflux_apply!(l+1, λc)`.
 """
 function _stream_restrict_reflux!(hier::AMRHierarchy, l::Int, λc::Float32)
     lev = hier.levels[l + 1]; ss = _stream(lev); clev = hier.levels[l + 2]; be = lev.be
     (get(ENV, "BAM_EVAR", "total") == "internal" || get(ENV, "BAM_TAU_RECON", "0") == "1") &&
         error("streamed parent: BAM_EVAR=internal / BAM_TAU_RECON are not supported")
     cr = _st_child_res!(ss, hier); cf = _st_child_cf!(ss, hier)
-    cstr = cr.cstr; css = cstr ? _stream(clev) : nothing
-    cstr && _st_wait_other!(ss.eng, css.eng)
-    NS = clev.nsp
+    _st_fill_rbuf!(hier, l, cr)
+    _isstreamed(clev) && _st_wait_other!(ss.eng, _stream(clev).eng)
+    NS = clev.nsp; B = lev.B
+    gas = !ss.gravity_only
     scap = Float32(parse(Float64, get(ENV, "BAM_SMAXCAP", "0")))
     geref = get(ENV, "BAM_NO_GEREFLUX", "0") == "1" ? 0.0f0 : 1.0f0
     spref = get(ENV, "BAM_NO_SPREFLUX", "0") == "1" ? 0.0f0 : 1.0f0
     cfres = _tabf(clev, :cfres); greg = _tabf(clev, :cfreg); W = Int32(cf.W)
     gk = vcat(_st_gaskeys(ss), _st_spkeys(ss))
-    _st_pass!(ss, gk, gk; tag = :st_restrict_reflux, cwin = cstr ? (cr, css) : nothing) do ch, cl
+    gfx = get(ss.shared, :gfree_export, false)::Bool
+    _st_pass!(ss, gk, gk; tag = :st_restrict_reflux) do ch, cl
         p = cr.per[ch.c]
-        if p.nk > 0
-            src = cstr ? _st_bind_cwin!(p.wl, cr.wbs[_ST_CSET[]], css) : clev
-            res = p.res
-            for (fc, ff, scd, scs) in zip(gasfields(cl), gasfields(src), classes(cl), classes(src))
-                _run_restrict!(be, res, fc, ff, cl.nd, cl.stride, scd, scs)
-            end
-            for (sc, sf) in zip(cl.sp, src.sp)
-                res.total == 0 && continue
-                _rect_restrict_sp_k!(be)(sc, sf, src.D, res.jobs, res.cellstart, Int32(res.njobs), Int32(src.nd),
-                                         Int32(src.stride); ndrange = res.total)
-            end
+        if p.n > 0
+            _st_rstore_k!(be)(cl.D, cl.S1, cl.S2, cl.S3, cl.Tau, cl.Ge, ntuple(q -> cl.sp[q], NS), cl.Dsc, cl.Ssc, cl.Esc,
+                              cl.Gsc, cr.rbuf, p.kid, p.pslot, p.poff, Int32(cr.nf), Int32(B), Int32(cl.ng), Int32(cl.nd),
+                              Int32(cl.stride), gas, Val(NS); ndrange = p.n * (B ÷ 2)^3)
         end
         r = cf.rf[ch.c]
-        gfx = get(ss.shared, :gfree_export, false)::Bool
         if r !== nothing
             _sx_regcopy_k!(be)(cf.reg, greg, r.idx, W, true; ndrange = r.ne * Int(W))
             resv = NS > 0 ? view(cfres, ((r.g0 - 1) * NS + 1):((r.g0 - 1 + r.ng) * NS)) : cfres
@@ -310,20 +362,12 @@ function _stream_restrict_reflux!(hier::AMRHierarchy, l::Int, λc::Float32)
         end
         gfx && _st_export_gas!(ss, ch, cl, gk, 2)               # gravity-free hydro: the next stage C imports these
     end
-    if get(ss.shared, :gfree_export, false)::Bool
+    if gfx
         _st_fbswap!(ss, gk); ss.shared[:gfree_export] = false
     end
     get(clev.tabs, :cfn, 0)::Int > 0 && fill!(greg, 0.0f0)
     ss.smax_ok = false
     return nothing
-end
-
-function _st_bind_cwin!(wl, wb::Dict{Symbol,Any}, css::StreamLevel)
-    if !css.gravity_only
-        wl.D = wb[:D]; wl.S1 = wb[:S1]; wl.S2 = wb[:S2]; wl.S3 = wb[:S3]; wl.Tau = wb[:Tau]; wl.Ge = wb[:Ge]
-    end
-    for q in 1:css.nsp; wl.sp[q] = wb[_spk(q)]; end
-    return wl
 end
 
 # ── dm_from_parent! on a streamed level (HybridZoom: levels deeper than the raw-deposit cap) ────────────────────────
@@ -345,36 +389,3 @@ function _stream_dm_from_parent!(hier::AMRHierarchy, l::Int)
     return nothing
 end
 
-# child-window loads of stage D' (the child's blocks under a parent chunk): H2D of the runs (packed → staging), then the
-# unpack on the compute stream; `_ST_CSET` names the slot set whose buffers the chunk's compute uses
-const _ST_CSET = Ref(1)
-function _st_cwin_copy!(h2d!, cwin, ch, s::Int)
-    cr, css = cwin; p = cr.per[ch.c]
-    p.nk == 0 && return 0
-    wb = cr.wbs[s]; cpk = css.shared[:pack]::Bool
-    clev = css.shared[:lev]; B3 = clev.B^3; st = clev.stride
-    nb = 0
-    for k in keys(wb)
-        k === :stage && continue
-        h = css.host[k]
-        for (s0, w0, n) in p.runs
-            if cpk
-                h2d!(wb[:stage][k], (w0 - 1) * B3 + 1, h, (s0 - 1) * B3 + 1, n * B3); nb += n * B3 * sizeof(eltype(h))
-            else
-                h2d!(wb[k], (w0 - 1) * st + 1, h, (s0 - 1) * st + 1, n * st); nb += n * st * sizeof(eltype(h))
-            end
-        end
-    end
-    return nb
-end
-function _st_cwin_unpack!(cwin, ch, s::Int)
-    cr, css = cwin; p = cr.per[ch.c]
-    _ST_CSET[] = s
-    (p.nk == 0 || !(css.shared[:pack]::Bool)) && return nothing
-    wb = cr.wbs[s]; clev = css.shared[:lev]
-    for k in keys(wb)
-        k === :stage && continue
-        _st_pack!(clev.be, wb[:stage][k], wb[k], p.nk, clev.B, clev.ng, clev.nd, clev.stride; unpack = true)
-    end
-    return nothing
-end

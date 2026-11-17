@@ -594,14 +594,13 @@ One pipelined pass over the chunks of a streamed level: H2D the `loads` classes 
 `f(ch, cl)` (kernel launches only — no host synchronization) on the compute stream, D2H the `stores` classes back.
 Resident chunks are computed in place without transfers.
 """
-function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing, pwin::Bool = false, cwin = nothing)
+function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing, pwin::Bool = false)
     eng = ss.eng; K = length(ss.sets); st = ss.stride; pack = ss.shared[:pack]::Bool
     lev_be = ss.chunks[1].cl.be
     _t = _tic(lev_be)
     wins = pwin ? get(ss.shared, :pwin, nothing) : nothing      # S7: per-chunk parent windows (the parent is streamed)
     pss = wins === nothing ? nothing : ss.shared[:pss]
     pss === nothing || _st_wait_other!(eng, pss.eng)
-    cwin === nothing || _st_wait_other!(eng, cwin[2].eng)
     plev0 = ss.proxy.levels[ss.l]
     _st_pass_begin!(eng)
     k = 0
@@ -611,10 +610,6 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
                 wb = ss.shared[:wsets][end]
                 _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d_ordered!(eng, d, doff, h, hoff, n), pss, wins[ch.c], wb, st, ch.cl.B)
                 ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, wb, pss)
-            end
-            if cwin !== nothing
-                _st_cwin_copy!((d, doff, h, hoff, n) -> _st_h2d_ordered!(eng, d, doff, h, hoff, n), cwin, ch, K + 1)
-                _st_cwin_unpack!(cwin, ch, K + 1)
             end
             f(ch, ch.cl)
             ss.proxy.levels[ss.l] = plev0
@@ -640,18 +635,15 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
                 ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c],
                                                 ss.shared[:wsets][s], st, B)
             end
-            cwin === nothing || (ss.stats[:h2d] += _st_cwin_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), cwin, ch, s))
             _st_h2d_end!(eng, s)
-        elseif wins !== nothing || cwin !== nothing
+        elseif wins !== nothing
             _st_h2d_begin!(eng, s)
             wins === nothing || (ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss,
                                                                  wins[ch.c], ss.shared[:wsets][s], st, B))
-            cwin === nothing || (ss.stats[:h2d] += _st_cwin_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), cwin, ch, s))
             _st_h2d_end!(eng, s)
         end
-        _st_comp_begin!(eng, s, !isempty(loads) || wins !== nothing || cwin !== nothing)
+        _st_comp_begin!(eng, s, !isempty(loads) || wins !== nothing)
         wins === nothing || (ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, ss.shared[:wsets][s], pss))
-        cwin === nothing || _st_cwin_unpack!(cwin, ch, s)
         _st_bind!(cl, set, ss)
         if ss.poison
             for key in ss.setkeys
