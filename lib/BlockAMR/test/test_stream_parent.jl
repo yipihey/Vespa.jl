@@ -3,7 +3,7 @@
 # resident, and L1 + L2 both streamed; bit-identical to device mode on one CPU thread (gas, gravity, chemistry,
 # reflux); the DM deposit within the atomic spread.
 
-for BE in (get(ENV, "SP_ONLYHZ", "0") == "1" ? () : BACKENDS)
+for BE in BACKENDS
     BE === :metal && continue
     @testset "S7 streamed parent: hydro W-cycle (no gravity) ≡ device [$BE]" begin
         ref, _ = _st_run(BE, :device; grav = false)
@@ -71,7 +71,7 @@ function _sp_hz_accel(BE, levels; debug = false, ldm = 2)
         BA.set_memory_mode!(:device); BA.stream_debug!(false)
     end
 end
-for BE in (get(ENV, "SP_ONLYRG", "0") == "1" ? () : BACKENDS)
+for BE in BACKENDS
     BE === :metal && continue
     @testset "S7 streamed parent: HybridZoom deposit / dm injection / solve / gather (L1 streamed, L2 resident or streamed) [$BE]" begin
         rel(a, b) = maximum(abs, a .- b; init = 0.0f0) / max(maximum(abs, a; init = 0.0f0), 1.0f-30)
@@ -90,7 +90,7 @@ for BE in (get(ENV, "SP_ONLYRG", "0") == "1" ? () : BACKENDS)
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, stop = false)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -102,23 +102,17 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
         live = Any[]
         for r in 1:nroot
             λ = compute_lambda!(hier)
-            get(ENV, "SP_LAM", "0") == "1" && println("  λ round $r: ", λ)
             advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
             r < nroot && regrid!(hier, pol)
-            if get(ENV, "SP_INVAL", "0") == "1" && mode === :stream
-                for l in 0:2
-                    lv = hier.levels[l + 1]; delete!(lv.tabs, :st_pwin)
-                    BA._isstreamed(lv) && (delete!(BA._stream(lv).shared, :childres); delete!(BA._stream(lv).shared, :childcf))
-                end
-            end
             push!(live, [length(l.live) for l in hier.levels])
-            (stop && r == 1) && break
         end
         out = Dict{Any,Any}(:live => live, :lam => compute_lambda!(hier))
         if mode === :stream
             for l in reverse(levels); BA.stream_unconfigure!(hier, l); end
         end
-        for (il, lev) in enumerate(hier.levels), f in (get(ENV, "SP_ALLF", "0") == "1" ? (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo) : (:D, :S1, :Tau, :Ge, :phi))
+        # O twins compared on L1 only (a parent: kept and stored; a packed streamed leaf's O twins are scratch)
+        for (il, lev) in enumerate(hier.levels), f in (il == 2 ? (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo) :
+                                                                  (:D, :S1, :S2, :S3, :Tau, :Ge, :phi))
             a = Array(getfield(lev, f))
             out[(il - 1, f)] = Dict(lev.meta[s].origin => Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]
                                     for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1] for s in lev.live)
@@ -132,7 +126,7 @@ for BE in BACKENDS
     BE === :metal && continue
     @testset "S7 regrid with streamed levels: gas + gravity W-cycle, topology changes, ≡ device [$BE]" begin
         ref = _sp_regrid_run(BE, :device)
-        @test length(unique(ref[:live])) > 1 || ref[:live][1] != [length(x) for x in ()]    # the topology does change
+        @test length(unique(ref[:live])) > 1                     # the topology does change
         for levels in ([2], [1], [1, 2])
             str = _sp_regrid_run(BE, :stream; levels)
             @test str[:live] == ref[:live]

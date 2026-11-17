@@ -1096,8 +1096,19 @@ function _mgd_clusters_host(lev)
     for (n_, s) in enumerate(lev.live)
         m = lev.meta[s]
         for d in 1:3
-            rel[d, n_] = Int64(mod(Int128(m.origin[d]) - Int128(anc[d]) + P ÷ 2, P) - P ÷ 2)
+            rel[d, n_] = Int64(mod(Int128(m.origin[d]) - Int128(anc[d]), P))
         end
+    end
+    # ADR-0009 S7 fix (as _bsmg_host): unwrap each axis at the largest cyclic gap of the occupied coordinates — the
+    # anchor-centred wrap at ±P/2 split every union wider than half the period
+    for d in 1:3
+        u = sort!(unique(view(rel, d, :)))
+        best = u[1] + Int64(P) - u[end]; start = u[1]
+        for i in 1:length(u)-1
+            g = u[i + 1] - u[i]
+            g > best && (best = g; start = u[i + 1])
+        end
+        for n_ in 1:nlive; rel[d, n_] = mod(rel[d, n_] - start, Int64(P)); end
     end
     # union-find over blocks, linked when within 2B cells (grid-hash buckets)
     parent = collect(1:nlive)

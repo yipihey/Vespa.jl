@@ -17,7 +17,11 @@ mkpath(outdir); tag = "$(size_)_$(MODE)" * get(ENV, "BENCH_TAG", "")
 logio = open(joinpath(outdir, "stream_$tag.log"), "w")
 say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
 NB, S1, S2_ = size_ == "fit" ? (512, 448, 448) : size_ == "over" ? (512, 512, 768) : size_ == "big" ? (256, 512, 1024) :
+              size_ == "x4" ? (256, 512, 1088) : size_ == "x8" ? (256, 768, 1408) :
               size_ == "tiny" ? (128, 128, 128) : error("size")
+# ADR-0009 S7: BENCH_LEVELS = "1,2" streams several levels (parents included) with chunks of BENCH_CHUNK_GB; levels that
+# cannot exist on the device are born pool-less
+LEVELS = haskey(ENV, "BENCH_LEVELS") ? parse.(Int, split(ENV["BENCH_LEVELS"], ",")) : Int[]
 S2 = parse(Int, get(ENV, "BENCH_S2", string(S2_)))
 PSORT = get(ENV, "BENCH_PSORT", "0") == "1"
 NP = parse(Int, get(ENV, "BENCH_NP", size_ == "tiny" ? "1000000" : "32000000"))
@@ -41,8 +45,9 @@ function tile_level!(hier, l, side)
     return length(lev.live)
 end
 # :stream builds L2 pool-less when it cannot fit (its data is born in pinned host memory by stream_level!)
-DEFER = MODE === :stream && (size_ in ("over", "big") || get(ENV, "BENCH_DEFER", "0") == "1")
-tile_level!(hier, 1, S1)
+DEFER = MODE === :stream && (size_ in ("over", "big", "x4", "x8") || get(ENV, "BENCH_DEFER", "0") == "1")
+DEFER1 = DEFER && 1 in LEVELS && size_ in ("x4", "x8")
+DEFER1 ? BA.defer_pools(() -> tile_level!(hier, 1, S1)) : tile_level!(hier, 1, S1)
 DEFER ? BA.defer_pools(() -> tile_level!(hier, 2, S2)) : tile_level!(hier, 2, S2)
 for l in 0:2
     BA.build_level_tables!(hier, l); l >= 1 && BA.build_cf_register!(hier, l)
@@ -72,12 +77,30 @@ pax = BA.device_zeros(hier.be, Float32, (NP,)); pay = similar(pax); paz = simila
 mass_code = 0.2 / NP
 for l in 0:2                                                                # allocates dm before the plan
     DEFER && l == 2 && continue
+    DEFER1 && l == 1 && continue
     deposit_particles_level!(hier, l, parts; mass_code)
 end
 MODE === :managed && BA.advise_all_host!(hier)
 CUDA.synchronize()
 plan = nothing
-if MODE === :stream
+if MODE === :stream && !isempty(LEVELS)                 # S7: explicit multi-level streaming
+    tc = time()
+    for l in sort(LEVELS)
+        lev = hier.levels[l + 1]
+        cb = max(1, floor(Int, parse(Float64, get(ENV, "BENCH_CHUNK_GB", "1")) * 2.0^30 / BA._st_set_bytes_per_block(lev)))
+        ss = BA.stream_level!(hier, l; chunk_blocks = cb, K = parse(Int, get(ENV, "BENCH_K", "3")))
+        say(@sprintf("streamed L%d: %d blocks in %d chunks of %d, host %.1f GiB", l, ss.nb, length(ss.chunks), ss.cb,
+                     sum(length(h) * sizeof(eltype(h)) for h in values(ss.host)) / 2^30))
+        if (l == 2 && DEFER) || (l == 1 && DEFER1)
+            BA.stream_map!(hier, l, Symbol[], [:D, :S1, :S2, :S3, :Tau, :Ge]) do cl, s0
+                for f in (:S1, :S2, :S3); fill!(getfield(cl, f), 0.0f0); end
+                _ic_k!(cl.be)(cl.D, cl.Tau, cl.Ge, Int32(cl.stride), (s0 - 1) * cl.stride; ndrange = cl.cap * cl.stride)
+            end
+            CUDA.synchronize(); BA.stream_sync!(hier)
+        end
+    end
+    say(@sprintf("stream configure %.1f s", time() - tc))
+elseif MODE === :stream
     budget = parse(Float64, get(ENV, "BENCH_BUDGET", "44")) * 2.0^30
     plan = BA.stream_plan(hier; budget, chunk_bytes = parse(Float64, get(ENV, "BENCH_CHUNK_GB", "1")) * 2.0^30,
                           K = parse(Int, get(ENV, "BENCH_K", "3")))
@@ -133,7 +156,13 @@ function root_step!()
 end
 summary = Dict{String,Any}("size" => size_, "mode" => string(MODE), "blocks" => [length(l.live) for l in hier.levels], "np" => NP,
                            "pool_GiB" => sum(BA._st_device_bytes(l) for l in hier.levels) / 2^30)
-if plan !== nothing && plan.streamed !== nothing
+if !isempty(LEVELS)
+    summary["levels"] = LEVELS
+    # ideal: each streamed level's state (gas R, species, φ, dm — not the parents' O twins) crosses once per substep each way
+    stb(l) = (ss = BA._stream(hier.levels[l + 1]); sum(length(h) * sizeof(eltype(h)) for (k, h) in ss.host if !(k in BA._ST_GASO) && !startswith(String(k), "spo")))
+    summary["ideal_GB_per_dir"] = sum(2.0^l * stb(l) for l in LEVELS) / 1e9
+    summary["host_GiB"] = sum(sum(length(h) * sizeof(eltype(h)) for h in values(BA._stream(hier.levels[l + 1]).host)) for l in LEVELS) / 2^30
+elseif plan !== nothing && plan.streamed !== nothing
     lev2 = hier.levels[plan.streamed + 1]
     summary["plan"] = Dict("streamed" => plan.streamed, "nchunks" => plan.nchunks, "chunk_blocks" => plan.chunk_blocks,
                            "nresident" => plan.nresident, "K" => plan.K, "host_GiB" => plan.host_bytes / 2^30)
