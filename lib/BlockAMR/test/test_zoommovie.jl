@@ -492,3 +492,45 @@ for BE in BACKENDS
     end
 end
 end
+
+# ── ADR-0009 S2: the asynchronous tap writes the same stream as the synchronous one ────────────────────────────────────────
+for BE in BACKENDS
+@testset "zoom movie: asynchronous HybridZoom tap == synchronous tap, byte for byte [$BE]" begin
+    hier = zm_three_level(; backend = BE, T = Float32, nsp = 0)
+    be = hier.be
+    np = 4000
+    lcg = let s = UInt32(4242); () -> (s = s * 0x0019660d + 0x3c6ef35f; Float32(s >> 8) / Float32(2^24)); end
+    xs = Float32[0.2f0 + 0.6f0 * lcg() for _ in 1:np]; ys = Float32[0.2f0 + 0.6f0 * lcg() for _ in 1:np]; zs = Float32[0.2f0 + 0.6f0 * lcg() for _ in 1:np]
+    ms = Float32[(p % 3 == 0 ? 1.0f-7 : 8.0f-7) for p in 1:np]
+    dev(a) = ZBA.to_device(be, a, Float32)
+    function run_movie(dir; async)
+        mv = ZoomMovie()
+        w = ZoomMovieWriter(dir, mv, hier; eps_dm = 0.05, axes = [1, 3])
+        async && zoommovie_async!(w)
+        zoommovie_hybrid_attach!(w, 0.01)
+        try
+            for k in 1:5
+                sh = 0.011f0 * k
+                parts = (px = dev(mod.(xs .+ sh, 1f0)), py = dev(mod.(ys .+ 0.5f0 * sh, 1f0)), pz = dev(zs), vx = dev(zeros(Float32, np)), vy = dev(zeros(Float32, np)), vz = dev(zeros(Float32, np)))
+                ZBA._hybrid_movie_hook!((; hier, parts, mass = dev(ms), a = 0.02 * 1.03^k))
+            end
+            flush(w)
+            return (w.nrec, w.nchunk, copy(w.nwritten), copy(w.nbytes), w.cbytes)
+        finally
+            zoommovie_hybrid_detach!(); close(w)
+        end
+    end
+    d1 = mktempdir(); d2 = mktempdir()
+    try
+        s1 = run_movie(d1; async = false); s2 = run_movie(d2; async = true)
+        @test s1 == s2 && s1[1] > 0
+        for f in sort(readdir(d1))
+            (f == "index.html" || f == "manifest.json") && continue
+            @test read(joinpath(d1, f)) == read(joinpath(d2, f))
+        end
+        @test read(joinpath(d1, "manifest.json")) == read(joinpath(d2, "manifest.json"))
+    finally
+        rm(d1; recursive = true, force = true); rm(d2; recursive = true, force = true)
+    end
+end
+end

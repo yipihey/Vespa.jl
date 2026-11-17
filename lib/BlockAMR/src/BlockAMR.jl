@@ -70,7 +70,7 @@ export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, 
        attach_gas!, detach_gas!, hole_weight, gaszoom_step!, gaszoom_run!, gas_timestep, gas_uniform_kick!, gas_gravity_kick!, install_bc!
 export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_layers, zoommovie_composite, zoommovie_dump, set_zoommovie_units!
 export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!, HYBRIDMOVIE
-export ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
+export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, set_time_bins!, clear_time_bins!

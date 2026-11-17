@@ -352,36 +352,172 @@ function _zm_flush_chunk!(w::ZoomMovieWriter)
 end
 
 function _zm_index!(w::ZoomMovieWriter, t::Float64, key::NTuple{2,UInt64}, off::Integer,
-                    nbytes::Integer, l::Int, a::Int, kind::Integer, flags::Integer)
+                    nbytes::Integer, l::Int, a::Int, kind::Integer, flags::Integer; root = UInt32(w.mv.root))
     write(w.idx, t, key[1], key[2], UInt32(w.nchunk), UInt32(off), UInt32(nbytes),
-          UInt32(w.mv.root), UInt8(l), UInt8(a), UInt8(kind), UInt8(flags), UInt32(0))
+          UInt32(root), UInt8(l), UInt8(a), UInt8(kind), UInt8(flags), UInt32(0))
     w.nrec += 1
     return nothing
 end
 
-function _zm_write_level!(w::ZoomMovieWriter, hier::AMRHierarchy, l::Int, t::Float64,
-                          dm::Bool, capped::Bool)
+# ── ADR-0009 S2: asynchronous tap (pinned readbacks with events + a host compression worker) ───────────────────────────────
+# `zoommovie_async!(w)` makes `zoommovie_dm!` (the HybridZoom tap) enqueue the E/S readbacks as pinned-memory copies on the
+# compute stream (ordered after the projection kernels, before the next step's kernels reuse the buffers) and return; the
+# snapshots whose events are done are handed, in order, to ONE worker task that runs the (unchanged) encoder, so the stream
+# bytes are identical to the synchronous path.  Workers never touch the device: the events are polled by the main task
+# (`_zm_pump!`, at every tap and at every flush / sync / synchronous write, which first drain the queue).
+mutable struct _ZMAsync
+    on::Bool
+    queue::Vector{Any}                       # snapshots awaiting their copy events (main task only)
+    ch::Channel{Any}
+    task::Task
+    nbusy::Threads.Atomic{Int}               # snapshots handed to the worker and not finished
+    err::Base.RefValue{Any}
+    pool::Dict{Tuple{DataType,Int},Vector{Any}}
+    lock::ReentrantLock
+end
+const _ZMASYNC = IdDict{Any,_ZMAsync}()
+_zm_async_state(w) = _ZMASYNC[w]
+function _zm_pool_get(st::_ZMAsync, be, ::Type{T}, n::Integer) where {T}
+    lock(st.lock) do
+        v = get(st.pool, (T, Int(n)), nothing)
+        (v !== nothing && !isempty(v)) ? pop!(v) : _pinned_host(be, T, n)
+    end
+end
+function _zm_pool_put!(st::_ZMAsync, h)
+    lock(st.lock) do
+        v = get!(Vector{Any}, st.pool, (eltype(h), length(h)))
+        length(v) < 12 && push!(v, h)
+    end
+    return nothing
+end
+_zm_arr(x::AbstractArray) = x
+_zm_arr(x::Tuple) = reshape(view(x[1], 1:x[2] * x[3] * x[4]), x[2], x[3], x[4])
+
+"""
+    zoommovie_async!(w, on = true) -> w
+
+Make the HybridZoom DM tap (`zoommovie_dm!`) asynchronous: pinned-buffer readbacks with events, host encoding and
+compression on a worker task (needs `julia -t 2` or more to run in parallel with the step; correct with one thread).
+`flush(w)` / `close(w)` / `zoommovie_sync!` drain the queue.  The written stream is byte-identical to the synchronous one.
+"""
+function zoommovie_async!(w::ZoomMovieWriter, on::Bool = true)
+    st = get(_ZMASYNC, w, nothing)
+    if !on
+        st === nothing || (_zm_drain!(w); st.on = false)
+        return w
+    end
+    if st === nothing
+        ch = Channel{Any}(typemax(Int))
+        st = _ZMAsync(true, Any[], ch, Task(() -> nothing), Threads.Atomic{Int}(0), Ref{Any}(nothing), Dict{Tuple{DataType,Int},Vector{Any}}(), ReentrantLock())
+        _ZMASYNC[w] = st
+        st.task = Threads.@spawn begin
+            for sn in ch
+                try
+                    _zm_write_snap!(w, sn)
+                catch e
+                    st.err[] = e
+                end
+                foreach(b -> _zm_pool_put!(st, b), sn.bufs)
+                Threads.atomic_sub!(st.nbusy, 1)
+            end
+        end
+    end
+    st.on = true
+    return w
+end
+
+function _zm_pump!(w::ZoomMovieWriter; block::Bool = false)
+    st = get(_ZMASYNC, w, nothing); st === nothing && return nothing
+    while !isempty(st.queue)
+        sn = st.queue[1]
+        if !all(_event_done, sn.ev)
+            block || break
+            foreach(_event_wait!, sn.ev)
+        end
+        popfirst!(st.queue)
+        Threads.atomic_add!(st.nbusy, 1)
+        put!(st.ch, sn)
+    end
+    return nothing
+end
+
+"Wait until every queued asynchronous snapshot is encoded and written; rethrows a worker error."
+function _zm_drain!(w::ZoomMovieWriter)
+    st = get(_ZMASYNC, w, nothing); st === nothing && return nothing
+    _zm_pump!(w; block = true)
+    while st.nbusy[] > 0
+        sleep(0.0005)
+    end
+    if st.err[] !== nothing
+        e = st.err[]; st.err[] = nothing; throw(e)
+    end
+    return nothing
+end
+
+# ADR-0009 S2: a level's write is a SNAPSHOT of everything the encoder reads from the device state (E/S of every
+# streamed axis, the footprint keys and index, the substep count and the root counter), then the ENCODING of the snapshot
+# (host only: tolerances, delta coding, zlib).  Synchronously the two run back to back (the reference path); asynchronously
+# (`zoommovie_async!`) the snapshot's device reads are pinned-memory copies with events and the encoding runs on a worker.
+struct _ZMSnap
+    l::Int; B::Int; t::Float64; dm::Bool; capped::Bool; kstep::Int; root::UInt32
+    axes::Vector{Int}; keys::Vector{Any}; index::Vector{Any}; E::Vector{Any}; S::Vector{Any}   # per streamed axis
+    ev::Vector{Any}                  # copy-completion events (async), pinned buffers to release afterwards
+    bufs::Vector{Any}
+end
+
+function _zm_snapshot(w::ZoomMovieWriter, hier::AMRHierarchy, l::Int, t::Float64, dm::Bool, capped::Bool; async::Bool = false)
     zl = w.mv.levels[l + 1]
     zl === nothing && return nothing
+    B = hier.B; B2 = B^2; nch = dm ? ZM_NDM : ZM_NGAS
+    st = async ? _zm_async_state(w) : nothing
+    snap = _ZMSnap(l, B, t, dm, capped, Int(hier.nstep[l + 1]), UInt32(w.mv.root), copy(w.axes), Any[], Any[], Any[], Any[], Any[], Any[])
+    for a in w.axes
+        vw = zl.views[a]
+        nfp = length(vw.keys)
+        push!(snap.keys, copy(vw.keys)); push!(snap.index, copy(vw.index))
+        src = (dm ? vw.Ed : vw.E, dm ? vw.Sd : vw.S)
+        if async
+            hs = map(src) do d
+                h = _zm_pool_get(st, hier.be, eltype(d), length(d))
+                push!(snap.bufs, h)
+                push!(snap.ev, _async_d2h!(h, d))
+                h
+            end
+            push!(snap.E, (hs[1], nch, B2, nfp)); push!(snap.S, (hs[2], nch, B2, nfp))
+        else
+            push!(snap.E, reshape(to_host(src[1]), nch, B2, nfp)); push!(snap.S, reshape(to_host(src[2]), nch, B2, nfp))
+        end
+    end
+    return snap
+end
+
+function _zm_write_level!(w::ZoomMovieWriter, hier::AMRHierarchy, l::Int, t::Float64,
+                          dm::Bool, capped::Bool)
+    _zm_drain!(w)                                         # order: an asynchronous queue is written first
+    snap = _zm_snapshot(w, hier, l, t, dm, capped)
+    snap === nothing && return nothing
+    return _zm_write_snap!(w, snap)
+end
+
+function _zm_write_snap!(w::ZoomMovieWriter, snap::_ZMSnap)
+    l = snap.l; B = snap.B; t = snap.t; dm = snap.dm; capped = snap.capped; kstep = snap.kstep
     while length(w.nwritten) < l + 1
         push!(w.nwritten, 0); push!(w.nskipped, 0); push!(w.nplanes, 0); push!(w.nbytes, 0)
     end
-    B = hier.B; B2 = B^2
+    B2 = B^2
     nch = dm ? ZM_NDM : ZM_NGAS
     npl = 2nch
     kind = UInt8(dm ? 1 : 0)
     ε = (dm ? w.eps_dm : w.eps_gas) / 2
-    kstep = hier.nstep[l + 1]
     A = Matrix{Int32}(undef, npl, B2); τ = Matrix{Int32}(undef, npl, B2)
     res = Vector{Int16}(undef, B2); rec = IOBuffer()
-    for a in w.axes
-        vw = zl.views[a]
-        nfp = length(vw.keys)
-        E = reshape(to_host(dm ? vw.Ed : vw.E), nch, B2, nfp)
-        S = reshape(to_host(dm ? vw.Sd : vw.S), nch, B2, nfp)
-        m = _zm_min_subtree(w, kind, l, a, vw.keys, E, B)
+    for (ia, a) in enumerate(snap.axes)
+        keys_ = snap.keys[ia]
+        nfp = length(keys_)
+        E = _zm_arr(snap.E[ia]); S = _zm_arr(snap.S[ia])
+        m = _zm_min_subtree(w, kind, l, a, keys_, E, B)
         feet = get!(Dict{NTuple{2,UInt64},_ZMFoot}, w.feet, (kind, UInt8(l), UInt8(a)))
-        for (f, key) in enumerate(vw.keys)
+        for (f, key) in enumerate(keys_)
             k = (UInt64(key[1]), UInt64(key[2]))
             ft = get!(() -> _ZMFoot(fill(ZM_EMPTY, npl, B2), 0x0000, false, 0, Int64(0)), feet, k)
             seq = _zm_targets!(A, τ, E, S, m, f, dm, ε)
@@ -419,7 +555,7 @@ function _zm_write_level!(w::ZoomMovieWriter, hier::AMRHierarchy, l::Int, t::Flo
                 (seq >> (c - 1)) & 1 == 1 && (@views ft.R[2c, :] .= ft.R[2c - 1, :])
             end
             data = take!(rec)
-            _zm_index!(w, t, k, position(w.buf), length(data), l, a, kind, keyframe ? 1 : 0)
+            _zm_index!(w, t, k, position(w.buf), length(data), l, a, kind, keyframe ? 1 : 0; root = snap.root)
             write(w.buf, data)
             position(w.buf) >= ZM_CHUNK && _zm_flush_chunk!(w)
             ft.seq = seq; ft.have = true; ft.lastk = kstep
@@ -429,8 +565,8 @@ function _zm_write_level!(w::ZoomMovieWriter, hier::AMRHierarchy, l::Int, t::Flo
         # tombstones: footprints this stream still shows that no longer exist
         if length(feet) != nfp
             for k in collect(keys(feet))
-                haskey(vw.index, (UInt128(k[1]), UInt128(k[2]))) && continue
-                _zm_index!(w, t, k, 0, 0, l, a, kind | 0x80, 0)
+                haskey(snap.index[ia], (UInt128(k[1]), UInt128(k[2]))) && continue
+                _zm_index!(w, t, k, 0, 0, l, a, kind | 0x80, 0; root = snap.root)
                 delete!(feet, k)
             end
         end
@@ -445,6 +581,18 @@ Recompute the dark-matter layers and stream what changed, stamped with the
 current root time (call after the particles moved, once per root step).
 """
 function zoommovie_dm!(w::ZoomMovieWriter, hier::AMRHierarchy, parts; mass_code)
+    st = get(_ZMASYNC, w, nothing)
+    if st !== nothing && st.on
+        _zm_pump!(w)
+        zoommovie_dm!(w.mv, hier, parts; mass_code)
+        for l in (length(hier.levels) - 1):-1:0
+            isempty(hier.levels[l + 1].live) && continue
+            sn = _zm_snapshot(w, hier, l, w.t_root, true, false; async = true)
+            sn === nothing || push!(st.queue, sn)
+        end
+        _zm_pump!(w)
+        return w
+    end
     zoommovie_dm!(w.mv, hier, parts; mass_code)
     for l in (length(hier.levels) - 1):-1:0
         isempty(hier.levels[l + 1].live) && continue
@@ -545,6 +693,7 @@ _zm_json(x::Real) = isfinite(x) ? string(x) : "null"
 _zm_json(x::Union{AbstractVector,Tuple}) = "[" * join((_zm_json(y) for y in x), ",") * "]"
 
 function Base.flush(w::ZoomMovieWriter)
+    _zm_drain!(w)
     _zm_flush_chunk!(w)
     flush(w.seg); flush(w.chk); flush(w.idx)
     tmp = joinpath(w.dir, "manifest.json.tmp")
@@ -568,6 +717,7 @@ end
 
 function Base.close(w::ZoomMovieWriter)
     flush(w); close(w.idx); close(w.chk); close(w.seg)
+    st = pop!(_ZMASYNC, w, nothing); st === nothing || close(st.ch)
     w.mv.ontap = nothing; w.mv.onregrid = nothing
     return nothing
 end
