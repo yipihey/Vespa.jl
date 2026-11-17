@@ -36,6 +36,16 @@ relerr(a, b) = norm(a .- b) / norm(b)
             end
         end
     end
+    @testset "filtered apply, engine reused with a smaller block (pooled fstage larger than needed)" begin
+        filt(k) = exp(-(k / 9.0)^2)
+        e = StreamFFT.Engine(Float32; budget=2^26, path=:B, chunk=5)
+        for (n, P, off) in (((20, 24, 18), (40, 48, 36), (10, 12, 9)), ((12, 14, 10), (24, 28, 20), (6, 7, 5)))
+            Random.seed!(3); src = randn(n...)
+            ref = mkouts(n, off); spectral_apply!(StreamFFT.Engine(Float64; path=:cpu), src, ref; P, off, h=0.37, filter=filt)
+            o = mkouts(n, off); spectral_apply!(e, src, o; P, off, h=0.37, filter=filt)
+            for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < 5e-6; end
+        end
+    end
     @testset "host-memory error" begin
         e = StreamFFT.Engine(Float32; path=:B, host_budget=1000)
         @test_throws ErrorException spectral_apply!(e, randn(Float32, 16, 16, 16), [Out(zeros(Float32, 16, 16, 16))])

@@ -275,7 +275,8 @@ function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, 
     Qm = ntuple(d -> maximum(od.Q[d] for od in ods), 3)
     padded3 = n3e < P3
     ns = length(slots)
-    fstage = filter === nothing ? nothing : [reshape(acq(e, (:fstage, i), T, c * P2 * P3), c, P2, P3) for i in eachindex(slots)]
+    # acq may return a LARGER pooled buffer from an earlier call: wrap exactly its first c*P2*P3 elements (the pool keeps the parent alive)
+    fstage = filter === nothing ? nothing : [unsafe_wrap(Array, pointer(acq(e, (:fstage, i), T, c * P2 * P3)), (c, P2, P3)) for i in eachindex(slots)]
     qh = (qtab(P[1], real_in), qtab(P2, false), qtab(P3, false))
     fwdplan = nothing; bplans = Dict{Any,Any}()
     for b in 1:nb
