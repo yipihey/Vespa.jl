@@ -373,6 +373,7 @@ function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, fta
         dw = map(v -> _dev(w, v), w1); dwc = map(v -> _dev(w, v), wc1)
         S = KA.allocate(be, T, n..., 1); Sw = KA.allocate(be, T, n...)
         @kprof w "S" _launch!(_S_k!, be, n, view(S, :, :, :, 1), Sw, ntuple(q -> view(Tf, :, :, :, q), 6)..., dw...)
+        child === nothing && (KA.synchronize(be); _free!(Tf); Tf = nothing)          # finest level: T is not needed beyond S (device memory at level 27)
         Swc = similar(pr.fpS, fpn...)
         _launch!(_win_k!, be, fpn, Swc, view(pr.fpS, :, :, :, 1), dwc...)
         sumSw = @kprof w "sums" mapreduce(Float64, +, Sw); sumSwc = mapreduce(Float64, +, Swc)

@@ -924,6 +924,13 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 **Movie:** `p16/movie/p16_level26.mp4` (1080p H.264, 5.6 MB) + poster at the crossing (PNG, 1280-px JPEG); nested-square artefacts near the finest levels at z < 16.5, shared with P15.
 **Level 27 (estimate, not run):** 1.2e8 particles; ~45–51 GiB on the measured upper-bound accounting (313 B/particle incl. the pool), ~25–30 GiB at an intrinsic ~100 B/particle: a one-step memory probe decides. `:stream` does not help as built (device-resident particles dominate; the large static L6 is a parent of the dynamic level, and streamed parents are unsupported; streamed leaves lack regrid/movie). ~2 s/step, ~2–3 GPU-h with preparation.
 
+### IC pipeline speedup (2026-11-17, `docs/zoomlpt/reports/IC_fast.md`; branches `ic-fast` (Vespa), `music2-deep-fast` (MUSIC))
+**Old cost:** the old DeepDisp chain was 65 % harmonic-design time caused by 16 BLAS threads on the 8-core NUMA-6 binding (80 s per design instead of 1.6 s); the host root (3/2-rule S) took 146 s; GPU FFTs were 5 %. MUSIC computed 8 fields and Vespa read 1.
+**Changes:** MUSIC `density_only`, `levelmax_density`, `padding_per_level`, deterministic mean reductions (now bit-reproducible; density_only bit-identical to the full run). DeepDisp `deepdisp_ka.jl`: the level step and the root as KernelAbstractions kernels, Float32 fields on the device, Float64 fit/sums/frame, out-of-core fallback for padded grids > 24 GiB. 2 chains instead of 3 (B_1 = 1 is the order-2 chain's ψ1); order-1 chains skip ψ2. BLAS threads 4. `scripts/p17/prepare17.jl` (IC_FAST=1 default).
+**Validation (L26, P16 δ):** ics_tiers bit-identical; ics xrel 1.2e-8, prel 3.0e-7; table frame ≤ 4.6e-7, shell ψ1/ψ2 ≤ 2.7e-7. far/alm differs by 4e-2, which equals the table generator's own run-to-run irreproducibility (4.3e-2, cancellation against alm_lattice; pre-existing). Unit tests: KA CPU = solve_deep to 1e-12; CUDA vs CPU ≤ 1e-6.
+**Timings:** L26 GPU stage 128 + 90 + 149 s (DeepDisp in/out, table) vs 1773 + 1057 + 152 s; MUSIC 240 s vs 646 s per run. L27 complete (`p17/prep_fast/`): 36 min MUSIC + 34 min GPU, i.e. 70 min, against > 4 h projected.
+**Not adopted:** outside truncation. The filtered outside run's finer levels add 0.2–1 % rms of new long-wave content per level (PANPHASIA low-k tails), so they are not interpolation. Per-level padding changes δ at level 26 by 1.6e-3; it needs a BlockAMR check first. Both remain opt-in.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
