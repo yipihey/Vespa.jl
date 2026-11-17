@@ -138,6 +138,7 @@ function _mg_fixture(BE)
 end
 function _mg_solve(BE, mode; kw...)
     BA.set_overlap!(:ref); mode === :ref || BA.set_overlap!(; mode...)
+    BA.set_mgsolver!(:dense)                 # :mgpipe/:mgfuse are switches of the dense per-cluster solver
     try
         hier = _mg_fixture(BE)
         d = Float32[]
@@ -146,7 +147,7 @@ function _mg_solve(BE, mode; kw...)
         end
         return [Array(hier.levels[l + 1].phi) for l in 1:2], d
     finally
-        BA.set_overlap!(:s1)
+        BA.set_overlap!(:s1); BA.set_mgsolver!(:sparse)
     end
 end
 

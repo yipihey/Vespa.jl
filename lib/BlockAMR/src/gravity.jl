@@ -1221,6 +1221,8 @@ RAMSES `multigrid_fine` scheme on a dense bounding-box grid of the block union
 CONVERGES on arbitrarily large unions: each V-cycle contracts the error at all
 wavelengths.  Returns the ∞-norm defect (h²-scaled) after the last cycle.
 """
+# diagnostics hook (bench/overlap dump mode): f(stage, hier, l, lev, info) after the pre-pass (:pre) and at exit (:post)
+const _MGDUMP = Ref{Any}(nothing)
 function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
                                  rho_mean::Real = 0, use_dm::Bool = false,
                                  rho_ext = nothing, init::Symbol = :warm,
@@ -1240,6 +1242,14 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
     # blocks far from the main zoom rectangle otherwise blow the single bbox up to
     # a box-scale dense grid (the 14.8 GiB OOM).  Disjoint clusters are independent
     # Dirichlet problems — solving them separately IS the one-way scheme.
+    if mgsolver() === :sparse                             # ADR-0009 S5: block-sparse MG (gravity_bsmg.jl)
+        _MGDUMP[] === nothing || _MGDUMP[](:pre, hier, l, lev, (; mgeps, ncycle, nu1, nu2, nub, ω))
+        d_ = _bsmg_solve!(lev, l; mgeps, ncycle, nu1, nu2)
+        if d_ !== nothing
+            _MGDUMP[] === nothing || _MGDUMP[](:post, hier, l, lev, (; defect = d_))
+            return d_
+        end
+    end                                                   # (non-B-aligned topology: the dense path below)
     cache = get(lev.tabs, :mgd, nothing)
     if cache === nothing
         _t = _tic(lev.be)
@@ -1250,6 +1260,7 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
         _toc(lev.be, :mg_cache, lev.l, _t)
     end
     clusters = cache
+    _MGDUMP[] === nothing || _MGDUMP[](:pre, hier, l, lev, (; mgeps, ncycle, nu1, nu2, nub, ω))
     defect = 0.0f0
     for (livesub, nall, nown, dims, relsub, pyr) in clusters
         φd, rhsd, maskd, rd, _ = pyr[1]
@@ -1380,6 +1391,7 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
         end
     end
     _run_copy!(lev.be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
+    _MGDUMP[] === nothing || _MGDUMP[](:post, hier, l, lev, (; defect))
     return defect
 end
 

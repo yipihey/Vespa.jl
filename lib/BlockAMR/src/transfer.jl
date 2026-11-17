@@ -455,6 +455,8 @@ function build_level_tables!(hier::AMRHierarchy, l::Int)
     delete!(lev.tabs, :mgd)                               # MG dense-pyramid cache: topology-keyed
     delete!(lev.tabs, :mgd_host)                          # (its host part, prebuilt by an async-regrid worker)
     delete!(lev.tabs, :mg2)                               # MG2 block-topology cache: topology-keyed
+    delete!(lev.tabs, :bsmg)                              # block-sparse MG hierarchy (ADR-0009 S5): topology-keyed
+    delete!(lev.tabs, :bsmg_host)
     delete!(lev.tabs, :covmask)                           # leaf-chem coverage mask: topology-keyed
     l >= 1 && delete!(hier.levels[l].tabs, :covmask)      # parent's mask depends on THIS level
     if l >= 1

@@ -21,7 +21,7 @@
 # Thread safety: workers only READ the host topology (meta, live, tilemap, byorigin of the level and its parent); the
 # main task does not mutate topology until the next regrid, which first waits for every pending build.
 
-const _TABKEYS = (:sib, :sibf, :pro, :res, :gi0, :gfr, :pkey, :pslot, :proint, :dminj, :mgd, :mgd_host, :mg2, :covmask, :mgbk)
+const _TABKEYS = (:sib, :sibf, :pro, :res, :gi0, :gfr, :pkey, :pslot, :proint, :dminj, :mgd, :mgd_host, :mg2, :covmask, :mgbk, :bsmg, :bsmg_host)
 
 "Host part of `sync_block_geometry!` (per-slot integer topgrid cell + fraction)."
 function _block_geometry_host(lev)
@@ -70,8 +70,10 @@ function _host_tables(hier, lev, plev, l::Int, cache::Bool, lmaxp::Int)
     proint = (hasp && cache) ? sp(() -> build_prolong_jobs(lev, plev; interior = true)) : _nothing_task()
     dminj = (hasp && cache) ? sp(() -> _dminj_host(lev)) : _nothing_task()
     pk = (l <= lmaxp && !isempty(lev.live)) ? sp(() -> _block_lookup_host(hier, l)) : _nothing_task()
-    mgd = (l >= 1 && !isempty(lev.live)) ? sp(() -> _mgd_clusters_host(lev)) : _nothing_task()
-    return (; sib, sibf, geom, pro, res, proint, dminj, pk, mgd)
+    sparse = mgsolver() === :sparse
+    mgd = (l >= 1 && !isempty(lev.live) && !sparse) ? sp(() -> _mgd_clusters_host(lev)) : _nothing_task()
+    bsmg = (l >= 1 && !isempty(lev.live) && sparse) ? sp(() -> _bsmg_host(lev)) : _nothing_task()
+    return (; sib, sibf, geom, pro, res, proint, dminj, pk, mgd, bsmg)
 end
 
 "Replace `build_level_tables!(hier, l)` by a spawned host build (installed later by `_ensure_tables!`)."
@@ -118,6 +120,7 @@ function _ensure_tables!(hier::AMRHierarchy, l::Int)
         lev.tabs[:pslot] = to_device(be, r.pk[2], Int32)
     end
     r.mgd === nothing || (lev.tabs[:mgd_host] = r.mgd)
+    r.bsmg === nothing || (lev.tabs[:bsmg_host] = r.bsmg)
     _toc(lev.be, :rg_await, l, _t)
     return nothing
 end

@@ -132,6 +132,39 @@ if get(ENV, "BENCH_EQUIV", "0") == "1"
     end
     exit(0)
 end
+if get(ENV, "BENCH_DUMP", "0") == "1"
+    # ADR-0009 S5: dump the masked-MG level-solve inputs (pre-pass φ incl. Dirichlet ghosts, rhs, block origins) and the dense solver's
+    # output for one step, for offline (CPU) solver development.  Written to <outdir>/mgdump_<case>_L<l>.h5.
+    steps!("warm", parse(Int, get(ENV, "BENCH_DUMPWARM", "2")))
+    done_ = Set{Int}()
+    BA._MGDUMP[] = function (stage, hier_, l, lev, info)
+        l in done_ && return
+        sl = Int.(lev.live); st_ = lev.stride
+        grab(a) = (h = Array(a); reduce(vcat, [h[(s-1)*st_+1:s*st_] for s in sl]))
+        fn = joinpath(outdir, "mgdump_$(case)_L$(l).h5")
+        if stage === :pre
+            CUDA.synchronize()
+            orig = reduce(hcat, [collect(Int128.(lev.meta[s].origin)) for s in sl])
+            anc = orig[:, 1]; P = Int128(lev.P[1])
+            rel = Int64.(mod.(orig .- anc .+ P ÷ 2, P) .- P ÷ 2)
+            h5open(fn, "w") do h
+                h["phi_pre"] = grab(lev.phi); h["rhs"] = grab(lev.rhs); h["rel"] = rel
+                for (k, v) in pairs(info); HDF5.attributes(h)[string(k)] = Float64(v); end
+                HDF5.attributes(h)["B"] = lev.B; HDF5.attributes(h)["ng"] = lev.ng; HDF5.attributes(h)["nd"] = lev.nd; HDF5.attributes(h)["stride"] = st_
+                HDF5.attributes(h)["l"] = l
+            end
+        else
+            CUDA.synchronize()
+            h5open(fn, "r+") do h; h["phi_post"] = grab(lev.phi); HDF5.attributes(h)["defect"] = Float64(info.defect); end
+            push!(done_, l); say("dumped L$l: $(length(sl)) blocks -> $fn")
+        end
+    end
+    BA.reset_timers!(); BA.enable_timers!(true)
+    ts = time(); steps!("dump", 1); say(@sprintf("dump step %.2f s", time() - ts))
+    BA._MGDUMP[] = nothing
+    io = IOBuffer(); BA.timer_report(; io); say(String(take!(io)))
+    exit(0)
+end
 summary = Dict{String,Any}("overlap" => Dict(string(k) => v for (k, v) in BA.overlap_mode()), "threads" => Threads.nthreads(), "case" => case, "tag" => tag, "a_start" => astart, "z_start" => 1 / astart - 1, "particles" => length(ic.V), "live_start" => live())
 steps!("warm", NWARM)
 say(@sprintf("warm-up %d steps: %s s", NWARM, string(round.(walls["warm"], digits = 3))))

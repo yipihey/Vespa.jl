@@ -1,0 +1,625 @@
+# gravity_bsmg.jl — ADR-0009 S5: block-sparse masked multigrid for the level Poisson solve.
+#
+# The dense solver (`solve_gravity_level_mg!`, gravity.jl) gathers every connected cluster of a level into its own
+# bounding-box pyramid and cycles each cluster separately: per-cluster launch multiplication (M1 L6: 53 clusters × 60
+# cycles × ~90 launches), dense-box memory (9.5 GB of pyramids at 1.9× in the out-of-core W-cycle) and a host cluster
+# build per regrid (~1 s on N1).  This file solves the SAME equation on the SAME union with the SAME Dirichlet ring, with
+# a hierarchy built from the blocks themselves:
+#
+#   MG level 0   the level's block pool (B³ interiors).  Stencils read across block faces through a face-neighbour table
+#                (6 list positions per block, 0 = no sibling); where there is no sibling the pool's own ghost cell is
+#                the Dirichlet value (prolonged from the parent by the pre-pass, unchanged).  No ghost exchange inside
+#                the solve.
+#   MG level 1   one C³ block (C = B/2) per pool block — the 2:1 coarsening of a B-aligned block is exactly one block.
+#   MG level k   C³ blocks agglomerated 2:1 (block key ÷ 2) from level k−1, with child / parent / face-neighbour tables.
+#                The hierarchy stops at the first level where no block has a neighbour: every connected component is
+#                then one C³ block, solved by a fixed number of symmetric Gauss–Seidel sweeps in one workgroup.
+#
+# Coarse operators are GALERKIN for piecewise-constant aggregation, A_{k+1} = Pᵀ A_k P: a variable-coefficient 7-point
+# stencil (diagonal D, face weights w) computed on the device from the child tables.  D counts every fine face that
+# leaves the aggregate's masked children — including the faces to unmasked (Dirichlet) cells — so the coarse problem
+# knows exactly where the irregular union's boundary is.  The dense solver's rediscretised coarse grids with the
+# expansive "any child" mask place a Dirichlet-0 wall one coarse cell away from the true boundary, which over-corrects
+# on small irregular clusters (the non-contraction that 236f542b's monotone guard had to catch, and the 60-cycle cap on
+# M1's L6).  Restriction is Pᵀ (sum of the children); the coarse correction is scaled by ω (Galerkin-PC aggregation
+# under-corrects smooth modes by 2× in the interior; ω ≈ 1.3–2, see `_bsmg_params`).
+#
+# The solve is in DEFECT-CORRECTION form: r0 = rhs − Lφ once (with the Dirichlet ring), then L e = r0 with homogeneous
+# Dirichlet BCs on compact (ghost-free, nb·B³) vectors, then φ += e.  A f32 φ carries a residual floor ~ε·|φ|; the
+# dense solver iterates on φ itself and stalls at that floor on the deep levels (|φ| ≫ h²ρ), which is the other half of
+# the 60-cycle cap.  The correction e is small, so its residual reaches the tolerance.  The V-cycle (symmetric:
+# red-black pre-sweeps, black-red post-sweeps, palindromic coarsest sweeps) preconditions conjugate gradients
+# (`BAM_BSMG_KRYLOV=1`, default) or runs as a stationary iteration (`=0`).  ALL clusters of the level are one system:
+# one launch per smoother / residual / transfer step for the whole level, whatever the number of clusters.
+#
+# Convergence (mgeps > 0): ‖r0 − L e‖∞ ≤ mgeps·‖rhs‖∞ over the level (plus the BAM_MGEPS2 / BAM_MGEPSREL legs), read
+# one iteration late (pinned async copy + event; the next iteration is already queued — an extra CG iteration only
+# improves e, so nothing is restored).  The monotone guard stays: the correction is applied (on the device, no host
+# read) only if it is finite, bounded (max|e| < 1e8) and did not raise the defect.
+#
+# Selection: `set_mgsolver!(:sparse | :dense)` or ENV `BAM_MGSOLVER`.  Non-B-aligned block origins (possible with
+# hand-placed `add_block!` offsets, never produced by the regrid) fall back to the dense solver.
+
+const _MGSOLVER = Ref(:sparse)
+"Select the masked level-MG solver: `:sparse` (block-sparse, ADR-0009 S5, default) or `:dense` (per-cluster pyramids)."
+function set_mgsolver!(s::Symbol)
+    s in (:sparse, :dense) || error("set_mgsolver!: :sparse | :dense")
+    _MGSOLVER[] = s
+end
+mgsolver() = _MGSOLVER[]
+function _mgsolver_from_env!()
+    m = get(ENV, "BAM_MGSOLVER", "")
+    m == "" || set_mgsolver!(Symbol(m))
+    return nothing
+end
+
+# per-solve statistics (bench / tests): solves, iterations, entry exits, guard reverts
+const _BSMG_STATS = Dict{Symbol,Int}(:solves => 0, :iters => 0, :entry => 0, :revert => 0, :capped => 0)
+reset_bsmg_stats!() = (for k in keys(_BSMG_STATS); _BSMG_STATS[k] = 0; end)
+bsmg_stats() = copy(_BSMG_STATS)
+# optional per-iteration defect history of the last solves (tests / convergence reports): push (l, iter, r∞) when on
+const _BSMG_HIST = Ref{Any}(nothing)
+
+# ── host tables ─────────────────────────────────────────────────────────────────────────────────────────────────────
+# Face order: 1 −x, 2 +x, 3 −y, 4 +y, 5 −z, 6 +z.
+function _face_table(keys::Vector{NTuple{3,Int64}})
+    d = Dict{NTuple{3,Int64},Int32}()
+    for (i, k) in enumerate(keys); d[k] = Int32(i); end
+    n = length(keys)
+    nbr = zeros(Int32, 6n)
+    for (i, k) in enumerate(keys)
+        nbr[6(i-1)+1] = get(d, (k[1]-1, k[2], k[3]), Int32(0)); nbr[6(i-1)+2] = get(d, (k[1]+1, k[2], k[3]), Int32(0))
+        nbr[6(i-1)+3] = get(d, (k[1], k[2]-1, k[3]), Int32(0)); nbr[6(i-1)+4] = get(d, (k[1], k[2]+1, k[3]), Int32(0))
+        nbr[6(i-1)+5] = get(d, (k[1], k[2], k[3]-1), Int32(0)); nbr[6(i-1)+6] = get(d, (k[1], k[2], k[3]+1), Int32(0))
+    end
+    return nbr
+end
+
+"""
+    _bsmg_host(lev) -> NamedTuple or nothing
+
+HOST part of the block-sparse MG hierarchy (pure function of the level topology; built by an asynchronous-regrid
+worker or on first use): face-neighbour table of the pool blocks, and per coarse level the block count, face
+neighbours, children (8 per block, octant dx+2dy+4dz, 0 = absent) and parent + octant of every finer block.
+`nothing` when the block origins are not B-aligned (dense fallback).
+"""
+function _bsmg_host(lev)
+    B = lev.B; nb = length(lev.live)
+    (nb == 0 || B % 4 != 0) && return nothing
+    P = Int128(lev.P[1]); anc = lev.meta[lev.live[1]].origin
+    keys = Vector{NTuple{3,Int64}}(undef, nb)
+    for (n_, s) in enumerate(lev.live)
+        o = lev.meta[s].origin
+        r = ntuple(d -> Int64(mod(Int128(o[d]) - Int128(anc[d]) + P ÷ 2, P) - P ÷ 2), 3)
+        all(x -> mod(x, B) == 0, r) || return nothing
+        keys[n_] = ntuple(d -> fld(r[d], B), 3)
+    end
+    # shift the keys to ≥ 0: fld-agglomeration then merges every pair of blocks within log2(extent) levels (blocks on
+    # either side of a negative/positive 2^k boundary would otherwise never share a parent)
+    kmin = ntuple(d -> minimum(k[d] for k in keys), 3)
+    keys = [ntuple(d -> k[d] - kmin[d], 3) for k in keys]
+    nbr0 = _face_table(keys)
+    # level 1 = the pool blocks (bijective), levels ≥ 2 agglomerated until no block has a neighbour
+    lv = Vector{Any}()
+    push!(lv, (n = nb, nbr = nbr0, child = Int32[], up = Int32[]))       # level 1 (child/up of level 1 are implicit)
+    cur = keys; curnbr = nbr0
+    while any(!=(0), curnbr) && length(lv) < 24
+        d = Dict{NTuple{3,Int64},Int32}(); nk = NTuple{3,Int64}[]
+        up = Vector{Int32}(undef, 2 * length(cur))                       # (parent index, octant) of each level-k block
+        for (i, k) in enumerate(cur)
+            ck = ntuple(a -> fld(k[a], 2), 3)
+            j = get(d, ck, Int32(0))
+            if j == 0
+                push!(nk, ck); j = Int32(length(nk)); d[ck] = j
+            end
+            oc = (k[1] - 2ck[1]) + 2 * (k[2] - 2ck[2]) + 4 * (k[3] - 2ck[3])
+            up[2i-1] = j; up[2i] = Int32(oc)
+        end
+        child = zeros(Int32, 8 * length(nk))
+        for i in eachindex(cur)
+            child[8 * (up[2i-1] - 1) + up[2i] + 1] = Int32(i)
+        end
+        nbr = _face_table(nk)
+        push!(lv, (n = length(nk), nbr = nbr, child = child, up = up))
+        cur = nk; curnbr = nbr
+    end
+    return (; nb, B, C = B ÷ 2, nbr0, levels = lv)
+end
+
+# ── kernels ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# linear index of the neighbour of cell (i,j,k) of block b (size S) across face `f` in a compact S³-per-block vector,
+# 0 when there is no neighbour block
+@inline function _bs_nb(nbr, b::Int32, i::Int32, j::Int32, k::Int32, S::Int32, f::Int32)
+    ii = i; jj = j; kk = k; bb = b
+    if f == Int32(1)
+        ii -= Int32(1); ii < Int32(0) && (bb = nbr[Int32(6)*(b-Int32(1))+Int32(1)]; ii = S - Int32(1))
+    elseif f == Int32(2)
+        ii += Int32(1); ii >= S && (bb = nbr[Int32(6)*(b-Int32(1))+Int32(2)]; ii = Int32(0))
+    elseif f == Int32(3)
+        jj -= Int32(1); jj < Int32(0) && (bb = nbr[Int32(6)*(b-Int32(1))+Int32(3)]; jj = S - Int32(1))
+    elseif f == Int32(4)
+        jj += Int32(1); jj >= S && (bb = nbr[Int32(6)*(b-Int32(1))+Int32(4)]; jj = Int32(0))
+    elseif f == Int32(5)
+        kk -= Int32(1); kk < Int32(0) && (bb = nbr[Int32(6)*(b-Int32(1))+Int32(5)]; kk = S - Int32(1))
+    else
+        kk += Int32(1); kk >= S && (bb = nbr[Int32(6)*(b-Int32(1))+Int32(6)]; kk = Int32(0))
+    end
+    bb == Int32(0) && return Int32(0)
+    return (bb - Int32(1)) * S * S * S + (kk * S + jj) * S + ii + Int32(1)
+end
+@inline _bs_get(v, g::Int32) = g == Int32(0) ? 0.0f0 : @inbounds(v[g])
+# Σ of the 6 neighbour values (homogeneous: absent = 0)
+@inline function _bs_sum6(v, nbr, b, i, j, k, S)
+    s = 0.0f0
+    for f in Int32(1):Int32(6)
+        s += _bs_get(v, _bs_nb(nbr, b, i, j, k, S, f))
+    end
+    return s
+end
+# Σ_f w_f v_f for the Galerkin coarse stencil: +faces use the cell's own w, −faces the −neighbour's w
+@inline function _bs_wsum(v, wx, wy, wz, nbr, g::Int32, b, i, j, k, S)
+    @inbounds begin
+        gm = _bs_nb(nbr, b, i, j, k, S, Int32(1)); gp = _bs_nb(nbr, b, i, j, k, S, Int32(2))
+        s = (gm == Int32(0) ? 0.0f0 : wx[gm] * v[gm]) + (gp == Int32(0) ? 0.0f0 : wx[g] * v[gp])
+        gm = _bs_nb(nbr, b, i, j, k, S, Int32(3)); gp = _bs_nb(nbr, b, i, j, k, S, Int32(4))
+        s += (gm == Int32(0) ? 0.0f0 : wy[gm] * v[gm]) + (gp == Int32(0) ? 0.0f0 : wy[g] * v[gp])
+        gm = _bs_nb(nbr, b, i, j, k, S, Int32(5)); gp = _bs_nb(nbr, b, i, j, k, S, Int32(6))
+        s += (gm == Int32(0) ? 0.0f0 : wz[gm] * v[gm]) + (gp == Int32(0) ? 0.0f0 : wz[g] * v[gp])
+    end
+    return s
+end
+@inline function _bs_cell(t, S::Int32)
+    t0 = Int32(t) - Int32(1); S3 = S * S * S
+    b = t0 ÷ S3 + Int32(1); c = t0 % S3
+    return b, c % S, (c ÷ S) % S, c ÷ (S * S)
+end
+
+# r0 = rhs − Lφ on the pool (sibling values read across block faces, own ghost = Dirichlet where no sibling)
+@kernel function _bs_defect_k!(r, @Const(phi), @Const(rhs), @Const(live_d), @Const(nbr), B::Int32, ng::Int32, nd::Int32,
+                               stride::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds begin
+        slot = live_d[b]
+        base = (slot - Int32(1)) * stride
+        idx = base + _lidx(i + ng, j + ng, k + ng, nd)
+        s = 0.0f0
+        for f in Int32(1):Int32(6)
+            g = _bs_nb(nbr, b, i, j, k, B, f)
+            if g == Int32(0)                    # no sibling: the own ghost holds the Dirichlet ring value
+                o = f == Int32(1) ? -Int32(1) : f == Int32(2) ? Int32(1) : f == Int32(3) ? -nd :
+                    f == Int32(4) ? nd : f == Int32(5) ? -nd * nd : nd * nd
+                s += phi[idx + o]
+            else
+                g0 = g - Int32(1); bb = g0 ÷ (B * B * B) + Int32(1); cc = g0 % (B * B * B)
+                s += phi[(live_d[bb] - Int32(1)) * stride + _lidx(cc % B + ng, (cc ÷ B) % B + ng, cc ÷ (B * B) + ng, nd)]
+            end
+        end
+        r[t] = rhs[idx] - (s - 6.0f0 * phi[idx])
+    end
+end
+
+# φ_pool += e (gated by the device guard flag S[iflag] ≠ 0 — no host read)
+@kernel function _bs_apply_k!(phi, @Const(e), @Const(live_d), @Const(S), iflag::Int32, B::Int32, ng::Int32, nd::Int32,
+                              stride::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds if S[iflag] != 0.0f0
+        idx = (live_d[b] - Int32(1)) * stride + _lidx(i + ng, j + ng, k + ng, nd)
+        phi[idx] += e[t]
+    end
+end
+
+# level-0 (unit 7-point, homogeneous) red-black half sweep on compact e; zero = first sweep from e = 0
+@kernel function _bs_relax0_k!(e, @Const(r), @Const(nbr), parity::Int32, B::Int32, zero::Bool)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds if ((i + j + k) & Int32(1)) == parity
+        e[t] = zero ? -r[t] * (1.0f0 / 6.0f0) : (_bs_sum6(e, nbr, b, i, j, k, B) - r[t]) * (1.0f0 / 6.0f0)
+    elseif zero
+        e[t] = 0.0f0
+    end
+end
+
+# q = L p (level 0, homogeneous)
+@kernel function _bs_lap0_k!(q, @Const(p), @Const(nbr), B::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds q[t] = _bs_sum6(p, nbr, b, i, j, k, B) - 6.0f0 * p[t]
+end
+
+# level-1 rhs = Pᵀ (r − L e): the sum of the 8 children's residuals (one level-1 block per pool block)
+@kernel function _bs_restrict01_k!(r1, @Const(e), @Const(r), @Const(nbr), B::Int32, C::Int32)
+    t = @index(Global)
+    b, I, J, K = _bs_cell(t, C)
+    acc = 0.0f0
+    @inbounds for dk in Int32(0):Int32(1), dj in Int32(0):Int32(1), di in Int32(0):Int32(1)
+        i = Int32(2) * I + di; j = Int32(2) * J + dj; k = Int32(2) * K + dk
+        g = (b - Int32(1)) * B * B * B + (k * B + j) * B + i + Int32(1)
+        acc += r[g] - (_bs_sum6(e, nbr, b, i, j, k, B) - 6.0f0 * e[g])
+    end
+    @inbounds r1[t] = acc
+end
+
+# e0 += ω e1 (piecewise-constant prolongation, level 1 → 0)
+@kernel function _bs_prolong10_k!(e, @Const(e1), ω::Float32, B::Int32, C::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds e[t] += ω * e1[(b - Int32(1)) * C * C * C + ((k ÷ Int32(2)) * C + j ÷ Int32(2)) * C + i ÷ Int32(2) + Int32(1)]
+end
+
+# coarse (Galerkin, variable-coefficient) red-black half sweep; unmasked cells (D = 0) stay 0
+@kernel function _bs_relaxc_k!(e, @Const(r), @Const(D), @Const(wx), @Const(wy), @Const(wz), @Const(nbr), parity::Int32,
+                               C::Int32, zero::Bool)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, C)
+    @inbounds begin
+        d = D[t]
+        if ((i + j + k) & Int32(1)) == parity && d > 0.0f0
+            e[t] = zero ? -r[t] / d : (_bs_wsum(e, wx, wy, wz, nbr, Int32(t), b, i, j, k, C) - r[t]) / d
+        elseif zero
+            e[t] = 0.0f0
+        end
+    end
+end
+
+# level k+1 rhs = Pᵀ (r − A e) on level k (children through the child table)
+@kernel function _bs_restrictc_k!(rc, @Const(e), @Const(r), @Const(D), @Const(wx), @Const(wy), @Const(wz), @Const(nbr),
+                                  @Const(child), C::Int32)
+    t = @index(Global)
+    B_, I, J, K = _bs_cell(t, C)
+    h = C ÷ Int32(2)
+    oc = (I ÷ h) + Int32(2) * (J ÷ h) + Int32(4) * (K ÷ h)
+    acc = 0.0f0
+    @inbounds begin
+        ch = child[Int32(8) * (B_ - Int32(1)) + oc + Int32(1)]
+        if ch != Int32(0)
+            for dk in Int32(0):Int32(1), dj in Int32(0):Int32(1), di in Int32(0):Int32(1)
+                i = Int32(2) * (I % h) + di; j = Int32(2) * (J % h) + dj; k = Int32(2) * (K % h) + dk
+                g = (ch - Int32(1)) * C * C * C + (k * C + j) * C + i + Int32(1)
+                d = D[g]
+                d > 0.0f0 && (acc += r[g] - (_bs_wsum(e, wx, wy, wz, nbr, g, ch, i, j, k, C) - d * e[g]))
+            end
+        end
+        rc[t] = acc
+    end
+end
+
+# e_k += ω e_{k+1}[parent cell] at masked level-k cells
+@kernel function _bs_prolongc_k!(e, @Const(ec), @Const(D), @Const(up), ω::Float32, C::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, C)
+    @inbounds if D[t] > 0.0f0
+        p = up[Int32(2) * b - Int32(1)]; oc = up[Int32(2) * b]
+        h = C ÷ Int32(2)
+        I = (oc & Int32(1)) * h + i ÷ Int32(2); J = ((oc >> Int32(1)) & Int32(1)) * h + j ÷ Int32(2)
+        K = ((oc >> Int32(2)) & Int32(1)) * h + k ÷ Int32(2)
+        e[t] += ω * ec[(p - Int32(1)) * C * C * C + (K * C + J) * C + I + Int32(1)]
+    end
+end
+
+# Galerkin coefficients of level 1 from the unit pool stencil: D = 8·6 − 2·12 = 24, w = 4 toward a present neighbour
+@kernel function _bs_gal1_k!(D, wx, wy, wz, @Const(nbr), C::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, C)
+    @inbounds begin
+        D[t] = 24.0f0
+        wx[t] = (i < C - Int32(1) || nbr[Int32(6)*(b-Int32(1))+Int32(2)] != Int32(0)) ? 4.0f0 : 0.0f0
+        wy[t] = (j < C - Int32(1) || nbr[Int32(6)*(b-Int32(1))+Int32(4)] != Int32(0)) ? 4.0f0 : 0.0f0
+        wz[t] = (k < C - Int32(1) || nbr[Int32(6)*(b-Int32(1))+Int32(6)] != Int32(0)) ? 4.0f0 : 0.0f0
+    end
+end
+
+# Galerkin Pᵀ A_k P for level k+1: D_C = Σ_children D_c − 2·(internal face weights), w_{C,+a} = Σ_{children on +a} w_{c,+a}
+@kernel function _bs_galc_k!(Dc, wxc, wyc, wzc, @Const(D), @Const(wx), @Const(wy), @Const(wz), @Const(child), C::Int32)
+    t = @index(Global)
+    B_, I, J, K = _bs_cell(t, C)
+    h = C ÷ Int32(2)
+    oc = (I ÷ h) + Int32(2) * (J ÷ h) + Int32(4) * (K ÷ h)
+    dd = 0.0f0; ax = 0.0f0; ay = 0.0f0; az = 0.0f0
+    @inbounds begin
+        ch = child[Int32(8) * (B_ - Int32(1)) + oc + Int32(1)]
+        if ch != Int32(0)
+            for dk in Int32(0):Int32(1), dj in Int32(0):Int32(1), di in Int32(0):Int32(1)
+                i = Int32(2) * (I % h) + di; j = Int32(2) * (J % h) + dj; k = Int32(2) * (K % h) + dk
+                g = (ch - Int32(1)) * C * C * C + (k * C + j) * C + i + Int32(1)
+                dd += D[g]
+                if di == Int32(0); dd -= 2.0f0 * wx[g]; else; ax += wx[g]; end
+                if dj == Int32(0); dd -= 2.0f0 * wy[g]; else; ay += wy[g]; end
+                if dk == Int32(0); dd -= 2.0f0 * wz[g]; else; az += wz[g]; end
+            end
+        end
+        Dc[t] = dd; wxc[t] = ax; wyc[t] = ay; wzc[t] = az
+    end
+end
+
+# coarsest level: every block is an isolated component — one workgroup per C³ block runs the palindromic sweeps
+# (R B R … R, nhalf half sweeps) from e = 0 with a barrier between colours (GPU backends)
+@kernel function _bs_coarsest_k!(e, @Const(r), @Const(D), @Const(wx), @Const(wy), @Const(wz), C::Int32, nhalf::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, C)
+    @inbounds begin
+        d = D[t]; rt = r[t]
+        e[t] = (((i + j + k) & Int32(1)) == Int32(0) && d > 0.0f0) ? -rt / d : 0.0f0
+        @synchronize
+        base = (b - Int32(1)) * C * C * C
+        for s in Int32(2):nhalf
+            par = (s - Int32(1)) & Int32(1)
+            if ((i + j + k) & Int32(1)) == par && d > 0.0f0
+                g = Int32(t)
+                acc = 0.0f0
+                i > Int32(0)         && (acc += wx[g - Int32(1)] * e[g - Int32(1)])
+                i < C - Int32(1)     && (acc += wx[g] * e[g + Int32(1)])
+                j > Int32(0)         && (acc += wy[g - C] * e[g - C])
+                j < C - Int32(1)     && (acc += wy[g] * e[g + C])
+                k > Int32(0)         && (acc += wz[g - C * C] * e[g - C * C])
+                k < C - Int32(1)     && (acc += wz[g] * e[g + C * C])
+                e[g] = (acc - rt) / d
+            end
+            @synchronize
+        end
+    end
+end
+
+# CG scalar algebra on the device: S = [rz, pAp, rz_new, r∞, …]
+@kernel function _bs_cg_x_k!(x, r, @Const(p), @Const(q), @Const(S))
+    t = @index(Global)
+    @inbounds begin
+        pq = S[2]
+        α = (isfinite(pq) && pq != 0.0f0) ? S[1] / pq : 0.0f0
+        x[t] += α * p[t]
+        r[t] -= α * q[t]
+    end
+end
+@kernel function _bs_cg_p_k!(p, @Const(z), @Const(S))
+    t = @index(Global)
+    @inbounds begin
+        rz = S[1]
+        β = (isfinite(rz) && rz != 0.0f0) ? S[3] / rz : 0.0f0
+        p[t] = z[t] + β * p[t]
+    end
+end
+@kernel function _bs_scal_k!(S, i::Int32, j::Int32)       # S[i] = S[j]
+    @inbounds S[i] = S[j]
+end
+# stationary iteration: x += z, r −= q
+@kernel function _bs_add2_k!(x, r, @Const(z), @Const(q))
+    t = @index(Global)
+    @inbounds begin
+        x[t] += z[t]; r[t] -= q[t]
+    end
+end
+# the monotone guard on the device: S[iflag] = 1 iff the correction is finite + bounded and the explicit defect
+# r1 = ‖r0 − L e‖∞ (S[ir1]) did not grow beyond r0 (S[ir0]) unless it is at/below the tolerance (S[itol])
+@kernel function _bs_guard_k!(S, ir0::Int32, ir1::Int32, ixm::Int32, itol::Int32, iflag::Int32)
+    @inbounds begin
+        r0 = S[ir0]; r1 = S[ir1]; xm = S[ixm]
+        ok = isfinite(r1) && xm < 1.0f8 && (r1 <= r0 * 1.001f0 || r1 <= S[itol])
+        S[iflag] = ok ? 1.0f0 : 0.0f0
+    end
+end
+# explicit residual of the correction equation, r = r0 − L x: residual replacement every iteration (BAM_BSMG_RREPL=1,
+# off by default — once the explicit residual sits at its f32 floor ~ 6ε·max|e| the replaced CG diverges; the recursive
+# residual keeps contracting and the guard checks the explicit defect of the applied correction instead)
+@kernel function _bs_resid0_k!(r, @Const(r0), @Const(x), @Const(nbr), B::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds r[t] = r0[t] - (_bs_sum6(x, nbr, b, i, j, k, B) - 6.0f0 * x[t])
+end
+@kernel function _bs_sub_k!(r, @Const(a), @Const(b))     # r = a − b
+    t = @index(Global)
+    @inbounds r[t] = a[t] - b[t]
+end
+
+# ── device hierarchy ──────────────────────────────────────────────────────────────────────────────────────────────────
+function _bsmg_device(lev, hc)
+    be = lev.be; nb = hc.nb; B = hc.B; C = hc.C; C3 = C^3; n0 = nb * B^3
+    z(n) = device_zeros(be, Float32, (n,))
+    fine = (x = z(n0), r = z(n0), z = z(n0), p = z(n0), q = z(n0), r0 = z(n0), e = z(n0), rr = z(n0))
+    nbr0 = to_device(be, hc.nbr0, Int32)
+    levs = Vector{Any}()
+    for (k, L) in enumerate(hc.levels)
+        n = L.n * C3
+        push!(levs, (n = L.n, nbr = to_device(be, L.nbr, Int32),
+                     child = k == 1 ? nbr0 : to_device(be, L.child, Int32),
+                     up = k == 1 ? nbr0 : to_device(be, L.up, Int32),      # up of level k−1's blocks (k ≥ 2)
+                     e = z(n), r = z(n), D = z(n), wx = z(n), wy = z(n), wz = z(n)))
+    end
+    # Galerkin coefficients (topology-only; computed once per hierarchy)
+    L1 = levs[1]
+    _bs_gal1_k!(be)(L1.D, L1.wx, L1.wy, L1.wz, nbr0, Int32(C); ndrange = L1.n * C3)
+    for k in 2:length(levs)
+        Lc = levs[k]; Lf = levs[k-1]
+        _bs_galc_k!(be)(Lc.D, Lc.wx, Lc.wy, Lc.wz, Lf.D, Lf.wx, Lf.wy, Lf.wz, Lc.child, Int32(C); ndrange = Lc.n * C3)
+    end
+    S = LaggedRead(be, Float32, 16)                      # device scalars + their pinned twin
+    E = LaggedRead(be, Float32, 8)                       # entry: r0∞, rhs∞, ‖rhs‖₂², ‖r0‖₂²
+    R = (LaggedRead(be, Float32, 4), LaggedRead(be, Float32, 4))   # per-iteration convergence reads (ping-pong)
+    return (; nb, B, C, n0, nbr0, fine, levs, S, E, R)
+end
+
+function _bsmg_params(nu1::Int, nu2::Int)
+    ν1 = parse(Int, get(ENV, "BAM_BSMG_NU1", string(min(nu1, 2))))
+    ν2 = parse(Int, get(ENV, "BAM_BSMG_NU2", string(min(nu2, 2))))
+    ω0 = Float32(parse(Float64, get(ENV, "BAM_BSMG_W0", "1.6")))
+    ωc = Float32(parse(Float64, get(ENV, "BAM_BSMG_WC", "1.6")))
+    nbc = parse(Int, get(ENV, "BAM_BSMG_NUB", "12"))
+    kry = get(ENV, "BAM_BSMG_KRYLOV", "1") == "1"
+    rrepl = get(ENV, "BAM_BSMG_RREPL", "0") == "1"
+    return (; ν1, ν2, ω0, ωc, nbc, kry, rrepl)
+end
+
+# one symmetric V-cycle on coarse level k (≥ 1): e_k = V(r_k) from e_k = 0
+function _bsmg_vc!(be, H, k::Int, pr)
+    L = H.levs[k]; C = Int32(H.C); n = L.n * H.C^3
+    if k == length(H.levs)                               # coarsest: isolated C³ blocks
+        nh = 2 * pr.nbc + 1
+        if !(be isa KA.CPU)
+            _bs_coarsest_k!(be, H.C^3)(L.e, L.r, L.D, L.wx, L.wy, L.wz, C, Int32(nh); ndrange = n)
+        else
+            for s in 1:nh
+                _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32((s - 1) & 1), C, s == 1; ndrange = n)
+            end
+        end
+        return nothing
+    end
+    for s in 1:2pr.ν1                                     # pre: R B R B …
+        _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32((s - 1) & 1), C, s == 1; ndrange = n)
+    end
+    Lc = H.levs[k+1]
+    _bs_restrictc_k!(be)(Lc.r, L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Lc.child, C; ndrange = Lc.n * H.C^3)
+    _bsmg_vc!(be, H, k + 1, pr)
+    _bs_prolongc_k!(be)(L.e, Lc.e, L.D, Lc.up, pr.ωc, C; ndrange = n)
+    for s in 1:2pr.ν2                                     # post: B R B R …
+        _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32(s & 1), C, false; ndrange = n)
+    end
+    return nothing
+end
+
+# z = V(r) on the fine (pool) level, homogeneous Dirichlet, z = 0 start
+function _bsmg_v0!(be, H, z, r, pr)
+    B = Int32(H.B); C = Int32(H.C); n = H.n0
+    for s in 1:2pr.ν1
+        _bs_relax0_k!(be)(z, r, H.nbr0, Int32((s - 1) & 1), B, s == 1; ndrange = n)
+    end
+    L1 = H.levs[1]
+    _bs_restrict01_k!(be)(L1.r, z, r, H.nbr0, B, C; ndrange = L1.n * H.C^3)
+    _bsmg_vc!(be, H, 1, pr)
+    _bs_prolong10_k!(be)(z, L1.e, pr.ω0, B, C; ndrange = n)
+    for s in 1:2pr.ν2
+        _bs_relax0_k!(be)(z, r, H.nbr0, Int32(s & 1), B, false; ndrange = n)
+    end
+    return nothing
+end
+
+_bs_dot(a, b) = a * b
+"""
+    _bsmg_solve!(lev, l; mgeps, ncycle, nu1, nu2, eps2, εrel) -> defect∞
+
+Block-sparse masked-MG solve of level `l` after the pre-pass of `solve_gravity_level_mg!` (rhs, Dirichlet ring,
+optional interior seed in the pool).  Returns the ∞-norm defect of the corrected φ (h²-scaled), or `nothing` when the
+level's topology is not supported (caller falls back to the dense solver).
+"""
+function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
+    be = lev.be
+    H = get(lev.tabs, :bsmg, nothing)
+    if H === nothing
+        _t = _tic(be)
+        hc = pop!(lev.tabs, :bsmg_host, nothing)
+        hc === nothing && (hc = _bsmg_host(lev))
+        H = hc === nothing ? false : _bsmg_device(lev, hc)
+        lev.tabs[:bsmg] = H
+        _toc(be, :mg_cache, lev.l, _t)
+    end
+    H === false && return nothing
+    pr = _bsmg_params(nu1, nu2)
+    eps2 = Float32(parse(Float64, get(ENV, "BAM_MGEPS2", "0")))
+    εrel = Float32(parse(Float64, get(ENV, "BAM_MGEPSREL", "0")))
+    tolmode = mgeps > 0 || eps2 > 0.0f0 || εrel > 0.0f0
+    maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
+    B = Int32(H.B); n = H.n0; F = H.fine
+    x, r, zz, p, q, r0 = F.x, F.r, F.z, F.p, F.q, F.r0
+    Sd = H.S.dev
+    _BSMG_STATS[:solves] += 1
+    # entry defect + norms (one read, overlapped with the speculative first iteration)
+    _bs_defect_k!(be)(r0, lev.phi, lev.rhs, lev.live_d, H.nbr0, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
+                      ndrange = n)
+    Ed = H.E.dev
+    _devreduce!(view(Ed, 1:1), _absfin_inf, max, r0; init = 0.0f0)
+    _bs_rhscopy_k!(be)(F.rr, lev.rhs, lev.live_d, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+    _devreduce!(view(Ed, 2:2), abs, max, F.rr)           # ‖rhs‖∞ over the interior cells
+    if eps2 > 0.0f0
+        _devreduce!(view(Ed, 3:3), abs2, +, r0)
+        _devreduce!(view(Ed, 4:4), abs2, +, F.rr)
+    end
+    issue!(H.E)
+    copyto!(r, r0); fill!(x, 0.0f0)
+    hist = _BSMG_HIST[]
+    # iteration body: CG (preconditioned by the V-cycle) or the stationary V-cycle iteration on e
+    function iter!(it)
+        if pr.kry
+            if it == 1
+                _bsmg_v0!(be, H, zz, r, pr); copyto!(p, zz)
+                _devreduce!(view(Sd, 1:1), _bs_dot, +, r, zz)
+            end
+            _bs_lap0_k!(be)(q, p, H.nbr0, B; ndrange = n)
+            _devreduce!(view(Sd, 2:2), _bs_dot, +, p, q)
+            _bs_cg_x_k!(be)(x, r, p, q, Sd; ndrange = n)
+            pr.rrepl && _bs_resid0_k!(be)(r, r0, x, H.nbr0, B; ndrange = n)
+            _bsmg_v0!(be, H, zz, r, pr)
+            _devreduce!(view(Sd, 3:3), _bs_dot, +, r, zz)
+            _bs_cg_p_k!(be)(p, zz, Sd; ndrange = n)
+            _bs_scal_k!(be, 1)(Sd, Int32(1), Int32(3); ndrange = 1)
+        else
+            _bsmg_v0!(be, H, zz, r, pr)
+            _bs_lap0_k!(be)(q, zz, H.nbr0, B; ndrange = n)
+            _bs_add2_k!(be)(x, r, zz, q; ndrange = n)
+            pr.rrepl && _bs_resid0_k!(be)(r, r0, x, H.nbr0, B; ndrange = n)
+        end
+        return nothing
+    end
+    function issue_conv!(it)
+        R = H.R[1 + (it & 1)]
+        _devreduce!(view(R.dev, 1:1), _absfin_inf, max, r; init = 0.0f0)
+        eps2 > 0.0f0 && _devreduce!(view(R.dev, 2:2), abs2, +, r)
+        issue!(R, it)
+        return R
+    end
+    iter!(1)
+    tolmode && (Rn = issue_conv!(1))
+    e, _ = fetch!(H.E; site = :mg_bs_entry)
+    r0∞ = e[1]; rhs∞ = e[2]; rhs2 = e[4]; r0_2 = e[3]
+    tol = mgeps > 0 ? Float32(mgeps) * rhs∞ : 0.0f0
+    tol2 = eps2 * eps2 * rhs2
+    if tolmode && ((mgeps > 0 && r0∞ <= tol) || (eps2 > 0.0f0 && r0_2 <= tol2))
+        _BSMG_STATS[:entry] += 1
+        hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
+        _run_copy!(be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
+        return r0∞
+    end
+    conv(ri, r2i) = (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0∞)
+    hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
+    it = 1; rlast = r0∞
+    if tolmode
+        while true
+            if it < maxit                               # speculative next iteration, then the lagged test of `it`
+                iter!(it + 1)
+                Rnext = issue_conv!(it + 1)
+            end
+            v, _ = fetch!(Rn; site = :mg_bs_cycle)
+            rlast = v[1]
+            hist === nothing || push!(hist, (l, it, rlast, rhs∞))
+            done = conv(rlast, eps2 > 0.0f0 ? v[2] : Inf32) || !isfinite(rlast)
+            it < maxit || (done || (_BSMG_STATS[:capped] += 1); break)
+            it += 1; Rn = Rnext
+            done && break                               # the speculative iteration it (now done too) is kept
+        end
+    else
+        for i in 2:maxit; iter!(i); end
+        it = maxit
+    end
+    _BSMG_STATS[:iters] += it
+    # explicit defect of the correction + monotone guard (on the device), then φ += e
+    _bs_lap0_k!(be)(q, x, H.nbr0, B; ndrange = n)
+    _bs_sub_k!(be)(F.rr, r0, q; ndrange = n)               # r0 − L e
+    Sv = H.S.dev
+    _devreduce!(view(Sv, 5:5), _absfin_inf, max, F.rr; init = 0.0f0)
+    _devreduce!(view(Sv, 6:6), _absfin_inf, max, x; init = 0.0f0)
+    _devreduce!(view(Sv, 7:7), _absfin_inf, max, r0; init = 0.0f0)
+    fill!(view(Sv, 8:8), tol)
+    _bs_guard_k!(be, 1)(Sv, Int32(7), Int32(5), Int32(6), Int32(8), Int32(9); ndrange = 1)
+    _bs_apply_k!(be)(lev.phi, x, lev.live_d, Sv, Int32(9), B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+    _run_copy!(be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
+    if get(ENV, "BAM_BSMG_DIAG", "0") == "1" || hist !== nothing
+        issue!(H.S); s, _ = fetch!(H.S; site = :mg_bs_diag)
+        s[9] == 0.0f0 && (_BSMG_STATS[:revert] += 1)
+        hist === nothing || push!(hist, (l, -1, s[5], rhs∞))
+        return s[9] == 0.0f0 ? r0∞ : s[5]
+    end
+    return rlast                                        # the last convergence read (≥ the final defect, one iteration lagged)
+end
+@kernel function _bs_rhscopy_k!(o, @Const(rhs), @Const(live_d), B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds o[t] = rhs[(live_d[b] - Int32(1)) * stride + _lidx(i + ng, j + ng, k + ng, nd)]
+end

@@ -112,6 +112,7 @@ for BE in BACKENDS
     # via the sibling exchange, so repeated outer passes must reach the same
     # solution as the unsplit dense solve (the percolated-union scaling path).
     withenv("BAM_MGCLUSTER_GIB" => "1e-5") do
+        set_mgsolver!(:dense)                       # the split path is a dense-solver feature
         delete!(hier.levels[2].tabs, :mgd); delete!(hier.levels[3].tabs, :mgd)
         fill!(hier.levels[2].phi, 0.0f0); fill!(hier.levels[3].phi, 0.0f0)
         for _ in 1:8
@@ -135,6 +136,7 @@ for BE in BACKENDS
             @test worst < tol                          # split Schwarz ≡ unsplit MG
         end
         delete!(hier.levels[2].tabs, :mgd); delete!(hier.levels[3].tabs, :mgd)
+        set_mgsolver!(:sparse)
     end
     # re-solve with RB so the warm-restart check below sees its expected state
     solve_gravity_level!(hier, 1; source_coef = coef, nsweep = 400)

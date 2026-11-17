@@ -55,7 +55,7 @@ export grav_kick_level!, sync_block_geometry!
 export enable_timers!, reset_timers!, timer_report
 export enable_instrumentation!, reset_instrumentation!, instrumentation, instrumentation_delta, instrumentation_report, profile_device
 export chem_level!
-export solve_gravity_level!, solve_gravity_level_mg!, solve_gravity_level_mg2!, phi_from_global!, grav_kick_level_pool!
+export solve_gravity_level!, solve_gravity_level_mg!, solve_gravity_level_mg2!, set_mgsolver!, mgsolver, phi_from_global!, grav_kick_level_pool!
 export deposit_particles_level!, dm_from_parent!, gather_accel_particles!, particles_kick!, particles_drift!, build_block_lookup!, particle_levels!
 export set_particle_tile!, particle_tile, ptile_ranges
 export global_from_level0!, compton_drag!, drag_snapshot!, drag_exponential!
@@ -175,6 +175,7 @@ include("overlap.jl")      # ADR-0009 S1: overlap switches, pinned lagged reads,
 include("regrid.jl")       # dynamic refinement: flag → cluster → rebuild
 include("regrid_async.jl") # ADR-0009 S1: regrid host table builds on CPU threads
 include("gravity.jl")      # KDK half-kicks from the topgrid potential
+include("gravity_bsmg.jl") # ADR-0009 S5: block-sparse masked multigrid (the default level-MG solver)
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
 include("particles.jl")    # DM particles: per-level deposit + finest-level accel gather
 include("checkpoint.jl")   # root-boundary save/restore (topology+fields+scales+phi)
@@ -186,6 +187,6 @@ include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
 
-__init__() = _overlap_from_env!()
+__init__() = (_overlap_from_env!(); _mgsolver_from_env!())
 
 end # module BlockAMR
