@@ -308,7 +308,7 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     order == Int32.(1:n) && return false           # already dense + Morton
     _toc(lev.be, :rg_cp_sort, l, _tc); _tc = _tic(lev.be)
     perm_d = to_device(lev.be, order, Int32)
-    dfr = haskey(lev.tabs, :deferred) && isempty(lev.phi)      # ADR-0009 S3: pool-less (deferred) level: topology only
+    dfr = (haskey(lev.tabs, :deferred) && isempty(lev.phi)) || haskey(lev.tabs, :st_regrid)   # ADR-0009 S3/S7: pool-less: topology only
     # gravity_only (no O-twins): skip the gas/species permute entirely — D is 0 in
     # every slot (no hydro), so its slot order is irrelevant; φ/dm/scales below still
     # compact.  Otherwise permute the gas + species R fields through their O-twins.
@@ -320,6 +320,11 @@ function compact_level!(hier::AMRHierarchy, l::Int)
             _permute_slots!(lev.be, o, r, perm_d, n, lev.stride)
         end
         swap_buffers!(lev)                         # permuted O twins become R
+        # ADR-0009 S7 fix: the O twins now hold the UNPERMUTED old R — block frames of other blocks.  Children read
+        # their parent's ghost frames (prolongation slope taps), and after the parent's next swap those come from O:
+        # make O the permuted R, so every slot's frames belong to its own block (R itself is unchanged).
+        for (r, o) in zip(gasfields(lev), gasfields_o(lev)); copyto!(o, r); end
+        for (r, o) in zip(lev.sp, lev.spo); copyto!(o, r); end
         # species σΔ residuals follow their cells (permute through the rhs
         # scratch; leaving them behind would inject wrong-cell remainders)
         for q in eachindex(lev.spr)
@@ -332,7 +337,7 @@ function compact_level!(hier::AMRHierarchy, l::Int)
         _permute_slots!(lev.be, lev.rhs, lev.phi, perm_d, n, lev.stride)
         lev.phi, lev.rhs = lev.rhs, lev.phi
     end
-    if !isempty(lev.dm)                            # dm is lazy (deposit levels only)
+    if !dfr && !isempty(lev.dm)                    # dm is lazy (deposit levels only)
         _permute_slots!(lev.be, lev.rhs, lev.dm, perm_d, n, lev.stride)
         lev.dm, lev.rhs = lev.rhs, lev.dm          # rhs ends as scratch garbage
     end
@@ -374,6 +379,7 @@ function compact_level!(hier::AMRHierarchy, l::Int)
         end
     end
     _toc(lev.be, :rg_cp_host, l, _tc)
+    dfr && haskey(lev.tabs, :st_regrid) && (lev.tabs[:st_compacted] = true)   # S7: the re-stream applies O := R
     return true
 end
 
@@ -390,7 +396,13 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false)
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
-    _any_streamed(hier) && _st_unsupported("regrid! (streamed topologies are static in S3)")
+    # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
+    stold = Dict{Int,Any}()
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l + 1]
+        _isstreamed(lev) || continue
+        stold[l] = (_stream(lev), Dict{Origin,Int32}(lev.meta[s].origin => s for s in lev.live))
+    end
     Ltarget = min(pol.lmax, hier.Lcap)
     nbuf = pol.nbuf
     @assert nbuf <= hier.ng "nbuf=$nbuf > ng=$(hier.ng): device dilation reads the ghost frame"
@@ -403,9 +415,15 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     #    flags have no children to force and are never consumed)
     Fd  = Dict{Int,Any}()
     cnt = Dict{Int,Vector{Int32}}()
+    octS = Dict{Int,Any}()
     for l in 0:ltop
         lev = hier.levels[l + 1]
         isempty(lev.live) && continue
+        if haskey(stold, l)
+            cnt[l], octS[l] = _stream_criterion!(hier, l, pol; parts, mass_code, jeans_coef, jeans_efix, static_parts,
+                                                 static_mass_code)
+            continue
+        end
         Fd[l], cnt[l] = _criterion_flags(hier, l, pol; parts, mass_code, jeans_coef,
                                          jeans_efix, static_parts, static_mass_code)
     end
@@ -444,6 +462,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     for l in 0:ltop
         haskey(cnt, l) || continue
         sum(cnt[l]) == 0 && (delete!(Fd, l); continue)
+        haskey(octS, l) && (oct[l] = octS[l]; continue)          # S7: a streamed level's octants, chunk-wise
         lev = hier.levels[l + 1]
         F = Fd[l]
         _run_copy!(lev.be, _tabt(lev, :sib), F, F, lev.nd, lev.stride)
@@ -472,6 +491,8 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     _toc(hier.be, :rg_flag, 0, _tt); _tt = _tic(hier.be)
     tFLAG = time() - _t0; _t1 = time()
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
+    for l in keys(stold); hier.levels[l + 1].tabs[:st_regrid] = true; end     # S7: pool-less during the topology change
+    resnews = Dict{Int,Vector{Origin}}()                                       # S7: resident levels under a streamed parent
     for lc in 1:Ltarget
         plev = hier.levels[lc]
         Pc = level_period(hier.nbase, lc)
@@ -592,7 +613,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             born = get(_LEV_BORN, lc - 1, typemin(Int) ÷ 2)
             Int(hier.nstep[1]) - born < pol.newlev_delay && empty!(want)
         end
-        changed[lc + 1] = _rebuild_level!(hier, lc, want) > 0
+        changed[lc + 1] = _rebuild_level!(hier, lc, want; resnews) > 0
         if !isempty(hier.levels[lc + 1].live)
             haskey(_LEV_BORN, lc) || (_LEV_BORN[lc] = Int(hier.nstep[1]))
         else
@@ -623,7 +644,12 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     defer = defer_tables && grav_only
     tTB = @elapsed for l in 0:length(hier.levels)-1
         if changed[l + 1] || (l >= 1 && changed[l])
-            if defer
+            if haskey(stold, l)                    # S7: the re-stream builds its own (chunked) tables
+                _bump_topo_epoch!(hier.levels[l + 1])
+                for k in (:pkey, :pslot, :proint, :dminj, :bsmg, :bsmg_host, :covmask)
+                    delete!(hier.levels[l + 1].tabs, k)
+                end
+            elseif defer
                 _defer_level_tables!(hier, l)
             else
                 build_level_tables!(hier, l)
@@ -634,9 +660,23 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # φ ring maintenance, coarse→fine (children prolong from refreshed parent
     # rings) — see refresh_phi_ghosts! for why this cannot wait for the solves.
     _toc(hier.be, :rg_tables, 0, _tt); _tt = _tic(hier.be)
+    # S7: re-stream coarse → fine the streamed levels whose topology or parent changed (their pinned pools migrate by
+    # block origin, new blocks are prolonged from the parent); then the resident levels under a streamed parent get
+    # their new blocks' data through the parent's window
+    for l in sort!(collect(keys(stold)))
+        delete!(hier.levels[l + 1].tabs, :st_regrid)
+        (changed[l + 1] || (l >= 1 && changed[l])) || continue
+        _st_restream!(hier, l, stold[l][1], stold[l][2])
+    end
+    for (lc, orgs) in resnews; _st_resident_news!(hier, lc, orgs); end
     tPH = @elapsed for l in 0:length(hier.levels)-1
         defer && break
-        (changed[l + 1] || (l >= 1 && changed[l])) && refresh_phi_ghosts!(hier, l)
+        (changed[l + 1] || (l >= 1 && changed[l])) || continue
+        if _isstreamed(hier.levels[l + 1])
+            _stream_refresh_phi!(hier, l)          # S7: the children read this level's φ ghosts before its next solve
+        else
+            _st_with_parent!(() -> refresh_phi_ghosts!(hier, l), hier, l)
+        end
     end
     _toc(hier.be, :rg_phi, 0, _tt)
     _prof && (println("  regrid phases: flag=$(round(tFLAG,digits=2)) rebuild=$(round(tRB,digits=2)) compact=$(round(tCP,digits=2)) tables=$(round(tTB,digits=2)) phi=$(round(tPH,digits=2)) s"); flush(stdout))
@@ -778,9 +818,11 @@ end
 
 "Rebuild one level's block set from its `want` footprint map; returns adds+frees."
 function _rebuild_level!(hier::AMRHierarchy, lc::Int,
-                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}})
+                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing)
     plev = hier.levels[lc]
     lev  = ensure_level!(hier, lc)
+    pl = haskey(lev.tabs, :st_regrid)                    # ADR-0009 S7: a streamed level — metadata + scales only
+    pstr = !pl && haskey(plev.tabs, :st_regrid)          # a resident level under a streamed parent: data after re-stream
     # persistence: free vanished, create missing (data via interior prolongation).
     # BATCHED: per-block sync_live! (device upload of `live`) and the remove-scan
     # (findall over `live`) are each O(nlive) — doing them per add/remove made a
@@ -809,7 +851,7 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
         # readers before the next ghost fill (the news prolongation stencil
         # one cell into a NEW parent's ghost ring; the children's Dirichlet
         # φ refill) must never see it.
-        zero_slots!(lev, news)
+        pl || zero_slots!(lev, news)
         # new blocks inherit their parent's class scales (power-of-two, so the
         # prolongation ratio is exact); update_scales! re-windows them later.
         hDsc = Array(lev.Dsc); hSsc = Array(lev.Ssc); hEsc = Array(lev.Esc); hGsc = Array(lev.Gsc)
@@ -819,6 +861,11 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
             hDsc[s] = pDsc[p]; hSsc[s] = pSsc[p]; hEsc[s] = pEsc[p]; hGsc[s] = pGsc[p]
         end
         copyto!(lev.Dsc, hDsc); copyto!(lev.Ssc, hSsc); copyto!(lev.Esc, hEsc); copyto!(lev.Gsc, hGsc)
+        if pl || pstr
+            pstr && resnews !== nothing && append!(get!(Vector{Origin}, resnews, lc), [lev.meta[s].origin for s in news])
+            for s in news; lev.meta[s].flags &= ~FLAG_NEW; end
+            return nchg
+        end
         tab = to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true,
                                                          only_slots = news))
         # BAM_EVAR=internal: new blocks get Tau REBUILT from prolonged Ge+KE

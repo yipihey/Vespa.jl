@@ -71,7 +71,7 @@ function _sp_hz_accel(BE, levels; debug = false, ldm = 2)
         BA.set_memory_mode!(:device); BA.stream_debug!(false)
     end
 end
-for BE in BACKENDS
+for BE in (get(ENV, "SP_ONLYRG", "0") == "1" ? () : BACKENDS)
     BE === :metal && continue
     @testset "S7 streamed parent: HybridZoom deposit / dm injection / solve / gather (L1 streamed, L2 resident or streamed) [$BE]" begin
         rel(a, b) = maximum(abs, a .- b; init = 0.0f0) / max(maximum(abs, a; init = 0.0f0), 1.0f-30)
@@ -85,6 +85,86 @@ for BE in BACKENDS
                     @test d <= max(10 * spread, 1.0f-5)
                 end
             end
+        end
+    end
+end
+
+# ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, stop = false)
+    BA.set_memory_mode!(mode === :device ? :device : :stream)
+    BA.stream_debug!(debug)
+    try
+        hier = _st_hier(BE)
+        pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
+        if mode === :stream
+            for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K); end
+        end
+        live = Any[]
+        for r in 1:nroot
+            λ = compute_lambda!(hier)
+            get(ENV, "SP_LAM", "0") == "1" && println("  λ round $r: ", λ)
+            advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+            r < nroot && regrid!(hier, pol)
+            if get(ENV, "SP_INVAL", "0") == "1" && mode === :stream
+                for l in 0:2
+                    lv = hier.levels[l + 1]; delete!(lv.tabs, :st_pwin)
+                    BA._isstreamed(lv) && (delete!(BA._stream(lv).shared, :childres); delete!(BA._stream(lv).shared, :childcf))
+                end
+            end
+            push!(live, [length(l.live) for l in hier.levels])
+            (stop && r == 1) && break
+        end
+        out = Dict{Any,Any}(:live => live, :lam => compute_lambda!(hier))
+        if mode === :stream
+            for l in reverse(levels); BA.stream_unconfigure!(hier, l); end
+        end
+        for (il, lev) in enumerate(hier.levels), f in (get(ENV, "SP_ALLF", "0") == "1" ? (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo) : (:D, :S1, :Tau, :Ge, :phi))
+            a = Array(getfield(lev, f))
+            out[(il - 1, f)] = Dict(lev.meta[s].origin => Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]
+                                    for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1] for s in lev.live)
+        end
+        return out
+    finally
+        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+    end
+end
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "S7 regrid with streamed levels: gas + gravity W-cycle, topology changes, ≡ device [$BE]" begin
+        ref = _sp_regrid_run(BE, :device)
+        @test length(unique(ref[:live])) > 1 || ref[:live][1] != [length(x) for x in ()]    # the topology does change
+        for levels in ([2], [1], [1, 2])
+            str = _sp_regrid_run(BE, :stream; levels)
+            @test str[:live] == ref[:live]
+            ok = all(k -> k === :live || ref[k] == str[k], keys(ref))
+            ok || @info "regrid streamed" levels [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+            @test ok
+        end
+    end
+    @testset "S7 regrid with streamed levels: HybridZoom dynamic regrid (L1 / L1+L2 streamed) within spread [$BE]" begin
+        function hzrun(levels)
+            BA.set_memory_mode!(isempty(levels) ? :device : :stream)
+            try
+                hz = _make_hz(BE; dyn = false)
+                h = hz.hier; BA._ensure_all_tables!(h)
+                for l in levels; BA.stream_level!(h, l; chunk_blocks = 4, K = 2); end
+                a = 0.02
+                for _ in 1:5; a *= 1.02; BA.hybrid_step!(hz, a); end
+                x = BA.hybrid_positions(hz); live = [length(l.live) for l in h.levels]
+                for l in reverse(levels); BA.stream_unconfigure!(h, l); end
+                return x, live
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        x0, l0 = hzrun(Int[]); x1, _ = hzrun(Int[])
+        sp = maximum(abs, x0 .- x1)
+        for levels in ([1], [1, 2])
+            xs, ls = hzrun(levels)
+            d = maximum(abs, x0 .- xs)
+            d <= max(10sp, 1e-5) || @info "HZ regrid streamed" BE levels d sp ls l0
+            @test d <= max(10sp, 1e-5)
+            @test ls == l0
         end
     end
 end

@@ -210,6 +210,7 @@ include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (ra
 include("stream.jl")           # ADR-0009 S3/S4: pinned staging executor (memory mode :stream) + residency policy
 include("stream_model.jl")     # ADR-0009 S6: cost model, predicted-vs-measured line, auto-tuner
 include("stream_parent.jl")    # ADR-0009 S7: streamed parent levels (parent windows, restriction/reflux into a streamed parent)
+include("stream_regrid.jl")    # ADR-0009 S7: regrid with streamed levels (chunk-wise flags, re-stream with migrated pools)
 include("particle_stream.jl")  # ADR-0009 S7: particles as a streamed class (pinned host SoA, O(tile) device residency)
 
 __init__() = (_overlap_from_env!(); _mgsolver_from_env!())

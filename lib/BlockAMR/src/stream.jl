@@ -62,6 +62,11 @@ _st_compute_wait_d2h!(eng) = nothing
 "Ordered H2D on the copy stream: after all earlier compute, and later compute waits for it (CPU: plain copy)."
 _st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
 
+"S7: pack the streamed classes (B³ actives only) unless the level is (or can become) a parent: children read their
+parent's ghost frames.  Gravity-only levels pack dm (regenerated every evaluation) unless they have children."
+_st_pack_rule(hier::AMRHierarchy, l::Int, go::Bool, haskids::Bool) =
+    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && !haskids && (go || l >= hier.Lcap)
+
 # ── data structures ──────────────────────────────────────────────────────────────────────────────────────────────
 mutable struct StChunk
     c      :: Int
@@ -317,13 +322,14 @@ Requires memory mode `:stream`, l ≥ 1, a leaf level with a resident parent, B-
 The level is Morton-compacted first (`compact_level!`, pure data movement).  Bind the run to the GPU's NUMA node
 (`numactl --cpunodebind=6 --preferred=6`, as for StreamFFT): the pinned pools are first-touched by the run's threads.
 """
-function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3, nresident::Int = 0, plan = nothing)
+function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3, nresident::Int = 0, plan = nothing,
+                       host_in = nothing)
     memory_mode() === :stream || error("stream_level!: set_memory_mode!(:stream) first")
     1 <= l <= length(hier.levels) - 1 || error("stream_level!: level $l must be ≥ 1 and exist")
     lev = hier.levels[l + 1]; plev = hier.levels[l]
     _isstreamed(lev) && return _stream(lev)
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
-    (haskids && _isstreamed(hier.levels[l + 2])) &&
+    (haskids && _isstreamed(hier.levels[l + 2]) && host_in === nothing) &&
         error("stream_level!: level $(l+1) is already streamed — configure parents before children (S7)")
     pstr = _isstreamed(plev)                                   # ADR-0009 S7: a streamed parent → per-chunk parent windows
     pss = pstr ? _stream(plev) : nothing
@@ -332,10 +338,13 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     isempty(lev.live) && error("stream_level!: level $l is empty")
     _ensure_all_tables!(hier)
     be = lev.be
+    go_ = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
     if compact_level!(hier, l)
-        build_level_tables!(hier, l); build_cf_register!(hier, l)
+        build_level_tables!(hier, l); go_ || build_cf_register!(hier, l)
+        (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)) &&         # S7: the children's parent slots moved
+            (build_level_tables!(hier, l + 1); go_ || build_cf_register!(hier, l + 1))
     end
-    haskey(lev.tabs, :cf) || build_cf_register!(hier, l)
+    (haskey(lev.tabs, :cf) || go_) || build_cf_register!(hier, l)
     nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; stride = lev.stride; nsp = lev.nsp
     go = get(lev.tabs, :deferred, isempty(lev.Do))::Bool       # a deferred (pool-less) level knows its own kind
     T = eltype(lev.D)
@@ -354,7 +363,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     (haskids && !go) && append!(hostkeys, _ST_GASO)          # S7: a parent keeps both twins (children read its ghost frames)
     for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); haskids && push!(hostkeys, _spok(q)); end
     push!(hostkeys, :phi, :dm)
-    pack = _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && !haskids
+    pack = _st_pack_rule(hier, l, go, haskids)
     pk(k) = pack && _st_packed(k)
     n_el = nb * stride; n_pk = nb * B^3
     hlen(k) = pk(k) ? n_pk : n_el
@@ -364,7 +373,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     hb = sum(sizeof(eltp(k)) * hlen(k) for k in hostkeys)
     lim = parse(Float64, get(ENV, "BAM_STREAM_PINNED_GB", "400")) * 1e9
     hb <= lim || error("stream_level!: $(round(hb / 1e9; digits = 1)) GB of pinned host pools exceeds BAM_STREAM_PINNED_GB")
-    for k in hostkeys
+    host_in === nothing || (for k in hostkeys; host[k] = host_in[k]; end)     # S7 restream: the migrated host pools
+    for k in (host_in === nothing ? hostkeys : Symbol[])
         src = _st_arr(lev, k)
         h = _st_host_alloc(be, eltp(k), hlen(k))
         if length(src) >= n_el
@@ -435,7 +445,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             nx += prod(Int.(ext))
         end
     end
-    ncf, ent = build_cf_faces(lev, plev)
+    ncf, ent = go ? (0, Int32[]) : build_cf_faces(lev, plev)     # S7: gravity-only levels have no C/F register
     W = 6 + nsp
     cfloc = [Int32[] for _ in 1:nch]; cfent = [Int32[] for _ in 1:nch]
     for i in 1:ncf

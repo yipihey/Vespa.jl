@@ -1,0 +1,254 @@
+# stream_regrid.jl — ADR-0009 S7: dynamic topology on streamed levels (regrid without `stream_unconfigure!`).
+#
+# `regrid!` runs with streamed levels in place:
+#   1. the criterion flags of a streamed level are computed chunk by chunk (`_stream_criterion!`): pass 1 flags each
+#      chunk and exports the flag rectangles its neighbours' ghosts need into a device face buffer, pass 2 recomputes
+#      the flags, imports the cross-chunk ghosts, dilates and reduces to the 8 octant bits per block — the reference's
+#      sibling copy + dilation + octant reduction, chunk-local;
+#   2. the topology change (rebuild, Morton compaction, the table build) treats a streamed level as POOL-LESS: only
+#      metadata, registries and scales move (the `:st_regrid` mark);
+#   3. every streamed level whose topology or parent changed is RE-STREAMED coarse → fine (`_st_restream!`): the
+#      pinned host pools are migrated by block origin (survivors keep their data, block by block, on CPU threads), the
+#      new blocks are prolonged from the parent exactly as `_rebuild_level!` does (resident parent, or a window of the
+#      re-streamed parent), and the chunk machinery is rebuilt (`stream_level!(…; host_in)`, host table builds threaded);
+#   4. a resident level under a streamed parent gets its new blocks' data after the parent's re-stream (window).
+
+# ── 1. chunk-wise criterion flags ─────────────────────────────────────────────────────────────────────────────────────
+function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
+                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0)
+    lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
+    is_mustref = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
+    sp = static_parts isa Function ? static_parts(l) : static_parts
+    sm = static_mass_code isa Function ? static_mass_code(l) : static_mass_code
+    dparts = (is_mustref && sp !== nothing) ? sp : parts
+    dmcode = (is_mustref && sp !== nothing) ? sm : mass_code
+    usedm = pol.dm_criterion && dparts !== nothing && l <= particle_lmax(hier)
+    additive = usedm && pol.dm_thresh > 0
+    if usedm
+        deposit_particles_level!(hier, l, dparts; mass_code = dmcode)
+        dmmul = 1.0f0
+        thr = is_mustref ? Float32(pol.must_refine_thr) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l)
+        gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32
+    else
+        dmmul = 0.0f0; thr = Inf32; gthr = Float32(pol.dthresh * pol.lfac^l)
+    end
+    usejeans = pol.jeans_ncells > 0 && jeans_coef > 0 && !ss.gravity_only
+    jcoef = usejeans ? Float32(jeans_coef) : 0.0f0
+    jdx2 = usejeans ? Float32((pol.jeans_ncells * level_dx(hier, l))^2) : 0.0f0
+    jfloor = Float32(pol.jeans_rho_floor)
+    nb = ss.nb; B = lev.B
+    cnt_g = device_zeros(be, Int32, (nb,)); oct_g = device_zeros(be, UInt8, (8 * nb,))
+    fbF = device_zeros(be, UInt8, (max(ss.nx, 1),))
+    loads = Symbol[]
+    ss.gravity_only || push!(loads, :D)
+    usedm && push!(loads, :dm)
+    usejeans && push!(loads, :Ge)
+    function flags!(ch, cl)
+        F = device_zeros(cl.be, UInt8, (ch.n * cl.stride,)); cnt = device_zeros(cl.be, Int32, (ch.n,))
+        dmarr = usedm ? cl.dm : cl.D
+        gearr = usejeans ? cl.Ge : cl.D; escarr = usejeans ? cl.Gsc : cl.Dsc
+        _flag_k!(cl.be)(F, cnt, cl.D, dmarr, cl.live_d, cl.Dsc, gearr, escarr, thr, gthr, dmmul, jcoef, jdx2, jfloor,
+                        Float32(jeans_efix), Float32(pol.jeans_rho_floor2), Int32(B), Int32(cl.ng), Int32(cl.nd),
+                        Int32(cl.stride); ndrange = ch.n * B^3)
+        return F, cnt
+    end
+    _st_pass!(ss, loads, Symbol[]; tag = :st_flag1) do ch, cl
+        F, cnt = flags!(ch, cl)
+        copyto!(view(cnt_g, ch.s0:ch.s1), cnt)
+        _sx_export!(cl.be, fbF, F, ch.xexp, cl.nd, cl.stride)
+    end
+    _st_pass!(ss, loads, Symbol[]; tag = :st_flag2) do ch, cl
+        F, _ = flags!(ch, cl)
+        _run_copy!(cl.be, _tabt(cl, :sib), F, F, cl.nd, cl.stride)
+        _sx_import!(cl.be, F, fbF, ch.ximp, cl.nd, cl.stride)
+        G = device_zeros(cl.be, UInt8, (ch.n * cl.stride,))
+        _dilate_flags_k!(cl.be)(G, F, cl.live_d, Int32(pol.nbuf), Int32(B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride);
+                                ndrange = ch.n * B^3)
+        _octant_any_k!(cl.be)(view(oct_g, (8 * (ch.s0 - 1) + 1):(8 * ch.s1)), G, cl.live_d, Int32(B), Int32(cl.ng),
+                              Int32(cl.nd), Int32(cl.stride); ndrange = 8 * ch.n)
+    end
+    _st_sync!(ss.eng)
+    _hwa!(:rg_flagcount, cnt_g, 4 * nb)
+    hc = Array(cnt_g); ho = Array(oct_g)
+    cnt = zeros(Int32, lev.cap); cnt[1:nb] .= hc
+    bits = zeros(UInt8, nb)
+    for bi in 1:nb, oo in 0:7
+        ho[8 * (bi - 1) + oo + 1] != 0 && (bits[bi] |= UInt8(1) << oo)
+    end
+    return cnt, (Origin[lev.meta[s].origin for s in lev.live], bits)
+end
+
+# ── 3. re-stream a level after its topology (or its parent's) changed ─────────────────────────────────────────────────
+_st_copy_block!(dst, i, src, j, bs) = (copyto!(dst, (i - 1) * bs + 1, src, (j - 1) * bs + 1, bs); nothing)
+# block j of an unpacked (frame) store → packed actives of block i, and the reverse
+function _st_frame2pk!(dst, i, src, j, B, ng, nd, stride)
+    o = (j - 1) * stride; p = (i - 1) * B^3
+    @inbounds for k in 0:B-1, jj in 0:B-1, ii in 0:B-1
+        dst[p + (k * B + jj) * B + ii + 1] = src[o + ((k + ng) * nd + (jj + ng)) * nd + ii + ng + 1]
+    end
+end
+function _st_pk2frame!(dst, i, src, j, B, ng, nd, stride)
+    o = (i - 1) * stride; p = (j - 1) * B^3
+    @inbounds for k in 0:B-1, jj in 0:B-1, ii in 0:B-1
+        dst[o + ((k + ng) * nd + (jj + ng)) * nd + ii + ng + 1] = src[p + (k * B + jj) * B + ii + 1]
+    end
+end
+
+"""
+    _st_restream!(hier, l, oldmap, params)
+
+Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
+old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
+"""
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::Dict{Origin,Int32})
+    lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
+    _st_sync!(ss_old.eng)
+    nres = count(c -> c.resident, ss_old.chunks)
+    nres == 0 || error("re-stream: resident chunks are not supported across a regrid yet")
+    K = length(ss_old.sets); cb = ss_old.cb; plan = ss_old.plan
+    pss = _isstreamed(plev) ? _stream(plev) : nothing
+    delete!(lev.tabs, :stream)
+    nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nsp = lev.nsp
+    go = ss_old.gravity_only
+    haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
+    pack = _st_pack_rule(hier, l, go, haskids)
+    pk(k) = pack && _st_packed(k)
+    pk_old = ss_old.shared[:pack]::Bool
+    hostkeys = Symbol[]
+    go || append!(hostkeys, _ST_GAS)
+    (haskids && !go) && append!(hostkeys, _ST_GASO)
+    for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); haskids && push!(hostkeys, _spok(q)); end
+    push!(hostkeys, :phi, :dm)
+    T = eltype(lev.D)
+    eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 : startswith(String(k), "sp") ? UInt16 : Float32)
+    src_of = [get(oldmap, lev.meta[s].origin, Int32(0)) for s in lev.live]       # new slot i ← old slot (0 = new block)
+    news = Int32[Int32(i) for i in 1:nb if src_of[i] == 0]
+    host = Dict{Symbol,Any}()
+    for k in hostkeys
+        bs = pk(k) ? B^3 : st
+        h = _st_host_alloc(be, eltp(k), nb * bs)
+        old = get(ss_old.host, k, nothing)
+        if old !== nothing
+            pko = pk_old && _st_packed(k)
+            Threads.@threads :static for i in 1:nb
+                j = src_of[i]
+                j == 0 && continue
+                if pko == pk(k)
+                    _st_copy_block!(h, i, old, j, bs)
+                elseif pko                                   # packed → frame (ghosts zero; only dm can change format)
+                    _st_pk2frame!(h, i, old, j, B, ng, nd, st)
+                else
+                    _st_frame2pk!(h, i, old, j, B, ng, nd, st)
+                end
+            end
+        end
+        host[k] = h
+    end
+    # the device compaction makes O := R (regrid.jl, compact_level!): the same on the host for a compacted level
+    if pop!(lev.tabs, :st_compacted, false) === true
+        for (k, ko) in zip(_ST_GAS, _ST_GASO); haskey(host, ko) && copyto!(host[ko], host[k]); end
+        for q in 1:nsp; haskey(host, _spok(q)) && copyto!(host[_spok(q)], host[_spk(q)]); end
+        ss_old.shared[:o_from_r] = true
+    end
+    # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated
+    for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end
+    ss_old.host = Dict{Symbol,Any}()
+    GC.gc(false)
+    # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
+    isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go)
+    if get(ss_old.shared, :o_from_r, false)                   # the news were prolonged into R before the device compaction's O := R
+        for (a, s) in enumerate(news), (k, ko) in zip(_ST_GAS, _ST_GASO)
+            haskey(host, ko) && copyto!(host[ko], (s - 1) * st + 1, host[k], (s - 1) * st + 1, st)
+        end
+        for s in news, q in 1:nsp
+            haskey(host, _spok(q)) && copyto!(host[_spok(q)], (s - 1) * st + 1, host[_spk(q)], (s - 1) * st + 1, st)
+        end
+    end
+    go || build_cf_register!(hier, l)
+    lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
+    ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host)
+    return ss
+end
+
+# the new blocks of a re-streamed level, in batches, prolonged on the device from the parent (resident, or a window of
+# the streamed parent) and written into the migrated host pools
+function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host, pk, pss, go::Bool)
+    lev = hier.levels[l + 1]; plev = hier.levels[l]; be = lev.be
+    get(ENV, "BAM_EVAR", "total") == "internal" && error("re-stream: BAM_EVAR=internal is not supported")
+    B = lev.B; st = lev.stride; nsp = lev.nsp
+    nbat = 512
+    for i0 in 1:nbat:length(news)
+        sl = news[i0:min(i0 + nbat - 1, length(news))]; n = length(sl)
+        nl = _st_sublevel(lev, sl)
+        P = plev; wb = nothing
+        if pss !== nothing
+            win = _st_window(nl, plev)
+            wb = _st_win_buffers(pss, win.nw, plev)
+            _st_win_copy!((d, doff, h, hoff, m) -> _st_h2d_ordered!(pss.eng, d, doff, h, hoff, m), pss, win, wb, st, B)
+            P = _st_bind_win!(win.wl, wb, pss)
+        end
+        tab = to_device_table(be, build_prolong_jobs(nl, P; interior = true))
+        dz(TT) = device_zeros(be, TT, (n * st,))
+        out = Dict{Symbol,Any}()
+        if !go
+            for (k, fR, scs) in zip(_ST_GAS, gasfields(P), classes(P))
+                fd = dz(eltype(lev.D)); scd = classes(nl)[findfirst(==(k), _ST_GAS)]
+                _run_prolong!(be, tab, fd, fR, fR, 0.0f0, lev.nd, st, scd, scs)
+                out[k] = fd
+            end
+        end
+        for q in 1:nsp
+            fd = dz(UInt16); _run_prolong!(be, tab, fd, P.sp[q], P.sp[q], 0.0f0, lev.nd, st); out[_spk(q)] = fd
+        end
+        fd = dz(Float32); _run_prolong!(be, tab, fd, P.phi, P.phi, 0.0f0, lev.nd, st); out[:phi] = fd
+        KA.synchronize(be)
+        for (k, d) in out
+            hd = Array(d); h = host[k]
+            for (a, s) in enumerate(sl)
+                if pk(k)
+                    _st_frame2pk!(h, s, hd, a, B, lev.ng, lev.nd, st)
+                else
+                    copyto!(h, (s - 1) * st + 1, hd, (a - 1) * st + 1, st)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# ── 4. a resident level under a streamed parent: its new blocks prolonged through the (re-streamed) parent's window ──
+function _st_resident_news!(hier::AMRHierarchy, lc::Int, origins::Vector{Origin})
+    lev = hier.levels[lc + 1]
+    news = Int32[get(lev.byorigin, o, Int32(0)) for o in origins]
+    filter!(!=(0), news)
+    isempty(news) && return nothing
+    _st_with_parent!(hier, lc) do
+        plev = hier.levels[lc]
+        tab = to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true, only_slots = news))
+        for (fd, fR, scd, scs) in zip(gasfields(lev), gasfields(plev), classes(lev), classes(plev))
+            isempty(fd) && continue
+            _run_prolong!(lev.be, tab, fd, fR, fR, 0.0f0, lev.nd, lev.stride, scd, scs)
+        end
+        for (sd, sR) in zip(lev.sp, plev.sp)
+            _run_prolong!(lev.be, tab, sd, sR, sR, 0.0f0, lev.nd, lev.stride)
+        end
+        _run_prolong!(lev.be, tab, lev.phi, plev.phi, plev.phi, 0.0f0, lev.nd, lev.stride)
+    end
+    return nothing
+end
+
+# refresh_phi_ghosts! on a streamed level (after a regrid): the ghost shell prolonged from the parent, then the full
+# sibling exchange — intra-chunk copies + the cross-chunk import of the neighbours' interiors (face buffer = current φ)
+function _stream_refresh_phi!(hier::AMRHierarchy, l::Int)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    l >= 1 || return nothing
+    proxy = _st_proxy!(ss, hier)
+    _st_pass!(ss, Symbol[:phi], Symbol[:phi]; tag = :st_refresh_phi, pwin = true) do ch, cl
+        p = proxy.levels[l]; pro = _tabt(cl, :pro)
+        pro.total > 0 && _rect_prolong_tl_k!(cl.be)(cl.phi, p.phi, pro.jobs, pro.cellstart, Int32(pro.njobs), Int32(cl.nd),
+                                                     Int32(cl.stride); ndrange = pro.total)
+        _run_copy!(cl.be, _tabt(cl, :sib), cl.phi, cl.phi, cl.nd, cl.stride)
+        _sx_import!(cl.be, cl.phi, ss.fb[:phi][1], ch.ximp, cl.nd, cl.stride)
+    end
+    return nothing
+end
