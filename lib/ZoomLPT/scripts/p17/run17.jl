@@ -1,0 +1,435 @@
+# P17: run16.jl with (a) a THIN on-device halo tracker (selection, shrinking sphere, spherical overdensity and coarse census on the GPU; only scalars are read back) every P17_TRACK_EVERY (8) steps
+#   plus an adaptive bracket: every step once the M_200m trend predicts the 1e6 Msun crossing before the next scheduled call (until the crossing is found), (b) the per-step core statistics
+#   (the step rule) unchanged from P16, (c) fine (tier-0) snapshots OFF unless P17_FINE=1 (unused by the analysis), (d) diagnostics timers (tracker, core, snapshots, MG/memory reports) and an
+#   overhead summary against the physics (hybrid_step! + sync), (e) P17_PROBE=<k>: memory probe = build, take k steps, inventory of every device array reachable from the HybridZoom and the BlockAMR
+#   registries (per-particle vs grid, intrinsic bytes) against CUDA.jl's pool (used / reserved), then exit, (f) P17_NOCOMP=1: no compensated drift (memory lever, declared).
+# P16 (ADR-0009 code): (e) the ASYNCHRONOUS movie tap (zoommovie_async! before zoommovie_hybrid_attach!), (f) MG HEALTH per output from the solver's counters: block-sparse solves / iterations / entry exits /
+#   capped (BlockAMR.bsmg_stats) and guard reverts (BAM_BSMG_DIAG=1, set here unless P16_MGDIAG=0), plus dense-solver fallbacks per level (MG dump hook: a sparse solve emits :pre,:post; a fallback emits an extra :pre),
+#   written to mg_health.csv, (g) memory_report + stream_plan(budget = P16_BUDGET_GIB, touches = :global) at the start and at every output (memory.log), (h) P13C_NREF in tier-0 particle masses per cell.
+# P16: run15.jl with (a) P16_STOP_AT_LAST_OUTPUT=1 (the run ends at the last P15_ZOUT output, the table is valid further), (b) an ONLINE M_200m=1e6 Msun crossing detector (halo tracker every step once M_200m > 0.7e6 Msun;
+#   the first step with M_200m >= 1e6 writes snap_Mcross.h5 and crossing.txt), (c) snapshot names snap_zZZZ.F.h5 (non-integer outputs), (d) P16_MAXWALL seconds: stop gracefully with a checkpoint (budget guard).
+#   P16_H (0.6766) converts h^-1 Msun to Msun.
+# P15: run14.jl with (a) the BlockAMR zoom-movie tap (DM only, tier-mass-weighted NGP, one tap per global step thinned by P15_MOVIE_DLNA) streaming to P15_MOVIE=<dir>,
+# (b) an on-device halo tracker every 4 steps -> halo_track.csv (centre in box fractions = the movie camera path, R_200m, M_200m, coarse particles inside R_200),
+# (c) P15_ZOUT (comma list of snapshot redshifts), P15_NOTAP=1 for the passivity comparison.  Everything else is run14.jl.
+#   JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB P14_FRAME=dyn P15_MOVIE=<dir> julia -t 8 --project=lib/ZoomLPT/scripts/p10 run15.jl <workdir (run.toml)> [MAXSTEPS=0] [TAG=run]
+# P14: run13c.jl with (a) the frame choice P14_FRAME = table (default, the P13c frame) | dyn (dynamic frame, source :gathered) | dynl1 (dynamic frame, source :l1) | g0 (post-hoc zero-mean option),
+# (b) outputs z = 30,25,20,18,17,16,15,14,13,12,11,10, (c) extra per-output frame diagnostics (dynamic-frame drift, CoM), (d) a position dump of the first MAXSTEPS steps for old-vs-new comparisons (P14_DUMP=1),
+# (e) a restart that re-initialises the dynamic frame from the checkpoint's mean position / momentum, (f) P14_CKPT_EVERY, P14_RUNTOML (default run.toml of the workdir).
+#   JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB julia -t 8 --project=lib/ZoomLPT/scripts/p10 run14.jl <workdir> [MAXSTEPS=0 (full)] [TAG=run]
+# P13c: run the prepared 3-sigma 1e6 Msun zoom (prepare13c.jl; adapted from p12/run_p12.jl) in BlockAMR's HybridZoom on the GPU, ALL-MATTER Poisson source (DM-only, lin_option(bg, :all)):
+#   spherical particle tiers, isolated topgrid, tier-following static AMR (one level per tier, B = 8, marg_fac 3 trim), lattice hole, gradient = :fd4amr (ng = 3), cube-averaged coarse softening,
+#   compensated (double-float) drift, dynamic refinement on tier-0 particles beyond the static levels (P13C_NDYN levels), table Phi_ext + zone-S shell + frame force, periodic-dipole term OFF.
+#   JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB julia -t 8 --project=lib/ZoomLPT/scripts/p10 run13c.jl <workdir> [MAXSTEPS=0 (full)] [TAG=run]
+# env: P13C_NDYN (2), P13C_ETA (0.05), P13C_DLNA_MAX (0.02), P13C_DLNA_MIN (2e-4), P13C_NREF (8 tier-0 particles per cell), P13C_RESTART (checkpoint file), P13C_NOAMR=1 (topgrid only)
+using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates
+const BA = BlockAMR; const ZL = ZoomLPT
+get(ENV, "P16_MGDIAG", "1") == "1" && (ENV["BAM_BSMG_DIAG"] = "1")
+wd = ARGS[1]; maxsteps = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 0; TAG = length(ARGS) >= 3 ? ARGS[3] : "run"
+NDYN = parse(Int, get(ENV, "P13C_NDYN", "2")); ETA = parse(Float64, get(ENV, "P13C_ETA", "0.05")); DMAX = parse(Float64, get(ENV, "P13C_DLNA_MAX", "0.02")); DMIN = parse(Float64, get(ENV, "P13C_DLNA_MIN", "2e-4"))
+NREF = parse(Float64, get(ENV, "P13C_NREF", "8")); BBLK = 8; NBUF = parse(Int, get(ENV, "P13C_NBUF", "2"))
+out = joinpath(wd, TAG); mkpath(out)
+logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
+cfg = TOML.parsefile(joinpath(wd, get(ENV, "P13C_RUNTOML", "run.toml"))); be = BA.backend(:cuda)
+tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
+tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
+LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
+a0 = cfg["a_start"]; a_end = cfg["a_end"]; a_end_tol = cfg["a_end"] * (1 + 1e-6)
+zout = parse.(Float64, split(get(ENV, "P15_ZOUT", "30,25,20,18,17,16.5,16,15.5"), ",")); ATOL = 1e-6   # P11 fix: outputs matched with a relative tolerance 1e-6 (P11 used 1e-9 against a_end rounding) and the last step lands on the output exactly
+zout = [z for z in zout if 1 / (1 + z) <= a_end * (1 + ATOL)]; aout = [1 / (1 + z) for z in zout]
+get(ENV, "P16_STOP_AT_LAST_OUTPUT", "0") == "1" && !isempty(aout) && (a_end = aout[end]; a_end_tol = a_end * (1 + 1e-6))
+if !isempty(aout) && abs(aout[end] / a_end - 1) < ATOL; a_end = aout[end]; end   # a_end snaps to the last output
+n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
+d_tier = tier_h5.d
+lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + (get(ENV, "P13C_NOAMR", "0") == "1" ? -lstat : NDYN)
+spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(LT.bg, :all))      # P13: ALL-MATTER Poisson source
+restart = get(ENV, "P13C_RESTART", "")
+xrel0 = ic.xrel; prel0 = ic.prel; astart = a0; step0 = 0
+if !isempty(restart)
+    h5open(restart, "r") do h
+        global xrel0 = read(h["xrel"]); global prel0 = read(h["prel"]); global astart = read(HDF5.attributes(h)["a"]); global step0 = Int(read(HDF5.attributes(h)["step"]))
+        at = HDF5.attributes(h)
+        if haskey(at, "xd")           # P14: the checkpoint of a dynamic-frame run holds x, p relative to the DYNAMIC frame; re-express them about the table frame (HybridZoom is built there)
+            global XD_CK = read(at["xd"]); global PD_CK = read(at["pd"])
+        end
+    end
+    say("RESTART from $restart at a = $astart (z = $(1/astart - 1)), step $step0")
+end
+if @isdefined(XD_CK)
+    _D, _xcq, _pf = BA._frame(spec, astart)
+    global xrel0 = xrel0 .+ (XD_CK .- collect(_xcq)); global prel0 = prel0 .+ (PD_CK .- collect(_pf))
+    say(@sprintf("restart from a dynamic-frame checkpoint: frame offset from the table frame %.3e h^-1Mpc (%.2e R_T)", norm(XD_CK .- collect(_xcq)), norm(XD_CK .- collect(_xcq)) / R_T))
+end
+hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = 3, B = BBLK, backend = :cuda, T = Float32, nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
+init_base_level!(hier); build_level_tables!(hier, 0)
+it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
+pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = NREF / 8.0^lstat, nbuf = NBUF, every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)
+t0 = time()
+hz = HybridZoom(hier, spec, it; x_rel = xrel0, p_rel = prel0, V = ic.V, a0 = astart, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
+                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = get(ENV, "P17_NOCOMP", "0") != "1")
+BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
+if lmax > 0
+    BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+end
+BA.set_lattice_hole!(hz, ic.q)
+lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
+w0 = ic.V ./ sum(ic.V)
+D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
+A_ = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+ID_PP = norm(prel0 * w0) / norm(collect(pf_)); ID_GG = norm(A_ * w0) / norm(collect(gf_))
+isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(A_ * w0)))
+if get(ENV, "P13C_DECOMP", "0") == "1"      # mean acceleration at a_start by component (P6c/P10d method)
+    gfv = collect(gf_)
+    function meanacc(; ext, hole, shell, frame)
+        hz.use_ext = ext; hz.use_hole = hole; hz.use_shell = shell
+        BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
+        A = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+        frame || (A .-= gfv); return A * w0
+    end
+    lat = BA._LATHOLE[hz]
+    T = Dict("self" => meanacc(ext = false, hole = false, shell = false, frame = false), "shell" => meanacc(ext = false, hole = false, shell = true, frame = false),
+             "ext" => meanacc(ext = true, hole = false, shell = false, frame = false), "total" => meanacc(ext = true, hole = true, shell = true, frame = true))
+    say(@sprintf("DECOMP |g_f| %.4e frame force %s", norm(gfv), string(round.(gfv, sigdigits = 4))))
+    for k in ("self", "shell", "ext"); d = k == "self" ? T[k] : T[k] .- T["self"]; say(@sprintf("DECOMP %-6s %s |.|/|g_f| = %.3e", k, string(round.(d, sigdigits = 4)), norm(d) / norm(gfv))); end
+    say(@sprintf("DECOMP TOTAL  %s |.|/|g_f| = %.3e", string(round.(T["total"], sigdigits = 4)), norm(T["total"]) / norm(gfv)))
+    al1 = ZL.table_eval(tab, D_); say("DECOMP table l=1 (y,z,x) ", string(round.(al1[1][2:4], sigdigits = 4)))
+    hz.use_ext = true; hz.use_hole = true; hz.use_shell = true
+    get(ENV, "P13C_DECOMP_ONLY", "0") == "1" && exit(0)
+end
+FRAME = get(ENV, "P14_FRAME", "table")
+if FRAME in ("dyn", "dynl1")
+    xd0 = nothing; pd0 = nothing
+    if !isempty(restart)      # particles carry the old frame's CoM offset: start the dynamic frame at the set's mean position / momentum (the library re-expresses the window and the coordinates)
+        wq = ic.V ./ sum(ic.V); xd0 = collect(hz.xcq) .+ xrel0 * wq; pd0 = collect(hz.pf) .+ prel0 * wq
+        say(@sprintf("restart: dynamic frame initial offset from the table frame %.3e h^-1Mpc (%.2e R_T), momentum offset %.3e (|p_f| %.3e)", norm(xrel0 * wq), norm(xrel0 * wq) / R_T, norm(prel0 * wq), norm(collect(hz.pf))))
+    end
+    BA.set_dynamic_frame!(hz; source = FRAME == "dyn" ? :gathered : :l1, xd0, pd0)
+    say("P14 dynamic frame ON (source ", FRAME == "dyn" ? ":gathered" : ":l1", "): the frame is kicked with the external force on the particle set; <p'> = 0 by construction")
+    BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
+    A2 = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+    global ID_GG = norm(A2 * w0) / norm(collect(gf_))
+    say(@sprintf("S1 IDENTITY a_start with the dynamic frame: <g'>/|g_f(table)| = %.3e ; frame accel (dyn) %s vs table %s", ID_GG, string(round.(BA.dynamic_frame_state(hz).g, sigdigits = 5)), string(round.(-collect(gf_), sigdigits = 5))))
+elseif FRAME == "g0"
+    BA.set_zero_mean_accel!(hz); say("P14 post-hoc zero-mean-acceleration option ON")
+end
+get(ENV, "P13C_G0", "0") == "1" && (BA.set_zero_mean_accel!(hz); say("P13C_G0: mean acceleration forced to zero at every force evaluation (post-hoc frame fix, as P11 g0; SEPARATE run, declared in the criteria)"))
+MOVIE = get(ENV, "P15_MOVIE", ""); TAPS = nothing; MW = nothing
+if !isempty(MOVIE) && get(ENV, "P15_NOTAP", "0") != "1"
+    mv_ = ZoomMovie(); global MW = ZoomMovieWriter(MOVIE, mv_, hier; eps_gas = 0.01, eps_dm = parse(Float64, get(ENV, "P15_MOVIE_EPS", "0.05")), mstep = 1, burst = 3,
+                                                       axes = parse.(Int, split(get(ENV, "P15_MOVIE_AXES", "3"), ",")), box_length = L * 1e0, length_unit = "comoving h^-1 Mpc")
+    zoommovie_async!(MW)      # P16: asynchronous tap (ADR-0009 S2), before attach
+    global TAPS = zoommovie_hybrid_attach!(MW, astart; every = 1, dlna = parse(Float64, get(ENV, "P15_MOVIE_DLNA", "0.005")))
+    say("zoom movie ON -> $MOVIE (dm eps ", MW.eps_dm, ", min dln a between taps ", TAPS.dlna, ")")
+end
+live = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]
+efc = BA.ext_footprint_check(hz)
+say(@sprintf("HybridZoom: %d particles, tiers %s, NB %d, L_dom %.4e (%.0f R_L), h_top %.3e, static levels %d + dynamic %d (finest cell %.4e = %.4f R_L), live blocks %s, setup %.1f s, Phi_ext footprint R_union %.3e / R_valid %.3e (ratio %.3f)",
+             n, string([count(==(Int8(t)), mtier) for t in 0:J-1]), NB, L, L / RL, h_top, lstat, NDYN, h_top / 2.0^lmax, h_top / 2.0^lmax / RL, string(live), time() - t0, efc.R_union, efc.R_valid, efc.ratio))
+if isempty(restart) && lmax > 0
+    v0 = BA.tier_refine_violations(hz)
+    say(@sprintf("S6 refinement restriction at a_start: tier-j particles in too-fine tiles: frac per tier %s (max %.4f; gate 0.02); count %s", string(round.(v0.frac, digits = 4)), maximum(v0.frac), string(v0.count)))
+end
+# ---- P16: MG health counters and memory report
+const MGC = Dict{Int,Vector{Int}}()          # level -> [pre, post]
+BA._MGDUMP[] = (kind, hier_, l, lev, info) -> (v = get!(MGC, l, [0, 0]); kind === :pre ? (v[1] += 1) : (v[2] += 1); nothing)
+BA.reset_bsmg_stats!()
+iomg = open(joinpath(out, "mg_health.csv"), "a"); isempty(restart) && println(iomg, "step,z,solves,iters,entry,capped,revert,dense_fallback,per_level_solves,diag")
+MGLAST = Dict(:solves => 0, :iters => 0, :entry => 0, :capped => 0, :revert => 0); DENSELAST = Ref(0)
+function mg_health(step, a)
+    s = BA.bsmg_stats(); nd = sum((v[1] - v[2] for v in values(MGC)); init = 0)
+    d = Dict(k => s[k] - MGLAST[k] for k in keys(MGLAST)); ddn = nd - DENSELAST[]
+    pl = join(["L$(l):$(MGC[l][2])" for l in sort(collect(keys(MGC)))], " ")
+    @printf(iomg, "%d,%.4f,%d,%d,%d,%d,%d,%d,%s,%s\n", step, 1 / a - 1, d[:solves], d[:iters], d[:entry], d[:capped], d[:revert], ddn, pl, get(ENV, "BAM_BSMG_DIAG", "0")); flush(iomg)
+    for k in keys(MGLAST); MGLAST[k] = s[k]; end; DENSELAST[] = nd
+    return (; d..., dense = ddn, cum = s, cumdense = nd)
+end
+iomem = open(joinpath(out, "memory.log"), "a")
+BUDGET = parse(Float64, get(ENV, "P16_BUDGET_GIB", "42")) * 2^30
+function mem_report(tag)
+    println(iomem, "==== ", tag, " ===="); BA.memory_report(hier; io = iomem)
+    pl = BA.stream_plan(hier; budget = BUDGET, touches = :global, warn = false)
+    @printf(iomem, "stream_plan(budget %.0f GiB, :global): fits = %s, grid total %.2f GiB, streamed = %s ; CUDA used %.2f GiB ; particles %d\n", BUDGET / 2^30, string(pl.fits), pl.total / 2^30, string(pl.streamed),
+            (CUDA.total_memory() - CUDA.free_memory()) / 2^30, n); flush(iomem)
+    return pl
+end
+let pl = mem_report("start")
+    say(@sprintf("P16 memory: stream_plan fits = %s (grid %.2f GiB incl. 1.5 GiB reserve), CUDA used %.2f GiB -> memory mode %s", string(pl.fits), pl.total / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, string(BA.memory_mode())))
+end
+RCORE = 1.0RL     # P13c: 25.9 particles per R_L: the core = tier-0 particles with Lagrangian s < R_L (~7e4)
+coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE))
+coredev = BA.to_device(be, Int32.(coreidx), Int32); t0dev = BA.to_device(be, Int32.(tier0), Int32)
+say("core (tier 0, Lagrangian s < R_L): $(length(coreidx)) particles; tier 0: $(length(tier0))")
+# ---- on-device halo tracker (P15): shrinking sphere on the particles within RSEL of the core centre, spherical overdensity (P14 analyze14.so_index logic), coarse-particle census
+VDEV = BA.to_device(be, Float32.(ic.V), Float32); TDEV = BA.to_device(be, mtier, Int8); RSEL = parse(Float64, get(ENV, "P15_RSEL", "0.012")); RHOCOMOVING = 1.0
+
+# ---- P17 memory probe: build, k steps, device inventory, exit
+function devinv!(acc, seenp, seeno, x, path, depth)
+    depth > 14 && return
+    if x isa CuArray
+        p = UInt(pointer(x)); haskey(seenp, p) && return; seenp[p] = true
+        push!(acc, (path, sizeof(x), length(x), eltype(x))); return
+    end
+    (x isa SubArray || x isa Base.ReshapedArray || x isa Base.ReinterpretArray) && return devinv!(acc, seenp, seeno, parent(x), path, depth + 1)
+    T = typeof(x)
+    (isbits(x) || x isa Module || x isa Function || x isa DataType || x isa String || x isa Symbol || x isa IO || x isa Task) && return
+    (x isa AbstractArray && isbitstype(eltype(x))) && return
+    haskey(seeno, x) && return; seeno[x] = true
+    if x isa AbstractDict
+        for (k, v) in x; devinv!(acc, seenp, seeno, v, path * "[" * first(string(k), 40) * "]", depth + 1); end
+    elseif x isa AbstractArray || x isa Tuple
+        for (i, v) in enumerate(x); i > 64 && break; devinv!(acc, seenp, seeno, v, path * "[$i]", depth + 1); end
+    elseif x isa NamedTuple
+        for k in keys(x); devinv!(acc, seenp, seeno, x[k], path * "." * string(k), depth + 1); end
+    elseif isstructtype(T)
+        for f in fieldnames(T); isdefined(x, f) && devinv!(acc, seenp, seeno, getfield(x, f), path * "." * string(f), depth + 1); end
+    end
+end
+function probe_report(tag)
+    GC.gc(true); CUDA.synchronize()
+    acc = Tuple{String,Int,Int,Any}[]; seenp = Dict{UInt,Bool}(); seeno = IdDict{Any,Bool}()
+    devinv!(acc, seenp, seeno, hz, "hz", 0)
+    for nm in names(BA; all = true)
+        isdefined(BA, nm) || continue; d = getfield(BA, nm)
+        d isa IdDict || continue
+        for k in (hz, hier); haskey(d, k) && devinv!(acc, seenp, seeno, d[k], "BA." * string(nm), 0); end
+    end
+    MW === nothing || devinv!(acc, seenp, seeno, MW, "movie", 0)
+    for (nm, v) in (("coredev", coredev), ("t0dev", t0dev), ("VDEV", VDEV), ("TDEV", TDEV)); devinv!(acc, seenp, seeno, v, "script." * nm, 0); end
+    pp = filter(t -> t[3] >= n ÷ 2, acc); gg = filter(t -> t[3] < n ÷ 2, acc)
+    bpp = sum(t -> t[2], pp; init = 0); bgg = sum(t -> t[2], gg; init = 0)
+    open(joinpath(out, "probe.txt"), "a") do io
+        println(io, "==== ", tag, " : ", n, " particles, live blocks ", string([length(hier.levels[l+1].live) for l in 0:length(hier.levels)-1]))
+        @printf(io, "reachable device arrays: %d ; length >= n/2 ('per particle'): %.3f GiB = %.1f B/particle ; others (grid, FFT, tables, scratch): %.3f GiB\n", length(acc), bpp / 2^30, bpp / n, bgg / 2^30)
+        @printf(io, "CUDA.jl pool: used (live) %.3f GiB, cached (reserved) %.3f GiB ; device total used %.3f GiB of %.3f\n", CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, CUDA.total_memory() / 2^30)
+        println(io, "per-particle arrays (path, MiB, length, eltype):")
+        for t in sort(pp; by = t -> -t[2]); @printf(io, "  %-60s %9.1f %12d %s\n", first(t[1], 60), t[2] / 2^20, t[3], string(t[4])); end
+        println(io, "largest other arrays:")
+        for t in first(sort(gg; by = t -> -t[2]), 40); @printf(io, "  %-60s %9.1f %12d %s\n", first(t[1], 60), t[2] / 2^20, t[3], string(t[4])); end
+        BA.memory_report(hier; io = io)
+        CUDA.memory_status(io)
+    end
+    return (; bpp, bgg)
+end
+PROBE = parse(Int, get(ENV, "P17_PROBE", "0"))
+if PROBE > 0
+    say("P17 PROBE: ", PROBE, " steps")
+    try
+        probe_report("after setup (before the first step)")
+    catch e
+        say("probe_report failed: ", sprint(showerror, e))
+    end
+    let a = astart
+        for k in 1:PROBE
+            ts = time(); BA.hybrid_step!(hz, a * exp(0.004)); CUDA.synchronize(); a = hz.a
+            say(@sprintf("  probe step %d: %.3f s, CUDA pool used %.2f GiB reserved %.2f GiB, device used %.2f GiB", k, time() - ts, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+        end
+    end
+    r = probe_report("after $PROBE steps"); mem_report("probe end")
+    say(@sprintf("P17 PROBE done: per-particle %.1f B/particle (%.2f GiB), other device arrays %.2f GiB ; pool used %.2f GiB, reserved %.2f GiB -> %s", r.bpp / n, r.bpp / 2^30, r.bgg / 2^30, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30, joinpath(out, "probe.txt")))
+    exit(0)
+end
+
+iot = open(joinpath(out, "halo_track.csv"), "a"); isempty(restart) && println(iot, "step,a,z,cbx,cby,cbz,R200_hMpc,M200_hMsun_V,N200,ncoarse_R200,ncoarse_2R200,mindist_coarse_over_R200,nsel,tap_secs")
+RHOM15 = 2.77536627e11 * cfg["Omega_m"]
+const TDIAG = Dict{Symbol,Float64}(:warm => 0.0, :track => 0.0, :core => 0.0, :snap => 0.0, :fine => 0.0, :report => 0.0, :ckpt => 0.0); const NDIAG = Dict{Symbol,Int}(k => 0 for k in keys(TDIAG))
+macro diag(k, ex); quote; local _t = time(); local _v = $(esc(ex)); CUDA.synchronize(); TDIAG[$(esc(k))] += time() - _t; NDIAG[$(esc(k))] += 1; _v; end; end
+# P17 on-device tracker: the P15/P16 algorithm (seed = median of the Lagrangian core, selection within RSEL, volume-weighted shrinking sphere frac 0.9 / nmin 200, cumulative SO at 200 rho_mean
+# beyond the first nmin particles, coarse census within R_200 / 2 R_200, nearest coarse); all arrays stay on the device, only scalars and the core seed are read back.
+@inline _ins(xi, yi, zi, c1, c2, c3, r2) = (xi - c1)^2 + (yi - c2)^2 + (zi - c3)^2 < r2
+function _ss_sums(w, x, y, z, c1::Float32, c2::Float32, c3::Float32, r2::Float32)      # (count, sum w, sum w x, sum w y, sum w z) inside the sphere; captures are isbits
+    cnt = mapreduce((xi, yi, zi) -> _ins(xi, yi, zi, c1, c2, c3, r2) ? 1 : 0, +, x, y, z; init = 0)
+    sw = mapreduce((wi, xi, yi, zi) -> _ins(xi, yi, zi, c1, c2, c3, r2) ? Float64(wi) : 0.0, +, w, x, y, z; init = 0.0)
+    sx = mapreduce((wi, xi, yi, zi) -> _ins(xi, yi, zi, c1, c2, c3, r2) ? Float64(wi) * xi : 0.0, +, w, x, y, z; init = 0.0)
+    sy = mapreduce((wi, xi, yi, zi) -> _ins(xi, yi, zi, c1, c2, c3, r2) ? Float64(wi) * yi : 0.0, +, w, x, y, z; init = 0.0)
+    sz = mapreduce((wi, xi, yi, zi) -> _ins(xi, yi, zi, c1, c2, c3, r2) ? Float64(wi) * zi : 0.0, +, w, x, y, z; init = 0.0)
+    return cnt, sw, sx, sy, sz
+end
+_count_coarse(tr, dd, R::Float32) = mapreduce((t, d) -> (t >= 1) & (d < R) ? 1 : 0, +, tr, dd; init = 0)
+_min_coarse(tr, dd) = mapreduce((t, d) -> t >= 1 ? d : Inf32, min, tr, dd; init = Inf32)
+function halo_track(hz, st, step)
+    P = hz.parts
+    cgx = Float32(median(Float64.(Array(P.px[coredev])))); cgy = Float32(median(Float64.(Array(P.py[coredev])))); cgz = Float32(median(Float64.(Array(P.pz[coredev]))))
+    r2 = Float32((RSEL / L)^2)
+    msk = @. (P.px - cgx)^2 + (P.py - cgy)^2 + (P.pz - cgz)^2 < r2
+    idx = findall(msk); CUDA.unsafe_free!(msk); nsel = length(idx)
+    nsel < 300 && (CUDA.unsafe_free!(idx); return nothing)
+    fL = Float32(L)
+    x = (P.px[idx] .- cgx) .* fL; y = (P.py[idx] .- cgy) .* fL; z = (P.pz[idx] .- cgz) .* fL
+    w = VDEV[idx]; tr = TDEV[idx]; CUDA.unsafe_free!(idx)
+    c = (0.0, 0.0, 0.0); r = RSEL
+    for _ in 1:200
+        cnt, sw, sx, sy, sz = _ss_sums(w, x, y, z, Float32.(c)..., Float32(r^2))
+        cnt < 200 && break
+        c = (sx / sw, sy / sw, sz / sw); r *= 0.9
+    end
+    e1, e2, e3 = Float32.(c)
+    dd = @. sqrt((x - e1)^2 + (y - e2)^2 + (z - e3)^2); CUDA.unsafe_free!(x); CUDA.unsafe_free!(y); CUDA.unsafe_free!(z)
+    o = sortperm(dd); ds = dd[o]; cm = cumsum(Float64.(w[o])); CUDA.unsafe_free!(o)
+    rho = cm ./ (4 / 3 * pi .* max.(Float64.(ds), 1e-12) .^ 3)
+    nmin = 200; R200 = NaN; M200 = NaN; i200 = 0
+    if length(rho) > nmin
+        rr = view(rho, nmin+1:length(rho)); j0 = findfirst(>=(200.0), rr)
+        if j0 !== nothing
+            bel = findfirst(<(200.0), view(rr, j0:length(rr))); i200 = nmin + j0 + (bel === nothing ? length(rr) - j0 : bel - 2)
+            R200 = Float64(Array(view(ds, i200:i200))[1]); M200 = Array(view(cm, i200:i200))[1]
+        end
+    end
+    CUDA.unsafe_free!(rho); CUDA.unsafe_free!(ds); CUDA.unsafe_free!(cm)
+    R2f = Float32(isnan(R200) ? 0.0 : R200)
+    nc1 = isnan(R200) ? -1 : _count_coarse(tr, dd, R2f)
+    nc2 = isnan(R200) ? -1 : _count_coarse(tr, dd, 2R2f)
+    dmin = _min_coarse(tr, dd); mdc = isfinite(dmin) ? dmin / R200 : Inf
+    CUDA.unsafe_free!(dd); CUDA.unsafe_free!(w); CUDA.unsafe_free!(tr)
+    cabs = (Float64(cgx) * L + c[1], Float64(cgy) * L + c[2], Float64(cgz) * L + c[3])
+    @printf(iot, "%d,%.8f,%.4f,%.9f,%.9f,%.9f,%.6e,%.6e,%d,%d,%d,%.4f,%d,%.1f\n", step, hz.a, 1 / hz.a - 1, cabs[1] / L, cabs[2] / L, cabs[3] / L, R200, M200, i200, nc1, nc2, mdc, nsel, TAPS === nothing ? 0.0 : TAPS.secs)
+    step % 10 == 0 && flush(iot)
+    return (; R200, M200, i200, nc1)
+end
+const TRK_EVERY = parse(Int, get(ENV, "P17_TRACK_EVERY", "8")); const TRK_MARGIN = parse(Float64, get(ENV, "P17_TRACK_MARGIN", "0.03"))
+TRKH = Tuple{Float64,Float64}[]; BRACKET = false      # (ln a, ln M200) of the valid tracker calls; BRACKET = track every step until the crossing
+msum(h) = sum(Float64, h.rho) / NB^3
+const HH = parse(Float64, get(ENV, "P16_H", "0.6766")); LASTM = 0.0; CROSSED = false; MAXWALL = parse(Float64, get(ENV, "P16_MAXWALL", "1e9"))
+BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize(); m0 = msum(hz)
+function core_state(hz)
+    px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev]))
+    cx, cy, cz = median(px), median(py), median(pz)
+    r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
+    rh = r[max(2, length(r) ÷ 2)]; r10 = r[max(2, length(r) ÷ 10)]
+    return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3, ρh = 0.5 * (RCORE / rh)^3)
+end
+STEPRULE = get(ENV, "P14_STEPRULE", "rho10")      # rho10 (P13c: density at the radius enclosing 10 % of the core, ~2-3 finest cells late: unresolved) | rhoh (density at the core half-mass radius)
+dlna_of(a, st) = clamp(ETA * ZL.lt_E(LT, a) / sqrt(1.5 * Ωc * a^-3 * max(1.0, STEPRULE == "rhoh" ? st.ρh : st.ρ10)), DMIN, DMAX)
+const SNAPTASK = Ref{Any}(nothing); const QREL32 = Float32.(ic.q); const IDS32 = Int32.(0:length(ic.V)-1)
+wait_snap() = (t = SNAPTASK[]; t === nothing || fetch(t); SNAPTASK[] = nothing; nothing)
+function snapshot_full(hz, name)      # P17: the device->host copy is synchronous, the HDF5 write runs on a background thread (one at a time; every other HDF5 use waits for it)
+    wait_snap()
+    x = Float32.(hybrid_positions_rel(hz; to = :frame)); p = Float32.(hybrid_momenta_rel(hz)); aa = hz.a; xc = collect(hz.xc)
+    SNAPTASK[] = Threads.@spawn begin
+        h5open(joinpath(out, name * ".tmp"), "w") do h
+            h["xrel"] = x; h["prel"] = p; h["V"] = ic.V; h["tier"] = tier_h5.tier; h["qrel"] = QREL32; h["ids"] = IDS32
+            a = HDF5.attributes(h); a["a"] = aa; a["z"] = 1 / aa - 1; a["R_L"] = RL; a["R_T"] = R_T; a["x_c"] = xc; a["frame"] = "xrel = x - x_c(a) [h^-1 Mpc]; prel = p - p_f (canonical)"
+        end
+        mv(joinpath(out, name * ".tmp"), joinpath(out, name); force = true)
+    end
+    return x
+end
+function snapshot_fine(hz, name)
+    wait_snap()
+    x = Float32.(hybrid_positions_rel(hz; to = :frame)[:, tier0])
+    h5open(joinpath(out, name), "w") do h; h["xrel"] = x; h["ids"] = Int32.(tier0); a = HDF5.attributes(h); a["a"] = hz.a; a["z"] = 1 / hz.a - 1; end
+end
+function checkpoint(hz, step)
+    wait_snap()
+    h5open(joinpath(out, "ckpt.tmp"), "w") do h
+        h["xrel"] = hybrid_positions_rel(hz; to = :frame); h["prel"] = hybrid_momenta_rel(hz)
+        a = HDF5.attributes(h); a["a"] = hz.a; a["step"] = step
+        d = BA.dynamic_frame_state(hz); if d !== nothing; a["xd"] = d.xd; a["pd"] = d.pd; end
+    end
+    mv(joinpath(out, "ckpt.tmp"), joinpath(out, "ckpt_latest.h5"); force = true)
+end
+ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "step,a,z,dlna,rh_core,r10_core,rho10,wall_step,wall_total,nlive,rhoh")
+fine_z = [z for z in vcat(collect(60.0:-4.0:40.0), collect(38.0:-1.0:10.0)) if 1 / (1 + z) <= a_end_tol]; nextfine = 1
+while nextfine <= length(fine_z) && 1 / (1 + fine_z[nextfine]) <= astart * (1 + 1e-9); global nextfine += 1; end
+nxt = 1; while nxt <= length(aout) && aout[nxt] <= astart * (1 + ATOL); global nxt += 1; end
+COM0 = let x = hybrid_positions_rel(hz; to = :frame); vec(sum(x .* ic.V'; dims = 2)) ./ sum(ic.V); end     # P16 C5: CoM_V - x_frame at the start (the constant IC lattice-centroid offset)
+say(@sprintf("C5 start: |CoM_V - x_frame| = %.4e R_T (vector %s h^-1Mpc)", norm(COM0) / R_T, string(round.(COM0, sigdigits = 4))))
+st = core_state(hz); hrec = nothing; step = step0; a = astart; tws = Float64[]; mass = Float64[]; comrel = Float64[]; chk = NamedTuple[]
+T0 = time()
+MW === nothing || (zoommovie_hybrid_tap!(MW, hz; a0 = astart); flush(MW))
+say("step rule: ", STEPRULE)
+@diag :warm halo_track(hz, st, step0)      # P17: compile the device tracker before the loop (one-time, reported separately)
+LASTCK = step0
+say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
+function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
+try
+    while a < a_end * (1 - 1e-12) && (maxsteps == 0 || step - step0 < maxsteps) && time() - T0 < MAXWALL
+        dl = dlna_of(a, st); an = a * exp(dl)
+        for tgt in (nxt <= length(aout) ? aout[nxt] : Inf, nextfine <= length(fine_z) ? 1 / (1 + fine_z[nextfine]) : Inf)
+            an > tgt * (1 - 1e-12) && (an = min(an, tgt))
+        end
+        an = min(an, a_end)
+        ts = time(); BA.hybrid_step!(hz, an); CUDA.synchronize(); dt = time() - ts; push!(tws, dt)
+        global a = hz.a; global step += 1
+        push!(mass, msum(hz) / m0)
+        (step % 4 == 0 || step == 1 || LASTM >= 0.7e6) && (global st = @diag :core core_state(hz))     # the P16 step-rule cadence (unchanged)
+        if step == 1 || step % TRK_EVERY == 0 || (BRACKET && !CROSSED)
+            global hrec = @diag :track halo_track(hz, st, step)
+            if hrec !== nothing && !isnan(hrec.M200)
+                global LASTM = hrec.M200 * RHOM15 / HH
+                push!(TRKH, (log(a), log(LASTM)))
+                if !CROSSED && length(TRKH) >= 2 && !BRACKET        # predict ln M at the next scheduled call from the last two calls
+                    (l1, m1), (l2, m2) = TRKH[end-1], TRKH[end]; sl = (m2 - m1) / max(l2 - l1, 1e-12)
+                    nxt_lna = log(a) + (TRK_EVERY - step % TRK_EVERY) * dlna_of(a, st)
+                    if m2 + max(sl, 0.0) * (nxt_lna - l2) >= log(1.0e6) - TRK_MARGIN
+                        global BRACKET = true; say(@sprintf("tracker: bracket ON at step %d (M_200m = %.4e Msun, dlnM/dlna = %.2f): every step until the crossing", step, LASTM, sl))
+                    end
+                end
+                if !CROSSED && LASTM >= 1.0e6
+                    global CROSSED = true; @diag :snap snapshot_full(hz, "snap_Mcross.h5")
+                    say(@sprintf("CROSSING: M_200m = %.4e Msun >= 1e6 at step %d, a = %.6f, z = %.4f, N_200 = %d, R_200 = %.4e h^-1Mpc, coarse within R_200: %d -> snap_Mcross.h5", LASTM, step, a, 1 / a - 1, hrec.i200, hrec.R200, hrec.nc1))
+                    global BRACKET = false
+                    open(joinpath(out, "crossing.txt"), "w") do io; @printf(io, "step %d\na %.8f\nz %.5f\nM200_Msun %.5e\nN200 %d\nR200_hMpc %.6e\nncoarse_R200 %d\n", step, a, 1 / a - 1, LASTM, hrec.i200, hrec.R200, hrec.nc1); end
+                end
+            end
+        end
+        nl = sum(length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1))
+        @printf(ioc, "%d,%.8f,%.4f,%.5f,%.4e,%.4e,%.4e,%.3f,%.1f,%d,%.4e\n", step, a, 1 / a - 1, dl, st.rh, st.r10, st.ρ10, dt, time() - T0, nl, st.ρh); step % 10 == 0 && flush(ioc)
+        if nextfine <= length(fine_z) && abs(a - 1 / (1 + fine_z[nextfine])) < 1e-9 * a
+            get(ENV, "P17_FINE", "0") == "1" && @diag :fine snapshot_fine(hz, @sprintf("fine_z%05.1f.h5", fine_z[nextfine])); global nextfine += 1
+        end
+        if nxt <= length(aout) && abs(a - aout[nxt]) < ATOL * a
+            x = @diag :snap snapshot_full(hz, @sprintf("snap_z%05.1f.h5", zout[nxt]))
+            c = vec(sum(x .* ic.V'; dims = 2)) ./ sum(ic.V); push!(comrel, norm(c) / R_T)
+            say(@sprintf("  C5: |CoM_V - x_frame| = %.4e R_T ; change since the start |c - c0| = %.3e R_T (gate 1e-5)", norm(c) / R_T, norm(c .- COM0) / R_T))
+            u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+            push!(chk, (; z = 1 / a - 1, umin = minimum(u), umax = maximum(u), mass = mass[end] - 1, com = comrel[end]))
+            ef = BA.ext_footprint_check(hz)
+            say(@sprintf("SNAPSHOT z=%.2f step %d: core r_h %.3e (%.3f R_L) r10 %.3e rho10 %.3e ; CoM-x_c = %.3e R_T (S5 gate 0.02) ; mass drift %.2e ; u in [%.4f, %.4f] ; live blocks %s ; Phi_ext footprint ratio %.3f", 1 / a - 1, step, st.rh, st.rh / RL, st.r10, st.ρ10, comrel[end], mass[end] - 1,
+                         minimum(u), maximum(u), string([length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]), ef.ratio))
+            dfs = BA.dynamic_frame_state(hz)
+            dfs === nothing || say(@sprintf("  dynamic frame: |x_dyn - x_c(table)| = %.3e h^-1Mpc = %.3e R_T ; |p_dyn - p_f| = %.3e", norm(dfs.drift), norm(dfs.drift) / R_T, norm(dfs.pd .- BA._frame(spec, a)[3] |> collect)))
+            mh = mg_health(step, a); @diag :report mem_report(@sprintf("z=%.2f step %d", 1 / a - 1, step))
+            say(@sprintf("  MG health since last output: %d block-sparse solves, %.1f iters/solve, %d entry exits, CAPPED %d, REVERTED %d (diag %s), dense fallbacks %d", mh.solves, mh.iters / max(mh.solves, 1), mh.entry, mh.capped, mh.revert, get(ENV, "BAM_BSMG_DIAG", "0"), mh.dense))
+            (step - LASTCK >= 100 || nxt == length(aout)) && (@diag :ckpt checkpoint(hz, step); global LASTCK = step); MW === nothing || flush(MW); global nxt += 1
+        end
+        step % 25 == 0 && say(@sprintf("  step %d a=%.5f z=%.2f dlna=%.4f rho10=%.2e  %.3f s/step (avg last 25: %.3f)  wall %.0f s, GPU %.1f GiB", step, a, 1 / a - 1, dl, st.ρ10, dt, mean(tws[max(1, end-24):end]), time() - T0, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+        (MW !== nothing && step % 25 == 0) && say(@sprintf("  movie: %d taps, %.1f s in taps (%.2f %% of wall), %d records, %.1f MiB compressed so far (%.1f raw)", TAPS.ntap, TAPS.secs, 100 * TAPS.secs / (time() - T0), MW.nrec, MW.cbytes / 2^20, sum(MW.nbytes) / 2^20))
+        (step % parse(Int, get(ENV, "P14_CKPT_EVERY", "150")) == 0 && step - LASTCK >= 50) && (@diag :ckpt checkpoint(hz, step); global LASTCK = step)
+        step % 25 == 0 && say(@sprintf("  diag so far: physics %.1f s ; %s", sum(tws), join([@sprintf("%s %.1f s (%d)", k, TDIAG[k], NDIAG[k]) for k in sort(collect(keys(TDIAG)))], ", ")))
+    end
+    time() - T0 >= MAXWALL && (say("P16_MAXWALL reached: stopping with a checkpoint at step $step, z = $(1/a - 1)"); checkpoint(hz, step))
+catch err
+    fail_save(err); rethrow()
+end
+wait_snap(); close(ioc); close(iot)
+let mh = mg_health(step, a); say(@sprintf("MG health (whole run): %s, dense fallbacks %d", string(mh.cum), mh.cumdense)); end
+mem_report("end"); close(iomg); close(iomem)
+if MW !== nothing; zoommovie_hybrid_detach!(); flush(MW); say(@sprintf("MOVIE: %d taps, %.1f s in taps (%.2f %% of the loop wall), %d records, payload %.1f MiB compressed (%.1f raw), per level records %s", TAPS.ntap, TAPS.secs, 100 * TAPS.secs / (time() - T0), MW.nrec, MW.cbytes / 2^20, sum(MW.nbytes) / 2^20, string(MW.nwritten))); close(MW); end
+if get(ENV, "P14_DUMP", "0") == "1"       # positions (target-relative, true) and momenta of the particles after the (few) steps, for old-vs-new frame comparisons
+    h5open(joinpath(out, "dump.h5"), "w") do h
+        h["xtarget"] = Float32.(hybrid_positions_rel(hz; to = :target)); h["prel"] = Float32.(hybrid_momenta_rel(hz)); h["V"] = ic.V
+        d = BA.dynamic_frame_state(hz); a_ = HDF5.attributes(h); a_["a"] = hz.a; a_["frame"] = FRAME; a_["xcq"] = collect(hz.xcq); a_["pf"] = collect(hz.pf)
+        a_["xtab"] = collect(BA._frame(spec, hz.a)[2])
+    end
+end
+wall = time() - T0
+let ph = sum(tws), dg = sum(values(TDIAG)) - TDIAG[:warm] - TDIAG[:ckpt], tk = TDIAG[:track] + TDIAG[:core]
+    say(@sprintf("P17 OVERHEAD: physics (hybrid_step! + sync) %.1f s ; diagnostics (tracker + core + snapshots + reports) %.1f s = %.1f %% of the physics (tracker+core %.1f s = %.1f %%, %d tracker calls, %d core calls ; snapshots %.1f s ; fine %.1f s ; reports %.1f s) ; not counted: checkpoints %.1f s (%d), tracker compile before the loop %.1f s ; loop wall %.1f s",
+                 ph, dg, 100dg / ph, tk, 100tk / ph, NDIAG[:track], NDIAG[:core], TDIAG[:snap], TDIAG[:fine], TDIAG[:report], TDIAG[:ckpt], NDIAG[:ckpt], TDIAG[:warm], wall))
+end
+u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+bad = count(!isfinite, u)
+fr = norm(hz.xc .- ZL.table_eval(tab, ZL.lt_D(LT, hz.a))[2])
+dfs = BA.dynamic_frame_state(hz); dfs === nothing || say(@sprintf("dynamic frame at the end: |x_dyn - x_c(table)| = %.3e h^-1Mpc = %.3e R_T", norm(dfs.drift), norm(dfs.drift) / R_T))
+say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))
+if lmax > 0
+    v = BA.tier_refine_violations(hz); say(@sprintf("tier-in-too-fine-tile at the end (reported): frac per tier %s", string(round.(v.frac, digits = 3))))
+end
+open(joinpath(out, "summary.toml"), "w") do io
+    TOML.print(io, Dict("steps" => step, "wall_s" => wall, "mean_s_per_step" => mean(tws), "final_z" => 1 / a - 1, "identity_pp" => ID_PP, "identity_gg" => ID_GG, "frame" => FRAME, "mass_drift_max" => maximum(abs.(mass .- 1)),
+                        "u_min" => minimum(u), "u_max" => maximum(u), "nonfinite" => bad, "frame_err" => fr, "com_over_RT" => comrel, "ndyn" => NDYN, "lstat" => lstat, "n_particles" => n,
+                        "gpu_gib" => (CUDA.total_memory() - CUDA.free_memory()) / 2^30, "tap_secs" => TAPS === nothing ? 0.0 : TAPS.secs, "physics_s" => sum(tws), "diag_s" => Dict(string(k) => v for (k, v) in TDIAG), "diag_n" => Dict(string(k) => v for (k, v) in NDIAG), "ntaps" => TAPS === nothing ? 0 : TAPS.ntap))
+end
