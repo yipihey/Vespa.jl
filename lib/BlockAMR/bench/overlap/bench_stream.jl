@@ -17,7 +17,7 @@ mkpath(outdir); tag = "$(size_)_$(MODE)" * get(ENV, "BENCH_TAG", "")
 logio = open(joinpath(outdir, "stream_$tag.log"), "w")
 say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
 NB, S1, S2_ = size_ == "fit" ? (512, 448, 448) : size_ == "over" ? (512, 512, 768) : size_ == "big" ? (256, 512, 1024) :
-              size_ == "x4" ? (256, 512, 1088) : size_ == "x8" ? (256, 768, 1408) :
+              size_ == "x4" ? (384, 768, 1024) : size_ == "x8" ? (256, 768, 1536) :
               size_ == "tiny" ? (128, 128, 128) : error("size")
 # ADR-0009 S7: BENCH_LEVELS = "1,2" streams several levels (parents included) with chunks of BENCH_CHUNK_GB; levels that
 # cannot exist on the device are born pool-less
@@ -99,6 +99,7 @@ if MODE === :stream && !isempty(LEVELS)                 # S7: explicit multi-lev
             CUDA.synchronize(); BA.stream_sync!(hier)
         end
     end
+    GC.gc(true); CUDA.reclaim()
     say(@sprintf("stream configure %.1f s", time() - tc))
 elseif MODE === :stream
     budget = parse(Float64, get(ENV, "BENCH_BUDGET", "44")) * 2.0^30
