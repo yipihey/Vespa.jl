@@ -47,7 +47,18 @@ function set_overlap!(mode::Symbol)
     end
     return copy(_OVL)
 end
-overlap(k::Symbol) = _OVL[k]
+# Under `:managed` memory the device-side extras of :mgpipe (a φ-sized snapshot buffer + one speculative V-cycle per
+# solve) and :mgfuse (one workgroup walking a possibly host-resident coarse grid) are OFF unless forced: at 1.9× device
+# oversubscription the S1 W-cycle measured 2× slower than the reference (more page traffic per root step, ADR-0009 S1),
+# at 0.8× no faster.  Managed memory is the legacy out-of-core path that S3's pinned staging replaces.
+const _MANAGED_FORCE = Ref(false)
+"Allow :mgpipe/:mgfuse under `:managed` memory (default false: they are off there, see overlap.jl)."
+set_overlap_managed!(on::Bool) = (_MANAGED_FORCE[] = on)
+@inline function overlap(k::Symbol)
+    v = _OVL[k]
+    (v && (k === :mgpipe || k === :mgfuse) && memory_mode() === :managed && !_MANAGED_FORCE[]) && return false
+    return v
+end
 overlap_mode() = copy(_OVL)
 function _overlap_from_env!()
     m = get(ENV, "BAM_OVERLAP", "")

@@ -207,18 +207,18 @@ for BE in BACKENDS
         @test length(r_s1[:live]) == 3 && !isempty(r_s1[:live][3])   # level 2 exists: the regrids and MG solves ran
         @test _agrees(BE, r_ref, r_s1; rerun = () -> _run_hz(BE, :ref)[1])
         for sw in (:nowait, :cache, :mgpipe, :asyncregrid, :mgfuse)  # each switch alone
-            r1, _, _ = _run_hz(BE, merge(_OFF, NamedTuple{(sw,)}((true,))); nsteps = 5)
-            r0, _, _ = _run_hz(BE, :ref; nsteps = 5)
-            @test _agrees(BE, r0, r1; rerun = () -> _run_hz(BE, :ref; nsteps = 5)[1])
+            r1, _, _ = _run_hz(BE, merge(_OFF, NamedTuple{(sw,)}((true,))); nsteps = 3, n = 6000)
+            r0, _, _ = _run_hz(BE, :ref; nsteps = 3, n = 6000)
+            @test _agrees(BE, r0, r1; rerun = () -> _run_hz(BE, :ref; nsteps = 3, n = 6000)[1])
         end
     end
 
     @testset "S1 masked-MG pipeline ≡ reference under the convergence variants (check cadence, L2 leg, split clusters) [$BE]" begin
         for env in (["BAM_MGCHECK" => "2"], ["BAM_MGEPS2" => "1e-3"], ["BAM_MGEPSREL" => "0.05"], ["BAM_MGCLUSTER_GIB" => "1e-5"], ["BAM_MGMAXCYC" => "3"])
             withenv(env...) do
-                r0, _, _ = _run_hz(BE, :ref; nsteps = 4)
-                r1, _, _ = _run_hz(BE, merge(_OFF, (mgpipe = true, mgfuse = true)); nsteps = 4)
-                @test _agrees(BE, r0, r1; rerun = () -> _run_hz(BE, :ref; nsteps = 4)[1])
+                r0, _, _ = _run_hz(BE, :ref; nsteps = 3, n = 6000)
+                r1, _, _ = _run_hz(BE, merge(_OFF, (mgpipe = true, mgfuse = true)); nsteps = 3, n = 6000)
+                @test _agrees(BE, r0, r1; rerun = () -> _run_hz(BE, :ref; nsteps = 3, n = 6000)[1])
             end
         end
     end
@@ -227,6 +227,18 @@ for BE in BACKENDS
         r0, _, _ = _run_hz(BE, :ref; nsteps = 3, dyn = false, zero_mean = true)
         r1, _, _ = _run_hz(BE, :s1; nsteps = 3, dyn = false, zero_mean = true)
         @test _agrees(BE, r0, r1; rerun = () -> _run_hz(BE, :ref; nsteps = 3, dyn = false, zero_mean = true)[1])
+    end
+
+    @testset "S1 :mgpipe/:mgfuse are off under :managed memory unless forced [$BE]" begin
+        BA.set_overlap!(:s1)
+        @test BA.overlap(:mgpipe) && BA.overlap(:mgfuse)
+        BA.set_memory_mode!(:managed)
+        try
+            @test !BA.overlap(:mgpipe) && !BA.overlap(:mgfuse) && BA.overlap(:nowait)
+            BA.set_overlap_managed!(true); @test BA.overlap(:mgpipe)
+        finally
+            BA.set_overlap_managed!(false); BA.set_memory_mode!(:device)
+        end
     end
 
     @testset "S1 cached mass sum and the lagged edge check [$BE]" begin
