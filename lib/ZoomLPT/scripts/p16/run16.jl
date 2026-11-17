@@ -1,3 +1,6 @@
+# P16 (ADR-0009 code): (e) the ASYNCHRONOUS movie tap (zoommovie_async! before zoommovie_hybrid_attach!), (f) MG HEALTH per output from the solver's counters: block-sparse solves / iterations / entry exits /
+#   capped (BlockAMR.bsmg_stats) and guard reverts (BAM_BSMG_DIAG=1, set here unless P16_MGDIAG=0), plus dense-solver fallbacks per level (MG dump hook: a sparse solve emits :pre,:post; a fallback emits an extra :pre),
+#   written to mg_health.csv, (g) memory_report + stream_plan(budget = P16_BUDGET_GIB, touches = :global) at the start and at every output (memory.log), (h) P13C_NREF in tier-0 particle masses per cell.
 # P16: run15.jl with (a) P16_STOP_AT_LAST_OUTPUT=1 (the run ends at the last P15_ZOUT output, the table is valid further), (b) an ONLINE M_200m=1e6 Msun crossing detector (halo tracker every step once M_200m > 0.7e6 Msun;
 #   the first step with M_200m >= 1e6 writes snap_Mcross.h5 and crossing.txt), (c) snapshot names snap_zZZZ.F.h5 (non-integer outputs), (d) P16_MAXWALL seconds: stop gracefully with a checkpoint (budget guard).
 #   P16_H (0.6766) converts h^-1 Msun to Msun.
@@ -16,6 +19,7 @@
 # env: P13C_NDYN (2), P13C_ETA (0.05), P13C_DLNA_MAX (0.02), P13C_DLNA_MIN (2e-4), P13C_NREF (8 tier-0 particles per cell), P13C_RESTART (checkpoint file), P13C_NOAMR=1 (topgrid only)
 using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates
 const BA = BlockAMR; const ZL = ZoomLPT
+get(ENV, "P16_MGDIAG", "1") == "1" && (ENV["BAM_BSMG_DIAG"] = "1")
 wd = ARGS[1]; maxsteps = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 0; TAG = length(ARGS) >= 3 ? ARGS[3] : "run"
 NDYN = parse(Int, get(ENV, "P13C_NDYN", "2")); ETA = parse(Float64, get(ENV, "P13C_ETA", "0.05")); DMAX = parse(Float64, get(ENV, "P13C_DLNA_MAX", "0.02")); DMIN = parse(Float64, get(ENV, "P13C_DLNA_MIN", "2e-4"))
 NREF = parse(Float64, get(ENV, "P13C_NREF", "8")); BBLK = 8; NBUF = parse(Int, get(ENV, "P13C_NBUF", "2"))
@@ -110,6 +114,7 @@ MOVIE = get(ENV, "P15_MOVIE", ""); TAPS = nothing; MW = nothing
 if !isempty(MOVIE) && get(ENV, "P15_NOTAP", "0") != "1"
     mv_ = ZoomMovie(); global MW = ZoomMovieWriter(MOVIE, mv_, hier; eps_gas = 0.01, eps_dm = parse(Float64, get(ENV, "P15_MOVIE_EPS", "0.05")), mstep = 1, burst = 3,
                                                        axes = parse.(Int, split(get(ENV, "P15_MOVIE_AXES", "3"), ",")), box_length = L * 1e0, length_unit = "comoving h^-1 Mpc")
+    zoommovie_async!(MW)      # P16: asynchronous tap (ADR-0009 S2), before attach
     global TAPS = zoommovie_hybrid_attach!(MW, astart; every = 1, dlna = parse(Float64, get(ENV, "P15_MOVIE_DLNA", "0.005")))
     say("zoom movie ON -> $MOVIE (dm eps ", MW.eps_dm, ", min dln a between taps ", TAPS.dlna, ")")
 end
@@ -120,6 +125,32 @@ say(@sprintf("HybridZoom: %d particles, tiers %s, NB %d, L_dom %.4e (%.0f R_L), 
 if isempty(restart) && lmax > 0
     v0 = BA.tier_refine_violations(hz)
     say(@sprintf("S6 refinement restriction at a_start: tier-j particles in too-fine tiles: frac per tier %s (max %.4f; gate 0.02); count %s", string(round.(v0.frac, digits = 4)), maximum(v0.frac), string(v0.count)))
+end
+# ---- P16: MG health counters and memory report
+const MGC = Dict{Int,Vector{Int}}()          # level -> [pre, post]
+BA._MGDUMP[] = (kind, hier_, l, lev, info) -> (v = get!(MGC, l, [0, 0]); kind === :pre ? (v[1] += 1) : (v[2] += 1); nothing)
+BA.reset_bsmg_stats!()
+iomg = open(joinpath(out, "mg_health.csv"), "a"); isempty(restart) && println(iomg, "step,z,solves,iters,entry,capped,revert,dense_fallback,per_level_solves,diag")
+MGLAST = Dict(:solves => 0, :iters => 0, :entry => 0, :capped => 0, :revert => 0); DENSELAST = Ref(0)
+function mg_health(step, a)
+    s = BA.bsmg_stats(); nd = sum((v[1] - v[2] for v in values(MGC)); init = 0)
+    d = Dict(k => s[k] - MGLAST[k] for k in keys(MGLAST)); ddn = nd - DENSELAST[]
+    pl = join(["L$(l):$(MGC[l][2])" for l in sort(collect(keys(MGC)))], " ")
+    @printf(iomg, "%d,%.4f,%d,%d,%d,%d,%d,%d,%s,%s\n", step, 1 / a - 1, d[:solves], d[:iters], d[:entry], d[:capped], d[:revert], ddn, pl, get(ENV, "BAM_BSMG_DIAG", "0")); flush(iomg)
+    for k in keys(MGLAST); MGLAST[k] = s[k]; end; DENSELAST[] = nd
+    return (; d..., dense = ddn, cum = s, cumdense = nd)
+end
+iomem = open(joinpath(out, "memory.log"), "a")
+BUDGET = parse(Float64, get(ENV, "P16_BUDGET_GIB", "42")) * 2^30
+function mem_report(tag)
+    println(iomem, "==== ", tag, " ===="); BA.memory_report(hier; io = iomem)
+    pl = BA.stream_plan(hier; budget = BUDGET, touches = :global, warn = false)
+    @printf(iomem, "stream_plan(budget %.0f GiB, :global): fits = %s, grid total %.2f GiB, streamed = %s ; CUDA used %.2f GiB ; particles %d\n", BUDGET / 2^30, string(pl.fits), pl.total / 2^30, string(pl.streamed),
+            (CUDA.total_memory() - CUDA.free_memory()) / 2^30, n); flush(iomem)
+    return pl
+end
+let pl = mem_report("start")
+    say(@sprintf("P16 memory: stream_plan fits = %s (grid %.2f GiB incl. 1.5 GiB reserve), CUDA used %.2f GiB -> memory mode %s", string(pl.fits), pl.total / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, string(BA.memory_mode())))
 end
 RCORE = 1.0RL     # P13c: 25.9 particles per R_L: the core = tier-0 particles with Lagrangian s < R_L (~7e4)
 coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE))
@@ -189,6 +220,8 @@ ioc = open(joinpath(out, "steps.csv"), "a"); isempty(restart) && println(ioc, "s
 fine_z = [z for z in vcat(collect(60.0:-4.0:40.0), collect(38.0:-1.0:10.0)) if 1 / (1 + z) <= a_end_tol]; nextfine = 1
 while nextfine <= length(fine_z) && 1 / (1 + fine_z[nextfine]) <= astart * (1 + 1e-9); global nextfine += 1; end
 nxt = 1; while nxt <= length(aout) && aout[nxt] <= astart * (1 + ATOL); global nxt += 1; end
+COM0 = let x = hybrid_positions_rel(hz; to = :frame); vec(sum(x .* ic.V'; dims = 2)) ./ sum(ic.V); end     # P16 C5: CoM_V - x_frame at the start (the constant IC lattice-centroid offset)
+say(@sprintf("C5 start: |CoM_V - x_frame| = %.4e R_T (vector %s h^-1Mpc)", norm(COM0) / R_T, string(round.(COM0, sigdigits = 4))))
 st = core_state(hz); hrec = nothing; step = step0; a = astart; tws = Float64[]; mass = Float64[]; comrel = Float64[]; chk = NamedTuple[]
 T0 = time()
 MW === nothing || (zoommovie_hybrid_tap!(MW, hz; a0 = astart); flush(MW))
@@ -224,6 +257,7 @@ try
         if nxt <= length(aout) && abs(a - aout[nxt]) < ATOL * a
             x = snapshot_full(hz, @sprintf("snap_z%05.1f.h5", zout[nxt]))
             c = vec(sum(x .* ic.V'; dims = 2)) ./ sum(ic.V); push!(comrel, norm(c) / R_T)
+            say(@sprintf("  C5: |CoM_V - x_frame| = %.4e R_T ; change since the start |c - c0| = %.3e R_T (gate 1e-5)", norm(c) / R_T, norm(c .- COM0) / R_T))
             u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
             push!(chk, (; z = 1 / a - 1, umin = minimum(u), umax = maximum(u), mass = mass[end] - 1, com = comrel[end]))
             ef = BA.ext_footprint_check(hz)
@@ -231,6 +265,8 @@ try
                          minimum(u), maximum(u), string([length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]), ef.ratio))
             dfs = BA.dynamic_frame_state(hz)
             dfs === nothing || say(@sprintf("  dynamic frame: |x_dyn - x_c(table)| = %.3e h^-1Mpc = %.3e R_T ; |p_dyn - p_f| = %.3e", norm(dfs.drift), norm(dfs.drift) / R_T, norm(dfs.pd .- BA._frame(spec, a)[3] |> collect)))
+            mh = mg_health(step, a); mem_report(@sprintf("z=%.2f step %d", 1 / a - 1, step))
+            say(@sprintf("  MG health since last output: %d block-sparse solves, %.1f iters/solve, %d entry exits, CAPPED %d, REVERTED %d (diag %s), dense fallbacks %d", mh.solves, mh.iters / max(mh.solves, 1), mh.entry, mh.capped, mh.revert, get(ENV, "BAM_BSMG_DIAG", "0"), mh.dense))
             checkpoint(hz, step); MW === nothing || flush(MW); global nxt += 1
         end
         step % 25 == 0 && say(@sprintf("  step %d a=%.5f z=%.2f dlna=%.4f rho10=%.2e  %.3f s/step (avg last 25: %.3f)  wall %.0f s, GPU %.1f GiB", step, a, 1 / a - 1, dl, st.ρ10, dt, mean(tws[max(1, end-24):end]), time() - T0, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
@@ -242,6 +278,8 @@ catch err
     fail_save(err); rethrow()
 end
 close(ioc); close(iot)
+let mh = mg_health(step, a); say(@sprintf("MG health (whole run): %s, dense fallbacks %d", string(mh.cum), mh.cumdense)); end
+mem_report("end"); close(iomg); close(iomem)
 if MW !== nothing; zoommovie_hybrid_detach!(); flush(MW); say(@sprintf("MOVIE: %d taps, %.1f s in taps (%.2f %% of the loop wall), %d records, payload %.1f MiB compressed (%.1f raw), per level records %s", TAPS.ntap, TAPS.secs, 100 * TAPS.secs / (time() - T0), MW.nrec, MW.cbytes / 2^20, sum(MW.nbytes) / 2^20, string(MW.nwritten))); close(MW); end
 if get(ENV, "P14_DUMP", "0") == "1"       # positions (target-relative, true) and momenta of the particles after the (few) steps, for old-vs-new frame comparisons
     h5open(joinpath(out, "dump.h5"), "w") do h
