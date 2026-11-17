@@ -37,10 +37,17 @@
 # improves e, so nothing is restored).  The monotone guard stays: the correction is applied (on the device, no host
 # read) only if it is finite, bounded (max|e| < 1e8) and did not raise the defect.
 #
+# Smoothing (`_bsmg_params`): ν = 2 red-black pairs per side; on GPU backends with B = 8 the half sweeps of one smoothing
+# phase run in ONE launch per level (communication-avoiding, BAM_BSMG_CA=1 default: block + face halo in shared memory,
+# halo frozen for the phase) — ADR-0009 S5 measured −40 % launches and −27 % MG time for +25 % iterations.
+# Memory: per level the integer tables and the coarse coefficients (≈ 0.75 of one compact fine vector); the fine work
+# vectors (5–6 × nb·B³ f32) are ONE set shared by all levels (`_bs_scratch`), sized by the largest level.
+#
 # Selection: `set_mgsolver!(:sparse | :dense)` or ENV `BAM_MGSOLVER`.  Non-B-aligned block origins (possible with
 # hand-placed `add_block!` offsets, never produced by the regrid) fall back to the dense solver.
 
 const _MGSOLVER = Ref(:sparse)
+const _BSMG_BE = Ref{Any}(nothing)               # backend of the current solve (CA kernels are GPU-only)
 "Select the masked level-MG solver: `:sparse` (block-sparse, ADR-0009 S5, default) or `:dense` (per-cluster pyramids)."
 function set_mgsolver!(s::Symbol)
     s in (:sparse, :dense) || error("set_mgsolver!: :sparse | :dense")
@@ -361,6 +368,70 @@ end
     end
 end
 
+# ── communication-avoiding smoothing (BAM_BSMG_CA=1, GPU backends, B = 8): all the half sweeps of one smoothing phase in
+# ONE launch.  One workgroup per block keeps the block and its 6 face halos in shared memory; the halos are read once at
+# launch (from the input buffer — the output is a different buffer, so no workgroup reads another's partial update) and
+# stay frozen for the k sweeps: block-local Gauss–Seidel inside, block Jacobi across faces.  A block plus its 1-cell face
+# halo is all a k-sweep pass needs — the seam S3's pinned chunk streaming uses (chunk + ghosts suffices for k sweeps).
+@inline _bs_hv(ei, nbr, b, i, j, k, S, f, zero) = zero ? 0.0f0 : _bs_get(ei, _bs_nb(nbr, b, i, j, k, S, f))
+@kernel function _bs_relax0_ca_k!(eo, @Const(ei), @Const(r), @Const(nbr), nhalf::Int32, par0::Int32, zero::Bool)
+    t = @index(Global)
+    B = Int32(8); S = Int32(10)
+    b, i, j, k = _bs_cell(t, B)
+    sh = @localmem Float32 (1000,)
+    p = ((k + Int32(1)) * S + (j + Int32(1))) * S + i + Int32(2)
+    @inbounds begin
+        rt = r[t]
+        sh[p] = zero ? 0.0f0 : ei[t]
+        i == Int32(0)         && (sh[p - Int32(1)] = _bs_hv(ei, nbr, b, i, j, k, B, Int32(1), zero))
+        i == B - Int32(1)     && (sh[p + Int32(1)] = _bs_hv(ei, nbr, b, i, j, k, B, Int32(2), zero))
+        j == Int32(0)         && (sh[p - S] = _bs_hv(ei, nbr, b, i, j, k, B, Int32(3), zero))
+        j == B - Int32(1)     && (sh[p + S] = _bs_hv(ei, nbr, b, i, j, k, B, Int32(4), zero))
+        k == Int32(0)         && (sh[p - S * S] = _bs_hv(ei, nbr, b, i, j, k, B, Int32(5), zero))
+        k == B - Int32(1)     && (sh[p + S * S] = _bs_hv(ei, nbr, b, i, j, k, B, Int32(6), zero))
+        @synchronize
+        for s in Int32(0):nhalf-Int32(1)
+            if ((i + j + k) & Int32(1)) == ((par0 + s) & Int32(1))
+                sh[p] = (sh[p - Int32(1)] + sh[p + Int32(1)] + sh[p - S] + sh[p + S] + sh[p - S * S] + sh[p + S * S] - rt) *
+                        (1.0f0 / 6.0f0)
+            end
+            @synchronize
+        end
+        eo[t] = sh[p]
+    end
+end
+@kernel function _bs_relaxc_ca_k!(eo, @Const(ei), @Const(r), @Const(D), @Const(wx), @Const(wy), @Const(wz), @Const(nbr),
+                                  nhalf::Int32, par0::Int32, zero::Bool)
+    t = @index(Global)
+    C = Int32(4); S = Int32(6)
+    b, i, j, k = _bs_cell(t, C)
+    sh = @localmem Float32 (216,)
+    p = ((k + Int32(1)) * S + (j + Int32(1))) * S + i + Int32(2)
+    @inbounds begin
+        g = Int32(t)
+        rt = r[t]; d = D[t]
+        gxm = _bs_nb(nbr, b, i, j, k, C, Int32(1)); gym = _bs_nb(nbr, b, i, j, k, C, Int32(3)); gzm = _bs_nb(nbr, b, i, j, k, C, Int32(5))
+        wxm = gxm == Int32(0) ? 0.0f0 : wx[gxm]; wym = gym == Int32(0) ? 0.0f0 : wy[gym]; wzm = gzm == Int32(0) ? 0.0f0 : wz[gzm]
+        wxp = wx[g]; wyp = wy[g]; wzp = wz[g]
+        sh[p] = zero ? 0.0f0 : ei[t]
+        i == Int32(0)         && (sh[p - Int32(1)] = _bs_hv(ei, nbr, b, i, j, k, C, Int32(1), zero))
+        i == C - Int32(1)     && (sh[p + Int32(1)] = _bs_hv(ei, nbr, b, i, j, k, C, Int32(2), zero))
+        j == Int32(0)         && (sh[p - S] = _bs_hv(ei, nbr, b, i, j, k, C, Int32(3), zero))
+        j == C - Int32(1)     && (sh[p + S] = _bs_hv(ei, nbr, b, i, j, k, C, Int32(4), zero))
+        k == Int32(0)         && (sh[p - S * S] = _bs_hv(ei, nbr, b, i, j, k, C, Int32(5), zero))
+        k == C - Int32(1)     && (sh[p + S * S] = _bs_hv(ei, nbr, b, i, j, k, C, Int32(6), zero))
+        @synchronize
+        for s in Int32(0):nhalf-Int32(1)
+            if ((i + j + k) & Int32(1)) == ((par0 + s) & Int32(1)) && d > 0.0f0
+                sh[p] = (wxm * sh[p - Int32(1)] + wxp * sh[p + Int32(1)] + wym * sh[p - S] + wyp * sh[p + S] +
+                         wzm * sh[p - S * S] + wzp * sh[p + S * S] - rt) / d
+            end
+            @synchronize
+        end
+        eo[t] = sh[p]
+    end
+end
+
 # CG scalar algebra on the device: S = [rz, pAp, rz_new, r∞, …]
 @kernel function _bs_cg_x_k!(x, r, @Const(p), @Const(q), @Const(S))
     t = @index(Global)
@@ -382,40 +453,53 @@ end
 @kernel function _bs_scal_k!(S, i::Int32, j::Int32)       # S[i] = S[j]
     @inbounds S[i] = S[j]
 end
-# stationary iteration: x += z, r −= q
-@kernel function _bs_add2_k!(x, r, @Const(z), @Const(q))
-    t = @index(Global)
-    @inbounds begin
-        x[t] += z[t]; r[t] -= q[t]
-    end
-end
 # the monotone guard on the device: S[iflag] = 1 iff the correction is finite + bounded and the explicit defect
-# r1 = ‖r0 − L e‖∞ (S[ir1]) did not grow beyond r0 (S[ir0]) unless it is at/below the tolerance (S[itol])
-@kernel function _bs_guard_k!(S, ir0::Int32, ir1::Int32, ixm::Int32, itol::Int32, iflag::Int32)
+# r1 = ‖r0 − L e‖∞ (S[ir1]) did not grow beyond r0 (E[ir0]) unless it is at/below the tolerance (S[itol])
+@kernel function _bs_guard_k!(S, @Const(E), ir0::Int32, ir1::Int32, ixm::Int32, itol::Int32, iflag::Int32)
     @inbounds begin
-        r0 = S[ir0]; r1 = S[ir1]; xm = S[ixm]
+        r0 = E[ir0]; r1 = S[ir1]; xm = S[ixm]
         ok = isfinite(r1) && xm < 1.0f8 && (r1 <= r0 * 1.001f0 || r1 <= S[itol])
         S[iflag] = ok ? 1.0f0 : 0.0f0
     end
 end
-# explicit residual of the correction equation, r = r0 − L x: residual replacement every iteration (BAM_BSMG_RREPL=1,
-# off by default — once the explicit residual sits at its f32 floor ~ 6ε·max|e| the replaced CG diverges; the recursive
-# residual keeps contracting and the guard checks the explicit defect of the applied correction instead)
-@kernel function _bs_resid0_k!(r, @Const(r0), @Const(x), @Const(nbr), B::Int32)
+# the explicit defect of the corrected φ: q = (rhs − Lφ)(pool, Dirichlet ring) − L x (the guard's measure; recomputing
+# the entry defect avoids keeping a copy of it)
+@kernel function _bs_defect_x_k!(q, @Const(phi), @Const(rhs), @Const(live_d), @Const(nbr), @Const(x), B::Int32, ng::Int32,
+                                 nd::Int32, stride::Int32)
     t = @index(Global)
     b, i, j, k = _bs_cell(t, B)
-    @inbounds r[t] = r0[t] - (_bs_sum6(x, nbr, b, i, j, k, B) - 6.0f0 * x[t])
+    @inbounds begin
+        slot = live_d[b]
+        idx = (slot - Int32(1)) * stride + _lidx(i + ng, j + ng, k + ng, nd)
+        s = 0.0f0
+        for f in Int32(1):Int32(6)
+            g = _bs_nb(nbr, b, i, j, k, B, f)
+            if g == Int32(0)
+                o = f == Int32(1) ? -Int32(1) : f == Int32(2) ? Int32(1) : f == Int32(3) ? -nd :
+                    f == Int32(4) ? nd : f == Int32(5) ? -nd * nd : nd * nd
+                s += phi[idx + o]
+            else
+                g0 = g - Int32(1); bb = g0 ÷ (B * B * B) + Int32(1); cc = g0 % (B * B * B)
+                s += phi[(live_d[bb] - Int32(1)) * stride + _lidx(cc % B + ng, (cc ÷ B) % B + ng, cc ÷ (B * B) + ng, nd)]
+            end
+        end
+        q[t] = (rhs[idx] - (s - 6.0f0 * phi[idx])) - (_bs_sum6(x, nbr, b, i, j, k, B) - 6.0f0 * x[t])
+    end
 end
-@kernel function _bs_sub_k!(r, @Const(a), @Const(b))     # r = a − b
+# stationary iteration: x += z, r −= L z
+@kernel function _bs_stat_k!(x, r, @Const(z), @Const(nbr), B::Int32)
     t = @index(Global)
-    @inbounds r[t] = a[t] - b[t]
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds begin
+        x[t] += z[t]
+        r[t] -= _bs_sum6(z, nbr, b, i, j, k, B) - 6.0f0 * z[t]
+    end
 end
 
 # ── device hierarchy ──────────────────────────────────────────────────────────────────────────────────────────────────
 function _bsmg_device(lev, hc)
     be = lev.be; nb = hc.nb; B = hc.B; C = hc.C; C3 = C^3; n0 = nb * B^3
     z(n) = device_zeros(be, Float32, (n,))
-    fine = (x = z(n0), r = z(n0), z = z(n0), p = z(n0), q = z(n0), r0 = z(n0), e = z(n0), rr = z(n0))
     nbr0 = to_device(be, hc.nbr0, Int32)
     levs = Vector{Any}()
     for (k, L) in enumerate(hc.levels)
@@ -423,7 +507,7 @@ function _bsmg_device(lev, hc)
         push!(levs, (n = L.n, nbr = to_device(be, L.nbr, Int32),
                      child = k == 1 ? nbr0 : to_device(be, L.child, Int32),
                      up = k == 1 ? nbr0 : to_device(be, L.up, Int32),      # up of level k−1's blocks (k ≥ 2)
-                     e = z(n), r = z(n), D = z(n), wx = z(n), wy = z(n), wz = z(n)))
+                     e = z(n), et = (C == 4 && !(be isa KA.CPU)) ? z(n) : nothing, r = z(n), D = z(n), wx = z(n), wy = z(n), wz = z(n)))
     end
     # Galerkin coefficients (topology-only; computed once per hierarchy)
     L1 = levs[1]
@@ -435,8 +519,24 @@ function _bsmg_device(lev, hc)
     S = LaggedRead(be, Float32, 16)                      # device scalars + their pinned twin
     E = LaggedRead(be, Float32, 8)                       # entry: r0∞, rhs∞, ‖rhs‖₂², ‖r0‖₂²
     R = (LaggedRead(be, Float32, 4), LaggedRead(be, Float32, 4))   # per-iteration convergence reads (ping-pong)
-    return (; nb, B, C, n0, nbr0, fine, levs, S, E, R)
+    return (; nb, B, C, n0, nbr0, levs, S, E, R)
 end
+
+# fine-level work vectors (compact nb·B³): ONE set per backend, shared by every level (levels are solved one at a time)
+# and grown to the largest level — x, r, z, p, q (+ the communication-avoiding smoother's ping-pong buffer)
+const _BSMG_SCRATCH = Dict{Any,Vector{Any}}()
+function _bs_scratch(be, n::Int, k::Int)
+    v = get!(() -> Any[], _BSMG_SCRATCH, be)
+    for i in 1:k
+        if i > length(v) || length(v[i]) < n
+            a = device_zeros(be, Float32, (max(n, i <= length(v) ? cld(5 * length(v[i]), 4) : n),))
+            i > length(v) ? push!(v, a) : (v[i] = a)
+        end
+    end
+    return ntuple(i -> view(v[i], 1:n), k)
+end
+"Free the block-sparse MG work vectors (they are re-allocated on the next solve)."
+release_bsmg_scratch!() = (empty!(_BSMG_SCRATCH); nothing)
 
 function _bsmg_params(nu1::Int, nu2::Int)
     ν1 = parse(Int, get(ENV, "BAM_BSMG_NU1", string(min(nu1, 2))))
@@ -445,11 +545,11 @@ function _bsmg_params(nu1::Int, nu2::Int)
     ωc = Float32(parse(Float64, get(ENV, "BAM_BSMG_WC", "1.6")))
     nbc = parse(Int, get(ENV, "BAM_BSMG_NUB", "12"))
     kry = get(ENV, "BAM_BSMG_KRYLOV", "1") == "1"
-    rrepl = get(ENV, "BAM_BSMG_RREPL", "0") == "1"
-    return (; ν1, ν2, ω0, ωc, nbc, kry, rrepl)
+    ca = get(ENV, "BAM_BSMG_CA", "1") == "1" && !(_BSMG_BE[] isa KA.CPU)
+    return (; ν1, ν2, ω0, ωc, nbc, kry, ca)
 end
 
-# one symmetric V-cycle on coarse level k (≥ 1): e_k = V(r_k) from e_k = 0
+# one symmetric V-cycle on coarse level k (≥ 1): e_k = V(r_k) from e_k = 0; returns the buffer holding e_k
 function _bsmg_vc!(be, H, k::Int, pr)
     L = H.levs[k]; C = Int32(H.C); n = L.n * H.C^3
     if k == length(H.levs)                               # coarsest: isolated C³ blocks
@@ -461,35 +561,54 @@ function _bsmg_vc!(be, H, k::Int, pr)
                 _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32((s - 1) & 1), C, s == 1; ndrange = n)
             end
         end
-        return nothing
+        return L.e
     end
-    for s in 1:2pr.ν1                                     # pre: R B R B …
-        _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32((s - 1) & 1), C, s == 1; ndrange = n)
+    ca = pr.ca && H.C == 4
+    if ca                                                 # pre: R B R B … in one launch, from e = 0
+        _bs_relaxc_ca_k!(be, 64)(L.e, L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32(2pr.ν1), Int32(0), true; ndrange = n)
+    else
+        for s in 1:2pr.ν1
+            _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32((s - 1) & 1), C, s == 1; ndrange = n)
+        end
     end
     Lc = H.levs[k+1]
     _bs_restrictc_k!(be)(Lc.r, L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Lc.child, C; ndrange = Lc.n * H.C^3)
-    _bsmg_vc!(be, H, k + 1, pr)
-    _bs_prolongc_k!(be)(L.e, Lc.e, L.D, Lc.up, pr.ωc, C; ndrange = n)
-    for s in 1:2pr.ν2                                     # post: B R B R …
+    ec = _bsmg_vc!(be, H, k + 1, pr)
+    _bs_prolongc_k!(be)(L.e, ec, L.D, Lc.up, pr.ωc, C; ndrange = n)
+    if ca                                                 # post: B R B R … in one launch, e → et
+        _bs_relaxc_ca_k!(be, 64)(L.et, L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32(2pr.ν2), Int32(1), false; ndrange = n)
+        return L.et
+    end
+    for s in 1:2pr.ν2
         _bs_relaxc_k!(be)(L.e, L.r, L.D, L.wx, L.wy, L.wz, L.nbr, Int32(s & 1), C, false; ndrange = n)
     end
-    return nothing
+    return L.e
 end
 
-# z = V(r) on the fine (pool) level, homogeneous Dirichlet, z = 0 start
-function _bsmg_v0!(be, H, z, r, pr)
+# z = V(r) on the fine (pool) level, homogeneous Dirichlet, from z = 0; returns the buffer holding the result (z, or the
+# fine temp under communication-avoiding smoothing)
+function _bsmg_v0!(be, H, z, r, pr, zt)
     B = Int32(H.B); C = Int32(H.C); n = H.n0
-    for s in 1:2pr.ν1
-        _bs_relax0_k!(be)(z, r, H.nbr0, Int32((s - 1) & 1), B, s == 1; ndrange = n)
+    ca = pr.ca && H.B == 8
+    if ca
+        _bs_relax0_ca_k!(be, 512)(z, z, r, H.nbr0, Int32(2pr.ν1), Int32(0), true; ndrange = n)
+    else
+        for s in 1:2pr.ν1
+            _bs_relax0_k!(be)(z, r, H.nbr0, Int32((s - 1) & 1), B, s == 1; ndrange = n)
+        end
     end
     L1 = H.levs[1]
     _bs_restrict01_k!(be)(L1.r, z, r, H.nbr0, B, C; ndrange = L1.n * H.C^3)
-    _bsmg_vc!(be, H, 1, pr)
-    _bs_prolong10_k!(be)(z, L1.e, pr.ω0, B, C; ndrange = n)
+    e1 = _bsmg_vc!(be, H, 1, pr)
+    _bs_prolong10_k!(be)(z, e1, pr.ω0, B, C; ndrange = n)
+    if ca
+        _bs_relax0_ca_k!(be, 512)(zt, z, r, H.nbr0, Int32(2pr.ν2), Int32(1), false; ndrange = n)
+        return zt
+    end
     for s in 1:2pr.ν2
         _bs_relax0_k!(be)(z, r, H.nbr0, Int32(s & 1), B, false; ndrange = n)
     end
-    return nothing
+    return z
 end
 
 _bs_dot(a, b) = a * b
@@ -512,49 +631,49 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
         _toc(be, :mg_cache, lev.l, _t)
     end
     H === false && return nothing
+    _BSMG_BE[] = be
     pr = _bsmg_params(nu1, nu2)
     eps2 = Float32(parse(Float64, get(ENV, "BAM_MGEPS2", "0")))
     εrel = Float32(parse(Float64, get(ENV, "BAM_MGEPSREL", "0")))
     tolmode = mgeps > 0 || eps2 > 0.0f0 || εrel > 0.0f0
     maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
-    B = Int32(H.B); n = H.n0; F = H.fine
-    x, r, zz, p, q, r0 = F.x, F.r, F.z, F.p, F.q, F.r0
+    B = Int32(H.B); n = H.n0
+    sc = _bs_scratch(be, n, pr.ca ? 6 : 5)
+    x, r, zz, p, q = sc[1], sc[2], sc[3], sc[4], sc[5]
+    ze = pr.ca ? sc[6] : zz
     Sd = H.S.dev
     _BSMG_STATS[:solves] += 1
     # entry defect + norms (one read, overlapped with the speculative first iteration)
-    _bs_defect_k!(be)(r0, lev.phi, lev.rhs, lev.live_d, H.nbr0, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
+    _bs_defect_k!(be)(r, lev.phi, lev.rhs, lev.live_d, H.nbr0, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                       ndrange = n)
     Ed = H.E.dev
-    _devreduce!(view(Ed, 1:1), _absfin_inf, max, r0; init = 0.0f0)
-    _bs_rhscopy_k!(be)(F.rr, lev.rhs, lev.live_d, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
-    _devreduce!(view(Ed, 2:2), abs, max, F.rr)           # ‖rhs‖∞ over the interior cells
+    _devreduce!(view(Ed, 1:1), _absfin_inf, max, r; init = 0.0f0)
+    _bs_rhscopy_k!(be)(q, lev.rhs, lev.live_d, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+    _devreduce!(view(Ed, 2:2), abs, max, q)           # ‖rhs‖∞ over the interior cells
     if eps2 > 0.0f0
-        _devreduce!(view(Ed, 3:3), abs2, +, r0)
-        _devreduce!(view(Ed, 4:4), abs2, +, F.rr)
+        _devreduce!(view(Ed, 3:3), abs2, +, r)
+        _devreduce!(view(Ed, 4:4), abs2, +, q)
     end
     issue!(H.E)
-    copyto!(r, r0); fill!(x, 0.0f0)
+    fill!(x, 0.0f0)
     hist = _BSMG_HIST[]
     # iteration body: CG (preconditioned by the V-cycle) or the stationary V-cycle iteration on e
     function iter!(it)
         if pr.kry
             if it == 1
-                _bsmg_v0!(be, H, zz, r, pr); copyto!(p, zz)
-                _devreduce!(view(Sd, 1:1), _bs_dot, +, r, zz)
+                z1 = _bsmg_v0!(be, H, zz, r, pr, ze); copyto!(p, z1)
+                _devreduce!(view(Sd, 1:1), _bs_dot, +, r, z1)
             end
             _bs_lap0_k!(be)(q, p, H.nbr0, B; ndrange = n)
             _devreduce!(view(Sd, 2:2), _bs_dot, +, p, q)
             _bs_cg_x_k!(be)(x, r, p, q, Sd; ndrange = n)
-            pr.rrepl && _bs_resid0_k!(be)(r, r0, x, H.nbr0, B; ndrange = n)
-            _bsmg_v0!(be, H, zz, r, pr)
-            _devreduce!(view(Sd, 3:3), _bs_dot, +, r, zz)
-            _bs_cg_p_k!(be)(p, zz, Sd; ndrange = n)
+            z1 = _bsmg_v0!(be, H, zz, r, pr, ze)
+            _devreduce!(view(Sd, 3:3), _bs_dot, +, r, z1)
+            _bs_cg_p_k!(be)(p, z1, Sd; ndrange = n)
             _bs_scal_k!(be, 1)(Sd, Int32(1), Int32(3); ndrange = 1)
         else
-            _bsmg_v0!(be, H, zz, r, pr)
-            _bs_lap0_k!(be)(q, zz, H.nbr0, B; ndrange = n)
-            _bs_add2_k!(be)(x, r, zz, q; ndrange = n)
-            pr.rrepl && _bs_resid0_k!(be)(r, r0, x, H.nbr0, B; ndrange = n)
+            z1 = _bsmg_v0!(be, H, zz, r, pr, ze)
+            _bs_stat_k!(be)(x, r, z1, H.nbr0, B; ndrange = n)
         end
         return nothing
     end
@@ -600,14 +719,13 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
     end
     _BSMG_STATS[:iters] += it
     # explicit defect of the correction + monotone guard (on the device), then φ += e
-    _bs_lap0_k!(be)(q, x, H.nbr0, B; ndrange = n)
-    _bs_sub_k!(be)(F.rr, r0, q; ndrange = n)               # r0 − L e
+    _bs_defect_x_k!(be)(q, lev.phi, lev.rhs, lev.live_d, H.nbr0, x, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
+                        ndrange = n)                       # r0 − L e
     Sv = H.S.dev
-    _devreduce!(view(Sv, 5:5), _absfin_inf, max, F.rr; init = 0.0f0)
+    _devreduce!(view(Sv, 5:5), _absfin_inf, max, q; init = 0.0f0)
     _devreduce!(view(Sv, 6:6), _absfin_inf, max, x; init = 0.0f0)
-    _devreduce!(view(Sv, 7:7), _absfin_inf, max, r0; init = 0.0f0)
     fill!(view(Sv, 8:8), tol)
-    _bs_guard_k!(be, 1)(Sv, Int32(7), Int32(5), Int32(6), Int32(8), Int32(9); ndrange = 1)
+    _bs_guard_k!(be, 1)(Sv, H.E.dev, Int32(1), Int32(5), Int32(6), Int32(8), Int32(9); ndrange = 1)
     _bs_apply_k!(be)(lev.phi, x, lev.live_d, Sv, Int32(9), B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
     _run_copy!(be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
     if get(ENV, "BAM_BSMG_DIAG", "0") == "1" || hist !== nothing

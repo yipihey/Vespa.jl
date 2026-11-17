@@ -173,8 +173,11 @@ if NSYS
     say(@sprintf("nsys capture 4 steps: %s s", string(round.(walls["nsys"], digits = 3))))
 else
     # (1) phase timers + host-wait counters
-    BA.reset_timers!(); BA.enable_timers!(true); BA.reset_instrumentation!(); BA.enable_instrumentation!(true)
+    BA.reset_timers!(); BA.enable_timers!(true); BA.reset_instrumentation!(); BA.enable_instrumentation!(true); BA.reset_bsmg_stats!()
     steps!("timers", NT)
+    bs = BA.bsmg_stats(); summary["mgsolver"] = string(BA.mgsolver()); summary["bsmg_per_step"] = Dict(string(k) => v / NT for (k, v) in bs)
+    say("level-MG solver $(BA.mgsolver()); block-sparse stats per step: ", string(Dict(k => v / NT for (k, v) in bs)),
+        bs[:solves] > 0 ? @sprintf(" (%.2f iterations per solve)", bs[:iters] / max(1, bs[:solves] - bs[:entry])) : "")
     BA.enable_timers!(false)
     io = IOBuffer(); BA.timer_report(; io); trep = String(take!(io)); say("phase timers over $NT steps:\n", trep)
     ins = BA.instrumentation(); io = IOBuffer(); BA.instrumentation_report(ins; nsteps = NT, io); say(String(take!(io)))
