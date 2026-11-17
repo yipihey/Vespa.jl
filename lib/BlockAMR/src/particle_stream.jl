@@ -647,13 +647,15 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         for l in 1:lmx
             isempty(hier.levels[l+1].live) && continue
             _ensure_tables!(hier, l)
-            _t = _tic(be)
-            refresh_phi_ghosts!(hier, l)
-            l <= hz.ldm || dm_from_parent!(hier, l)
-            _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
-            solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
-                                    init = :parent, hz.mg...)
-            _toc(be, :hz_lsolve, l, _t)
+            _st_with_parent!(hier, l) do
+                _t = _tic(be)
+                refresh_phi_ghosts!(hier, l)
+                l <= hz.ldm || dm_from_parent!(hier, l)
+                _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
+                solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
+                                        init = :parent, hz.mg...)
+                _toc(be, :hz_lsolve, l, _t)
+            end
         end
     end
     _ensure_all_tables!(hier)

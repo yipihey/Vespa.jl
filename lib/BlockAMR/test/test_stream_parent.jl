@@ -1,0 +1,90 @@
+# test_stream_parent.jl — ADR-0009 S7: streamed PARENT levels (windows, restriction / reflux / coarse capture in the
+# parent's pass).  The W-cycle fixture of test_stream.jl (3 levels, B = 8): stream L1 (the parent of L2) with L2
+# resident, and L1 + L2 both streamed; bit-identical to device mode on one CPU thread (gas, gravity, chemistry,
+# reflux); the DM deposit within the atomic spread.
+
+for BE in (get(ENV, "SP_ONLYHZ", "0") == "1" ? () : BACKENDS)
+    BE === :metal && continue
+    @testset "S7 streamed parent: hydro W-cycle (no gravity) ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; grav = false)
+        for levels in ([1], [1, 2])
+            str, _ = _st_run(BE, :stream; grav = false, levels)
+            @test ref[:nstep] == str[:nstep]
+            ok = all(k -> ref[k] == str[k], keys(ref))
+            ok || @info "streamed parent hydro" levels _st_maxdiff(ref, str)
+            @test ok
+        end
+    end
+    @testset "S7 streamed parent: gas + self-gravity W-cycle (MG, reflux, subcycle) ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; parts = false)
+        for (levels, chunk, K, nres) in (([1], 3, 2, 1), ([1, 2], 3, 2, 1), ([1, 2], 5, 3, 0))
+            str, _ = _st_run(BE, :stream; parts = false, levels, chunk, K, nres)
+            ok = all(k -> ref[k] == str[k], keys(ref))
+            ok || @info "streamed parent gravity" levels chunk _st_maxdiff(ref, str)
+            @test ok
+        end
+    end
+    @testset "S7 streamed parent: chemistry + species W-cycle ≡ device [$BE]" begin
+        ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+        withenv("BAM_TCMB_FLOOR" => "0") do
+            ref, _ = _st_run(BE, :device; parts = false, nsp = 2, chem = ch)
+            str, _ = _st_run(BE, :stream; parts = false, nsp = 2, chem = ch, levels = [1, 2])
+            ok = all(k -> ref[k] == str[k], keys(ref))
+            ok || @info "streamed parent chem" _st_maxdiff(ref, str)
+            @test ok
+        end
+    end
+    @testset "S7 streamed parent: DM deposit + gather W-cycle, residency debug [$BE]" begin
+        ref, _ = _st_run(BE, :device)
+        ref2, _ = _st_run(BE, :device)
+        str, _ = _st_run(BE, :stream; levels = [1, 2], debug = true)
+        sp = _st_maxrel(ref, ref2); d = _st_maxrel(ref, str)
+        d <= max(10sp, 1e-5) || @info "streamed parent DM" BE d sp
+        @test d <= max(10sp, 1e-5)          # the dm fold adds the cross-chunk half after the in-chunk half (as S3)
+    end
+end
+
+# HybridZoom (gravity only, global KDK): L1 streamed with L2 resident (one resident window) or streamed (chunk windows);
+# ldm = 1: L2's dm injected from the (streamed) L1 dm
+function _sp_hz_accel(BE, levels; debug = false, ldm = 2)
+    BA.set_memory_mode!(isempty(levels) ? :device : :stream)
+    BA.stream_debug!(debug)
+    try
+        hz = _make_hz(BE; dyn = false); hz.ldm = ldm
+        h = hz.hier
+        BA._ensure_all_tables!(h)
+        for l in 1:2; BA.compact_level!(h, l) && (build_level_tables!(h, l); build_cf_register!(h, l)); end
+        for l in levels; BA.stream_level!(h, l; chunk_blocks = 4, K = 2); end
+        out = Dict{Symbol,Any}()
+        for (i, a) in enumerate((0.0204, 0.0206))
+            BA.hybrid_compute_accel!(hz, a)
+            out[Symbol(:ax, i)] = BA._orig_host(hz, hz.ax); out[Symbol(:ay, i)] = BA._orig_host(hz, hz.ay); out[Symbol(:az, i)] = BA._orig_host(hz, hz.az)
+        end
+        for l in reverse(levels); BA.stream_unconfigure!(h, l); end
+        for l in 1:2
+            lev = h.levels[l + 1]; A = Array(lev.phi); ng = lev.ng; nd = lev.nd; st = lev.stride
+            out[Symbol(:phi, l)] = Float32[A[(Int(s) - 1) * st + ((k + ng) * nd + (j + ng)) * nd + i + ng + 1]
+                                           for s in lev.live for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1]   # actives
+        end
+        return out
+    finally
+        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+    end
+end
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "S7 streamed parent: HybridZoom deposit / dm injection / solve / gather (L1 streamed, L2 resident or streamed) [$BE]" begin
+        rel(a, b) = maximum(abs, a .- b; init = 0.0f0) / max(maximum(abs, a; init = 0.0f0), 1.0f-30)
+        for ldm in (2, 1)
+            ref = _sp_hz_accel(BE, Int[]; ldm); ref2 = _sp_hz_accel(BE, Int[]; ldm)
+            for levels in ([1], [1, 2])
+                str = _sp_hz_accel(BE, levels; ldm, debug = true)
+                for k in (:ax1, :ay1, :az1, :ax2, :ay2, :az2, :phi1, :phi2)
+                    spread = rel(ref[k], ref2[k]); d = rel(ref[k], str[k])
+                    d <= max(10 * spread, 1.0f-5) || @info "streamed parent HZ" BE ldm levels k d spread
+                    @test d <= max(10 * spread, 1.0f-5)
+                end
+            end
+        end
+    end
+end

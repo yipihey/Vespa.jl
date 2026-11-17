@@ -192,6 +192,7 @@ function BlockAMR._st_h2d_ordered!(e::StEngine, d::_CuV{T}, doff::Int, h::Vector
     return nothing
 end
 BlockAMR._st_compute_wait_d2h!(e::StEngine) = (e.haslast && CUDA.wait(e.last, CUDA.stream()); nothing)
+BlockAMR._st_wait_other!(e::StEngine, o::StEngine) = (o === e || !o.haslast || CUDA.wait(o.last, e.h2d); nothing)
 BlockAMR._st_sync!(e::StEngine) = (CUDA.synchronize(e.h2d); CUDA.synchronize(e.d2h); CUDA.synchronize(); nothing)
 
 # ── ADR-0009 S0: device-timeline summary (CUPTI via CUDA.jl's integrated profiler) ──────────────

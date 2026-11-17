@@ -308,17 +308,19 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         for l in 1:min(hz.amr_levels, length(hier.levels) - 1)
             isempty(hier.levels[l+1].live) && continue
             _ensure_tables!(hier, l)         # ADR-0009 S1: this level's async-regrid tables (no-op unless pending)
-            _t = _tic(be)
-            refresh_phi_ghosts!(hier, l)
-            if l <= hz.ldm
-                deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
-            else
-                dm_from_parent!(hier, l)
+            _st_with_parent!(hier, l) do      # ADR-0009 S7: a streamed parent is read through its window (no-op otherwise)
+                _t = _tic(be)
+                refresh_phi_ghosts!(hier, l)
+                if l <= hz.ldm
+                    deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
+                else
+                    dm_from_parent!(hier, l)
+                end
+                _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
+                solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
+                                        init = :parent, hz.mg...)
+                _toc(be, :hz_lsolve, l, _t)
             end
-            _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
-            solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
-                                    init = :parent, hz.mg...)
-            _toc(be, :hz_lsolve, l, _t)
         end
     end
     _ensure_all_tables!(hier)

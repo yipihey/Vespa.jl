@@ -95,12 +95,26 @@ function _bsmg_host(lev)
     (nb == 0 || B % 4 != 0) && return nothing
     P = Int128(lev.P[1]); anc = lev.meta[lev.live[1]].origin
     keys = Vector{NTuple{3,Int64}}(undef, nb)
+    # block coordinates relative to the anchor block, in [0, P/B); then UNWRAPPED per axis at the largest cyclic gap of the
+    # occupied coordinates (ADR-0009 S7 fix: the S5 anchor-centred wrap cut every union wider than half the period —
+    # faces between blocks on either side of anchor ± P/2 were lost from the face table and read stale ghosts)
+    nbk = Int64(P ÷ B)
     for (n_, s) in enumerate(lev.live)
         o = lev.meta[s].origin
-        r = ntuple(d -> Int64(mod(Int128(o[d]) - Int128(anc[d]) + P ÷ 2, P) - P ÷ 2), 3)
+        r = ntuple(d -> mod(Int128(o[d]) - Int128(anc[d]), P), 3)
         all(x -> mod(x, B) == 0, r) || return nothing
-        keys[n_] = ntuple(d -> fld(r[d], B), 3)
+        keys[n_] = ntuple(d -> Int64(r[d] ÷ B), 3)
     end
+    st0 = ntuple(3) do d
+        u = sort!(unique(k[d] for k in keys))
+        best = u[1] + nbk - u[end]; start = u[1]            # the gap across the seam
+        for i in 1:length(u)-1
+            g = u[i + 1] - u[i]
+            g > best && (best = g; start = u[i + 1])
+        end
+        start
+    end
+    keys = [ntuple(d -> mod(k[d] - st0[d], nbk), 3) for k in keys]
     # shift the keys to ≥ 0: fld-agglomeration then merges every pair of blocks within log2(extent) levels (blocks on
     # either side of a negative/positive 2^k boundary would otherwise never share a parent)
     kmin = ntuple(d -> minimum(k[d] for k in keys), 3)

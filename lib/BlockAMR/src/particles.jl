@@ -356,7 +356,7 @@ end
 function dm_from_parent!(hier::AMRHierarchy, l::Int)
     @assert l >= 1
     lev = hier.levels[l + 1]; plev = hier.levels[l]
-    _isstreamed(lev) && _st_unsupported("dm_from_parent!")
+    _isstreamed(lev) && return _stream_dm_from_parent!(hier, l)       # ADR-0009 S7
     isempty(lev.live) && return nothing
     @assert length(plev.dm) >= plev.cap * plev.stride "parent dm pool not deposited"
     length(lev.dm) < lev.cap * lev.stride &&

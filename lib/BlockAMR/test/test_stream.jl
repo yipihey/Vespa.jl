@@ -56,7 +56,7 @@ const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm =
                 nu2 = 2, nub = 20, mgeps = 1e-6)
 
 function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
-                 debug = false, kw...)
+                 debug = false, levels = [2], kw...)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -67,7 +67,9 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
              pz = dv(0.4f0 .+ 0.2f0 .* rand(rng, Float32, NP)), vx = dv(zeros(Float32, NP)), vy = dv(zeros(Float32, NP)),
              vz = dv(zeros(Float32, NP)))
         ax = dv(zeros(Float32, NP)); ay = similar(ax); az = similar(ax)
-        mode === :stream && BA.stream_level!(hier, 2; chunk_blocks = chunk, K, nresident = nres)
+        if mode === :stream
+            for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K, nresident = nres); end
+        end
         sg = grav ? (parts ? _ST_SG : merge(_ST_SG, (use_dm = false,))) : nothing
         for _ in 1:nroot
             if grav && parts
@@ -82,7 +84,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         end
         out = Dict{Any,Any}()
         out[:lam] = compute_lambda!(hier)
-        mode === :stream && BA.stream_unconfigure!(hier, 2)
+        mode === :stream && for l in reverse(levels); BA.stream_unconfigure!(hier, l); end
         for (il, lev) in enumerate(hier.levels), f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, (Symbol("sp", q) for q in 1:nsp)...)
             a = startswith(String(f), "sp") ? Array(lev.sp[parse(Int, String(f)[3:end])]) : Array(getfield(lev, f))
             act = Float32[]
