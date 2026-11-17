@@ -333,11 +333,32 @@ end
     end
 end
 
+# ADR-0009 S3: under :stream the device runs close to full — the reduction over a large resident level goes through a
+# fixed 64 MiB scratch in block ranges (max is exact: the same value as the one-shot reduction)
+const _MXCHUNK = 1 << 24
+const _MXBUF = Dict{Any,Any}()
+function _max_signal_blocked(lev::Level, γ::Real)
+    B3 = lev.B^3; nbk = _MXCHUNK ÷ B3; nb = length(lev.live)
+    out = get!(() -> device_zeros(lev.be, Float32, (_MXCHUNK,)), _MXBUF, (lev.be, :out))
+    acc = get!(() -> device_zeros(lev.be, Float32, (1024,)), _MXBUF, (lev.be, :acc))
+    nr = cld(nb, nbk); nr <= 1024 || return 0.0f0
+    for r in 1:nr
+        b0 = (r - 1) * nbk + 1; b1 = min(r * nbk, nb); nn = (b1 - b0 + 1) * B3
+        _max_signal_k!(lev.be)(view(out, 1:nn), lev.D, lev.S1, lev.S2, lev.S3, lev.Ge, view(lev.live_d, b0:b1),
+                               lev.Dsc, lev.Ssc, lev.Gsc, Float32(γ), Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
+                               Int32(lev.stride); ndrange = nn)
+        _devreduce!(view(acc, r:r), identity, max, view(out, 1:nn))
+    end
+    _hwa!(:max_signal, acc, 4)
+    return maximum(view(acc, 1:nr))
+end
+
 "Max |v|+c_s over all active cells of a level (0 for an empty level)."
 function max_signal(lev::Level, γ::Real)
     _isstreamed(lev) && return _stream_max_signal(lev, γ)
     n = length(lev.live) * lev.B^3
     n == 0 && return 0.0f0
+    memory_mode() === :stream && n > _MXCHUNK && return _max_signal_blocked(lev, γ)
     out = device_zeros(lev.be, Float32, (n,))
     _max_signal_k!(lev.be)(out, lev.D, lev.S1, lev.S2, lev.S3, lev.Ge, lev.live_d,
                            lev.Dsc, lev.Ssc, lev.Gsc,
