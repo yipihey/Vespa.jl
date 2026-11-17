@@ -59,20 +59,30 @@ end
 # one task per independent build (the large fine levels' sibling / prolongation / MG-cluster builds are each ~0.3 s at
 # 20k blocks; a single task per level left the level-4 build exposed in the N1 benchmark)
 _nothing_task() = (t = Task(() -> nothing); schedule(t); t)
+const _TBUILD = Tuple{Symbol,Int,Float64,Float64}[]      # (table, level, start, end) of the host builds when BAM_RGPROF is set
+const _TBUILD_LOCK = ReentrantLock()
 function _host_tables(hier, lev, plev, l::Int, cache::Bool, lmaxp::Int)
-    sp(f) = Threads.@spawn f()
-    sib = sp(() -> build_sibling_jobs(lev))
-    sibf = sp(() -> build_sibling_face_jobs(lev))
-    geom = sp(() -> _block_geometry_host(lev))
+    prof = haskey(ENV, "BAM_RGPROF")
+    function sp(f, name::Symbol = :t)
+        prof || return Threads.@spawn f()
+        return Threads.@spawn begin
+            t0 = time(); r = f(); t1 = time()
+            lock(() -> push!(_TBUILD, (name, l, t0, t1)), _TBUILD_LOCK)
+            r
+        end
+    end
+    sib = sp(() -> build_sibling_jobs(lev), :sib)
+    sibf = sp(() -> build_sibling_face_jobs(lev), :sibf)
+    geom = sp(() -> _block_geometry_host(lev), :geom)
     hasp = plev !== nothing
-    pro = hasp ? sp(() -> build_prolong_jobs(lev, plev)) : _nothing_task()
-    res = hasp ? sp(() -> build_restrict_jobs(lev, plev)) : _nothing_task()
-    proint = (hasp && cache) ? sp(() -> build_prolong_jobs(lev, plev; interior = true)) : _nothing_task()
-    dminj = (hasp && cache) ? sp(() -> _dminj_host(lev)) : _nothing_task()
-    pk = (l <= lmaxp && !isempty(lev.live)) ? sp(() -> _block_lookup_host(hier, l)) : _nothing_task()
+    pro = hasp ? sp(() -> build_prolong_jobs(lev, plev), :pro) : _nothing_task()
+    res = hasp ? sp(() -> build_restrict_jobs(lev, plev), :res) : _nothing_task()
+    proint = (hasp && cache) ? sp(() -> build_prolong_jobs(lev, plev; interior = true), :proint) : _nothing_task()
+    dminj = (hasp && cache) ? sp(() -> _dminj_host(lev), :dminj) : _nothing_task()
+    pk = (l <= lmaxp && !isempty(lev.live)) ? sp(() -> _block_lookup_host(hier, l), :pk) : _nothing_task()
     sparse = mgsolver() === :sparse
-    mgd = (l >= 1 && !isempty(lev.live) && !sparse) ? sp(() -> _mgd_clusters_host(lev)) : _nothing_task()
-    bsmg = (l >= 1 && !isempty(lev.live) && sparse) ? sp(() -> _bsmg_host(lev)) : _nothing_task()
+    mgd = (l >= 1 && !isempty(lev.live) && !sparse) ? sp(() -> _mgd_clusters_host(lev), :mgd) : _nothing_task()
+    bsmg = (l >= 1 && !isempty(lev.live) && sparse) ? sp(() -> _bsmg_host(lev), :bsmg) : _nothing_task()
     return (; sib, sibf, geom, pro, res, proint, dminj, pk, mgd, bsmg)
 end
 

@@ -76,6 +76,40 @@ function _finish(a::_JobAcc)
     return RectJobTable(a.n, a.tot, a.jobs, a.cs)
 end
 
+
+# ADR-0009 S2: the three O(N_blocks) host builders split their block list into contiguous chunks built on CPU threads and
+# concatenated in order — the table is the serial one, entry for entry (the build was the straggler of the asynchronous
+# regrid: 0.33 s for the L5 prolongation table of N1 while the force evaluation reaches L4 after ~0.1 s).
+const _PARBUILD = Ref(true)
+const _PARMIN = Ref(1500)                  # blocks below which a build stays serial (tests lower it to exercise the chunked path on one thread)
+"Allow the chunked/threaded host table builds (default true; bit-identical to the serial build)."
+set_parallel_builds!(on::Bool) = (_PARBUILD[] = on)
+
+function _concat_acc(accs::Vector{_JobAcc})
+    n = sum(a.n for a in accs); tot = sum(a.tot for a in accs)
+    jobs = Vector{Int32}(undef, n * _JOB); cs = Vector{Int32}(undef, n + 1); cs[1] = 0
+    jo = 0; co = 1; off = 0
+    for a in accs
+        copyto!(jobs, jo + 1, a.jobs, 1, a.n * _JOB); jo += a.n * _JOB
+        for k in 1:a.n; cs[co + k] = Int32(off + a.cs[k + 1]); end
+        co += a.n; off += a.tot
+    end
+    return RectJobTable(n, tot, jobs, cs)
+end
+
+function _par_build(f, slots::AbstractVector, cap_per::Int)
+    n = length(slots); nt = Threads.nthreads()
+    if !_PARBUILD[] || (nt <= 1 && _PARMIN[] >= 1500) || n < _PARMIN[]
+        acc = _JobAcc(cap_per * n); f(acc, slots); return _finish(acc)
+    end
+    nch = max(2, min(nt, 12, cld(n, max(_PARMIN[] ÷ 3, 1))))
+    parts = collect(Iterators.partition(slots, cld(n, nch)))
+    tasks = [Threads.@spawn begin
+                 a = _JobAcc(cap_per * length(p)); f(a, p); a
+             end for p in parts]
+    return _concat_acc(_JobAcc[fetch(t) for t in tasks])
+end
+
 # ── same-level sibling ghost copies ──────────────────────────────────────────
 """
     build_sibling_jobs(lev) -> RectJobTable (host)
@@ -87,9 +121,12 @@ block's own interior and is skipped.  Same-level blocks are disjoint, so every
 emitted destination cell is a ghost cell.
 """
 function build_sibling_jobs(lev::Level)
-    acc = _JobAcc(26 * length(lev.live)); B = lev.B; ng = lev.ng
+    return _par_build((acc, slots) -> _sibling_jobs!(acc, lev, slots), lev.live, 26)
+end
+function _sibling_jobs!(acc, lev::Level, slots)
+    B = lev.B; ng = lev.ng
     cands = Int32[]                                        # reused across blocks
-    for s in lev.live
+    for s in slots
         m = lev.meta[s]
         lo  = ntuple(d -> Int128(m.origin[d]) - ng, 3)     # stored-frame global lo
         lattice_neighbors!(cands, lev, m.origin, B)        # O(1) hits, lattice-aligned
@@ -110,7 +147,7 @@ function build_sibling_jobs(lev::Level)
             end
         end
     end
-    return _finish(acc)
+    return nothing
 end
 
 """
@@ -123,9 +160,12 @@ ALL GPU time at 128³.  Consumers that touch edge/corner ghosts (trilinear
 particle gather) must run one full `:sib` exchange after the sweep loop.
 """
 function build_sibling_face_jobs(lev::Level)
-    acc = _JobAcc(12 * length(lev.live)); B = lev.B; ng = lev.ng
+    return _par_build((acc, slots) -> _sibling_face_jobs!(acc, lev, slots), lev.live, 12)
+end
+function _sibling_face_jobs!(acc, lev::Level, slots)
+    B = lev.B; ng = lev.ng
     cands = Int32[]                                        # reused across blocks
-    for s in lev.live
+    for s in slots
         m = lev.meta[s]
         lo = ntuple(d -> Int128(m.origin[d]) - ng, 3)
         lattice_neighbors!(cands, lev, m.origin, B)
@@ -151,7 +191,7 @@ function build_sibling_face_jobs(lev::Level)
             end
         end
     end
-    return _finish(acc)
+    return nothing
 end
 
 # ── coarse→fine prolongation rectangles ──────────────────────────────────────
@@ -169,7 +209,10 @@ blocks) prolongation jobs for every live block of `lev` (level l) sourced from
 function build_prolong_jobs(lev::Level, plev::Level; interior::Bool = false,
                             only_slots = nothing)
     slots = only_slots === nothing ? lev.live : only_slots
-    acc = _JobAcc(26 * length(slots)); B = lev.B; ng = lev.ng
+    return _par_build((acc, sl) -> _prolong_jobs!(acc, lev, plev, sl, interior), slots, 26)
+end
+function _prolong_jobs!(acc, lev::Level, plev::Level, slots, interior::Bool)
+    B = lev.B; ng = lev.ng
     ovb = Int32[]                                         # reused overlap buffer
     for s in slots
         m = lev.meta[s]
@@ -183,7 +226,7 @@ function build_prolong_jobs(lev::Level, plev::Level; interior::Bool = false,
             _emit_prolong!(acc, s, rlo, rext, lo, plev, ovb)
         end
     end
-    return _finish(acc)
+    return nothing
 end
 
 "The 26 ghost-shell rectangles of a block (3×3×3 segment lattice minus the core)."

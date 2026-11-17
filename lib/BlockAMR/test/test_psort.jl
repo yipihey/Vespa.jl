@@ -180,3 +180,26 @@ for BE in BACKENDS
     @test !isempty(r1[3][3])
 end
 end
+
+# ── threaded host table builds are the serial tables, entry for entry ────────────────────────────────────────────────────────
+for BE in BACKENDS
+@testset "S2 chunked host table builds ≡ serial builds [$BE]" begin
+    BA.set_overlap!(:s1)
+    hz = _make_hz(BE; dyn = false, n = 6000)
+    a = 0.02; for _ in 1:3; a *= 1.02; BA.hybrid_step!(hz, a); end
+    hier = hz.hier; same(t1, t2) = t1.njobs == t2.njobs && t1.total == t2.total && t1.jobs == t2.jobs && t1.cellstart == t2.cellstart
+    old = BA._PARMIN[]
+    try
+        for l in 1:length(hier.levels)-1
+            lev = hier.levels[l + 1]; plev = hier.levels[l]
+            BA.set_parallel_builds!(false)
+            s1 = BA.build_sibling_jobs(lev); s2 = BA.build_sibling_face_jobs(lev); s3 = BA.build_prolong_jobs(lev, plev); s4 = BA.build_prolong_jobs(lev, plev; interior = true)
+            BA.set_parallel_builds!(true); BA._PARMIN[] = 6
+            p1 = BA.build_sibling_jobs(lev); p2 = BA.build_sibling_face_jobs(lev); p3 = BA.build_prolong_jobs(lev, plev); p4 = BA.build_prolong_jobs(lev, plev; interior = true)
+            @test same(s1, p1) && same(s2, p2) && same(s3, p3) && same(s4, p4) && s1.njobs > 0 && s3.njobs > 0
+        end
+    finally
+        BA._PARMIN[] = old; BA.set_parallel_builds!(true)
+    end
+end
+end

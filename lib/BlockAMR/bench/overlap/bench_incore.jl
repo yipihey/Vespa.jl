@@ -254,6 +254,12 @@ else
     say("level-MG solver $(BA.mgsolver()); block-sparse stats per step: ", string(Dict(k => v / NT for (k, v) in bs)),
         bs[:solves] > 0 ? @sprintf(" (%.2f iterations per solve)", bs[:iters] / max(1, bs[:solves] - bs[:entry])) : "")
     BA.enable_timers!(false)
+    if haskey(ENV, "BAM_RGPROF") && !isempty(BA._TBUILD)      # per-table host build durations (BAM_RGPROF=1): mean / max seconds per (level, table)
+        g = Dict{Tuple{Int,Symbol},Vector{Float64}}()
+        for (nm, l, t0, t1) in BA._TBUILD; push!(get!(Vector{Float64}, g, (l, nm)), t1 - t0); end
+        rows = sort(collect(g); by = kv -> -maximum(kv[2]))[1:min(end, 24)]
+        say("table builds (level table: n, mean, max seconds):\n", join([@sprintf("  L%d %-6s %3d  %.3f  %.3f", k[1], k[2], length(v), mean(v), maximum(v)) for (k, v) in rows], "\n"))
+    end
     io = IOBuffer(); BA.timer_report(; io); trep = String(take!(io)); say("phase timers over $NT steps:\n", trep)
     ins = BA.instrumentation(); io = IOBuffer(); BA.instrumentation_report(ins; nsteps = NT, io); say(String(take!(io)))
     summary["timers"] = Dict(string(p, "_L", l) => v / NT for ((p, l), v) in BA._TIMERS)
