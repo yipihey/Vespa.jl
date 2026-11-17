@@ -194,6 +194,9 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
         sh = (hz.Wq .- Wn) ./ L
         shift_particles!(parts, sh)
     end
+    if get(_PSORT, hz, nothing) !== nothing           # ADR-0009 S2 (opt-in): particles sorted by owner block at the final positions
+        _ts = _tic(be); psort!(hz); _toc(be, :hz_psort, 0, _ts)
+    end
     hz.Wq .= Wn; hz.xcq .= xwin; hz.pf .= pwin; hz.D = D
     dyn === nothing || (dyn.xtab .= collect(Float64.(xcq)))
     hz.W .= hz.q_c .+ Wn; hz.xc .= hz.q_c .+ collect(Float64.(xwin))                     # absolute: bookkeeping only
@@ -516,7 +519,7 @@ function set_time_bins!(hz::HybridZoom, bins::AbstractVector{<:Integer})
     length(bins) == length(hz.parts.px) || error("set_time_bins!: one bin per particle")
     all(b -> 0 <= b <= 7, bins) || error("set_time_bins!: bins are 0 … 7")
     bmax = maximum(bins; init = 0)
-    _TIMEBINS[hz] = (bin = to_device(hz.hier.be, UInt8.(bins), UInt8), bmax = Int(bmax), n0 = hz.nstep,
+    _TIMEBINS[hz] = (bin = to_device(hz.hier.be, UInt8.(_slot_host(hz, collect(bins))), UInt8), bmax = Int(bmax), n0 = hz.nstep,
                      amid = zeros(Float64, 8), astart = zeros(Float64, 8), counts = [count(==(b), bins) for b in 0:7])
     return _TIMEBINS[hz]
 end
@@ -602,8 +605,9 @@ end
 "Domain-fraction positions (Float64, 3-tuple): px (+ cx when the drift is compensated)."
 function _upos(hz::HybridZoom)
     _hz_check_bad!(hz)
-    P = hz.parts; u = (Float64.(to_host(P.px)), Float64.(to_host(P.py)), Float64.(to_host(P.pz)))
-    hasproperty(P, :cx) && (u = (u[1] .+ Float64.(to_host(P.cx)), u[2] .+ Float64.(to_host(P.cy)), u[3] .+ Float64.(to_host(P.cz))))
+    P = hz.parts; oh(a) = Float64.(_orig_host(hz, a))
+    u = (oh(P.px), oh(P.py), oh(P.pz))
+    hasproperty(P, :cx) && (u = (u[1] .+ oh(P.cx), u[2] .+ oh(P.cy), u[3] .+ oh(P.cz)))
     return u
 end
 
@@ -625,11 +629,11 @@ function hybrid_positions(hz::HybridZoom)
 end
 "Canonical momenta p − p_f (the peculiar part; `:frame` mode) or p (`:cells`), 3×n Float64 — no absolute number."
 function hybrid_momenta_rel(hz::HybridZoom)
-    v = (Float64.(to_host(hz.parts.vx)), Float64.(to_host(hz.parts.vy)), Float64.(to_host(hz.parts.vz)))
+    v = (Float64.(_orig_host(hz, hz.parts.vx)), Float64.(_orig_host(hz, hz.parts.vy)), Float64.(_orig_host(hz, hz.parts.vz)))
     return [v[c][j] * hz.L for c in 1:3, j in eachindex(v[1])]
 end
 "World canonical momenta p = a²dx/dt (3×n Float64)."
 function hybrid_momenta(hz::HybridZoom)
-    v = (Float64.(to_host(hz.parts.vx)), Float64.(to_host(hz.parts.vy)), Float64.(to_host(hz.parts.vz)))
+    v = (Float64.(_orig_host(hz, hz.parts.vx)), Float64.(_orig_host(hz, hz.parts.vy)), Float64.(_orig_host(hz, hz.parts.vz)))
     return [v[c][j] * hz.L + (hz.mode === :frame ? hz.pf[c] : 0.0) for c in 1:3, j in eachindex(v[1])]
 end

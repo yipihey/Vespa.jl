@@ -43,7 +43,8 @@ function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = not
     be = hz.hier.be; L = hz.L; N = hz.N; n = length(tier)
     n == length(hz.ax) || error("set_tiers!: $n tiers for $(length(hz.ax)) particles")
     invalidate_mass_cache!(hz)
-    Vh = Float64.(to_host(hz.mass)) .* L^3                  # per-particle volume
+    mass_o = Float64.(_orig_host(hz, hz.mass))                  # original order
+    Vh = mass_o .* L^3                  # per-particle volume
     tr = collect(Int8.(tier))
     if block === nothing
         hf = any(==(0), tr) ? minimum(Vh[tr .== 0])^(1 / 3) : minimum(Vh)^(1 / 3)
@@ -56,7 +57,7 @@ function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = not
     else
         fi = drive isa AbstractVector{Bool} ? findall(drive) : collect(Int.(drive))
     end
-    isempty(fi) || (hz.fine_idx = to_device(be, Int32.(fi), Int32))
+    isempty(fi) || (hz.fine_idx = to_device(be, Int32.(_slots_of(hz, fi)), Int32))
     groups = TierGroup[]; ns_of_tier = Dict{Int,Int}()
     mass_main = copy(hz.mass)
     nsoft = 0
@@ -71,16 +72,17 @@ function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = not
                 push!(ox, Float32(i)); push!(oy, Float32(j)); push!(oz, Float32(k))
             end
             # offsets in box units depend on the particle's block: stored per unit block, scaled by blk/L at use through `scale` arrays
-            idxd = to_device(be, Int32.(ids), Int32)
-            ms = Float32.(repeat(Float64.(to_host(hz.mass))[ids] ./ ns3, inner = 1))   # per particle mass/ns³ (expanded below)
+            idxd = to_device(be, Int32.(_slots_of(hz, ids)), Int32)
+            ms = Float32.(repeat(mass_o[ids] ./ ns3, inner = 1))   # per particle mass/ns³ (expanded below)
             push!(groups, TierGroup(idxd, ns, to_device(be, ox, Float32), to_device(be, oy, Float32), to_device(be, oz, Float32),
                                     (to_device(be, Float32.(blk[ids] ./ L), Float32), to_device(be, ms, Float32))))
             for i in ids; ns_of_tier[Int(tr[i])] = ns; end
         end
         if nsoft > 0
-            mm = Float32.(Float64.(to_host(hz.mass)))
-            for g in groups, i in to_host(g.idx); mm[Int(i)] = 0.0f0; end
-            mass_main = to_device(be, mm, Float32)
+            mm = Float32.(mass_o)
+            idh = _ids_host(hz)
+            for g in groups, i in to_host(g.idx); mm[idh[Int(i)]] = 0.0f0; end      # g.idx are slots; mm is in original order
+            mass_main = to_device(be, _slot_host(hz, mm), Float32)
         end
     end
     _TIERS[hz] = ParticleTiers(tr, blk, soften, groups, mass_main, nsoft, ns_of_tier)
@@ -133,7 +135,7 @@ coarse fraction), and `nearest` coarse particle distance.  Use R_200, 2 R_200 an
 """
 function tier_contamination(hz::HybridZoom, radii; centre = (0.0, 0.0, 0.0), to::Symbol = :frame)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("tier_contamination: call set_tiers! first")
-    x = hybrid_positions_rel(hz; to); V = Float64.(to_host(hz.mass)) .* hz.L^3
+    x = hybrid_positions_rel(hz; to); V = Float64.(_orig_host(hz, hz.mass)) .* hz.L^3
     d = [sqrt((x[1, j] - centre[1])^2 + (x[2, j] - centre[2])^2 + (x[3, j] - centre[3])^2) for j in axes(x, 2)]
     co = tr.tier .> 0
     n_c = Int[]; n_t = Int[]; mf = Float64[]
@@ -154,7 +156,7 @@ function tier_refined_overlap(hz::HybridZoom; tier = nothing)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("tier_refined_overlap: call set_tiers! first")
     tr = tier === nothing ? tr : (tier = collect(Int8.(tier)),)
     hier = hz.hier; B = hier.B; nl = min(hz.amr_levels, length(hier.levels) - 1)
-    u = hcat([Float64.(to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+    u = hcat([Float64.(_orig_host(hz, getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
     fine = Int[]; coarse = Int[]; nt = Int(maximum(tr.tier)) + 1; by_tier = zeros(Int, nt, nl)
     for l in 1:nl
         lev = hier.levels[l+1]; ncell = hz.N * 2^l
@@ -195,7 +197,7 @@ function set_lattice_hole!(hz::HybridZoom, qrel::AbstractMatrix; keep_analytic::
     hz.mode === :frame || error("set_lattice_hole!: :frame mode only")
     be = hz.hier.be; L = hz.L; n = size(qrel, 2); n == length(hz.ax) || error("set_lattice_hole!: $n positions for $(length(hz.ax)) particles")
     dev(a) = to_device(be, Float32.(a), Float32)
-    qp = (px = dev(qrel[1, :] ./ L .+ 0.5), py = dev(qrel[2, :] ./ L .+ 0.5), pz = dev(qrel[3, :] ./ L .+ 0.5))
+    qp = (px = dev(_slot_host(hz, qrel[1, :] ./ L .+ 0.5)), py = dev(_slot_host(hz, qrel[2, :] ./ L .+ 0.5)), pz = dev(_slot_host(hz, qrel[3, :] ./ L .+ 0.5)))
     sh = hz.spec.shell
     sh0 = sh === nothing ? nothing : ShellData(sh.qrel, zero(sh.psi), sh.vw, sh.nS, sh.nord, nothing)
     z = () -> device_zeros(be, Float32, (hz.N^3,))
@@ -253,7 +255,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
     end
     p0 = hz.parts; m0 = hz.mass
     cache = Dict{Int,Any}()
-    pxh = Array(p0.px); pyh = Array(p0.py); pzh = Array(p0.pz)
+    pxh = _orig_host(hz, p0.px); pyh = _orig_host(hz, p0.py); pzh = _orig_host(hz, p0.pz)
     function sel(l)                       # particles driving the refinement of level l -> l+1: tiers with lj >= l+1
         get!(cache, l) do
             ids = findall(t -> lj[Int(t)+1] >= l + 1, rt)
@@ -264,7 +266,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
                 keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
                 any(keep) && (ids = ids[keep])
             end
-            ix = to_device(be, Int32.(ids), Int32)
+            ix = to_device(be, Int32.(_slots_of(hz, ids)), Int32)
             (parts = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix], vx = p0.vx[ix], vy = p0.vy[ix], vz = p0.vz[ix]), mass = m0[ix])
         end
     end

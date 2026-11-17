@@ -83,6 +83,8 @@ return hz, hier
 end
 t0 = time()
 hz, hier = build()
+# ADR-0009 S2: BENCH_PSORT=1 sorts the particles by owner block at every force evaluation; BENCH_MOVIE_ASYNC=1 makes the movie tap asynchronous
+get(ENV, "BENCH_PSORT", "0") == "1" && BA.enable_psort!(hz)
 if BA.memory_mode() === :stream
     plan = BA.stream_plan(hier; budget = 44 * 2.0^30, touches = :global)
     say("stream plan: ", plan.fits ? "everything fits (executor bypassed)" : "stream L$(plan.streamed)")
@@ -92,13 +94,14 @@ MW = nothing
 if MOVIE
     mv_ = ZoomMovie(); global MW = ZoomMovieWriter(joinpath(outdir, "movie_$(case)_$(tag)"), mv_, hier; eps_gas = 0.01, eps_dm = 0.05, mstep = 1, burst = 3,
                                                    axes = [3], box_length = L, length_unit = "comoving h^-1 Mpc")
+    get(ENV, "BENCH_MOVIE_ASYNC", "0") == "1" && BA.zoommovie_async!(MW)
     zoommovie_hybrid_attach!(MW, astart; every = 1, dlna = 0.0)
 end
 live() = [length(hier.levels[l+1].live) for l in 0:min(lmax, length(hier.levels) - 1)]
 say(@sprintf("setup %.1f s; %d particles; live blocks %s; GPU %.2f GiB", time() - t0, length(ic.V), string(live()), (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
 coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RL)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
 function core_state(hz)
-    px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev]))
+    px = Float64.(BA._orig_host(hz, hz.parts.px)[coreidx]); py = Float64.(BA._orig_host(hz, hz.parts.py)[coreidx]); pz = Float64.(BA._orig_host(hz, hz.parts.pz)[coreidx])
     cx, cy, cz = median(px), median(py), median(pz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     r10 = r[max(2, length(r) ÷ 10)]
