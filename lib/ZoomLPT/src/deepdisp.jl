@@ -12,7 +12,7 @@
 module DeepDisp
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
 using StreamFFT
-export use_engine!, with_engine, harmfit_eval, harm_basis, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
+export deepdisp_provider_ka, prolong_provider, use_engine!, with_engine, harmfit_eval, harm_basis, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
 
 # ---- GPU / out-of-core FFT backend (StreamFFT).  `ENGINE[] === nothing` = the original FFTW reference path (unchanged).
 const ENGINE = Ref{Any}(nothing)
@@ -482,27 +482,28 @@ function _deep_step(pr::DRes, plv::DLevel, lv::DLevel, L, c; pad=nothing, taper=
     hc = 2h
     ψc, Tc = poisson_all(plv.δ[fp...], hc; pad=p2 ÷ 2, filter)
     ψi, Ti = poisson_all(lv.δ, h; pad=p2, taper, filter)
-    Bpsi = Array{Float64,3}[pr.ψ[fp..., d] .- ψc[:, :, :, d] for d in 1:3]
-    BT = Array{Float64,3}[pr.T[fp..., q] .- Tc[:, :, :, q] for q in 1:6]
+    Bpsi, BT = @prof "host_B" (Array{Float64,3}[pr.ψ[fp..., d] .- ψc[:, :, :, d] for d in 1:3], Array{Float64,3}[pr.T[fp..., q] .- Tc[:, :, :, q] for q in 1:6])
     sring = clamp(round(Int, minimum(lv.n) / 8), 2, sring_max)
     Ndc = prod(fpn .+ p2); Ndf = prod(lv.n .+ 2p2)          # padded-domain cell counts (coarse: fp + 2 (p2/2); fine: n + 2 p2)
     ac = filter_B0 * sum(plv.δ[fp...]) / Ndc / 3; af = filter_B0 * sum(lv.δ) / Ndf / 3     # filter_B0 = B(k→0): the removed k=0 mode of the filtered source (P7a)
-    EψH, ETH = harmfit_eval(Bpsi, BT, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit, r1, r2, ac, af)
+    EψH, ETH = @prof "harmfit1" harmfit_eval(Bpsi, BT, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit, r1, r2, ac, af)
     Ev = vcat(ETH, EψH)               # 6 T comps then 3 psi comps
     Tf = similar(Ti); ψn = similar(ψi)
+    @prof "host_TfS" begin
     for q in 1:6; Tf[:, :, :, q] .= Ti[:, :, :, q] .+ Ev[q]; end
     S = Sfun(Tf)
+    end
     # 2LPT: the source is tapered over `sring` fine cells at the patch edge (T_f is unreliable there and the footprint integral of S is a boundary term);
     # the coarse level is subtracted with the identically tapered (block-averaged) window
-    wf = edgewin(lv.n, sring); wc = blockavg(wf)
+    wf, wc = @prof "host_win" (w_ = edgewin(lv.n, sring); (w_, blockavg(w_)))
     ψ2i = poisson_all(S .* wf, h; pad=p2, taper, want=:psi, scale=3 / 14)[1]
     ψ2c = poisson_all(pr.S[fp...] .* wc, hc; pad=p2 ÷ 2, want=:psi, scale=3 / 14)[1]
-    B2 = Array{Float64,3}[pr.ψ2[fp..., d] .- ψ2c[:, :, :, d] for d in 1:3]
+    B2 = @prof "host_B" Array{Float64,3}[pr.ψ2[fp..., d] .- ψ2c[:, :, :, d] for d in 1:3]
     smin = minimum(fpn) / 2; rfit2 = min(rfit, 1 - sring / (2 * smin) - 0.05)
     ac2 = (3 / 14) * sum(pr.S[fp...] .* wc) / Ndc / 3; af2 = (3 / 14) * sum(S .* wf) / Ndf / 3
-    Ev2 = harmfit_eval(B2, nothing, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit=rfit2, r1=min(r1, rfit2 - 0.15), r2=rfit2, ac=ac2, af=af2)[1]
+    Ev2 = @prof "harmfit2" harmfit_eval(B2, nothing, fpn, cs, lv.start, lv.n, hc; D=hdeg, rfit=rfit2, r1=min(r1, rfit2 - 0.15), r2=rfit2, ac=ac2, af=af2)[1]
     ψ2n = similar(ψ2i)
-    for d in 1:3
+    @prof "host_combine" for d in 1:3
         ψn[:, :, :, d] .= ψi[:, :, :, d] .+ Ev[6+d]
         ψ2n[:, :, :, d] .= ψ2i[:, :, :, d] .+ Ev2[d]
     end
@@ -557,4 +558,5 @@ function deepdisp_provider(; order=2, filter=nothing, engine=nothing, kw...)
       end
     end
 end
+include("deepdisp_ka.jl")
 end # module

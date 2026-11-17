@@ -1,0 +1,544 @@
+# deepdisp_ka.jl — IC-fast (docs/zoomlpt/reports/IC_fast.md): the DeepDisp level step (`_deep_step`, P1d) with every per-cell operation in
+# KernelAbstractions kernels and the level chain resident on the device.  Included inside `module DeepDisp`.
+#
+# One source, two backends: `backend = KA.CPU()` with Float64 arrays is the parity oracle against the original `_deep_step` (same formulation,
+# round-off only); with CUDA (CuArray, `CUDABackend()`) the fields are Float32 on the device (A6000: FP64 = 1/64 of FP32) and the FFTs are CUFFT
+# Float32 as in the StreamFFT path.  Float64 is kept where it matters: the harmonic least squares (host, unchanged, from a strided subsample of
+# the data), the harmonic evaluation (the separable contraction is done on the host to an (n1, n2, D+2) slab in Float64, the last axis and the
+# blend are a Float64 kernel), all sums (ac, af, Float64 accumulation), and the frame V (host Float64).
+#
+# What the chain keeps between levels: only the CHILD FOOTPRINT block of ψ, T, ψ2, S and δ of the parent (1/8 of the child volume), so the
+# device holds one level at a time; the level's own ψ (and ψ2) are copied to the host as the provider's output.
+#
+# Order-1 chains (the filtered growth components) skip ψ2/S entirely (nothing uses them), and the last level of an order-1 chain skips T.
+
+using KernelAbstractions
+const KA = KernelAbstractions
+
+# ------------------------------------------------------------------------------------------------- kernels
+@kernel function _embed_k!(xp, @Const(src), o1::Int, o2::Int, o3::Int, @Const(wx), @Const(wy), @Const(wz))
+    i, j, k = @index(Global, NTuple)
+    @inbounds xp[i+o1, j+o2, k+o3] = src[i, j, k] * (wx[i] * wy[j] * wz[k])
+end
+
+# filter table: B(k) tabulated at u = log k on a uniform grid (u0, du, nt); linear interpolation (B smooth in log k: error ~ du^2 |B''|/8 ~ 1e-10 for nt = 2^20)
+@inline function _ftab(ft, u0, du, nt, k)
+    u = (log(k) - u0) / du
+    u <= 0 && return @inbounds Float64(ft[1])
+    u >= nt - 1 && return @inbounds Float64(ft[nt])
+    i0 = unsafe_trunc(Int, u); t = u - i0
+    return @inbounds (1 - t) * Float64(ft[i0+1]) + t * Float64(ft[i0+2])
+end
+@inline _sfreq(i, N) = (f = i - 1; f <= N ÷ 2 ? f : f - N)          # signed frequency, Nyquist counted positive
+@inline _isnyq(f, N) = iseven(N) && f == N ÷ 2
+
+# Y = X * M(k) / prod(P) ; kind 1 = grad_a (coef i k_a / k^2), 2 = tide_ab (coef k_a k_b / k^2); zeronyq: odd factors vanish on Nyquist planes
+@kernel function _kmul_k!(Y, @Const(X), P1::Int, P2::Int, P3::Int, kind::Int, a::Int, b::Int, coef::Float64, h::Float64,
+                          usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int)
+    i, j, k = @index(Global, NTuple)
+    f1 = i - 1; f2 = _sfreq(j, P2); f3 = _sfreq(k, P3)
+    k1 = 2π * f1 / (P1 * h); k2 = 2π * f2 / (P2 * h); k3 = 2π * f3 / (P3 * h)
+    kk = k1 * k1 + k2 * k2 + k3 * k3
+    fac = 0.0
+    if kk > 0
+        g = coef / (kk * (Float64(P1) * P2 * P3))
+        usef && (g *= _ftab(ft, u0, du, nt, sqrt(kk)))
+        ka = a == 1 ? k1 : a == 2 ? k2 : k3
+        fa = a == 1 ? f1 : a == 2 ? f2 : f3; Pa = a == 1 ? P1 : a == 2 ? P2 : P3
+        if kind == 1
+            fac = _isnyq(fa, Pa) ? 0.0 : g * ka
+        else
+            kb = b == 1 ? k1 : b == 2 ? k2 : k3
+            fb = b == 1 ? f1 : b == 2 ? f2 : f3; Pb = b == 1 ? P1 : b == 2 ? P2 : P3
+            fac = (a != b && (_isnyq(fa, Pa) || _isnyq(fb, Pb))) ? 0.0 : g * ka * kb
+        end
+    end
+    @inbounds x = X[i, j, k]
+    TT = typeof(real(x))
+    @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * TT(fac), real(x) * TT(fac)) : x * TT(fac)      # i * fac * x for grad
+end
+
+@kernel function _crop_k!(dest, @Const(r), o1::Int, o2::Int, o3::Int, alpha::Float64, acc::Bool)
+    i, j, k = @index(Global, NTuple)
+    TT = eltype(dest)
+    @inbounds v = TT(alpha) * r[i+o1, j+o2, k+o3]
+    @inbounds dest[i, j, k] = acc ? dest[i, j, k] + v : v
+end
+
+# fine evaluation of the fitted harmonic field + order-4 interpolation of the footprint data, blended: dest += wb (H + af-term) + (1 - wb) I
+@kernel function _fine_eval_k!(dest, @Const(A2), @Const(Fz), D1::Int, @Const(ux), @Const(uy), @Const(uz), r1::Float64, r2::Float64,
+                               afs::Float64, afc::Float64, ad::Int, @Const(xc1), @Const(xc2), @Const(xc3),
+                               @Const(B), @Const(lx), @Const(ly), @Const(lz), @Const(wx), @Const(wy), @Const(wz))
+    i, j, k = @index(Global, NTuple)
+    r = sqrt(Float64(ux[i])^2 + Float64(uy[j])^2 + Float64(uz[k])^2)
+    wb = r <= r1 ? 1.0 : r >= r2 ? 0.0 : cos(π / 2 * (r - r1) / (r2 - r1))^2
+    v = 0.0
+    if wb > 0
+        H = 0.0
+        for c in 1:D1
+            @inbounds H += A2[i, j, c] * Fz[k, c]
+        end
+        xa = ad == 1 ? xc1[i] : ad == 2 ? xc2[j] : ad == 3 ? xc3[k] : 0.0
+        v += wb * (H + afs + afc * xa)
+    end
+    if wb < 1
+        s = 0.0
+        @inbounds bx = lx[i]; by = ly[j]; bz = lz[k]
+        for c in 0:3
+            @inbounds wzc = wz[c+1, k]
+            for bb in 0:3
+                @inbounds wyz = wy[bb+1, j] * wzc
+                for aa in 0:3
+                    @inbounds s += wx[aa+1, i] * wyz * Float64(B[bx+aa, by+bb, bz+c])
+                end
+            end
+        end
+        v += (1 - wb) * s
+    end
+    TT = eltype(dest)
+    @inbounds dest[i, j, k] += TT(v)
+end
+
+# S = (tr T)^2 - tr T^2 (Float64 arithmetic) and the edge-windowed source Sw = S * wx wy wz
+@kernel function _S_k!(S, Sw, @Const(T1), @Const(T2), @Const(T3), @Const(T4), @Const(T5), @Const(T6), @Const(wx), @Const(wy), @Const(wz))
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        t1 = Float64(T1[i, j, k]); t2 = Float64(T2[i, j, k]); t3 = Float64(T3[i, j, k]); t4 = Float64(T4[i, j, k]); t5 = Float64(T5[i, j, k]); t6 = Float64(T6[i, j, k])
+        t = t1 + t2 + t3
+        s = t * t - (t1 * t1 + t2 * t2 + t3 * t3 + 2 * (t4 * t4 + t5 * t5 + t6 * t6))
+        TT = eltype(S)
+        S[i, j, k] = TT(s); Sw[i, j, k] = TT(s * (Float64(wx[i]) * wy[j] * wz[k]))
+    end
+end
+@kernel function _win_k!(out, @Const(A), @Const(wx), @Const(wy), @Const(wz))
+    i, j, k = @index(Global, NTuple)
+    @inbounds out[i, j, k] = A[i, j, k] * (wx[i] * wy[j] * wz[k])
+end
+
+_launch!(kern, be, ndr, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
+
+# ------------------------------------------------------------------------------------------------- workspace: FFT plans + buffers per padded grid P
+mutable struct KAWork
+    backend::Any; T::DataType
+    cache::Dict{Any,Any}           # P => (; xp, X, Y, pf, pb)
+    prof::Dict{String,Float64}
+end
+KAWork(backend, ::Type{T}) where {T} = KAWork(backend, T, Dict{Any,Any}(), Dict{String,Float64}())
+_dev(w::KAWork, A::AbstractArray) = (B = KA.allocate(w.backend, eltype(A), size(A)...); copyto!(B, A); B)
+_devT(w::KAWork, A::AbstractArray) = _dev(w, w.T.(A))
+function _work(w::KAWork, P::NTuple{3,Int})
+    haskey(w.cache, P) && return w.cache[P]
+    length(w.cache) >= 2 && _ka_release!(w)          # at most two grids (coarse P/2 and fine P of one level) resident
+    T = w.T; be = w.backend
+    xp = KA.zeros(be, T, P...); X = KA.allocate(be, Complex{T}, P[1] ÷ 2 + 1, P[2], P[3]); Y = similar(X)
+    pf = plan_rfft(xp); pb = plan_brfft(Y, P[1])
+    ent = (; xp, X, Y, pf, pb); w.cache[P] = ent
+    return ent
+end
+_free!(a) = (a === nothing || finalize(a); nothing)          # CuArray: frees now (its finalizer is unsafe_free!); Array: no-op
+function _ka_release!(w::KAWork)
+    for (_, e) in w.cache
+        for a in (e.xp, e.X, e.Y); _free!(a); end
+    end
+    empty!(w.cache); GC.gc(false)
+    return w
+end
+macro kprof(w, name, ex)
+    quote
+        local _w = $(esc(w)); KA.synchronize(_w.backend); local t0 = time_ns(); local r = $(esc(ex)); KA.synchronize(_w.backend)
+        _w.prof[$(esc(name))] = get(_w.prof, $(esc(name)), 0.0) + (time_ns() - t0) * 1e-9; r
+    end
+end
+
+"filter table on the device: u = log k from the box fundamental of the smallest h to the largest |k| (sqrt(3) pi / h_min); `nothing` -> no filter"
+function _filter_table(w::KAWork, filter, kmin, kmax; nt=1 << 20)
+    filter === nothing && return (false, KA.zeros(w.backend, Float64, 2), 0.0, 1.0, 2, nothing)
+    u0 = log(kmin) - 1e-6; u1 = log(kmax) + 1e-6; du = (u1 - u0) / (nt - 1)
+    ft = [Float64(filter(exp(u0 + (i - 1) * du))) for i in 1:nt]
+    return (true, _dev(w, ft), u0, du, nt, filter)
+end
+
+# _iso_ka!(w, outs, src, pad, h; win = nothing, ftab)
+# Zero-padded spectral solve of lap phi = src (device array, size n) on the grid P = n + 2 pad, cell size h.  `outs` = vector of (dest, kind, a, b, coef, alpha, acc):
+# dest (device n-array view) = (acc ? dest : 0) + alpha * IFFT[ M_kind,a,b,coef(k) FFT(src) ].  `win` = per-axis weight vectors multiplying src (taper / edge window).
+"device bytes of a resident padded solve on grid P (real buffer + two half spectra + CUFFT work area)"
+_iso_bytes(T, P) = (sizeof(T) * prod(P) + 3 * 2 * sizeof(T) * (P[1] ÷ 2 + 1) * P[2] * P[3])
+"device byte budget for one resident padded solve (env DEEPDISP_KA_FFT_GIB, default 24); larger grids go through the StreamFFT engine (out-of-core Path B)"
+const KA_FFT_BUDGET = Ref{Float64}(parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB", "24")) * 2^30)
+function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
+    be = w.backend; n = size(src); P = n .+ 2pad
+    if !(be isa KA.CPU) && _iso_bytes(w.T, P) > KA_FFT_BUDGET[]
+        return @kprof w "iso_host" _iso_host!(w, outs, src, pad, h; win, filter=ftab[6])
+    end
+    ws = _work(w, P)
+    @kprof w "ka_embed" begin
+        fill!(ws.xp, zero(w.T))
+        wx, wy, wz = win === nothing ? (_ones(w, n[1]), _ones(w, n[2]), _ones(w, n[3])) : win
+        _launch!(_embed_k!, be, n, ws.xp, src, pad, pad, pad, wx, wy, wz)
+    end
+    @kprof w "ka_fft" mul!(ws.X, ws.pf, ws.xp)
+    usef, ft, u0, du, nt = ftab[1:5]
+    for (dest, kind, a, b, coef, alpha, acc) in outs
+        @kprof w "ka_kmul" _launch!(_kmul_k!, be, size(ws.X), ws.Y, ws.X, P[1], P[2], P[3], kind, a, b, Float64(coef), h, usef, ft, u0, du, nt)
+        @kprof w "ka_fft" mul!(ws.xp, ws.pb, ws.Y)
+        @kprof w "ka_crop" _launch!(_crop_k!, be, n, dest, ws.xp, pad, pad, pad, Float64(alpha), acc)
+    end
+    return nothing
+end
+"the same solve through the active StreamFFT engine (`use_engine!`) with host Float64 arrays: for padded grids beyond the device budget (level 27: 1584^3)"
+function _iso_host!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, filter=nothing)
+    eng = ENGINE[]; eng === nothing && error("_iso_host!: no StreamFFT engine (DeepDisp.use_engine!)")
+    _ka_release!(w)
+    n = size(src); P = n .+ 2pad
+    sh = Array{Float64}(Array(src))
+    if win !== nothing
+        wh = map(v -> Array{Float64}(Array(v)), win)
+        sh .*= reshape(wh[1], :, 1, 1) .* reshape(wh[2], 1, :, 1) .* reshape(wh[3], 1, 1, :)
+    end
+    for grp in Iterators.partition(outs, 3)                        # host outputs in groups of three (Float64 n^3 each)
+        hd = [zeros(n...) for _ in grp]
+        hout = [StreamFFT.Out(hd[i]; mult=(o[2] == 1 ? StreamFFT.Mult(:grad, o[3]; coef=o[5], zeronyq=true) : StreamFFT.Mult(:tide, o[3], o[4]; coef=o[5], zeronyq=true)), off=(pad, pad, pad))
+                for (i, o) in enumerate(grp)]
+        StreamFFT.spectral_apply!(eng, sh, hout; P, off=(pad, pad, pad), h, filter)
+        for (i, (dest, kind, a, b, coef, alpha, acc)) in enumerate(grp)
+            d = _devT(w, hd[i]); TT = w.T
+            acc ? (dest .+= TT(alpha) .* d) : (dest .= TT(alpha) .* d)
+            _free!(d)
+        end
+    end
+    return nothing
+end
+const _ONES = Dict{Any,Any}()
+_ones(w::KAWork, m) = get!(() -> KA.ones(w.backend, Float64, m), _ONES, (w.backend, m))
+
+const _TPAIRS = ((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3))
+_psi_outs(dest, coef, alpha, acc) = [(view(dest, :, :, :, d), 1, d, 0, coef, alpha, acc) for d in 1:3]
+_T_outs(dest, alpha, acc) = [(view(dest, :, :, :, q), 2, _TPAIRS[q][1], _TPAIRS[q][2], 1.0, alpha, acc) for q in 1:6]
+
+# ------------------------------------------------------------------------------------------------- harmonic fit, host part (mirrors the FASTFIT branch of `harmfit_eval`)
+"""
+    _harm_coefs(Bs, BTs, fpn, hc; D, rfit, nfit, ac) -> (; q, hb, sigma, cen, s)
+`Bs` (3) / `BTs` (6 or nothing) = the footprint data SUBSAMPLED on the fit grid `cells = 1:st:fpn` (Float64 host arrays); same least squares as `harmfit_eval`.
+"""
+function _harm_coefs(Bs, BTs, fpn, hc; D=16, rfit=0.9, nfit=28, ac=0.0)
+    hb = harm_basis(D + 1)
+    cen = ntuple(d -> fpn[d] / 2, 3); s = minimum(fpn) / 2; sigma = s * hc
+    st = ntuple(d -> max(1, round(Int, fpn[d] / nfit)), 3)
+    cells = ntuple(d -> collect(1:st[d]:fpn[d]), 3)
+    ug = ntuple(d -> [((j - 0.5) - cen[d]) / s for j in cells[d]], 3)
+    Fg = ntuple(d -> phimat(ug[d], D + 1), 3)
+    mask = [sqrt(ug[1][i]^2 + ug[2][j]^2 + ug[3][k]^2) < rfit for i in eachindex(ug[1]), j in eachindex(ug[2]), k in eachindex(ug[3])]
+    if ac != 0.0
+        Bs = [Bs[d] .+ ac * hc .* reshape([(j - 0.5 - cen[d]) for j in cells[d]], ntuple(k -> k == d ? length(cells[d]) : 1, 3)) for d in 1:3]
+        BTs === nothing || (BTs = copy(BTs); for q in 1:3; BTs[q] = BTs[q] .- ac; end)
+    end
+    Z = hb.Z; nz = size(Z, 2); ops(i) = i == 1 ? hb.Dx : i == 2 ? hb.Dy : hb.Dz
+    npt = count(mask); 3 * npt >= nz || error("_harm_coefs: fit grid too small")
+    wpsi = 1 / (sqrt(mean(sum(abs2, B[mask]) for B in Bs)) + 1e-300)
+    wT = BTs === nothing ? 0.0 : 1 / (sqrt(mean(sum(abs2, B[mask]) for B in BTs)) + 1e-300)
+    ckey = (D, fpn, st); midx = findall(vec(mask))
+    ent = get!(_QR_CACHE, (ckey, rfit, BTs === nothing)) do
+        blk(kind, q) = begin
+            Gf = get!(_DESIGN_CACHE, (ckey, kind, q)) do
+                Dm0 = kind == :psi ? ops(q) * Z : -(ops(_TPAIRS[q][1]) * ops(_TPAIRS[q][2]) * Z)
+                _design_grid(hb, Dm0, Fg)
+            end
+            Gf[midx, :]
+        end
+        F1 = qr!(vcat([blk(:psi, q) for q in 1:3]...))
+        F2 = BTs === nothing ? nothing : qr!(vcat([blk(:T, q) for q in 1:6]...))
+        empty!(_DESIGN_CACHE)
+        (; F1, R1=F1.R, F2, R2=F2 === nothing ? nothing : F2.R)
+    end
+    length(_QR_CACHE) > 40 && empty!(_QR_CACHE)
+    y1 = vcat([vec(Bs[q][mask]) for q in 1:3]...); z1 = (lmul!(ent.F1.Q', y1); y1[1:nz]); w1 = wpsi / sigma
+    c = if BTs === nothing
+        qr(w1 .* ent.R1, ColumnNorm()) \ (wpsi .* z1)
+    else
+        y2 = vcat([vec(BTs[q][mask]) for q in 1:6]...); z2 = (lmul!(ent.F2.Q', y2); y2[1:nz]); w2 = wT / sigma^2
+        qr(vcat(w1 .* ent.R1, w2 .* ent.R2), ColumnNorm()) \ vcat(wpsi .* z1, wT .* z2)
+    end
+    return (; q=Z * c, hb, sigma, cen, s, cells)
+end
+
+"host: (n1, n2, D1) slab A2[i,j,c] = sum_ab Fx[i,a] Fy[j,b] C[a,b,c] of the coefficient tensor C (the separable evaluation without its last axis)"
+function _slab(C::Array{Float64,3}, Fx, Fy)
+    D1 = size(C, 1); n1 = size(Fx, 1); n2 = size(Fy, 1)
+    A1 = reshape(Fx * reshape(C, D1, D1 * D1), n1, D1, D1)          # [i, b, c]
+    A2 = Array{Float64}(undef, n1, n2, D1)
+    Threads.@threads for c in 1:D1
+        @views mul!(A2[:, :, c], A1[:, :, c], transpose(Fy))
+    end
+    return A2
+end
+
+"interpolation of `interp_mat` in banded form: (lo (1-based), w (4 x nf))"
+function _band4(W)
+    nf = size(W, 1); lo = zeros(Int, nf); wt = zeros(4, nf)
+    for i in 1:nf
+        l = findfirst(!iszero, view(W, i, :)); lo[i] = l
+        for a in 0:3; l + a <= size(W, 2) && (wt[a+1, i] = W[i, l+a]); end
+    end
+    return lo, wt
+end
+
+"""
+    _fit_eval_ka!(w, dests, B, BTk, fpn, cstart, fstart, fn, hc; comps, D, rfit, r1, r2, nfit, ac, af)
+Device version of `harmfit_eval` + the `Ev` addition: `B` (fpn..., 3) and `BT` (fpn..., 6 or nothing) device footprint data; `dests[c]` (device n-arrays) get
+`+= blend(H_c - af-terms, I_c)` for the components `comps` (indices into 1..9 = psi 1..3, T 1..6).
+"""
+function _fit_eval_ka!(w::KAWork, dpsi, dT, B, BT, fpn, cstart, fstart, fn, hc; D=16, rfit=0.9, r1=0.7, r2=0.9, nfit=28, ac=0.0, af=0.0)
+    be = w.backend
+    st = ntuple(d -> max(1, round(Int, fpn[d] / nfit)), 3); cells = ntuple(d -> 1:st[d]:fpn[d], 3)
+    Bs, BTs = @kprof w "fit_sample" begin
+        Bh = Array{Float64}(Array(B[cells..., :])); BTh = BT === nothing ? nothing : Array{Float64}(Array(BT[cells..., :]))
+        ([Bh[:, :, :, d] for d in 1:3], BTh === nothing ? nothing : [BTh[:, :, :, q] for q in 1:6])
+    end
+    hf = @kprof w "fit_lsq" _harm_coefs(Bs, BTs, fpn, hc; D, rfit, nfit, ac)
+    hb = hf.hb; q = hf.q; sigma = hf.sigma; cen = hf.cen; s = hf.s; ops(i) = i == 1 ? hb.Dx : i == 2 ? hb.Dy : hb.Dz
+    @kprof w "fit_eval" begin
+        uf = ntuple(d -> [(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) / s for i in 0:fn[d]-1], 3)
+        xc = ntuple(d -> [(((fstart[d] + i + 0.5) / 2 - cstart[d]) - cen[d]) for i in 0:fn[d]-1], 3)
+        Ff = ntuple(d -> phimat(uf[d], D + 1), 3)
+        fpl = DLevel(0, ntuple(d -> cstart[d], 3), fpn, zeros(0, 0, 0)); fl = DLevel(0, fstart, fn, zeros(0, 0, 0))
+        Wm = interp_mats(fl, fpl, 4); bands = map(_band4, Wm)
+        dux, duy, duz = _dev(w, uf[1]), _dev(w, uf[2]), _dev(w, uf[3]); dxc = map(v -> _dev(w, v), xc); dFz = _dev(w, Ff[3])
+        dl = map(b -> _dev(w, b[1]), bands); dw = map(b -> _dev(w, b[2]), bands)
+        jobs = Any[]
+        dpsi === nothing || for d in 1:3
+            push!(jobs, (view(dpsi, :, :, :, d), ops(d) * q ./ sigma, -af * hc, d, view(B, :, :, :, d)))      # psi: H - af hc x_d
+        end
+        dT === nothing || for qq in 1:6
+            a, b = _TPAIRS[qq]
+            push!(jobs, (view(dT, :, :, :, qq), -(ops(a) * ops(b) * q) ./ sigma^2, qq <= 3 ? af : 0.0, 0, view(BT, :, :, :, qq)))   # T: H + af delta_ab
+        end
+        for (dst, coef, afv, ad, src) in jobs
+            A2 = _dev(w, _slab(_tensor(hb, coef), Ff[1], Ff[2]))
+            afs, afc = ad == 0 ? (afv, 0.0) : (0.0, afv)
+            _launch!(_fine_eval_k!, be, fn, dst, A2, dFz, hb.D + 1, dux, duy, duz, r1, r2, afs, afc, ad, dxc[1], dxc[2], dxc[3],
+                     src, dl[1], dl[2], dl[3], dw[1], dw[2], dw[3])
+            KA.synchronize(be); _free!(A2)
+        end
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------------------------- one level
+"device state carried to the child: footprint blocks (fpn..., k) of the parent fields and the parent delta, + frame"
+struct KAState
+    l::Int; start::NTuple{3,Int64}; n::NTuple{3,Int}
+    fpψ::Any; fpT::Any; fpψ2::Any; fpS::Any; fpδ::Any     # child footprint blocks (device) or nothing at the last level
+    sumδfp::Float64                                       # Float64 sum of the parent delta over the child footprint (host, exact)
+    V::Vector{Float64}; V2::Vector{Float64}
+end
+
+function _fpblocks(w, lv_n, lv_start, child, ψ, T, ψ2, S, δhost)
+    child === nothing && return (nothing, nothing, nothing, nothing, nothing, 0.0)
+    lo = ntuple(d -> Int(child.start[d] ÷ 2 - lv_start[d]), 3); hi = ntuple(d -> lo[d] + child.n[d] ÷ 2, 3)
+    (all(lo .>= 0) && all(hi .<= lv_n) && all(iseven.(child.start)) && all(iseven.(child.n))) || error("level $(child.l): footprint outside parent or odd start/size")
+    fp = ntuple(d -> lo[d]+1:hi[d], 3)
+    cp(A) = A === nothing ? nothing : copy(view(A, fp..., :))
+    δfp = view(δhost, fp...)
+    return (cp(ψ), cp(T), cp(ψ2), cp(S), _devT(w, δfp), sum(δfp))
+end
+
+"""
+    ka_level!(w, pr, lv, child, L, c; order, filter, ftab, last, hdeg, rfit, r1, r2, sring_max, padfrac, filter_B0) -> (state, ψ_host, ψ2_host)
+One `_deep_step` on the device.  `pr` = the parent's KAState (footprint blocks), `lv` = DLevel (host Float64 delta, stored frame), `child` = the next DLevel (layout only) or nothing.
+"""
+function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true)
+    be = w.backend; T = w.T
+    h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = 2 * (p ÷ 2); hc = 2h
+    fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
+    needT = order >= 2 || child !== nothing
+    n = lv.n
+    δ = @kprof w "upload" _devT(w, lv.δ)
+    sumδ = sum(lv.δ)
+    # iso solves: coarse (footprint data -> B = parent - iso_c) and fine (written straight into the level fields)
+    B = pr.fpψ; BT = pr.fpT
+    @kprof w "iso" begin
+        _iso_ka!(w, vcat(_psi_outs(B, 1.0, -1.0, true), _T_outs(BT, -1.0, true)), pr.fpδ, p2 ÷ 2, hc; ftab)
+    end
+    ψ = KA.allocate(be, T, n..., 3); Tf = needT ? KA.allocate(be, T, n..., 6) : nothing
+    @kprof w "iso" _iso_ka!(w, vcat(_psi_outs(ψ, 1.0, 1.0, false), needT ? _T_outs(Tf, 1.0, false) : Any[]), δ, p2, h; ftab)
+    Ndc = prod(fpn .+ p2); Ndf = prod(n .+ 2p2)
+    ac = filter_B0 * pr.sumδfp / Ndc / 3; af = filter_B0 * sumδ / Ndf / 3
+    _fit_eval_ka!(w, ψ, Tf, B, BT, fpn, cs, lv.start, n, hc; D=hdeg, rfit, r1, r2, ac, af)
+    _free!(δ); _free!(B); _free!(BT)
+    ψ2 = nothing; S = nothing; V2n = zeros(3)
+    if order >= 2
+        sring = clamp(round(Int, minimum(n) / 8), 2, sring_max)
+        w1 = ntuple(d -> [sin(π / 2 * min(1.0, (min(i, n[d] - 1 - i) + 0.5) / sring))^2 for i in 0:n[d]-1], 3)
+        wc1 = ntuple(d -> (v = w1[d]; [(v[2i-1] + v[2i]) / 2 for i in 1:n[d]÷2]), 3)
+        dw = map(v -> _dev(w, v), w1); dwc = map(v -> _dev(w, v), wc1)
+        S = KA.allocate(be, T, n..., 1); Sw = KA.allocate(be, T, n...)
+        @kprof w "S" _launch!(_S_k!, be, n, view(S, :, :, :, 1), Sw, ntuple(q -> view(Tf, :, :, :, q), 6)..., dw...)
+        Swc = similar(pr.fpS, fpn...)
+        _launch!(_win_k!, be, fpn, Swc, view(pr.fpS, :, :, :, 1), dwc...)
+        sumSw = @kprof w "sums" mapreduce(Float64, +, Sw); sumSwc = mapreduce(Float64, +, Swc)
+        ψ2 = KA.allocate(be, T, n..., 3)
+        B2 = pr.fpψ2
+        @kprof w "iso" begin
+            _iso_ka!(w, _psi_outs(ψ2, 3 / 14, 1.0, false), Sw, p2, h; ftab=_NOFILT(w))
+            _iso_ka!(w, _psi_outs(B2, 3 / 14, -1.0, true), Swc, p2 ÷ 2, hc; ftab=_NOFILT(w))
+        end
+        _free!(Sw); _free!(Swc)
+        smin = minimum(fpn) / 2; rfit2 = min(rfit, 1 - sring / (2 * smin) - 0.05)
+        ac2 = (3 / 14) * sumSwc / Ndc / 3; af2 = (3 / 14) * sumSw / Ndf / 3
+        _fit_eval_ka!(w, ψ2, nothing, B2, nothing, fpn, cs, lv.start, n, hc; D=hdeg, rfit=rfit2, r1=min(r1, rfit2 - 0.15), r2=rfit2, ac=ac2, af=af2)
+        _free!(B2)
+        V2n = Float64.(Array(ψ2[c..., :]))
+        for d in 1:3; view(ψ2, :, :, :, d) .-= T(V2n[d]); end
+    end
+    all(1 .<= c .<= n) || error("reference cell outside level $(lv.l)")
+    Vn = Float64.(Array(ψ[c..., :]))
+    for d in 1:3; view(ψ, :, :, :, d) .-= T(Vn[d]); end
+    _free!(pr.fpS); _free!(pr.fpδ)
+    blk = @kprof w "fpblocks" _fpblocks(w, n, lv.start, child, ψ, Tf, ψ2, S, lv.δ)
+    ψh, ψ2h = @kprof w "download" (out_psi1 ? Array{Float64}(Array(ψ)) : nothing, ψ2 === nothing ? nothing : Array{Float64}(Array(ψ2)))
+    for a in (ψ, Tf, ψ2, S); _free!(a); end
+    st = KAState(lv.l, lv.start, n, blk[1:5]..., blk[6], pr.V .+ Vn, pr.V2 .+ V2n)
+    return st, ψh, ψ2h
+end
+const _NOFILT_C = Dict{Any,Any}()
+_NOFILT(w::KAWork) = get!(() -> _filter_table(w, nothing, 1.0, 2.0), _NOFILT_C, w.backend)
+
+"root (periodic, host: the original `deep_root` / `poisson_all` through the active StreamFFT engine), then the child footprint blocks on the device"
+function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing)
+    if order >= 2
+        res = deep_root(r, L, c; filter)
+        ψ, T, ψ2, S, V, V2 = res.ψ, res.T, res.ψ2, reshape(res.S, size(res.S)..., 1), res.V, res.V2
+    else
+        h = L / size(r.δ, 1); ψ, T = poisson_all(r.δ, h; pad=0, filter)
+        V = [ψ[c..., d] for d in 1:3]; for d in 1:3; ψ[:, :, :, d] .-= V[d]; end
+        ψ2 = nothing; S = nothing; V2 = zeros(3)
+    end
+    lo = child === nothing ? nothing : ntuple(d -> Int(child.start[d] ÷ 2 - r.start[d]), 3)
+    blk = if child === nothing
+        (nothing, nothing, nothing, nothing, nothing, 0.0)
+    else
+        fp = ntuple(d -> lo[d]+1:lo[d]+child.n[d]÷2, 3)
+        dv(A) = A === nothing ? nothing : _devT(w, A[fp..., :])
+        (dv(ψ), dv(T), dv(ψ2), dv(S), _devT(w, r.δ[fp...]), sum(view(r.δ, fp...)))
+    end
+    st = KAState(r.l, r.start, r.n, blk[1:5]..., blk[6], Float64.(V), Float64.(V2))
+    return st, ψ, ψ2
+end
+
+"""
+    deepdisp_provider_ka(levels_layout; order = 2, filter = nothing, backend, T = Float32, kw...) -> f
+Device-resident counterpart of `deepdisp_provider` (same call interface `f(ld) -> (psi1, psi2, V1, V2)` for `nested_sources` / `tiered_sources`).  `levels_layout` =
+vector of (level, start_true, n) of ALL levels of the hierarchy (from the MusicFields), needed to keep only the child footprint on the device.
+`order = 1` skips ψ2/S; `out_psi1 = false` (order 2) does not return ψ1 (zeros are returned) when only ψ2 is wanted.
+"""
+function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T=Float32, work=nothing, kw...)
+    w = work === nothing ? KAWork(backend, T) : work
+    state = Ref{Any}(nothing); lmin = Ref(0); ftab = Ref{Any}(nothing)
+    lays = collect(levels_layout)
+    return function (ld)
+        ld.first && (lmin[] = ld.level)
+        nl = Int64(2)^ld.level; f = Int64(2)^(ld.level - lmin[])
+        st = ld.first ? (0, 0, 0) : ntuple(d -> Int64(mod(Int64(ld.start[d]) + Int64(ld.shift[d]) * f, nl)), 3)
+        il = findfirst(x -> x[1] == ld.level, lays)
+        child = nothing
+        if il < length(lays)
+            cl, cst, cn = lays[il+1]; ncl = Int64(2)^cl; fc = Int64(2)^(cl - lmin[])
+            child = DLevel(cl, ntuple(d -> Int64(mod(Int64(cst[d]) + Int64(ld.shift[d]) * fc, ncl)), 3), Tuple(cn), zeros(0, 0, 0))
+        end
+        lv = DLevel(ld.level, st, ld.n, Array{Float64,3}(ld.delta))
+        gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)
+        gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
+        c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
+        if ld.first
+            hmin = ld.boxlength / 2.0^lays[end][1]
+            ftab[] = _filter_table(w, filter, 2π / ld.boxlength * 0.5, sqrt(3.0) * π / hmin * 1.01)
+            s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter)
+        else
+            s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), kw...)
+        end
+        state[] = s
+        child === nothing && _ka_release!(w)
+        ψout = ψh === nothing ? zeros(ld.n..., 3) : ψh
+        return (ψout, order >= 2 ? ψ2h : nothing, copy(s.V), copy(s.V2))
+    end
+end
+
+# ------------------------------------------------------------------------------------------------- prolongation of a resolved (band-limited) field to finer levels
+@kernel function _interp_k!(dest, @Const(src), m::Int, @Const(lx), @Const(ly), @Const(lz), @Const(wx), @Const(wy), @Const(wz))
+    i, j, k = @index(Global, NTuple)
+    s = 0.0
+    @inbounds bx = lx[i]; by = ly[j]; bz = lz[k]
+    for c in 0:m-1
+        @inbounds wzc = wz[c+1, k]
+        for bb in 0:m-1
+            @inbounds wyz = wy[bb+1, j] * wzc
+            for aa in 0:m-1
+                @inbounds s += wx[aa+1, i] * wyz * Float64(src[bx+aa, by+bb, bz+c])
+            end
+        end
+    end
+    @inbounds dest[i, j, k] = eltype(dest)(s)
+end
+function _bandm(W, m)
+    nf = size(W, 1); lo = zeros(Int, nf); wt = zeros(m, nf)
+    for i in 1:nf
+        l = findfirst(!iszero, view(W, i, :)); lo[i] = l
+        for a in 0:m-1; l + a <= size(W, 2) && (wt[a+1, i] = W[i, l+a]); end
+    end
+    return lo, wt
+end
+"""
+    prolong_ka(w, A, coarse::DLevel, fine::DLevel; m = 8) -> device (fine.n..., k)
+Order-`m` Lagrange interpolation (`interp_mat`, one-sided at the patch edges) of the device field `A` (coarse.n..., k) to the fine cell centres.
+For a field resolved on the coarse grid (the outside run's exp(-(k/k_c)^6) field beyond the level where it is resolved) this replaces the nested solve.
+"""
+function prolong_ka(w::KAWork, A, coarse::DLevel, fine::DLevel; m::Int=8)
+    Wm = interp_mats(fine, coarse, m); bands = map(W -> _bandm(W, m), Wm)
+    dl = map(b -> _dev(w, b[1]), bands); dw = map(b -> _dev(w, b[2]), bands)
+    out = KA.allocate(w.backend, w.T, fine.n..., size(A, 4))
+    for q in 1:size(A, 4)
+        _launch!(_interp_k!, w.backend, fine.n, view(out, :, :, :, q), view(A, :, :, :, q), m, dl..., dw...)
+    end
+    KA.synchronize(w.backend)
+    return out
+end
+
+"""
+    prolong_provider(inner, lcut, levels_layout; backend, T = Float32, m = 8) -> f
+Provider for a hierarchy whose fields are RESOLVED at level `lcut` (the filtered outside run): levels <= lcut come from `inner` (a DeepDisp provider); every finer level
+is the order-`m` interpolation of the previous one (frame-relative ψ' = I[ψ'_parent] - I[ψ'_parent](c), V = V_parent + I[ψ'_parent](c)), same call interface.
+`levels_layout` = (level, start_true, n) of all levels (the inside layout above lcut).
+"""
+function prolong_provider(inner, lcut::Int, levels_layout; backend, T=Float32, m::Int=8)
+    w = KAWork(backend, T); lays = collect(levels_layout); lmin = Ref(0)
+    cur = Ref{Any}(nothing)                    # (DLevel layout (stored frame), device ψ (n,3), device ψ2 or nothing, V, V2)
+    return function (ld)
+        ld.first && (lmin[] = ld.level)
+        nl = Int64(2)^ld.level; f = Int64(2)^(ld.level - lmin[])
+        st = ld.first ? (0, 0, 0) : ntuple(d -> Int64(mod(Int64(ld.start[d]) + Int64(ld.shift[d]) * f, nl)), 3)
+        lv = DLevel(ld.level, st, ld.n, zeros(0, 0, 0))
+        if ld.level <= lcut
+            r = inner(ld)
+            if ld.level == lcut
+                cur[] = (lv, _devT(w, r[1]), r[2] === nothing ? nothing : _devT(w, r[2]), Float64.(r[3]), Float64.(r[4]))
+            end
+            return r
+        end
+        plv, pψ, pψ2, V, V2 = cur[]
+        plv.l == ld.level - 1 || error("prolong_provider: levels must come in order (have $(plv.l), got $(ld.level))")
+        gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)
+        gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
+        c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
+        ψ = prolong_ka(w, pψ, plv, lv; m); ψ2 = pψ2 === nothing ? nothing : prolong_ka(w, pψ2, plv, lv; m)
+        Vn = Float64.(Array(ψ[c..., :])); for d in 1:3; view(ψ, :, :, :, d) .-= T(Vn[d]); end
+        V2n = zeros(3)
+        if ψ2 !== nothing
+            V2n = Float64.(Array(ψ2[c..., :])); for d in 1:3; view(ψ2, :, :, :, d) .-= T(V2n[d]); end
+        end
+        _free!(pψ); _free!(pψ2)
+        cur[] = (lv, ψ, ψ2, V .+ Vn, V2 .+ V2n)
+        out = (Array{Float64}(Array(ψ)), ψ2 === nothing ? nothing : Array{Float64}(Array(ψ2)), V .+ Vn, V2 .+ V2n)
+        ld.level == lays[end][1] && (_free!(ψ); _free!(ψ2); cur[] = nothing)
+        return out
+    end
+end
