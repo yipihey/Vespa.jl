@@ -1,0 +1,130 @@
+# test_pstream.jl — ADR-0009 S7: particles as a streamed class (pinned host SoA, tile slot sets) ≡ device-resident.
+# Uses the synthetic HybridZoom of test_overlap.jl (`_make_hz`).  One CPU thread: `==` wherever no Float64 particle sum
+# (dynamic frame / zero-mean) is re-associated over tiles; otherwise (and on the GPU, device atomics) within the
+# reference's own run-to-run spread (floored at 1e-5, as the other HybridZoom gates).
+
+function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = false, lathole = false, tref = false, n = 6000)
+    hz = _make_hz(BE; dyn = false, n)
+    np = length(hz.parts.px)
+    tier = [mod(i, 3) for i in 1:np]
+    if tiers || tref
+        BA.set_tiers!(hz, tier; drive = tier .== 0)
+        bins && BA.set_time_bins!(hz; tier, bmax = 1, tmin = 2)
+    end
+    if lathole
+        q = BA.hybrid_positions_rel(hz; to = :frame)
+        BA.set_lattice_hole!(hz, q)
+    end
+    if tref
+        htop = hz.L / hz.N
+        hz.policy = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = 2, dm_criterion = true,
+                                          must_refine_lmax = 1)
+        BA.set_tier_refinement!(hz, [htop / 1.5, 2htop, 4htop]; rtier = Int8.(tier))
+        BA.tier_regrid!(hz); BA.tier_regrid!(hz)
+    end
+    dyn && BA.set_dynamic_frame!(hz; source = :gathered)
+    zero_mean && BA.set_zero_mean_accel!(hz)
+    return hz
+end
+
+function _pst_run(BE, streamed; nsteps = 5, tile = 1000, K = 2, debug = false, kw...)
+    BA.set_overlap!(:s1)
+    hz = _pst_setup(BE; kw...)
+    if streamed
+        BA.stream_debug!(debug)
+        try
+            enable_particle_stream!(hz; tile, K)
+        finally
+            BA.stream_debug!(false)
+        end
+    end
+    a = 0.02
+    for _ in 1:nsteps; a *= 1.02; BA.hybrid_step!(hz, a); end
+    x = BA.hybrid_positions(hz); p = BA.hybrid_momenta(hz)
+    ax = Float64.(BA._hz_host(hz, :ax))
+    d = BA.dynamic_frame_state(hz)
+    return (; x, p, ax, xd = d === nothing ? zeros(3) : copy(d.xd), live = [copy(l.live) for l in hz.hier.levels], hz)
+end
+
+_pst_dif(a, b) = max(maximum(abs, a.x .- b.x), maximum(abs, a.p .- b.p), maximum(abs, a.ax .- b.ax), maximum(abs, a.xd .- b.xd))
+
+for BE in BACKENDS
+@testset "S7 streamed particles ≡ device-resident HybridZoom (regrid, MG, fd4amr, compensated drift) [$BE]" begin
+    r0 = _pst_run(BE, false)
+    rs = _pst_run(BE, true)
+    @test rs.live == r0.live
+    if _deterministic(BE)
+        @test rs.x == r0.x && rs.p == r0.p && rs.ax == r0.ax
+    else
+        r1 = _pst_run(BE, false)
+        sp = _pst_dif(r0, r1); d = _pst_dif(r0, rs)
+        d <= max(10sp, 1e-5) || @info "streamed vs device" BE d sp
+        @test d <= max(10sp, 1e-5)
+    end
+    st = particle_stream_stats(rs.hz)
+    @test st.tiles == 6 && st.passes > 0 && st.h2d > 0 && st.d2h > 0
+    @test length(rs.hz.parts.px) == 0 && length(rs.hz.mass) == 0 && length(rs.hz.ax) == 0     # nothing O(N_part) left on the device
+    @test hz_nparticles(rs.hz) == 6000
+end
+
+@testset "S7 streamed particles: tiers (softened sub-points), time bins, lattice hole, static tier refinement [$BE]" begin
+    for cfg in ((tiers = true, bins = true), (lathole = true, tiers = true), (tref = true, lathole = true))
+        r0 = _pst_run(BE, false; cfg...)
+        rs = _pst_run(BE, true; cfg...)
+        @test rs.live == r0.live
+        if _deterministic(BE)
+            ok = rs.x == r0.x && rs.p == r0.p && rs.ax == r0.ax
+            ok || @info "streamed vs device (CPU)" cfg _pst_dif(r0, rs)
+            @test ok
+        else
+            r1 = _pst_run(BE, false; cfg...)
+            sp = _pst_dif(r0, r1); d = _pst_dif(r0, rs)
+            d <= max(10sp, 1e-5) || @info "streamed vs device" BE cfg d sp
+            @test d <= max(10sp, 1e-5)
+        end
+    end
+end
+
+@testset "S7 streamed particles: dynamic frame and zero-mean (tile partial sums) within the spread [$BE]" begin
+    for cfg in ((dyn = true, tiers = true), (zero_mean = true,))
+        r0 = _pst_run(BE, false; cfg...); r1 = _pst_run(BE, false; cfg...)
+        rs = _pst_run(BE, true; cfg...)
+        sp = _pst_dif(r0, r1); d = _pst_dif(r0, rs)
+        d <= max(10sp, 1e-5) || @info "streamed vs device (sums)" BE cfg d sp
+        @test d <= max(10sp, 1e-5)
+        @test rs.live == r0.live
+    end
+end
+
+@testset "S7 streamed particles: residency debug (poisoned device arrays, store-only tile buffers) [$BE]" begin
+    r0 = _pst_run(BE, false; tiers = true, lathole = true)
+    rs = _pst_run(BE, true; debug = true, tiers = true, lathole = true, K = 3, tile = 777)
+    @test all(isfinite, rs.x) && all(isfinite, rs.p) && all(isfinite, rs.ax)
+    _deterministic(BE) && @test rs.x == r0.x && rs.p == r0.p
+    @test length(rs.hz.parts.px) == 6000                  # the poisoned full-size arrays …
+    @test all(isnan, Array(rs.hz.parts.px)) && all(isnan, Array(rs.hz.ax))     # … never touched
+end
+
+@testset "S7 streamed particles: movie DM tap ≡ device [$BE]" begin
+    function layers(streamed)
+        hz = _pst_setup(BE; tiers = true)
+        streamed && enable_particle_stream!(hz; tile = 900, K = 2)
+        BA.hybrid_step!(hz, 0.0205)
+        mv = ZoomMovie()
+        src, m = BA._hz_dm_src(hz)
+        zoommovie_dm!(mv, hz.hier, src; mass_code = m)
+        out = Any[]
+        for l in 0:length(hz.hier.levels)-1
+            isempty(hz.hier.levels[l + 1].live) && continue
+            for ax in 1:3; push!(out, zoommovie_layers(mv, l, ax; dm = true)); end
+        end
+        return out
+    end
+    a = layers(false); b = layers(true)
+    if _deterministic(BE)
+        @test all(i -> a[i][1] == b[i][1] && a[i][2] == b[i][2], eachindex(a))
+    else
+        @test all(i -> a[i][1] == b[i][1] && isapprox(a[i][2], b[i][2]; rtol = 1e-5, atol = 1e-6 * maximum(abs, a[i][2]; init = 1.0)), eachindex(a))
+    end
+end
+end

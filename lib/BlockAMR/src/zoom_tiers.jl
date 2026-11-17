@@ -135,7 +135,7 @@ coarse fraction), and `nearest` coarse particle distance.  Use R_200, 2 R_200 an
 """
 function tier_contamination(hz::HybridZoom, radii; centre = (0.0, 0.0, 0.0), to::Symbol = :frame)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("tier_contamination: call set_tiers! first")
-    x = hybrid_positions_rel(hz; to); V = Float64.(_orig_host(hz, hz.mass)) .* hz.L^3
+    x = hybrid_positions_rel(hz; to); V = Float64.(_hz_host(hz, :mass)) .* hz.L^3
     d = [sqrt((x[1, j] - centre[1])^2 + (x[2, j] - centre[2])^2 + (x[3, j] - centre[3])^2) for j in axes(x, 2)]
     co = tr.tier .> 0
     n_c = Int[]; n_t = Int[]; mf = Float64[]
@@ -156,7 +156,7 @@ function tier_refined_overlap(hz::HybridZoom; tier = nothing)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("tier_refined_overlap: call set_tiers! first")
     tr = tier === nothing ? tr : (tier = collect(Int8.(tier)),)
     hier = hz.hier; B = hier.B; nl = min(hz.amr_levels, length(hier.levels) - 1)
-    u = hcat([Float64.(_orig_host(hz, getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+    u = hcat([Float64.(_hz_host(hz, f)) for f in (:px, :py, :pz)]...)'
     fine = Int[]; coarse = Int[]; nt = Int(maximum(tr.tier)) + 1; by_tier = zeros(Int, nt, nl)
     for l in 1:nl
         lev = hier.levels[l+1]; ncell = hz.N * 2^l
@@ -234,6 +234,7 @@ struct TierRefinement
     static_mass::Function
     lstatic::Int                    # = max l_j: levels 1..lstatic are static (policy.must_refine_lmax)
     rtier::Vector{Int8}
+    cache::Any                      # l -> the frozen selection (filled lazily; ADR-0009 S7 moves it to pinned host memory)
 end
 
 """
@@ -270,7 +271,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
             (parts = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix], vx = p0.vx[ix], vy = p0.vy[ix], vz = p0.vz[ix]), mass = m0[ix])
         end
     end
-    _TIERREF[hz] = TierRefinement(lj, l -> sel(l).parts, l -> sel(l).mass, lst, rt)
+    _TIERREF[hz] = TierRefinement(lj, l -> sel(l).parts, l -> sel(l).mass, lst, rt, (cache = cache, sel = sel))
     return (; lj, lstatic = lst)
 end
 
@@ -285,7 +286,10 @@ end
 function _do_regrid!(hz, tref)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
     kw = merge(kw, (defer_tables = overlap(:asyncregrid),))     # HybridZoom: every level solve is init = :parent (see regrid_async.jl)
-    if hz.fine_idx === nothing
+    ps = get(_PSTREAM, hz, nothing)
+    if ps !== nothing                                            # ADR-0009 S7: streamed particles — the driving mass is a class
+        regrid!(hz.hier, hz.policy; parts = PSel(ps, ps.main, _PS_X, ps.fine ? :mfine : :mass), mass_code = 0.0, kw...)
+    elseif hz.fine_idx === nothing
         regrid!(hz.hier, hz.policy; parts = hz.parts, mass_code = hz.mass, kw...)
     else
         ix = hz.fine_idx; pt = hz.parts

@@ -237,42 +237,63 @@ DM (a zoom IC).  Ghost-ring deposits are folded into sibling owners; pool zeroed
 """
 function deposit_particles_level!(hier::AMRHierarchy, l::Int, parts; mass_code)
     lev = hier.levels[l + 1]
+    parts isa PSel && return _ps_deposit_level!(hier, l, parts)      # ADR-0009 S7: a streamed particle selection
     _isstreamed(lev) && return _stream_deposit!(hier, l, parts; mass_code)
     isempty(lev.live) && return nothing
+    _dm_prepare!(hier, l)
+    for r in ptile_ranges(length(parts.px))               # stream: tile the deposit
+        length(r) == 0 && continue
+        _dm_deposit_views!(hier, l, view(parts.px, r), view(parts.py, r), view(parts.pz, r),
+                           mass_code isa AbstractVector ? view(mass_code, r) : mass_code; mass_all = mass_code)
+    end
+    _dm_fold!(hier, l)
+    return nothing
+end
+
+# the three parts of a level deposit (ADR-0009 S7: the streamed particle pass runs them tile by tile)
+function _dm_prepare!(hier::AMRHierarchy, l::Int)
+    lev = hier.levels[l + 1]
     haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
     # dm is lazy: first deposit on this level allocates it (levels that never
     # deposit — l > the driver's LDM cap — never pay the cap·stride f32 pool)
     length(lev.dm) < lev.cap * lev.stride &&
         (lev.dm = device_zeros(lev.be, Float32, (lev.cap * lev.stride,)))
     fill!(lev.dm, 0.0f0)
+    return nothing
+end
+function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; mass_all = mass_r)
+    lev = hier.levels[l + 1]
+    cnt = length(pxr)
+    cnt == 0 && return nothing
     N = Float32(hier.nbase[1] * exp2(l))
     nkey = Int32(length(lev.live))
-    for r in ptile_ranges(length(parts.px))               # stream: tile the deposit
-        cnt = length(r)
-        cnt == 0 && continue
-        pxr = view(parts.px, r); pyr = view(parts.py, r); pzr = view(parts.pz, r)
-        if mass_code isa AbstractVector                   # multi-mass DM (per particle)
-            invdx3 = Float32(1.0 / level_dx(hier, l)^3)
-            # BAM_PSPREAD=1: adaptive top-hat cloud for heavy particles (see
-            # _pdeposit_mm_k!); invmb = 1/ρ̄_dm(code) (box volume = 1)
-            invmb = 0.0f0
-            if get(ENV, "BAM_PSPREAD", "0") == "1"
-                _RHODM[] == 0.0 && (_RHODM[] = Float64(sum(mass_code)))
-                invmb = Float32(_RHODM[] > 0 ? 1.0 / _RHODM[] : 0.0)
-            end
-            _pdeposit_mm_k!(lev.be)(lev.dm, pxr, pyr, pzr, view(mass_code, r),
-                                    lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
-                                    invmb, N,
-                                    Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                                    Int32(lev.stride); ndrange = cnt)
-        else
-            ρ1 = Float32(mass_code / level_dx(hier, l)^3)
-            _pdeposit_k!(lev.be)(lev.dm, pxr, pyr, pzr,
-                                 lev.tabs[:pkey], lev.tabs[:pslot], nkey, ρ1, N,
-                                 Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                                 Int32(lev.stride); ndrange = cnt)
+    if mass_r isa AbstractVector                          # multi-mass DM (per particle)
+        invdx3 = Float32(1.0 / level_dx(hier, l)^3)
+        # BAM_PSPREAD=1: adaptive top-hat cloud for heavy particles (see
+        # _pdeposit_mm_k!); invmb = 1/ρ̄_dm(code) (box volume = 1)
+        invmb = 0.0f0
+        if get(ENV, "BAM_PSPREAD", "0") == "1"
+            mass_all isa AbstractVector && length(mass_all) == 0 && _RHODM[] == 0.0 &&
+                error("BAM_PSPREAD=1 is not supported with streamed particles")
+            _RHODM[] == 0.0 && (_RHODM[] = Float64(sum(mass_all)))
+            invmb = Float32(_RHODM[] > 0 ? 1.0 / _RHODM[] : 0.0)
         end
+        _pdeposit_mm_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
+                                lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
+                                invmb, N,
+                                Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
+                                Int32(lev.stride); ndrange = cnt)
+    else
+        ρ1 = Float32(mass_r / level_dx(hier, l)^3)
+        _pdeposit_k!(lev.be)(lev.dm, pxr, pyr, pzr,
+                             lev.tabs[:pkey], lev.tabs[:pslot], nkey, ρ1, N,
+                             Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
+                             Int32(lev.stride); ndrange = cnt)
     end
+    return nothing
+end
+function _dm_fold!(hier::AMRHierarchy, l::Int)
+    lev = hier.levels[l + 1]
     sib = _tabt(lev, :sib)
     if sib.total > 0
         _rect_accum_rev_k!(lev.be)(lev.dm, sib.jobs, sib.cellstart,

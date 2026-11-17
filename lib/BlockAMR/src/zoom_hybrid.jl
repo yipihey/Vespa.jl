@@ -183,6 +183,8 @@ One force evaluation at scale factor `a`: frame update, topgrid source, isolated
 `:frame` mode).
 """
 function hybrid_compute_accel!(hz::HybridZoom, a::Real)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing || return _hz_accel_streamed!(hz, a, ps)            # ADR-0009 S7: streamed particles (particle_stream.jl)
     sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier; be = hier.be
     _t = _tic(be)
     D, xcq, pf, gf, dq = _frame(sp, a)
@@ -527,7 +529,7 @@ set_time_bins!(hz::HybridZoom; tier::AbstractVector{<:Integer}, bmax::Int = 2, t
     set_time_bins!(hz, [t >= tmin ? min(t - tmin + 1, bmax) : 0 for t in tier])
 clear_time_bins!(hz::HybridZoom) = (delete!(_TIMEBINS, hz); nothing)
 
-function _binned_kick!(hz, tb, which::Symbol, a, a_next, am)
+function _binned_factors!(hz, tb, which::Symbol, a, a_next, am)
     k = 1.5 * hz.spec.Ωm; sp = hz.spec; n = hz.nstep - tb.n0          # base steps completed before this one
     f = zeros(Float32, 8)
     for b in 0:tb.bmax
@@ -541,7 +543,10 @@ function _binned_kick!(hz, tb, which::Symbol, a, a_next, am)
             f[b+1] = Float32(k * sp.kick_factor(b == 0 ? am : tb.amid[b+1], a_next))
         end
     end
-    ft = ntuple(i -> f[i], 8)
+    return ntuple(i -> f[i], 8)
+end
+function _binned_kick!(hz, tb, which::Symbol, a, a_next, am)
+    ft = _binned_factors!(hz, tb, which, a, a_next, am)
     P_ = hz.parts
     for r in ptile_ranges(length(P_.px))
         _pkick_bin_k!(hz.hier.be)(view(P_.vx, r), view(P_.vy, r), view(P_.vz, r), view(hz.ax, r), view(hz.ay, r),
@@ -551,6 +556,8 @@ function _binned_kick!(hz, tb, which::Symbol, a, a_next, am)
 end
 
 function hybrid_step!(hz::HybridZoom, a_next::Real)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing || return _hz_step_streamed!(hz, a_next, ps)        # ADR-0009 S7
     a = hz.a; sp = hz.spec
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
@@ -602,9 +609,12 @@ function hybrid_run!(hz::HybridZoom, a_list; callback = nothing)
     return hz
 end
 
+_hz_vel_host(hz::HybridZoom) = haskey(_PSTREAM, hz) ? _ps_vel_host(hz) :
+    (Float64.(_orig_host(hz, hz.parts.vx)), Float64.(_orig_host(hz, hz.parts.vy)), Float64.(_orig_host(hz, hz.parts.vz)))
 "Domain-fraction positions (Float64, 3-tuple): px (+ cx when the drift is compensated)."
 function _upos(hz::HybridZoom)
     _hz_check_bad!(hz)
+    haskey(_PSTREAM, hz) && return _ps_upos(hz)
     P = hz.parts; oh(a) = Float64.(_orig_host(hz, a))
     u = (oh(P.px), oh(P.py), oh(P.pz))
     hasproperty(P, :cx) && (u = (u[1] .+ oh(P.cx), u[2] .+ oh(P.cy), u[3] .+ oh(P.cz)))
@@ -629,11 +639,11 @@ function hybrid_positions(hz::HybridZoom)
 end
 "Canonical momenta p − p_f (the peculiar part; `:frame` mode) or p (`:cells`), 3×n Float64 — no absolute number."
 function hybrid_momenta_rel(hz::HybridZoom)
-    v = (Float64.(_orig_host(hz, hz.parts.vx)), Float64.(_orig_host(hz, hz.parts.vy)), Float64.(_orig_host(hz, hz.parts.vz)))
+    v = _hz_vel_host(hz)
     return [v[c][j] * hz.L for c in 1:3, j in eachindex(v[1])]
 end
 "World canonical momenta p = a²dx/dt (3×n Float64)."
 function hybrid_momenta(hz::HybridZoom)
-    v = (Float64.(_orig_host(hz, hz.parts.vx)), Float64.(_orig_host(hz, hz.parts.vy)), Float64.(_orig_host(hz, hz.parts.vz)))
+    v = _hz_vel_host(hz)
     return [v[c][j] * hz.L + (hz.mode === :frame ? hz.pf[c] : 0.0) for c in 1:3, j in eachindex(v[1])]
 end

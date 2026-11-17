@@ -659,7 +659,8 @@ function zoommovie_hybrid_tap!(w::ZoomMovieWriter, hz; a0::Real = get(w.meta, "a
     w.t_root = log(hz.a / Float64(a0))
     w.mv.root += 1
     zoommovie_mark!(w; a = hz.a)
-    zoommovie_dm!(w, hz.hier, hz.parts; mass_code = hz.mass)
+    src, msrc = _hz_dm_src(hz)
+    zoommovie_dm!(w, hz.hier, src; mass_code = msrc)
     push!(w.timeline, (Float64(w.mv.root), w.t_root, hz.a))
     return w
 end
