@@ -937,3 +937,14 @@ The dense level multigrid did not apply the finest-level solves in production. I
 - **M1 L6**: all 51 clusters ran to the 60-cycle cap without reaching tolerance. The dense solver iterates on φ itself, and its f32 floor (~6ε|φ|) lies above `mgeps·‖rhs‖`.
 
 The P13c, P14 and P15 runs therefore used, on at least these steps, a finest-level force resolution set by the parent level. This can explain the poor agreement between force resolutions inside ~0.5 R_200 reported in P14 and P15. The halo masses at R_200 and the contamination results are not expected to change much: the 8-step N1 position difference between solvers is 2.9e-5 h⁻¹Mpc. The inner profiles must be redone with the block-sparse solver (`BAM_MGSOLVER=sparse`, the default on `blockamr-overlap`), which converges in about 10 CG iterations with no reverts.
+
+### P17 result (2026-11-17, `docs/zoomlpt/reports/P17_level27.md`; branch `blockamr-overlap`)
+* **Movie renderer:** the nested squares of the P15/P16 movies were a compositing error in `render15.jl` (bilinear base + 2×2-mean details,
+  after an over-smoothing of the finer levels), not the stream. `p17/render17.jl` convolves each level's pixels as mass elements at that level's
+  own resolution with a tapered hand-over between levels (zero-mass detail terms, no double counting); stream format unchanged. P16 re-rendered:
+  `p16/movie_v2/`; before/after in `p17/movie/renderfix_*`.
+* **Diagnostics:** on-device halo tracker every 8 steps plus an adaptive bracket to the 1e6 M☉ crossing (same algorithm, same crossing step
+  and N_200 to GPU round-off in a level-26 re-run); diagnostics 580 % → 10 % of the physics (23 % incl. synchronous snapshot writes, now async).
+* **Level 27:** layout (1.20e8 particles) and MUSIC2-deep outputs exist (`p17/prep/`, 255 GB, 76 GB host RSS); the GPU stage exposed and
+  fixed a StreamFFT pooled-buffer bug; then the preparation was **stopped by T. Abel** (IC pipeline speed-up and BlockAMR streaming first; the
+  level-27 run becomes the streaming acceptance test). No memory probe was taken; `run17.jl` `P17_PROBE` is ready for it.
