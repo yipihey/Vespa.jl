@@ -27,7 +27,8 @@ include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DI
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
 const FAST = get(ENV, "IC_FAST", "1") == "1"; const CACHE = get(ENV, "P17_CACHE", FAST ? "0" : "1") == "1"; const PADMODE = get(ENV, "P17_PADMODE", "global")
 const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", "/zpool/nvme/data/tabel_scratch/icfast/build-music/MUSIC")
-FFTW.set_num_threads(1); LinearAlgebra.BLAS.set_num_threads(16)
+# BLAS threads: 16 BLAS threads on the 8 cores of the --cpunodebind=6 binding made every new harmonic design matrix take 80-120 s instead of 1.6 s (IC_fast.md §2): 4 on the fast path
+FFTW.set_num_threads(1); LinearAlgebra.BLAS.set_num_threads(parse(Int, get(ENV, "P17_BLAS_THREADS", get(ENV, "IC_FAST", "1") == "1" ? "4" : "16")))
 wd = ARGS[1]; mkpath(wd); mkpath(joinpath(wd, "cache")); tgt = TOML.parsefile(ARGS[2])
 levelmin = parse(Int, get(ENV, "P13_LEVELMIN", "9")); RF_RL = parse(Float64, get(ENV, "P13_RF_RL", "3")); z_end = parse(Float64, get(ENV, "P13_ZEND", "17.5")); RTF = parse(Float64, get(ENV, "P13_RT_FACTOR", "1.25"))
 stage = get(ENV, "P13_STAGE", "all"); z_run = parse(Float64, get(ENV, "P14_ZRUN", "10")); DSTART = parse(Float64, get(ENV, "P14_DSTART", "1.0")); NTAB = parse(Int, get(ENV, "P14_NT", "32")); tau = 0.4; w_factor = 0.64; USED = 0.7; NT = get(ENV, "P13_NTIERS", "")

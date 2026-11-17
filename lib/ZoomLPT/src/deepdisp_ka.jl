@@ -403,8 +403,73 @@ end
 const _NOFILT_C = Dict{Any,Any}()
 _NOFILT(w::KAWork) = get!(() -> _filter_table(w, nothing, 1.0, 2.0), _NOFILT_C, w.backend)
 
-"root (periodic, host: the original `deep_root` / `poisson_all` through the active StreamFFT engine), then the child footprint blocks on the device"
-function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing)
+# 3/2-rule spectral resize between the half spectra of N^3 (small) and M^3 (big): kept modes = |f| < N/2 on every axis (Nyquist planes of N dropped), DeepDisp.S_dealiased convention
+@kernel function _resize_k!(Ybig, Xsmall, N::Int, M::Int, up::Bool, scale::Float64)
+    i, j, k = @index(Global, NTuple)                 # index in the SMALL half spectrum (N/2+1, N, N)
+    nyq = (i == N ÷ 2 + 1) || (j == N ÷ 2 + 1) || (k == N ÷ 2 + 1)
+    mj = j <= N ÷ 2 ? j : M - (N - j); mk = k <= N ÷ 2 ? k : M - (N - k)
+    TT = typeof(real(Xsmall[1]))
+    if up
+        nyq || (@inbounds Ybig[i, mj, mk] = Xsmall[i, j, k] * TT(scale))
+    else
+        @inbounds Xsmall[i, j, k] = nyq ? zero(eltype(Xsmall)) : Ybig[i, mj, mk] * TT(scale)
+    end
+end
+@kernel function _S6_k!(S, @Const(U1), @Const(U2), @Const(U3), @Const(U4), @Const(U5), @Const(U6))
+    i = @index(Global, Linear)
+    @inbounds begin
+        t1 = Float64(U1[i]); t2 = Float64(U2[i]); t3 = Float64(U3[i]); t4 = Float64(U4[i]); t5 = Float64(U5[i]); t6 = Float64(U6[i])
+        t = t1 + t2 + t3
+        S[i] = eltype(S)(t * t - (t1 * t1 + t2 * t2 + t3 * t3 + 2 * (t4 * t4 + t5 * t5 + t6 * t6)))
+    end
+end
+"device S = (tr T)^2 - tr T^2 of a periodic N^3 tide with the 3/2 rule (exact product of band-limited fields; = S_dealiased)"
+function _S_dealiased_ka(w::KAWork, T6)
+    be = w.backend; TT = w.T; N = size(T6, 1); M = 3N ÷ 2
+    xs = KA.allocate(be, TT, N, N, N); Xs = KA.allocate(be, Complex{TT}, N ÷ 2 + 1, N, N); pfN = plan_rfft(xs); pbN = plan_brfft(Xs, N)
+    U = [KA.allocate(be, TT, M, M, M) for _ in 1:6]
+    Yb = KA.zeros(be, Complex{TT}, M ÷ 2 + 1, M, M); pbM = plan_brfft(Yb, M)
+    for q in 1:6
+        copyto!(xs, view(T6, :, :, :, q)); mul!(Xs, pfN, xs)
+        fill!(Yb, zero(Complex{TT}))
+        _launch!(_resize_k!, be, size(Xs), Yb, Xs, N, M, true, 1.0 / N^3)
+        mul!(U[q], pbM, Yb)
+    end
+    SM = KA.allocate(be, TT, M, M, M)
+    _launch!(_S6_k!, be, length(SM), SM, U...)
+    for u in U; _free!(u); end
+    pfM = plan_rfft(SM); mul!(Yb, pfM, SM); _free!(SM)
+    _launch!(_resize_k!, be, size(Xs), Yb, Xs, N, M, false, 1.0 / M^3)
+    S = KA.allocate(be, TT, N, N, N, 1); mul!(view(S, :, :, :, 1), pbN, Xs)
+    _free!(Yb); _free!(Xs); _free!(xs)
+    return S
+end
+
+"root (periodic full box): psi, T (filtered), and for order 2 the 3/2-rule S and psi2, all on the device; then the child footprint blocks.  `host = true`: the original `deep_root` through StreamFFT."
+function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing, ftab=nothing, host=false)
+    if host || ftab === nothing
+        return _ka_root_host!(w, r, child, L, c; order, filter)
+    end
+    be = w.backend; T = w.T; n = r.n; h = L / n[1]
+    δ = _devT(w, r.δ)
+    ψ = KA.allocate(be, T, n..., 3); Tt = KA.allocate(be, T, n..., 6)
+    @kprof w "root_iso" _iso_ka!(w, vcat(_psi_outs(ψ, 1.0, 1.0, false), _T_outs(Tt, 1.0, false)), δ, 0, h; ftab)
+    _free!(δ); _ka_release!(w)
+    ψ2 = nothing; S = nothing; V2 = zeros(3)
+    if order >= 2
+        S = @kprof w "root_S32" _S_dealiased_ka(w, Tt)
+        ψ2 = KA.allocate(be, T, n..., 3)
+        @kprof w "root_iso" _iso_ka!(w, _psi_outs(ψ2, 3 / 14, 1.0, false), view(S, :, :, :, 1), 0, h; ftab=_NOFILT(w))
+        _ka_release!(w)
+        V2 = Float64.(Array(ψ2[c..., :])); for d in 1:3; view(ψ2, :, :, :, d) .-= T(V2[d]); end
+    end
+    V = Float64.(Array(ψ[c..., :])); for d in 1:3; view(ψ, :, :, :, d) .-= T(V[d]); end
+    blk = _fpblocks(w, n, r.start, child, ψ, Tt, ψ2, S, r.δ)
+    ψh = Array{Float64}(Array(ψ)); ψ2h = ψ2 === nothing ? nothing : Array{Float64}(Array(ψ2))
+    for a in (ψ, Tt, ψ2, S); _free!(a); end
+    return KAState(r.l, r.start, r.n, blk[1:5]..., blk[6], V, Float64.(V2)), ψh, ψ2h
+end
+function _ka_root_host!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing)
     if order >= 2
         res = deep_root(r, L, c; filter)
         ψ, T, ψ2, S, V, V2 = res.ψ, res.T, res.ψ2, reshape(res.S, size(res.S)..., 1), res.V, res.V2
@@ -452,7 +517,7 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
         if ld.first
             hmin = ld.boxlength / 2.0^lays[end][1]
             ftab[] = _filter_table(w, filter, 2π / ld.boxlength * 0.5, sqrt(3.0) * π / hmin * 1.01)
-            s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter)
+            s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter, ftab=ftab[])
         else
             s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), kw...)
         end

@@ -37,7 +37,9 @@ end
         w = DDk.KAWork(KernelAbstractions.CPU(), Float64)
         hmin = L / 2.0^lmax
         ftab = DDk._filter_table(w, filter, 2π / L * 0.5, sqrt(3.0) * π / hmin * 1.01; nt=1 << 22)
-        s, ψ, ψ2 = DDk.ka_root!(w, lev[1], lev[2], L, cidx(lev[1]); order, filter)
+        s, ψ, ψ2 = DDk.ka_root!(w, lev[1], lev[2], L, cidx(lev[1]); order, filter, ftab)
+        eR = maximum(abs.(ψ .- ref[1].ψ)) / maximum(abs.(ref[1].ψ)); @test eR < 1e-9
+        order == 2 && (eR2 = maximum(abs.(ψ2 .- ref[1].ψ2)) / maximum(abs.(ref[1].ψ2)); @test eR2 < 1e-9; @info "KA root vs deep_root" eR eR2)
         for k in 2:length(lev)
             child = k < length(lev) ? lev[k+1] : nothing
             s, ψ, ψ2 = DDk.ka_level!(w, s, lev[k], child, L, cidx(lev[k]); order, ftab, filter_B0=(filter === nothing ? 1.0 : filter(0.0)))

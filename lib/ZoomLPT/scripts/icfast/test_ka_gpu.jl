@@ -11,7 +11,7 @@ function run_chain(be, T, lev, L, xstar; order, filter)
     lmax = lev[end].l; cidx(lv) = Tuple(Int((xstar[d] >> (lmax - lv.l)) - lv.start[d]) + 1 for d in 1:3)
     w = DDk.KAWork(be, T); hmin = L / 2.0^lmax
     ftab = DDk._filter_table(w, filter, 2π / L * 0.5, sqrt(3.0) * π / hmin * 1.01)
-    s, ψ, ψ2 = DDk.ka_root!(w, lev[1], lev[2], L, cidx(lev[1]); order, filter)
+    s, ψ, ψ2 = DDk.ka_root!(w, lev[1], lev[2], L, cidx(lev[1]); order, filter, ftab)
     out = Any[(ψ, ψ2, copy(s.V), copy(s.V2))]
     for k in 2:length(lev)
         child = k < length(lev) ? lev[k+1] : nothing
@@ -28,7 +28,7 @@ end
     for (order, filter) in ((2, nothing), (1, filt))
         ref, _ = run_chain(KernelAbstractions.CPU(), Float64, lev, L, xstar; order, filter)
         gpu, wg = run_chain(CUDABackend(), Float32, lev, L, xstar; order, filter)
-        for k in 2:length(lev)
+        for k in 1:length(lev)
             eψ = relerr(gpu[k][1], ref[k][1]); eV = relerr(gpu[k][3], ref[k][3])
             @test eψ < 2e-6
             @test eV < 2e-6
