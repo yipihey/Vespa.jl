@@ -65,9 +65,16 @@ hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = 3, B = BBLK, backend = :cuda, T
 init_base_level!(hier); build_level_tables!(hier, 0)
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
 pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = NREF / 8.0^lstat, nbuf = NBUF, every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)
+PSTREAM = (ps_ = get(ENV, "P17_PSTREAM", ""); isempty(ps_) ? nothing : (v = parse.(Int, split(ps_, ",")); (tile = v[1], K = v[2])))
+const PSTR = PSTREAM !== nothing
+# P17b: positions (Float32 box units, original order) for the diagnostics; streamed particles: the pinned host store (only position-moving pending ops are flushed)
+function pos_host(hz); ps = BA._PSTREAM[hz]; BA._ps_flush!(ps; positions = true); BA._ps_sync!(ps); h = ps.main.host; return (h[:px], h[:py], h[:pz]); end
+part_host(hz, f) = PSTR ? BA._hz_host(hz, f) : BlockAMR.to_host(getfield(hz.parts, f))
+acc_host(hz, f) = PSTR ? BA._hz_host(hz, f) : BlockAMR.to_host(getfield(hz, f))
 t0 = time()
 hz = HybridZoom(hier, spec, it; x_rel = xrel0, p_rel = prel0, V = ic.V, a0 = astart, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
-                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = get(ENV, "P17_NOCOMP", "0") != "1")
+                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = PSTREAM === nothing ? BA.to_device(be, Int32.(tier0), Int32) : nothing, compensated = get(ENV, "P17_NOCOMP", "0") != "1",
+                pstream = PSTREAM)     # P17b: P17_PSTREAM=tile,K -> streamed particles (ADR-0009 S7; as bench_s7_hz.jl); the diagnostics read the host store (pos_host, part_host)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 if lmax > 0
     BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
@@ -77,7 +84,7 @@ lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
 w0 = ic.V ./ sum(ic.V)
 D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
-A_ = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+A_ = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
 ID_PP = norm(prel0 * w0) / norm(collect(pf_)); ID_GG = norm(A_ * w0) / norm(collect(gf_))
 isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(A_ * w0)))
 if get(ENV, "P13C_DECOMP", "0") == "1"      # mean acceleration at a_start by component (P6c/P10d method)
@@ -85,7 +92,7 @@ if get(ENV, "P13C_DECOMP", "0") == "1"      # mean acceleration at a_start by co
     function meanacc(; ext, hole, shell, frame)
         hz.use_ext = ext; hz.use_hole = hole; hz.use_shell = shell
         BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-        A = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+        A = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
         frame || (A .-= gfv); return A * w0
     end
     lat = BA._LATHOLE[hz]
@@ -108,7 +115,7 @@ if FRAME in ("dyn", "dynl1")
     BA.set_dynamic_frame!(hz; source = FRAME == "dyn" ? :gathered : :l1, xd0, pd0)
     say("P14 dynamic frame ON (source ", FRAME == "dyn" ? ":gathered" : ":l1", "): the frame is kicked with the external force on the particle set; <p'> = 0 by construction")
     BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-    A2 = hcat(Float64.(BA.to_host(hz.ax)), Float64.(BA.to_host(hz.ay)), Float64.(BA.to_host(hz.az)))' .* L
+    A2 = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
     global ID_GG = norm(A2 * w0) / norm(collect(gf_))
     say(@sprintf("S1 IDENTITY a_start with the dynamic frame: <g'>/|g_f(table)| = %.3e ; frame accel (dyn) %s vs table %s", ID_GG, string(round.(BA.dynamic_frame_state(hz).g, sigdigits = 5)), string(round.(-collect(gf_), sigdigits = 5))))
 elseif FRAME == "g0"
@@ -208,7 +215,8 @@ function probe_report(tag)
         println(io, "largest other arrays:")
         for t in first(sort(gg; by = t -> -t[2]), 40); @printf(io, "  %-60s %9.1f %12d %s\n", first(t[1], 60), t[2] / 2^20, t[3], string(t[4])); end
         BA.memory_report(hier; io = io)
-        CUDA.memory_status(io)
+        try; redirect_stdout(io) do; CUDA.memory_status(); end; catch; end
+        if PSTR; st_ = BA.particle_stream_stats(hz); @printf(io, "particle stream: tile %d, K %d, %d tiles, device tile sets %.3f GiB, pinned host stores %.3f GiB (%.1f B/particle)\n", st_.tile, st_.K, st_.tiles, st_.device_bytes / 2^30, st_.host_bytes / 2^30, st_.host_bytes / n); end
     end
     return (; bpp, bgg)
 end
@@ -249,7 +257,11 @@ end
 _count_coarse(tr, dd, R::Float32) = mapreduce((t, d) -> (t >= 1) & (d < R) ? 1 : 0, +, tr, dd; init = 0)
 _min_coarse(tr, dd) = mapreduce((t, d) -> t >= 1 ? d : Inf32, min, tr, dd; init = Inf32)
 function halo_track(hz, st, step)
-    P = hz.parts
+    if PSTR      # P17b: upload the host positions for the device tracker (3 x 4 B/particle, freed at the end)
+        hx, hy, hz_ = pos_host(hz); P = (px = CuArray(hx), py = CuArray(hy), pz = CuArray(hz_))
+    else
+        P = hz.parts
+    end
     cgx = Float32(median(Float64.(Array(P.px[coredev])))); cgy = Float32(median(Float64.(Array(P.py[coredev])))); cgz = Float32(median(Float64.(Array(P.pz[coredev]))))
     r2 = Float32((RSEL / L)^2)
     msk = @. (P.px - cgx)^2 + (P.py - cgy)^2 + (P.pz - cgz)^2 < r2
@@ -282,6 +294,7 @@ function halo_track(hz, st, step)
     nc2 = isnan(R200) ? -1 : _count_coarse(tr, dd, 2R2f)
     dmin = _min_coarse(tr, dd); mdc = isfinite(dmin) ? dmin / R200 : Inf
     CUDA.unsafe_free!(dd); CUDA.unsafe_free!(w); CUDA.unsafe_free!(tr)
+    PSTR && (CUDA.unsafe_free!(P.px); CUDA.unsafe_free!(P.py); CUDA.unsafe_free!(P.pz))
     cabs = (Float64(cgx) * L + c[1], Float64(cgy) * L + c[2], Float64(cgz) * L + c[3])
     @printf(iot, "%d,%.8f,%.4f,%.9f,%.9f,%.9f,%.6e,%.6e,%d,%d,%d,%.4f,%d,%.1f\n", step, hz.a, 1 / hz.a - 1, cabs[1] / L, cabs[2] / L, cabs[3] / L, R200, M200, i200, nc1, nc2, mdc, nsel, TAPS === nothing ? 0.0 : TAPS.secs)
     step % 10 == 0 && flush(iot)
@@ -293,7 +306,8 @@ msum(h) = sum(Float64, h.rho) / NB^3
 const HH = parse(Float64, get(ENV, "P16_H", "0.6766")); LASTM = 0.0; CROSSED = false; MAXWALL = parse(Float64, get(ENV, "P16_MAXWALL", "1e9"))
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize(); m0 = msum(hz)
 function core_state(hz)
-    px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev]))
+    if PSTR; hx, hy, hz_ = pos_host(hz); px = Float64.(hx[coreidx]); py = Float64.(hy[coreidx]); pz = Float64.(hz_[coreidx])
+    else; px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev])); end
     cx, cy, cz = median(px), median(py), median(pz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     rh = r[max(2, length(r) ÷ 2)]; r10 = r[max(2, length(r) ÷ 10)]
@@ -383,7 +397,7 @@ try
             x = @diag :snap snapshot_full(hz, @sprintf("snap_z%05.1f.h5", zout[nxt]))
             c = vec(sum(x .* ic.V'; dims = 2)) ./ sum(ic.V); push!(comrel, norm(c) / R_T)
             say(@sprintf("  C5: |CoM_V - x_frame| = %.4e R_T ; change since the start |c - c0| = %.3e R_T (gate 1e-5)", norm(c) / R_T, norm(c .- COM0) / R_T))
-            u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+            u = hcat([Float64.(part_host(hz, f)) for f in (:px, :py, :pz)]...)'
             push!(chk, (; z = 1 / a - 1, umin = minimum(u), umax = maximum(u), mass = mass[end] - 1, com = comrel[end]))
             ef = BA.ext_footprint_check(hz)
             say(@sprintf("SNAPSHOT z=%.2f step %d: core r_h %.3e (%.3f R_L) r10 %.3e rho10 %.3e ; CoM-x_c = %.3e R_T (S5 gate 0.02) ; mass drift %.2e ; u in [%.4f, %.4f] ; live blocks %s ; Phi_ext footprint ratio %.3f", 1 / a - 1, step, st.rh, st.rh / RL, st.r10, st.ρ10, comrel[end], mass[end] - 1,
@@ -419,7 +433,7 @@ let ph = sum(tws), dg = sum(values(TDIAG)) - TDIAG[:warm] - TDIAG[:ckpt], tk = T
     say(@sprintf("P17 OVERHEAD: physics (hybrid_step! + sync) %.1f s ; diagnostics (tracker + core + snapshots + reports) %.1f s = %.1f %% of the physics (tracker+core %.1f s = %.1f %%, %d tracker calls, %d core calls ; snapshots %.1f s ; fine %.1f s ; reports %.1f s) ; not counted: checkpoints %.1f s (%d), tracker compile before the loop %.1f s ; loop wall %.1f s",
                  ph, dg, 100dg / ph, tk, 100tk / ph, NDIAG[:track], NDIAG[:core], TDIAG[:snap], TDIAG[:fine], TDIAG[:report], TDIAG[:ckpt], NDIAG[:ckpt], TDIAG[:warm], wall))
 end
-u = hcat([Float64.(BlockAMR.to_host(getfield(hz.parts, f))) for f in (:px, :py, :pz)]...)'
+u = hcat([Float64.(part_host(hz, f)) for f in (:px, :py, :pz)]...)'
 bad = count(!isfinite, u)
 fr = norm(hz.xc .- ZL.table_eval(tab, ZL.lt_D(LT, hz.a))[2])
 dfs = BA.dynamic_frame_state(hz); dfs === nothing || say(@sprintf("dynamic frame at the end: |x_dyn - x_c(table)| = %.3e h^-1Mpc = %.3e R_T", norm(dfs.drift), norm(dfs.drift) / R_T))
