@@ -371,6 +371,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false)
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
+    _any_streamed(hier) && _st_unsupported("regrid! (streamed topologies are static in S3)")
     Ltarget = min(pol.lmax, hier.Lcap)
     nbuf = pol.nbuf
     @assert nbuf <= hier.ng "nbuf=$nbuf > ng=$(hier.ng): device dilation reads the ghost frame"

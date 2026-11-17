@@ -293,6 +293,7 @@ function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
                               restol::Real = 0.0, check_every::Int = 4,
                               bc_phi = nothing)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && _st_unsupported("solve_gravity_level! (red-black)")
     plev = l >= 1 ? hier.levels[l] : lev
     # bc_phi: override the parent φ used for the Dirichlet ring (+ :parent init) —
     # subcycled children pass the TIME-INTERPOLATED parent state (repic dyadic blend)
@@ -415,6 +416,7 @@ end
 "Momentum half-kick of level `l` from ITS OWN φ pool (central difference)."
 function grav_kick_level_pool!(hier::AMRHierarchy, l::Int, halfdt::Real)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && return _stream_kick!(hier, l, halfdt)
     isempty(lev.live) && return nothing
     inv2h = Float32(1.0 / (2.0 * level_dx(hier, l)))
     scap = Float32(parse(Float64, get(ENV, "BAM_SMAXCAP", "0")))
@@ -709,6 +711,7 @@ step-213 K1 detonation).
 """
 function refresh_phi_ghosts!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && return nothing      # ADR-0009 S3: every ghost it writes is rewritten by the solve's ring + copies
     isempty(lev.live) && return nothing
     if l >= 1
         plev = hier.levels[l]
@@ -1231,6 +1234,8 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
                                  mgeps::Real = 0)
     l >= 1 || error("solve_gravity_level_mg!: level 0 is the global FFT — solve it there")
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && return _stream_solve_mg!(hier, l; source_coef, rho_mean, use_dm, rho_ext, init, ncycle, nu1, nu2,
+                                                 nub, ω, bc_phi, mgeps)
     isempty(lev.live) && return 0.0f0
     # rhs + Dirichlet ring (+ optional interior seed), no sweeps — the existing path
     solve_gravity_level!(hier, l; source_coef, rho_mean, use_dm, rho_ext,

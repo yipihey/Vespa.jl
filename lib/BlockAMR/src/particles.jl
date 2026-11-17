@@ -230,6 +230,7 @@ DM (a zoom IC).  Ghost-ring deposits are folded into sibling owners; pool zeroed
 """
 function deposit_particles_level!(hier::AMRHierarchy, l::Int, parts; mass_code)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && return _stream_deposit!(hier, l, parts; mass_code)
     isempty(lev.live) && return nothing
     haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
     # dm is lazy: first deposit on this level allocates it (levels that never
@@ -326,6 +327,7 @@ end
 function dm_from_parent!(hier::AMRHierarchy, l::Int)
     @assert l >= 1
     lev = hier.levels[l + 1]; plev = hier.levels[l]
+    _isstreamed(lev) && _st_unsupported("dm_from_parent!")
     isempty(lev.live) && return nothing
     @assert length(plev.dm) >= plev.cap * plev.stride "parent dm pool not deposited"
     length(lev.dm) < lev.cap * lev.stride &&
@@ -436,6 +438,10 @@ function gather_accel_particles!(hier::AMRHierarchy, parts, ax, ay, az;
     for l in min(lmax_dm, length(hier.levels) - 1, particle_lmax(hier)):-1:0
         lev = hier.levels[l + 1]
         isempty(lev.live) && continue
+        if _isstreamed(lev)                         # ADR-0009 S3: one pass over the chunks of a streamed level
+            _stream_gather!(hier, l, parts, ax, ay, az, done; order)
+            continue
+        end
         haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
         stream_grav() && prefetch_grav!(lev)   # optional: bulk-pull this level's φ (else driver faults it in)
         N = Float32(hier.nbase[1] * exp2(l))

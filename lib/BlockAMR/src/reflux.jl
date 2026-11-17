@@ -429,6 +429,7 @@ subcycling w=¼ per stage (the extra ½ is the dt_f/dt_c time average).
 function capture_fine!(hier::AMRHierarchy, l::Int, buf::Symbol, w::Float32;
                        λ::Float32 = hier.λ)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && _st_unsupported("capture_fine! (the stream W-cycle captures per chunk)")
     n = get(lev.tabs, :cfn, 0)::Int
     n == 0 && return nothing
     ff = buf === :R ? gasfields(lev) : gasfields_o(lev)

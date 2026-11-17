@@ -479,6 +479,7 @@ advected in the validation phases).
 """
 function fill_ghosts!(hier::AMRHierarchy, l::Int; θ::Real = 0, buf::Symbol = :R)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && _st_unsupported("fill_ghosts! (the stream W-cycle fills ghosts per chunk)")
     dst = buf === :R ? gasfields(lev) : gasfields_o(lev)
     # NOTE: fused 6-field variants (_rect_copy6_k!/_rect_prolong6_k!) regressed
     # GPU throughput ~10× — runtime tuple indexing defeats coalescing.  Kept in
@@ -557,6 +558,8 @@ level l−1 (2³ mean of the R buffers into the parent's R buffers).
 """
 function restrict_level!(hier::AMRHierarchy, l::Int)
     @assert l >= 1
+    _isstreamed(hier.levels[l + 1]) && return _stream_restrict!(hier, l)
+    _isstreamed(hier.levels[l]) && _st_unsupported("restriction into a streamed parent")
     lev = hier.levels[l + 1]; plev = hier.levels[l]
     res = _tabt(lev, :res)
     for (fc, ff, scd, scs) in zip(gasfields(plev), gasfields(lev),

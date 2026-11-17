@@ -1,0 +1,1074 @@
+# stream.jl — ADR-0009 S3/S4: the pinned staging executor (memory mode `:stream`) and the residency policy.
+#
+# A STREAMED level keeps its block pools in pinned host memory; the device holds K rotating chunk slot sets (plus the
+# chunks the residency plan keeps resident).  A chunk is a contiguous range of the level's slots after the Morton
+# compaction (`compact_level!`: live = 1:n in Morton order), so its own blocks are ONE contiguous DMA per field.
+# Each chunk carries a `Level` of its own (`cl`, the chunk Level): chunk-local slots 1:n, chunk-local scales, and every
+# job table remapped to chunk-local slots (built once per topology by `stream_level!`).  The existing level kernels
+# run unchanged on a proxy hierarchy whose level l is the chunk Level — the arithmetic is the reference arithmetic.
+#
+# Pipeline (CUDA): three streams, H2D(i+1) | compute(i) | D2H(i−1), ordered by events, no host synchronization inside
+# a level pass.  A pass loads only the classes its phase reads and writes back only the classes it modified.
+#
+# Cross-chunk data never needs a halo of whole blocks: every sibling ghost rectangle whose source block lies in another
+# chunk goes through a DEVICE-RESIDENT face buffer (export from the source chunk while it is resident, import into the
+# destination chunk's ghost), ping-ponged so a pass reads the state of the previous phase while it writes the next:
+#   * gas R + species: exported after the K1 kick (stage B) and at the end of the hydro stage (C), imported by C;
+#   * φ: exported at the end of every solve (stage B), imported by the next solve's entry (A) and exit (B);
+#   * dm: the ghost-ring deposits of the cross rectangles, folded into their owner's active cells in a second pass.
+# The block-sparse MG reads face neighbours through the face table; across a chunk boundary the chunk table points at
+# the block's OWN ghost, which holds exactly the neighbour's value (sibling copy is exact).
+#
+# Stages of one W-cycle substep of a streamed level (leaf, parent resident):
+#   A  gravity entry : rhs, Dirichlet ring, [seed], entry defect → compact r (resident MG work vectors)
+#      (MG iterations on the resident compact vectors and the coarse MG levels; guard on the device)
+#   B  gravity exit  : ring, [seed], φ += e, φ ghosts, K1 kick; φ + momenta/energy written back
+#   C  hydro         : ghost fill, CTU, fine C/F capture, swap, K2, chem, max signal; gas written back
+#   D  restriction   : (in the parent's substep) the chunk's R restricted into the resident parent
+# Particles: deposit (2 passes: deposit + intra-chunk fold, cross-chunk fold), gather (1 pass).
+#
+# Restrictions of this stage (documented in ADR-0009 S3): a streamed level must be l ≥ 1, a LEAF (no live children)
+# with a RESIDENT parent, CTU scheme, block-sparse MG (B-aligned), static topology while streamed (regrid errors;
+# `stream_unconfigure!` → regrid → `stream_level!`).  Everything else keeps the resident path, bit-identical.
+
+const _ST_GAS  = (:D, :S1, :S2, :S3, :Tau, :Ge)
+const _ST_GASO = (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)
+const _ST_KICK = (:S1, :S2, :S3, :Tau)
+const _ST_DEBUG = Ref(false)
+"Residency-debug mode (tests): streamed levels' own pools become NaN-poisoned full-size arrays (any kernel that reads
+them instead of a chunk slot poisons the result), unloaded classes of every chunk slot set are poisoned before each
+compute, and the poison pools are verified untouched after every pass."
+stream_debug!(on::Bool = true) = (_ST_DEBUG[] = on)
+
+# ── backend hooks (CPU defaults: synchronous copies, no streams; the CUDA extension overrides) ──────────────────────
+_st_host_alloc(be, ::Type{T}, n::Integer) where {T} = zeros(T, n)
+_st_engine(be, K::Int) = nothing
+_st_h2d!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
+_st_d2h!(eng, h, hoff::Int, d, doff::Int, n::Int) = (n > 0 && copyto!(h, hoff, d, doff, n); nothing)
+_st_pass_begin!(eng) = nothing
+_st_pass_end!(eng) = nothing
+_st_h2d_begin!(eng, s::Int) = nothing
+_st_h2d_end!(eng, s::Int) = nothing
+_st_comp_begin!(eng, s::Int, loaded::Bool) = nothing
+_st_comp_end!(eng, s::Int, stores::Bool) = nothing
+_st_d2h_begin!(eng, s::Int) = nothing
+_st_d2h_end!(eng, s::Int) = nothing
+_st_sync!(eng) = nothing
+
+# ── data structures ──────────────────────────────────────────────────────────────────────────────────────────────
+mutable struct StChunk
+    c      :: Int
+    s0     :: Int                 # own slots s0:s1 of the level (contiguous after compaction)
+    s1     :: Int
+    n      :: Int
+    cl     :: Any                 # the chunk Level (chunk-local slots 1:n)
+    rng    :: UnitRange{Int}      # compact (MG) cell range of the chunk
+    nbr    :: Any                 # block-sparse MG face table, chunk-local (cross-chunk faces → 0 = read own ghost)
+    ximp   :: Any                 # cross-chunk sibling rectangles INTO this chunk's ghosts (RectJobTable, device)
+    xexp   :: Any                 # cross-chunk sibling rectangles OUT of this chunk's actives
+    xseed  :: Any                 # the :parent interior seed evaluated at ximp's ghost cells
+    cfidx  :: Any                 # global C/F register entry of each chunk-local entry (device Int32)
+    ncf    :: Int
+    resident :: Bool              # S4: kept on the device (dedicated slot set, never transferred)
+    set    :: Any                 # dedicated slot set when resident
+end
+
+mutable struct StreamLevel
+    l        :: Int
+    nb       :: Int
+    cb       :: Int               # blocks per chunk (the last may be shorter)
+    stride   :: Int
+    nsp      :: Int
+    gravity_only :: Bool
+    host     :: Dict{Symbol,Any}  # pinned host pools (full slots): gas R, species R + residuals, φ, dm
+    hostkeys :: Vector{Symbol}
+    setkeys  :: Vector{Symbol}
+    chunks   :: Vector{StChunk}
+    sets     :: Vector{Dict{Symbol,Any}}
+    shared   :: Dict{Symbol,Any}
+    fb       :: Dict{Symbol,Any}  # face buffers: key => [old, new] (dm: one buffer)
+    nx       :: Int               # cells in the cross-chunk sibling rectangles
+    eng      :: Any
+    proxy    :: Any
+    smax     :: Any               # device Float32[nchunks]: per-chunk max signal of the last hydro stage
+    smax_ok  :: Bool
+    stats    :: Dict{Symbol,Float64}
+    plan     :: Any
+    poison   :: Bool
+end
+
+@inline _isstreamed(lev) = haskey(lev.tabs, :stream)
+@inline _stream(lev) = lev.tabs[:stream]::StreamLevel
+"True when level `l` of `hier` is streamed (memory mode `:stream`, `stream_level!`)."
+is_streamed(hier::AMRHierarchy, l::Int) = l + 1 <= length(hier.levels) && _isstreamed(hier.levels[l + 1])
+_any_streamed(hier::AMRHierarchy) = any(_isstreamed, hier.levels)
+_st_unsupported(what) = error("$what is not supported on a streamed level (memory mode :stream, ADR-0009 S3); " *
+                              "call stream_unconfigure! first")
+
+# key → the chunk Level's current array (after any in-compute swap)
+@inline function _st_arr(cl, k::Symbol)
+    k === :phi && return cl.phi
+    k === :dm && return cl.dm
+    k === :rhs && return cl.rhs
+    s = String(k)
+    startswith(s, "spr") && return cl.spr[parse(Int, s[4:end])]
+    startswith(s, "spo") && return cl.spo[parse(Int, s[4:end])]
+    startswith(s, "sp") && return cl.sp[parse(Int, s[3:end])]
+    return getfield(cl, k)
+end
+_spk(q) = Symbol("sp", q); _spok(q) = Symbol("spo", q); _sprk(q) = Symbol("spr", q)
+
+function _st_bind!(cl, set::Dict{Symbol,Any}, ss::StreamLevel)
+    if ss.gravity_only
+        cl.D = set[:D]
+    else
+        cl.D = set[:D]; cl.S1 = set[:S1]; cl.S2 = set[:S2]; cl.S3 = set[:S3]; cl.Tau = set[:Tau]; cl.Ge = set[:Ge]
+        cl.Do = set[:Do]; cl.S1o = set[:S1o]; cl.S2o = set[:S2o]; cl.S3o = set[:S3o]; cl.Tauo = set[:Tauo]; cl.Geo = set[:Geo]
+    end
+    for q in 1:ss.nsp
+        cl.sp[q] = set[_spk(q)]; cl.spo[q] = set[_spok(q)]; cl.spr[q] = set[_sprk(q)]
+    end
+    cl.phi = set[:phi]; cl.dm = set[:dm]; cl.rhs = ss.shared[:rhs]
+    return cl
+end
+
+_poisonval(::Type{T}) where {T<:AbstractFloat} = T(NaN)
+_poisonval(::Type{UInt16}) = 0xffff
+_poisonval(::Type{T}) where {T} = typemax(T)
+_st_poison!(a) = (length(a) > 0 && fill!(a, _poisonval(eltype(a))); a)
+_st_ispoison(a) = length(a) == 0 || all(x -> x === _poisonval(eltype(a)) || (x isa AbstractFloat && isnan(x)), Array(a))
+
+# ── kernels: cross-chunk face buffer, C/F register remap, MG exit defect ─────────────────────────────────────────────
+# job record: [1] dst (chunk-local)  [2] src (chunk-local, in ITS chunk)  [3..5] doff  [6..8] soff  [9..11] ext
+#             [12] face-buffer offset  [13] dst global slot  [14] src global slot
+@inline function _sx_r0(cellstart, njobs::Int32, t0::Int32)
+    j = _job_of(cellstart, njobs, t0)
+    @inbounds return j, t0 - cellstart[j]
+end
+# export: fb ← src actives (fromdst = false) | the dst ghost cells (fromdst = true: the dm fold's ghost deposits)
+@kernel function _sx_export_k!(fb, @Const(A), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32,
+                               fromdst::Bool)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    _, r0 = _sx_r0(cellstart, njobs, t0)
+    @inbounds begin
+        if fromdst
+            i = jobs[b+3] + ri; j = jobs[b+4] + rj; k = jobs[b+5] + rk; s = jobs[b+1]
+        else
+            i = jobs[b+6] + ri; j = jobs[b+7] + rj; k = jobs[b+8] + rk; s = jobs[b+2]
+        end
+        fb[jobs[b+12] + r0 + Int32(1)] = A[(s - Int32(1)) * stride + (k * nd + j) * nd + i + Int32(1)]
+    end
+end
+# import into the dst ghosts: raw copy (φ, species) …
+@kernel function _sx_import_k!(A, @Const(fb), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    _, r0 = _sx_r0(cellstart, njobs, t0)
+    @inbounds begin
+        di = jobs[b+3] + ri; dj = jobs[b+4] + rj; dk = jobs[b+5] + rk
+        A[(jobs[b+1] - Int32(1)) * stride + (dk * nd + dj) * nd + di + Int32(1)] = fb[jobs[b+12] + r0 + Int32(1)]
+    end
+end
+# … or per-block-scaled (gas): the arithmetic of _rect_copy_sc_k! with the level's GLOBAL scale vector
+@kernel function _sx_import_sc_k!(A, @Const(fb), @Const(scg), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32,
+                                  stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    _, r0 = _sx_r0(cellstart, njobs, t0)
+    @inbounds begin
+        di = jobs[b+3] + ri; dj = jobs[b+4] + rj; dk = jobs[b+5] + rk
+        ratio = scg[jobs[b+14]] / scg[jobs[b+13]]
+        A[(jobs[b+1] - Int32(1)) * stride + (dk * nd + dj) * nd + di + Int32(1)] =
+            _narrow(eltype(A), Float32(fb[jobs[b+12] + r0 + Int32(1)]) * ratio)
+    end
+end
+# φ at the MG exit: the neighbour's φ_new = base + e (the reference's `phi += e`, gated by the guard flag), base = the
+# face buffer (φ_old, init = :warm) or the ghost value already seeded from the parent (init = :parent)
+@kernel function _sx_import_phi_k!(A, @Const(fb), @Const(x), @Const(S), iflag::Int32, usefb::Bool, apply::Bool,
+                                   @Const(jobs), @Const(cellstart), njobs::Int32, B::Int32, ng::Int32, nd::Int32,
+                                   stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    _, r0 = _sx_r0(cellstart, njobs, t0)
+    @inbounds begin
+        di = jobs[b+3] + ri; dj = jobs[b+4] + rj; dk = jobs[b+5] + rk
+        idx = (jobs[b+1] - Int32(1)) * stride + (dk * nd + dj) * nd + di + Int32(1)
+        v = usefb ? fb[jobs[b+12] + r0 + Int32(1)] : A[idx]
+        if apply && S[iflag] != 0.0f0
+            si = jobs[b+6] + ri - ng; sj = jobs[b+7] + rj - ng; sk = jobs[b+8] + rk - ng
+            v += x[(jobs[b+14] - Int32(1)) * B * B * B + (sk * B + sj) * B + si + Int32(1)]
+        end
+        A[idx] = v
+    end
+end
+# the dm fold's cross half: owner active cell += the other chunk's ghost deposit (same op as _rect_accum_rev_k!)
+@kernel function _sx_foldadd_k!(A, @Const(fb), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    _, r0 = _sx_r0(cellstart, njobs, t0)
+    @inbounds begin
+        si = jobs[b+6] + ri; sj = jobs[b+7] + rj; sk = jobs[b+8] + rk
+        v = fb[jobs[b+12] + r0 + Int32(1)]
+        v != 0.0f0 && (KA.@atomic A[(jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)] += v)
+    end
+end
+@kernel function _sx_regcopy_k!(dst, @Const(src), @Const(idx), w::Int32, gather::Bool)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    i = t0 ÷ w; k = t0 % w
+    @inbounds begin
+        g = (idx[i + Int32(1)] - Int32(1)) * w + k + Int32(1)
+        if gather
+            dst[t0 + Int32(1)] = src[g]
+        else
+            dst[g] = src[t0 + Int32(1)]
+        end
+    end
+end
+# the guard's explicit defect from the saved entry defect: q = r0 − L x (= _bs_defect_x_k!'s value: its first term is
+# the same f32 expression the entry defect stored)
+@kernel function _bs_defect_xc_k!(q, @Const(r0), @Const(x), @Const(nbr), B::Int32)
+    t = @index(Global)
+    b, i, j, k = _bs_cell(t, B)
+    @inbounds q[t] = r0[t] - (_bs_sum6(x, nbr, b, i, j, k, B) - 6.0f0 * x[t])
+end
+
+function _sx_run!(k, be, A, fb, tab::RectJobTable, args...)
+    tab.total == 0 && return nothing
+    k(be)(A, fb, args..., tab.jobs, tab.cellstart, Int32(tab.njobs); ndrange = tab.total)
+    return nothing
+end
+_sx_export!(be, fb, A, tab::RectJobTable, nd, stride; fromdst = false) =
+    (tab.total == 0 || _sx_export_k!(be)(fb, A, tab.jobs, tab.cellstart, Int32(tab.njobs), Int32(nd), Int32(stride),
+                                         fromdst; ndrange = tab.total); nothing)
+_sx_import!(be, A, fb, tab::RectJobTable, nd, stride) =
+    (tab.total == 0 || _sx_import_k!(be)(A, fb, tab.jobs, tab.cellstart, Int32(tab.njobs), Int32(nd), Int32(stride);
+                                         ndrange = tab.total); nothing)
+_sx_import_sc!(be, A, fb, scg, tab::RectJobTable, nd, stride) =
+    (tab.total == 0 || _sx_import_sc_k!(be)(A, fb, scg, tab.jobs, tab.cellstart, Int32(tab.njobs), Int32(nd),
+                                            Int32(stride); ndrange = tab.total); nothing)
+
+# ── configuration ────────────────────────────────────────────────────────────────────────────────────────────────
+"Bytes of one chunk slot set per block (all classes a stage may touch, R + O twins, species, φ, dm)."
+function _st_set_bytes_per_block(lev::Level)
+    T = eltype(lev.D); go = isempty(lev.Do)
+    b = go ? sizeof(T) : 12 * sizeof(T)
+    b += lev.nsp * (2 * sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
+    return b * lev.stride
+end
+"Pinned host bytes of a streamed level (gas R, species R + residuals, φ, dm)."
+function _st_host_bytes(lev::Level)
+    T = eltype(lev.D); go = isempty(lev.Do)
+    b = go ? 0 : 6 * sizeof(T)
+    b += lev.nsp * (sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
+    return b * lev.stride * length(lev.live)
+end
+
+"""
+    stream_level!(hier, l; chunk_blocks, K = 3, nresident = 0) -> StreamLevel
+
+Move level `l`'s pools to pinned host memory and execute it in chunks of `chunk_blocks` Morton-contiguous blocks
+through `K` rotating device slot sets; the first `nresident` chunks stay on the device (S4 partial residency).
+Requires memory mode `:stream`, l ≥ 1, a leaf level with a resident parent, B-aligned blocks (block-sparse MG).
+The level is Morton-compacted first (`compact_level!`, pure data movement).  Bind the run to the GPU's NUMA node
+(`numactl --cpunodebind=6 --preferred=6`, as for StreamFFT): the pinned pools are first-touched by the run's threads.
+"""
+function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3, nresident::Int = 0, plan = nothing)
+    memory_mode() === :stream || error("stream_level!: set_memory_mode!(:stream) first")
+    1 <= l <= length(hier.levels) - 1 || error("stream_level!: level $l must be ≥ 1 and exist")
+    lev = hier.levels[l + 1]; plev = hier.levels[l]
+    _isstreamed(lev) && return _stream(lev)
+    _isstreamed(plev) && error("stream_level!: the parent level $(l-1) is streamed (a streamed level needs a resident parent)")
+    (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)) &&
+        error("stream_level!: level $l has children (S3 streams leaf levels only)")
+    hier.scheme === :ctu || error("stream_level!: the CTU scheme is required")
+    isempty(lev.live) && error("stream_level!: level $l is empty")
+    _ensure_all_tables!(hier)
+    be = lev.be
+    if compact_level!(hier, l)
+        build_level_tables!(hier, l); build_cf_register!(hier, l)
+    end
+    haskey(lev.tabs, :cf) || build_cf_register!(hier, l)
+    nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; stride = lev.stride; nsp = lev.nsp
+    go = isempty(lev.Do)
+    T = eltype(lev.D)
+    if go && length(lev.D) > 0
+        mx = mapreduce(x -> abs(Float32(x)), max, view(lev.D, 1:nb*stride); init = 0.0f0)
+        mx == 0.0f0 || error("stream_level!: gravity_only level with nonzero D")
+    end
+    cb = clamp(chunk_blocks, 1, nb)
+    nch = cld(nb, cb)
+    chunk_of(s) = (Int(s) - 1) ÷ cb + 1
+    s0c(c) = (c - 1) * cb + 1; s1c(c) = min(c * cb, nb)
+    cmax = min(cb, nb)
+    # ── host pools (pinned, first-touched by the run's threads) ──
+    hostkeys = Symbol[]
+    go || append!(hostkeys, _ST_GAS)
+    for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); end
+    push!(hostkeys, :phi, :dm)
+    n_el = nb * stride
+    host = Dict{Symbol,Any}()
+    eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 :
+              startswith(String(k), "sp") ? UInt16 : Float32)
+    hb = sum(eltp(k) === T ? sizeof(T) : sizeof(eltp(k)) for k in hostkeys) * n_el
+    lim = parse(Float64, get(ENV, "BAM_STREAM_PINNED_GB", "400")) * 1e9
+    hb <= lim || error("stream_level!: $(round(hb / 1e9; digits = 1)) GB of pinned host pools exceeds BAM_STREAM_PINNED_GB")
+    for k in hostkeys
+        src = _st_arr(lev, k)
+        h = _st_host_alloc(be, eltp(k), n_el)
+        length(src) >= n_el && copyto!(h, 1, src, 1, n_el)
+        host[k] = h
+    end
+    # ── slot sets ──
+    setkeys = Symbol[]
+    if go
+        push!(setkeys, :D)
+    else
+        append!(setkeys, _ST_GAS); append!(setkeys, _ST_GASO)
+    end
+    for q in 1:nsp; push!(setkeys, _spk(q), _spok(q), _sprk(q)); end
+    push!(setkeys, :phi, :dm)
+    mkset() = Dict{Symbol,Any}(k => device_zeros(be, eltp(k), (cmax * stride,)) for k in setkeys)
+    nres = clamp(nresident, 0, nch)
+    nstream = nch - nres
+    sets = [mkset() for _ in 1:(nstream > 0 ? max(1, min(K, nstream)) : 0)]
+    shared = Dict{Symbol,Any}(:rhs => device_zeros(be, Float32, (cmax * stride,)),
+                              :mx => device_zeros(be, Float32, (cmax * B^3,)),
+                              :covmask => device_zeros(be, UInt8, (cmax * stride,)))
+    if nsp >= 2
+        nbc = cmax * B^3
+        shared[:chembuf] = (device_zeros(be, Float32, (nbc,)), device_zeros(be, Float32, (nbc,)),
+                            device_zeros(be, UInt16, (nbc,)), device_zeros(be, UInt16, (nbc,)))
+        shared[:chembuf32] = (device_zeros(be, Float32, (nbc,)), device_zeros(be, Float32, (nbc,)))
+    end
+    # ── global host tables → per-chunk partitions ──
+    gsib = build_sibling_jobs(lev)
+    accI = [_JobAcc(0) for _ in 1:nch]; accX = [_JobAcc(0) for _ in 1:nch]; accE = [_JobAcc(0) for _ in 1:nch]
+    nx = 0
+    for j in 1:gsib.njobs
+        b = (j - 1) * _JOB; J = gsib.jobs
+        dst = J[b+1]; src = J[b+2]
+        doff = (J[b+3], J[b+4], J[b+5]); soff = (J[b+6], J[b+7], J[b+8]); ext = (J[b+9], J[b+10], J[b+11])
+        cd = chunk_of(dst); cs = chunk_of(src)
+        if cd == cs
+            _push_job!(accI[cd], dst - s0c(cd) + 1, src - s0c(cd) + 1, doff, soff, ext)
+        else
+            rec = (Int32(nx), dst, src)
+            _push_job!(accX[cd], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, rec)
+            _push_job!(accE[cs], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, rec)
+            nx += prod(Int.(ext))
+        end
+    end
+    ncf, ent = build_cf_faces(lev, plev)
+    W = 6 + nsp
+    cfloc = [Int32[] for _ in 1:nch]; cfent = [Int32[] for _ in 1:nch]
+    for i in 1:ncf
+        e = ent[16(i-1)+1:16i]; fs = e[7]; c = chunk_of(fs)
+        e = copy(e); e[7] = Int32(fs - s0c(c) + 1)
+        append!(cfent[c], e); push!(cfloc[c], Int32(i))
+    end
+    shared[:cfreg] = device_zeros(be, Float32, (max(maximum(length, cfloc) * W, 1),))
+    # block-sparse MG hierarchy of the whole level (resident) + its host face table
+    hc = _bsmg_host(lev)
+    hc === nothing && error("stream_level!: level $l is not B-aligned (block-sparse MG required under :stream)")
+    lev.tabs[:bsmg] = _bsmg_device(lev, hc)
+    # proxy hierarchy: levels 0..l−1 are the real (resident) levels, level l is the chunk Level of the moment
+    LT = typeof(lev)
+    proxy = AMRHierarchy{LT}(vcat(hier.levels[1:l], [lev]), hier.B, hier.ng, hier.nbase, hier.box, hier.Lcap, hier.be,
+                             hier.besym, hier.gamma, hier.cfl, hier.λ, copy(hier.nstep[1:l+1]), hier.scheme)
+    zT = similar(lev.D, 0); zF = similar(lev.phi, 0)
+    chunks = StChunk[]
+    hsc = (Array(lev.Dsc), Array(lev.Ssc), Array(lev.Esc), Array(lev.Gsc))
+    for c in 1:nch
+        s0 = s0c(c); s1 = s1c(c); n = s1 - s0 + 1
+        meta = [BlockMeta(m.origin, m.parent, m.offset, m.flags) for m in lev.meta[s0:s1]]
+        spz = [similar(lev.phi, UInt16, 0) for _ in 1:nsp]
+        sc(i) = to_device(be, hsc[i][s0:s1], Float32)
+        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+                Dict{Origin,Vector{Int32}}(), Dict{Origin,Int32}(),
+                zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
+                spz, [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
+                sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
+        for s in Int32(1):Int32(n); _register!(cl, s); end
+        sib = to_device_table(be, _finish(accI[c]))
+        cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
+        cl.tabs[:pro] = to_device_table(be, build_prolong_jobs(cl, plev))
+        cl.tabs[:proint] = to_device_table(be, build_prolong_jobs(cl, plev; interior = true))
+        cl.tabs[:res] = to_device_table(be, build_restrict_jobs(cl, plev))
+        sync_block_geometry!(cl)
+        proxy.levels[l + 1] = cl
+        build_block_lookup!(proxy, l)
+        cl.tabs[:cfn] = length(cfloc[c])
+        cl.tabs[:cf] = to_device(be, isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c], Int32)
+        cl.tabs[:cfreg] = shared[:cfreg]
+        cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
+        cl.tabs[:covmask] = shared[:covmask]
+        haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
+        # MG face table: in-chunk neighbours → chunk-local block, cross-chunk → 0 (the own ghost holds the value)
+        nb6 = zeros(Int32, 6n)
+        for bl in 1:n, f in 1:6
+            g = hc.nbr0[6(s0 + bl - 2) + f]
+            nb6[6(bl-1)+f] = (g != 0 && s0 <= g <= s1) ? Int32(g - s0 + 1) : Int32(0)
+        end
+        X = _finish(accX[c])
+        # :parent seed at the cross ghost cells (the neighbour's seeded interior value: same parent cell, same kernel)
+        accS = _JobAcc(X.njobs); ovb = Int32[]
+        for j in 1:X.njobs
+            b = (j - 1) * _JOB; d = X.jobs[b+1]; m = meta[d]
+            dlo = ntuple(a -> Int128(m.origin[a]) - ng, 3)
+            rlo = ntuple(a -> dlo[a] + X.jobs[b+2+a], 3)
+            _emit_prolong!(accS, d, rlo, (Int(X.jobs[b+9]), Int(X.jobs[b+10]), Int(X.jobs[b+11])), dlo, plev, ovb)
+        end
+        push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, nb6, Int32),
+                              to_device_table(be, X), to_device_table(be, _finish(accE[c])),
+                              to_device_table(be, _finish(accS)),
+                              to_device(be, isempty(cfloc[c]) ? Int32[1] : cfloc[c], Int32), length(cfloc[c]),
+                              c <= nres, c <= nres ? mkset() : nothing))
+    end
+    proxy.levels[l + 1] = lev
+    fb = Dict{Symbol,Any}()
+    nxa = max(nx, 1)
+    if !go
+        for k in _ST_GAS; fb[k] = [device_zeros(be, T, (nxa,)), device_zeros(be, T, (nxa,))]; end
+    end
+    for q in 1:nsp; fb[_spk(q)] = [device_zeros(be, UInt16, (nxa,)), device_zeros(be, UInt16, (nxa,))]; end
+    fb[:phi] = [device_zeros(be, Float32, (nxa,)), device_zeros(be, Float32, (nxa,))]
+    fb[:dm] = device_zeros(be, Float32, (nxa,))
+    ss = StreamLevel(l, nb, cb, stride, nsp, go, host, hostkeys, setkeys, chunks, sets, shared, fb, nx,
+                     _st_engine(be, length(sets)), proxy, device_zeros(be, Float32, (nch,)), false,
+                     Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0),
+                     plan, _ST_DEBUG[])
+    # resident chunks: their data moves once, now
+    for ch in chunks
+        ch.resident || continue
+        _st_bind!(ch.cl, ch.set, ss)
+        for k in hostkeys
+            copyto!(_st_arr(ch.cl, k), 1, host[k], (ch.s0 - 1) * stride + 1, ch.n * stride)
+        end
+    end
+    # the level's own pools: freed (zero-length), or NaN-poisoned full-size arrays in residency-debug mode
+    for k in vcat(collect(_ST_GAS), collect(_ST_GASO), [:phi, :rhs, :dm])
+        a = k === :dm ? lev.dm : getfield(lev, k)
+        length(a) == 0 && continue
+        na = ss.poison ? _st_poison!(similar(a)) : similar(a, 0)
+        k === :dm ? (lev.dm = na) : setfield!(lev, k, na)
+        ss.poison || finalize(a)
+    end
+    for q in 1:nsp
+        for (vec, key) in ((lev.sp, :sp), (lev.spo, :spo), (lev.spr, :spr))
+            a = vec[q]; vec[q] = ss.poison ? _st_poison!(similar(a)) : similar(a, 0); ss.poison || finalize(a)
+        end
+    end
+    for k in (:sib, :sibf, :pro, :proint, :pkey, :pslot, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host)
+        delete!(lev.tabs, k)
+    end
+    lev.tabs[:stream] = ss
+    shared[:lev] = lev
+    # face buffers from the host state (the "previous phase" of the first pass)
+    _st_export_all!(ss, hier)
+    _st_sync!(ss.eng); KA.synchronize(be)
+    return ss
+end
+
+function _st_proxy!(ss::StreamLevel, hier::AMRHierarchy)
+    p = ss.proxy
+    p.λ = hier.λ; p.gamma = hier.gamma
+    return p
+end
+
+# ── the pass executor ────────────────────────────────────────────────────────────────────────────────────────────
+"""
+    _st_pass!(f, ss, loads, stores; tag)
+
+One pipelined pass over the chunks of a streamed level: H2D the `loads` classes of chunk i into a free slot set, run
+`f(ch, cl)` (kernel launches only — no host synchronization) on the compute stream, D2H the `stores` classes back.
+Resident chunks are computed in place without transfers.
+"""
+function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass)
+    eng = ss.eng; K = length(ss.sets); st = ss.stride
+    lev_be = ss.chunks[1].cl.be
+    _t = _tic(lev_be)
+    _st_pass_begin!(eng)
+    k = 0
+    for ch in ss.chunks
+        if ch.resident
+            f(ch, ch.cl)
+            continue
+        end
+        k += 1; s = mod1(k, K); set = ss.sets[s]
+        off = (ch.s0 - 1) * st + 1; n = ch.n * st
+        if !isempty(loads)
+            _st_h2d_begin!(eng, s)
+            for key in loads
+                h = ss.host[key]
+                _st_h2d!(eng, set[key], 1, h, off, n)
+                ss.stats[:h2d] += n * sizeof(eltype(h)); ss.stats[:h2d_n] += 1
+                _h2d!(set[key], n * sizeof(eltype(h)))
+            end
+            _st_h2d_end!(eng, s)
+        end
+        _st_comp_begin!(eng, s, !isempty(loads))
+        _st_bind!(ch.cl, set, ss)
+        if ss.poison
+            for key in ss.setkeys
+                (key in loads || (ss.gravity_only && key === :D)) && continue
+                _st_poison!(set[key])
+            end
+        end
+        f(ch, ch.cl)
+        _st_comp_end!(eng, s, !isempty(stores))
+        if !isempty(stores)
+            _st_d2h_begin!(eng, s)
+            for key in stores
+                h = ss.host[key]
+                _st_d2h!(eng, h, off, _st_arr(ch.cl, key), 1, n)
+                ss.stats[:d2h] += n * sizeof(eltype(h)); ss.stats[:d2h_n] += 1
+                if _INSTR[]
+                    lock(_ILOCK) do
+                        _XFER[:d2h] = get(_XFER, :d2h, 0) + n * sizeof(eltype(h)); _XFER[:d2h_n] = get(_XFER, :d2h_n, 0) + 1
+                    end
+                end
+            end
+            _st_d2h_end!(eng, s)
+        end
+    end
+    _st_pass_end!(eng)
+    ss.stats[:passes] += 1
+    _toc(lev_be, tag, ss.l, _t)
+    ss.poison && _st_check_poison(ss)
+    return nothing
+end
+
+function _st_check_poison(ss::StreamLevel)
+    _st_sync!(ss.eng)
+    lev = ss.shared[:lev]
+    for a in (lev.D, lev.S1, lev.S2, lev.S3, lev.Tau, lev.Ge, lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo,
+              lev.phi, lev.rhs, lev.dm, lev.sp..., lev.spo..., lev.spr...)
+        _st_ispoison(a) || error("stream residency debug: a kernel wrote a streamed level's own (non-resident) pool")
+    end
+    return nothing
+end
+
+# swap the ping-pong face buffers of `keys` (the pass that wrote [2] is complete in stream order)
+_st_fbswap!(ss::StreamLevel, keys) = (for k in keys; haskey(ss.fb, k) && reverse!(ss.fb[k]); end; nothing)
+_st_gaskeys(ss::StreamLevel) = ss.gravity_only ? Symbol[] : collect(_ST_GAS)
+_st_spkeys(ss::StreamLevel) = [_spk(q) for q in 1:ss.nsp]
+
+# export the gas R (+ species) cross rectangles of a bound chunk into the face buffers [slot]
+function _st_export_gas!(ss::StreamLevel, ch::StChunk, cl, keys, slot::Int)
+    be = cl.be
+    for k in keys
+        _sx_export!(be, ss.fb[k][slot], _st_arr(cl, k), ch.xexp, cl.nd, cl.stride)
+    end
+    return nothing
+end
+function _st_import_gas!(ss::StreamLevel, ch::StChunk, cl, lev)
+    be = cl.be
+    sc = classes(lev)                                      # the level's GLOBAL scales (D,S,S,S,E,G)
+    for (fi, k) in enumerate(_st_gaskeys(ss))
+        _sx_import_sc!(be, _st_arr(cl, k), ss.fb[k][1], sc[fi], ch.ximp, cl.nd, cl.stride)
+    end
+    for k in _st_spkeys(ss)
+        _sx_import!(be, _st_arr(cl, k), ss.fb[k][1], ch.ximp, cl.nd, cl.stride)
+    end
+    return nothing
+end
+
+_st_level(ss::StreamLevel, hier::AMRHierarchy) = hier.levels[ss.l + 1]
+
+function _st_export_all!(ss::StreamLevel, hier::AMRHierarchy)
+    gk = vcat(_st_gaskeys(ss), _st_spkeys(ss))
+    _st_pass!(ss, vcat(gk, [:phi]), Symbol[]; tag = :st_export) do ch, cl
+        _st_export_gas!(ss, ch, cl, gk, 1)
+        _sx_export!(cl.be, ss.fb[:phi][1], cl.phi, ch.xexp, cl.nd, cl.stride)
+    end
+    ss.smax_ok = false
+    return nothing
+end
+
+"Wait for every transfer of every streamed level (host pools coherent afterwards)."
+function stream_sync!(hier::AMRHierarchy)
+    for lev in hier.levels
+        _isstreamed(lev) && _st_sync!(_stream(lev).eng)
+    end
+    KA.synchronize(hier.be)
+    return nothing
+end
+
+# ── stage A/B: the block-sparse MG solve of a streamed level (+ the fused K1 kick) ─────────────────────────────────
+function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_mean::Real = 0, use_dm::Bool = false,
+                           rho_ext = nothing, init::Symbol = :warm, ncycle::Int = 6, nu1::Int = 3, nu2::Int = 3,
+                           nub::Int = 80, ω::Real = 0.65, bc_phi = nothing, mgeps::Real = 0, kick = nothing)
+    lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
+    mgsolver() === :sparse || error("streamed level $l: the block-sparse MG solver is required (set_mgsolver!(:sparse))")
+    init in (:warm, :parent) || error("streamed MG: init = :warm | :parent")
+    H = lev.tabs[:bsmg]
+    plev = hier.levels[l]
+    bcφ = bc_phi === nothing ? plev.phi : bc_phi
+    _BSMG_BE[] = be
+    pr = _bsmg_params(nu1, nu2)
+    eps2 = Float32(parse(Float64, get(ENV, "BAM_MGEPS2", "0")))
+    εrel = Float32(parse(Float64, get(ENV, "BAM_MGEPSREL", "0")))
+    tolmode = mgeps > 0 || eps2 > 0.0f0 || εrel > 0.0f0
+    maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
+    B = Int32(H.B); n = H.n0; ng = lev.ng; nd = lev.nd; st = lev.stride
+    nv = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
+    sc = _bs_scratch(be, n, nv + 1)
+    x, r, zz = sc[1], sc[2], sc[3]
+    p, q = pr.kry ? (sc[4], sc[5]) : (zz, zz)
+    ze = pr.ca ? sc[nv] : zz
+    r0c = sc[nv + 1]
+    Sd = H.S.dev
+    _BSMG_STATS[:solves] += 1
+    proxy = _st_proxy!(ss, hier)
+    # stage A: rhs, ring, [seed], cross ghosts, entry defect + rhs copy into the resident compact vectors
+    loadsA = Symbol[]
+    ss.gravity_only || push!(loadsA, :D)
+    use_dm && push!(loadsA, :dm)
+    init === :warm && push!(loadsA, :phi)
+    _st_pass!(ss, loadsA, Symbol[]; tag = :st_gravA) do ch, cl
+        proxy.levels[l + 1] = cl
+        solve_gravity_level!(proxy, l; source_coef, rho_mean, use_dm, rho_ext, nsweep = 0, init, residual = false,
+                             bc_phi)
+        if init === :parent
+            _run_prolong!(be, ch.xseed, cl.phi, bcφ, bcφ, 0.0f0, nd, st)
+        else
+            _sx_import!(be, cl.phi, ss.fb[:phi][1], ch.ximp, nd, st)
+        end
+        nn = ch.n * Int(B)^3
+        _bs_defect_k!(be)(view(r, ch.rng), cl.phi, cl.rhs, cl.live_d, ch.nbr, B, Int32(ng), Int32(nd), Int32(st);
+                          ndrange = nn)
+        _bs_rhscopy_k!(be)(view(q, ch.rng), cl.rhs, cl.live_d, B, Int32(ng), Int32(nd), Int32(st); ndrange = nn)
+    end
+    proxy.levels[l + 1] = lev
+    Ed = H.E.dev
+    _devreduce!(view(Ed, 1:1), _absfin_inf, max, r; init = 0.0f0)
+    _devreduce!(view(Ed, 2:2), abs, max, q)
+    if eps2 > 0.0f0
+        _devreduce!(view(Ed, 3:3), abs2, +, r)
+        _devreduce!(view(Ed, 4:4), abs2, +, q)
+    end
+    issue!(H.E)
+    fill!(x, 0.0f0)
+    copyto!(r0c, r)
+    hist = _BSMG_HIST[]
+    function iter!(it)
+        if pr.kry
+            if it == 1
+                z1 = _bsmg_v0!(be, H, zz, r, pr, ze); copyto!(p, z1)
+                _devreduce!(view(Sd, 1:1), _bs_dot, +, r, z1)
+            end
+            _bs_lap0_k!(be)(q, p, H.nbr0, B; ndrange = n)
+            _devreduce!(view(Sd, 2:2), _bs_dot, +, p, q)
+            _bs_cg_x_k!(be)(x, r, p, q, Sd; ndrange = n)
+            z1 = _bsmg_v0!(be, H, zz, r, pr, ze)
+            _devreduce!(view(Sd, 3:3), _bs_dot, +, r, z1)
+            _bs_cg_p_k!(be)(p, z1, Sd; ndrange = n)
+            _bs_scal_k!(be, 1)(Sd, Int32(1), Int32(3); ndrange = 1)
+        else
+            z1 = _bsmg_v0!(be, H, zz, r, pr, ze)
+            _bs_stat_k!(be)(x, r, z1, H.nbr0, B; ndrange = n)
+        end
+        return nothing
+    end
+    function issue_conv!(it)
+        R = H.R[1 + (it & 1)]
+        _devreduce!(view(R.dev, 1:1), _absfin_inf, max, r; init = 0.0f0)
+        eps2 > 0.0f0 && _devreduce!(view(R.dev, 2:2), abs2, +, r)
+        issue!(R, it)
+        return R
+    end
+    iter!(1)
+    local Rn
+    tolmode && (Rn = issue_conv!(1))
+    e, _ = fetch!(H.E; site = :mg_bs_entry)
+    r0∞ = e[1]; rhs∞ = e[2]; rhs2 = e[4]; r0_2 = e[3]
+    tol = mgeps > 0 ? Float32(mgeps) * rhs∞ : 0.0f0
+    tol2 = eps2 * eps2 * rhs2
+    Sv = H.S.dev
+    if tolmode && ((mgeps > 0 && r0∞ <= tol) || (eps2 > 0.0f0 && r0_2 <= tol2))
+        _BSMG_STATS[:entry] += 1
+        hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
+        _st_mg_exit!(ss, hier, l, x, Sv, false; init, bcφ, kick)
+        return r0∞
+    end
+    conv(ri, r2i) = (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0∞)
+    hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
+    it = 1; rlast = r0∞
+    if tolmode
+        while true
+            local Rnext
+            if it < maxit
+                iter!(it + 1)
+                Rnext = issue_conv!(it + 1)
+            end
+            v, _ = fetch!(Rn; site = :mg_bs_cycle)
+            rlast = v[1]
+            hist === nothing || push!(hist, (l, it, rlast, rhs∞))
+            done = conv(rlast, eps2 > 0.0f0 ? v[2] : Inf32) || !isfinite(rlast)
+            it < maxit || (done || (_BSMG_STATS[:capped] += 1); break)
+            it += 1; Rn = Rnext
+            done && break
+        end
+    else
+        for i in 2:maxit; iter!(i); end
+        it = maxit
+    end
+    _BSMG_STATS[:iters] += it
+    _bs_defect_xc_k!(be)(q, r0c, x, H.nbr0, B; ndrange = n)
+    _devreduce!(view(Sv, 5:5), _absfin_inf, max, q; init = 0.0f0)
+    _devreduce!(view(Sv, 6:6), _absfin_inf, max, x; init = 0.0f0)
+    fill!(view(Sv, 8:8), tol)
+    _bs_guard_k!(be, 1)(Sv, H.E.dev, Int32(1), Int32(5), Int32(6), Int32(8), Int32(9); ndrange = 1)
+    _st_mg_exit!(ss, hier, l, x, Sv, true; init, bcφ, kick)
+    if get(ENV, "BAM_BSMG_DIAG", "0") == "1" || hist !== nothing
+        issue!(H.S); s, _ = fetch!(H.S; site = :mg_bs_diag)
+        s[9] == 0.0f0 && (_BSMG_STATS[:revert] += 1)
+        hist === nothing || push!(hist, (l, -1, s[5], rhs∞))
+        return s[9] == 0.0f0 ? r0∞ : s[5]
+    end
+    return rlast
+end
+
+# stage B: ring, [seed], φ += e (guarded), φ ghosts (intra copy + cross base+e), [K1 kick + gas export], φ export
+function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply::Bool; init, bcφ, kick)
+    lev = hier.levels[l + 1]; be = lev.be
+    B = Int32(lev.B); ng = lev.ng; nd = lev.nd; st = lev.stride
+    proxy = _st_proxy!(ss, hier)
+    dokick = kick !== nothing && !ss.gravity_only
+    loads = init === :warm ? Symbol[:phi] : Symbol[]
+    dokick && append!(loads, (:D, :S1, :S2, :S3, :Tau))
+    stores = Symbol[:phi]
+    dokick && append!(stores, _ST_KICK)
+    _st_pass!(ss, loads, stores; tag = :st_gravB) do ch, cl
+        proxy.levels[l + 1] = cl
+        pro = _tabt(cl, :pro)
+        pro.total > 0 && _rect_prolong_tl_k!(be)(cl.phi, bcφ, pro.jobs, pro.cellstart, Int32(pro.njobs), Int32(nd),
+                                                 Int32(st); ndrange = pro.total)
+        init === :parent && _run_prolong!(be, _tabt(cl, :proint), cl.phi, bcφ, bcφ, 0.0f0, nd, st)
+        apply && _bs_apply_k!(be)(cl.phi, view(x, ch.rng), cl.live_d, Sv, Int32(9), B, Int32(ng), Int32(nd), Int32(st);
+                                  ndrange = ch.n * Int(B)^3)
+        _run_copy!(be, _tabt(cl, :sib), cl.phi, cl.phi, nd, st)
+        init === :parent && _run_prolong!(be, ch.xseed, cl.phi, bcφ, bcφ, 0.0f0, nd, st)
+        X = ch.ximp
+        X.total > 0 && _sx_import_phi_k!(be)(cl.phi, ss.fb[:phi][1], x, Sv, Int32(9), init === :warm, apply, X.jobs,
+                                             X.cellstart, Int32(X.njobs), B, Int32(ng), Int32(nd), Int32(st);
+                                             ndrange = X.total)
+        if dokick
+            grav_kick_level_pool!(proxy, l, kick)
+            _st_export_gas!(ss, ch, cl, _ST_KICK, 2)
+        end
+        _sx_export!(be, ss.fb[:phi][2], cl.phi, ch.xexp, nd, st)
+    end
+    proxy.levels[l + 1] = lev
+    _st_fbswap!(ss, (:phi,))
+    dokick && (_st_fbswap!(ss, _ST_KICK); ss.smax_ok = false)
+    return nothing
+end
+
+# ── stage C: hydro substep (+K2, chem, max signal) ───────────────────────────────────────────────────────────────
+function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0)
+    lev = hier.levels[l + 1]; be = lev.be
+    ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
+    proxy = _st_proxy!(ss, hier)
+    gk = vcat(collect(_ST_GAS), _st_spkeys(ss))
+    loads = vcat(gk, [_sprk(q) for q in 1:ss.nsp])
+    k2 === nothing || push!(loads, :phi)
+    stores = vcat(gk, [_sprk(q) for q in 1:ss.nsp])
+    W = Int32(6 + ss.nsp)
+    reg = _tabf(lev, :cfreg)
+    γ = Float32(hier.gamma)
+    chemargs = chem === nothing ? nothing : Base.structdiff(chem, NamedTuple{(:chemk,)})
+    _st_pass!(ss, loads, stores; tag = :st_hydro) do ch, cl
+        proxy.levels[l + 1] = cl
+        fill_ghosts!(proxy, l; θ = 0.0f0, buf = :R)
+        _st_import_gas!(ss, ch, cl, lev)
+        ctu_level!(proxy, l, λ)
+        if ch.ncf > 0
+            _sx_regcopy_k!(be)(cl.tabs[:cfreg], reg, ch.cfidx, W, true; ndrange = ch.ncf * Int(W))
+            capture_fine!(proxy, l, :R, 0.5f0; λ)
+            _sx_regcopy_k!(be)(reg, cl.tabs[:cfreg], ch.cfidx, W, false; ndrange = ch.ncf * Int(W))
+        end
+        swap_buffers!(cl)
+        k2 === nothing || grav_kick_level_pool!(proxy, l, k2)
+        chem === nothing || chem_level!(proxy, l, cdt; chemargs...)
+        _st_maxsig!(ss, ch, cl, γ)
+        _st_export_gas!(ss, ch, cl, gk, 2)
+    end
+    proxy.levels[l + 1] = lev
+    _st_fbswap!(ss, gk)
+    ss.smax_ok = true
+    return nothing
+end
+
+function _st_maxsig!(ss::StreamLevel, ch::StChunk, cl, γ::Float32)
+    nn = ch.n * cl.B^3
+    out = view(ss.shared[:mx], 1:nn)
+    _max_signal_k!(cl.be)(out, cl.D, cl.S1, cl.S2, cl.S3, cl.Ge, cl.live_d, cl.Dsc, cl.Ssc, cl.Gsc, γ, Int32(cl.B),
+                          Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = nn)
+    _devreduce!(view(ss.smax, ch.c:ch.c), identity, max, out)
+    return nothing
+end
+
+"Max |v|+c_s over a streamed level: the value cached by the last hydro stage, else one pass over the chunks."
+function _stream_max_signal(lev::Level, γ::Real)
+    ss = _stream(lev)
+    if !ss.smax_ok
+        _st_pass!(ss, Symbol[:D, :S1, :S2, :S3, :Ge], Symbol[]; tag = :st_maxsig) do ch, cl
+            _st_maxsig!(ss, ch, cl, Float32(γ))
+        end
+        ss.smax_ok = true
+    end
+    _hwa!(:max_signal, ss.smax, 4)
+    return maximum(ss.smax)
+end
+
+# ── stage D: restriction into the resident parent ───────────────────────────────────────────────────────────────
+function _stream_restrict!(hier::AMRHierarchy, l::Int)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    proxy = _st_proxy!(ss, hier)
+    _st_pass!(ss, vcat(collect(_ST_GAS), _st_spkeys(ss)), Symbol[]; tag = :st_restrict) do ch, cl
+        proxy.levels[l + 1] = cl
+        restrict_level!(proxy, l)
+    end
+    proxy.levels[l + 1] = lev
+    return nothing
+end
+
+# standalone pool kick (the W-cycle fuses K1 into stage B and K2 into stage C)
+function _stream_kick!(hier::AMRHierarchy, l::Int, halfdt::Real)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    ss.gravity_only && return nothing
+    proxy = _st_proxy!(ss, hier)
+    _st_pass!(ss, Symbol[:phi, :D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_kick) do ch, cl
+        proxy.levels[l + 1] = cl
+        grav_kick_level_pool!(proxy, l, halfdt)
+        _st_export_gas!(ss, ch, cl, _ST_KICK, 2)
+    end
+    proxy.levels[l + 1] = lev
+    _st_fbswap!(ss, _ST_KICK); ss.smax_ok = false
+    return nothing
+end
+
+# ── particles: deposit (2 passes) and gather (1 pass) ───────────────────────────────────────────────────────────
+function _stream_deposit!(hier::AMRHierarchy, l::Int, parts; mass_code)
+    lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
+    proxy = _st_proxy!(ss, hier)
+    fbd = ss.fb[:dm]
+    _st_pass!(ss, Symbol[], Symbol[:dm]; tag = :st_deposit) do ch, cl
+        proxy.levels[l + 1] = cl
+        deposit_particles_level!(proxy, l, parts; mass_code)
+        _sx_export!(be, fbd, cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
+    end
+    _st_pass!(ss, Symbol[:dm], Symbol[:dm]; tag = :st_fold) do ch, cl
+        X = ch.xexp
+        X.total > 0 && _sx_foldadd_k!(be)(cl.dm, fbd, X.jobs, X.cellstart, Int32(X.njobs), Int32(cl.nd),
+                                          Int32(cl.stride); ndrange = X.total)
+    end
+    proxy.levels[l + 1] = lev
+    return nothing
+end
+
+function _stream_gather!(hier::AMRHierarchy, l::Int, parts, ax, ay, az, done; order::Int = 2)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    N = Float32(hier.nbase[1] * exp2(l))
+    h = level_dx(hier, l)
+    fac = order == 4 ? Float32(1.0 / (12.0 * h)) : Float32(1.0 / (2.0 * h))
+    np = length(parts.px)
+    _st_pass!(ss, Symbol[:phi], Symbol[]; tag = :st_gather) do ch, cl
+        for r in ptile_ranges(np)
+            (order == 4 ? _pgather4_k! : _pgather_k!)(cl.be)(view(ax, r), view(ay, r), view(az, r), view(done, r),
+                view(parts.px, r), view(parts.py, r), view(parts.pz, r), cl.phi, cl.tabs[:pkey], cl.tabs[:pslot],
+                Int32(ch.n), N, fac, Int32(hier.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = length(r))
+        end
+    end
+    return nothing
+end
+
+# ── the W-cycle substep of a streamed (leaf) level ───────────────────────────────────────────────────────────────
+function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    GROWREGRID[] === nothing || _st_unsupported("per-substep growth (GROWREGRID)")
+    ZOOMMOVIE[] === nothing || _st_unsupported("the zoom-movie tap")
+    (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)) && _st_unsupported("a streamed level with children")
+    φ === nothing || _st_unsupported("the topgrid-φ kick (grav_kick_level!)")
+    dt_l = Float64(λ) * level_dx(hier, l)
+    k2 = nothing
+    if selfgrav !== nothing
+        gravk = get(selfgrav, :gravk, 0)
+        (gravk > 1 && get(selfgrav, :gravk_lmin, 6) <= l <= get(selfgrav, :gravk_lmax, 999)) &&
+            _st_unsupported("the gravity-solve cadence (gravk)")
+        (l >= max(1, get(selfgrav, :mg2_lmin, 3)) && get(selfgrav, :mg2, false)) && _st_unsupported("MG2")
+        get(selfgrav, :mg, false) || _st_unsupported("the red-black level solve (selfgrav.mg = false)")
+        _t = _tic(lev.be)
+        _stream_solve_mg!(hier, l; source_coef = selfgrav.coef, rho_ext = get(selfgrav, :rho_ext, nothing),
+                          rho_mean = get(selfgrav, :rho_mean, 0), use_dm = get(selfgrav, :use_dm, false),
+                          ncycle = get(selfgrav, :ncycle, 4), nu1 = get(selfgrav, :nu1, 3), nu2 = get(selfgrav, :nu2, 3),
+                          nub = get(selfgrav, :nub, 80), mgeps = get(selfgrav, :mgeps, 0), kick = 0.5 * dt_l)
+        _toc(lev.be, :grav_solve, l, _t)
+        k2 = 0.5 * dt_l
+    end
+    hier.scheme === :ctu || _st_unsupported("the RK2 scheme")
+    cdt = 0.0; chemk = nothing
+    if chem !== nothing
+        ck = get(chem, :chemk, 1)
+        if ck <= 1 || hier.nstep[l + 1] % ck == ck - 1
+            cdt = dt_l * max(ck, 1); chemk = chem
+        end
+    end
+    _t = _tic(lev.be)
+    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt)
+    _toc(lev.be, :hydro, l, _t)
+    hier.nstep[l + 1] += 1
+    return nothing
+end
+
+# ── unconfigure: everything back on the device ──────────────────────────────────────────────────────────────────
+"""
+    stream_unconfigure!(hier, l)
+
+Bring a streamed level back to device-resident pools (exact copy of the host state and the resident chunks), rebuild
+its tables, and drop the chunk machinery.
+"""
+function stream_unconfigure!(hier::AMRHierarchy, l::Int)
+    lev = hier.levels[l + 1]
+    _isstreamed(lev) || return nothing
+    ss = _stream(lev); be = lev.be
+    stream_sync!(hier)
+    st = ss.stride; n_el = lev.cap * st
+    for (k, ko) in zip(_ST_GAS, _ST_GASO)
+        if ss.gravity_only
+            k === :D && setfield!(lev, :D, device_zeros(be, eltype(lev.D), (n_el,)))
+            continue
+        end
+        ET = eltype(lev.D)
+        a = device_zeros(be, ET, (n_el,)); copyto!(a, 1, ss.host[k], 1, ss.nb * st)
+        setfield!(lev, k, a); setfield!(lev, ko, device_zeros(be, ET, (n_el,)))
+    end
+    for q in 1:ss.nsp
+        a = device_zeros(be, UInt16, (n_el,)); copyto!(a, 1, ss.host[_spk(q)], 1, ss.nb * st); lev.sp[q] = a
+        lev.spo[q] = device_zeros(be, UInt16, (n_el,))
+        a = device_zeros(be, Float32, (n_el,)); copyto!(a, 1, ss.host[_sprk(q)], 1, ss.nb * st); lev.spr[q] = a
+    end
+    lev.phi = device_zeros(be, Float32, (n_el,)); copyto!(lev.phi, 1, ss.host[:phi], 1, ss.nb * st)
+    lev.rhs = device_zeros(be, Float32, (n_el,))
+    lev.dm = device_zeros(be, Float32, (n_el,)); copyto!(lev.dm, 1, ss.host[:dm], 1, ss.nb * st)
+    for ch in ss.chunks                                   # resident chunks: the device copy is the state
+        ch.resident || continue
+        off = (ch.s0 - 1) * st + 1; nn = ch.n * st
+        for k in ss.hostkeys
+            dst = k === :dm ? lev.dm : _st_arr(lev, k)
+            copyto!(dst, off, _st_arr(ch.cl, k), 1, nn)
+        end
+    end
+    KA.synchronize(be)
+    delete!(lev.tabs, :stream); delete!(lev.tabs, :bsmg)
+    build_level_tables!(hier, l)
+    return nothing
+end
+
+"Copy of the host (or resident-chunk) state of field `k` of a streamed level (tests/diagnostics)."
+function stream_field(hier::AMRHierarchy, l::Int, k::Symbol)
+    lev = hier.levels[l + 1]; ss = _stream(lev); stream_sync!(hier)
+    h = copy(ss.host[k])
+    for ch in ss.chunks
+        ch.resident || continue
+        copyto!(h, (ch.s0 - 1) * ss.stride + 1, Array(_st_arr(ch.cl, k)), 1, ch.n * ss.stride)
+    end
+    return h
+end
+
+# ── S4: residency policy ────────────────────────────────────────────────────────────────────────────────────────
+"""
+    stream_plan(hier; budget, chunk_bytes = 1 GiB, K = 3, touches = :wcycle, mgvec = 4) -> NamedTuple
+
+Choose the device-resident set by touches per byte (level l is touched 2^l times per root step under the strict 2:1
+W-cycle, once under a global KDK: `touches = :global`) within `budget` device bytes.  S3 streams only LEAF levels
+with a resident parent, so the plan streams the finest level iff the hierarchy does not fit, and keeps as many of its
+chunks resident as the remaining budget allows (fractional residency at chunk granularity).  `mgvec` = compact MG
+work vectors of the streamed level (stationary V-cycle + the saved entry defect = 4).  The ranking of ALL levels is
+reported (`rank`) so S6's cost model can see what an unconstrained plan would do.
+"""
+function stream_plan(hier::AMRHierarchy; budget::Real, chunk_bytes::Real = 2.0^30, K::Int = 3, touches::Symbol = :wcycle,
+                     mgvec::Int = 4, reserve::Real = 1.5 * 2.0^30)
+    L = length(hier.levels) - 1
+    lv = [(l = l, bytes = Float64(level_bytes(hier.levels[l + 1]).total), blocks = length(hier.levels[l + 1].live),
+           touches = touches === :wcycle ? 2.0^l : 1.0) for l in 0:L if !isempty(hier.levels[l + 1].live)]
+    rank = sort(lv; by = x -> -x.touches / max(x.bytes, 1.0))
+    total = sum(x.bytes for x in lv) + reserve
+    # MG work vectors: shared by all levels, sized by the largest level (compact B³ per block, f32)
+    B3 = hier.B^3
+    mgv(nb) = 4.0 * nb * B3 * mgvec * (1 + 0.2)          # + the coarse MG levels (≲ 1/8 per level, 6 vectors)
+    nbmax = maximum(x.blocks for x in lv)
+    if total + mgv(nbmax) <= budget
+        return (; streamed = nothing, rank, budget, total, fits = true)
+    end
+    lf = lv[end]; lev = hier.levels[lf.l + 1]
+    lf.l >= 1 || error("stream_plan: the hierarchy does not fit and level 0 cannot stream")
+    perblk = _st_set_bytes_per_block(lev)
+    cb = max(1, floor(Int, chunk_bytes / perblk))
+    nch = cld(lf.blocks, cb)
+    rest = sum(x.bytes for x in lv[1:end-1]; init = 0.0)
+    nbo = maximum((x.blocks for x in lv[1:end-1]); init = 0)
+    fixed = rest + reserve + mgv(max(nbo, lf.blocks)) + K * cb * perblk + 0.05 * lf.bytes   # + tables/face buffers
+    nres = clamp(floor(Int, (budget - fixed) / (cb * perblk)), 0, nch)
+    fixed > budget && @warn "stream_plan: the resident set alone ($(round(fixed / 2^30; digits = 1)) GiB) exceeds the budget"
+    host = _st_host_bytes(lev)
+    return (; streamed = lf.l, chunk_blocks = cb, nchunks = nch, nresident = nres, K, rank, budget, total, fits = false,
+            device_fixed = fixed, set_bytes = cb * perblk, host_bytes = host,
+            pcie_per_root = nothing)
+end
+
+"""
+    stream_apply!(hier, plan) -> StreamLevel or nothing
+
+Configure the level `plan.streamed` (from `stream_plan`); `nothing` when everything fits (the executor is bypassed:
+zero overhead).
+"""
+function stream_apply!(hier::AMRHierarchy, plan)
+    plan.streamed === nothing && return nothing
+    return stream_level!(hier, plan.streamed; chunk_blocks = plan.chunk_blocks, K = plan.K, nresident = plan.nresident,
+                         plan)
+end
+
+function _stream_report(io, hier::AMRHierarchy)
+    GB = 1 / 2^30
+    for lev in hier.levels
+        _isstreamed(lev) || continue
+        ss = _stream(lev)
+        nres = count(c -> c.resident, ss.chunks)
+        hb = sum(length(h) * sizeof(eltype(h)) for h in values(ss.host))
+        sb = isempty(ss.sets) ? 0 : sum(length(a) * sizeof(eltype(a)) for a in values(ss.sets[1]))
+        @printf(io, "  stream L%d: %d blocks in %d chunks of ≤ %d (%d resident), K = %d slot sets × %.2f GiB, host pinned %.2f GiB, face buffers %d cells\n",
+                ss.l, ss.nb, length(ss.chunks), ss.cb, nres, length(ss.sets), sb * GB, hb * GB, ss.nx)
+        @printf(io, "  stream L%d: transferred H2D %.2f GB (%d copies), D2H %.2f GB (%d copies), %d passes\n", ss.l,
+                ss.stats[:h2d] / 1e9, Int(ss.stats[:h2d_n]), ss.stats[:d2h] / 1e9, Int(ss.stats[:d2h_n]), Int(ss.stats[:passes]))
+        if ss.plan !== nothing && hasproperty(ss.plan, :rank)
+            print(io, "  plan (touches/GiB): ")
+            for x in ss.plan.rank
+                @printf(io, "L%d %.3g  ", x.l, x.touches / max(x.bytes * GB, 1e-9))
+            end
+            @printf(io, "| budget %.1f GiB, resident fixed %.1f GiB\n", ss.plan.budget * GB, ss.plan.device_fixed * GB)
+        end
+    end
+    return nothing
+end
+
+"Reset the transfer counters of every streamed level."
+stream_reset_stats!(hier::AMRHierarchy) =
+    (for lev in hier.levels; _isstreamed(lev) && (s = _stream(lev).stats; for k in keys(s); s[k] = 0; end); end; nothing)
+"Transfer counters summed over the streamed levels: (h2d, d2h) bytes, copies, passes."
+function stream_stats(hier::AMRHierarchy)
+    h = 0.0; d = 0.0; p = 0.0
+    for lev in hier.levels
+        _isstreamed(lev) || continue
+        s = _stream(lev).stats; h += s[:h2d]; d += s[:d2h]; p += s[:passes]
+    end
+    return (; h2d = h, d2h = d, passes = p)
+end

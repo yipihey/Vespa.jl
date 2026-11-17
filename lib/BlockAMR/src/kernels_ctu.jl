@@ -734,6 +734,7 @@ function ctu_level!(hier::AMRHierarchy, l::Int, λ::Float32;
                     tiled::Union{Nothing,Bool} = nothing)
     lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
+    _isstreamed(lev) && _st_unsupported("ctu_level!")
     scap = Float32(parse(Float64, get(ENV, "BAM_SMAXCAP", "0")))
     pdv  = get(ENV, "BAM_NO_PDV", "0") == "1" ? 0.0f0 : 1.0f0   # diag: zero the pdV work source
     B = lev.B; NS = lev.nsp

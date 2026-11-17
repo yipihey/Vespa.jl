@@ -335,6 +335,7 @@ end
 
 "Max |v|+c_s over all active cells of a level (0 for an empty level)."
 function max_signal(lev::Level, γ::Real)
+    _isstreamed(lev) && return _stream_max_signal(lev, γ)
     n = length(lev.live) * lev.B^3
     n == 0 && return 0.0f0
     out = device_zeros(lev.be, Float32, (n,))

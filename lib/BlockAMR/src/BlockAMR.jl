@@ -72,6 +72,8 @@ export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_l
 export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!, HYBRIDMOVIE
 export ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
+export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
+       stream_stats, stream_reset_stats!, is_streamed
 export set_overlap!, set_overlap_managed!, overlap_mode, hybrid_check!, invalidate_mass_cache!
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
@@ -121,7 +123,7 @@ memory_mode() = _MEMMODE[]
 "CUDA ext adds the () method: kill CUDA.jl's per-launch UM prefetch (see the ext docstring)."
 disable_kernel_prefetch!(args...) = nothing   # varargs fallback — ext () method specializes, no overwrite
 set_memory_mode!(m::Symbol) =
-    (m in (:device, :managed) || error("memory mode must be :device or :managed");
+    (m in (:device, :managed, :stream) || error("memory mode must be :device, :managed or :stream");
      _MEMMODE[] = m)
 
 # Migration hints for unified pools — no-ops unless a GPU extension overrides
@@ -186,6 +188,7 @@ include("zoom_tiers.jl")       # OPT-IN (ADR-0008 P9): particle tiers (refinemen
 include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (per-level additive E/S images, gas moments + NGP DM)
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
+include("stream.jl")           # ADR-0009 S3/S4: pinned staging executor (memory mode :stream) + residency policy
 
 __init__() = (_overlap_from_env!(); _mgsolver_from_env!())
 

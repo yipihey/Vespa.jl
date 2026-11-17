@@ -119,6 +119,71 @@ function BlockAMR._devreduce!(R::CuArray, f, op, As...; init = nothing)
     return R
 end
 
+
+# ── ADR-0009 S3: the pinned staging executor's engine (two copy streams + per-slot-set events; compute = task stream) ──
+# Host pools: allocated, FIRST-TOUCHED by the run's threads (so pages land on the NUMA node the run is bound to —
+# `numactl --cpunodebind=6 --preferred=6`, the GPU's node), then page-locked (cuMemHostRegister via CUDA.pin).
+function BlockAMR._st_host_alloc(::CUDABackend, ::Type{T}, n::Integer) where {T}
+    a = Vector{T}(undef, max(Int(n), 1))
+    nt = Threads.nthreads(); ch = cld(length(a), nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(length(a), t * ch)
+        lo <= hi && fill!(view(a, lo:hi), zero(T))
+    end
+    CUDA.pin(a)
+    return a
+end
+mutable struct StEngine
+    h2d  :: CuStream
+    d2h  :: CuStream
+    evh  :: Vector{CuEvent}       # H2D of the set's current chunk done
+    evc  :: Vector{CuEvent}       # compute of the set's current chunk done
+    evf  :: Vector{CuEvent}       # the set is free again (last D2H, or the compute when nothing is stored)
+    used :: Vector{Bool}
+    last :: CuEvent               # the last D2H of the previous pass (host pools coherent for the next H2D)
+    haslast :: Bool
+end
+_ev() = CuEvent(CUDA.EVENT_DISABLE_TIMING)
+BlockAMR._st_engine(::CUDABackend, K::Int) =
+    StEngine(CuStream(), CuStream(), [_ev() for _ in 1:K], [_ev() for _ in 1:K], [_ev() for _ in 1:K], fill(false, K),
+             _ev(), false)
+function BlockAMR._st_pass_begin!(e::StEngine)
+    e.haslast && CUDA.wait(e.last, e.h2d)
+    ev = _ev(); CUDA.record(ev, CUDA.stream())      # copies see every earlier compute (e.g. the resident parent)
+    CUDA.wait(ev, e.h2d); CUDA.wait(ev, e.d2h)
+    return nothing
+end
+BlockAMR._st_pass_end!(e::StEngine) = (CUDA.record(e.last, e.d2h); e.haslast = true; nothing)
+BlockAMR._st_h2d_begin!(e::StEngine, s::Int) = (e.used[s] && CUDA.wait(e.evf[s], e.h2d); nothing)
+BlockAMR._st_h2d_end!(e::StEngine, s::Int) = (CUDA.record(e.evh[s], e.h2d); nothing)
+function BlockAMR._st_comp_begin!(e::StEngine, s::Int, loaded::Bool)
+    if loaded
+        CUDA.wait(e.evh[s], CUDA.stream())
+    elseif e.used[s]
+        CUDA.wait(e.evf[s], CUDA.stream())
+    end
+    return nothing
+end
+function BlockAMR._st_comp_end!(e::StEngine, s::Int, stores::Bool)
+    CUDA.record(e.evc[s], CUDA.stream())
+    stores || CUDA.record(e.evf[s], CUDA.stream())
+    e.used[s] = true
+    return nothing
+end
+BlockAMR._st_d2h_begin!(e::StEngine, s::Int) = (CUDA.wait(e.evc[s], e.d2h); nothing)
+BlockAMR._st_d2h_end!(e::StEngine, s::Int) = (CUDA.record(e.evf[s], e.d2h); nothing)
+function BlockAMR._st_h2d!(e::StEngine, d::CuArray{T}, doff::Int, h::Vector{T}, hoff::Int, n::Int) where {T}
+    n > 0 || return nothing
+    GC.@preserve d h unsafe_copyto!(pointer(d, doff), pointer(h, hoff), n; stream = e.h2d, async = true)
+    return nothing
+end
+function BlockAMR._st_d2h!(e::StEngine, h::Vector{T}, hoff::Int, d::CuArray{T}, doff::Int, n::Int) where {T}
+    n > 0 || return nothing
+    GC.@preserve d h unsafe_copyto!(pointer(h, hoff), pointer(d, doff), n; stream = e.d2h, async = true)
+    return nothing
+end
+BlockAMR._st_sync!(e::StEngine) = (CUDA.synchronize(e.h2d); CUDA.synchronize(e.d2h); CUDA.synchronize(); nothing)
+
 # ── ADR-0009 S0: device-timeline summary (CUPTI via CUDA.jl's integrated profiler) ──────────────
 const _SYNC_API = ("cuStreamSynchronize", "cuCtxSynchronize", "cuEventSynchronize")
 
@@ -136,6 +201,31 @@ function _union_len(st::Vector{Float64}, sp::Vector{Float64})
     return tot + (ce - cs)
 end
 
+# merged [start, stop) intervals, and the length of the intersection of two merged sets
+function _merge(st::Vector{Float64}, sp::Vector{Float64})
+    out = Tuple{Float64,Float64}[]
+    isempty(st) && return out
+    p = sortperm(st); cs = st[p[1]]; ce = sp[p[1]]
+    for i in p[2:end]
+        if st[i] > ce
+            push!(out, (cs, ce)); cs = st[i]; ce = sp[i]
+        else
+            ce = max(ce, sp[i])
+        end
+    end
+    push!(out, (cs, ce))
+    return out
+end
+function _isect_len(a, b)
+    i = 1; j = 1; tot = 0.0
+    while i <= length(a) && j <= length(b)
+        lo = max(a[i][1], b[j][1]); hi = min(a[i][2], b[j][2])
+        hi > lo && (tot += hi - lo)
+        a[i][2] < b[j][2] ? (i += 1) : (j += 1)
+    end
+    return tot
+end
+
 function BlockAMR.profile_device(f; top::Int = 25)
     res = CUDA.Profile.profile_internally(f)
     h = res.host; d = res.device
@@ -147,6 +237,7 @@ function BlockAMR.profile_device(f; top::Int = 25)
     inwin(t) = t0 <= t <= t1
     kst = Float64[]; ksp = Float64[]; byk = Dict{String,Tuple{Int,Float64}}()
     h2d = 0; d2h = 0; d2d = 0; mst = Float64[]; msp = Float64[]; nh2d = 0; nd2h = 0
+    hst = Float64[]; hsp = Float64[]; dst_ = Float64[]; dsp = Float64[]
     for i in eachindex(d.name)
         inwin(d.start[i]) || continue
         nm = d.name[i]
@@ -158,9 +249,9 @@ function BlockAMR.profile_device(f; top::Int = 25)
             sdev = m !== nothing && ondev(m.captures[1])
             ddev = m !== nothing && ondev(m.captures[2])
             if !sdev && ddev
-                h2d += sz; nh2d += 1
+                h2d += sz; nh2d += 1; push!(hst, d.start[i]); push!(hsp, d.stop[i])
             elseif sdev && !ddev
-                d2h += sz; nd2h += 1
+                d2h += sz; nd2h += 1; push!(dst_, d.start[i]); push!(dsp, d.stop[i])
             else
                 d2d += sz
             end
@@ -172,6 +263,13 @@ function BlockAMR.profile_device(f; top::Int = 25)
         end
     end
     busy_s = _union_len(kst, ksp)
+    # ADR-0009 S3: transfer hidden behind compute = |copies ∩ kernels| / |copies| (H2D+D2H union), per-direction active
+    # time (achieved GB/s = bytes / active seconds) and the concurrency of the two directions
+    km = _merge(kst, ksp); hm = _merge(hst, hsp); dm_ = _merge(dst_, dsp); xm = _merge(vcat(hst, dst_), vcat(hsp, dsp))
+    h2d_s = sum((x[2] - x[1] for x in hm); init = 0.0); d2h_s = sum((x[2] - x[1] for x in dm_); init = 0.0)
+    xfer_s = sum((x[2] - x[1] for x in xm); init = 0.0)
+    overlap = xfer_s > 0 ? _isect_len(xm, km) / xfer_s : 0.0
+    bidir_s = _isect_len(hm, dm_)
     nsync = 0; sync_s = 0.0; nlaunch = 0; bya = Dict{String,Tuple{Int,Float64}}()
     for i in eachindex(h.name)
         (inwin(h.start[i]) && h.stop[i] < t1) || continue          # exclude the profiler's final sync
@@ -185,7 +283,7 @@ function BlockAMR.profile_device(f; top::Int = 25)
     sk = sort(collect(byk); by = x -> -x[2][2])
     sa = sort(collect(bya); by = x -> -x[2][2])
     return (; wall, busy = wall > 0 ? busy_s / wall : 0.0, kernel_s = busy_s, nkernels = length(kst), memcpy_s = _union_len(mst, msp),
-            h2d, d2h, d2d, nh2d, nd2h, nsync, sync_s, nlaunch,
+            h2d, d2h, d2d, nh2d, nd2h, nsync, sync_s, nlaunch, h2d_s, d2h_s, xfer_s, overlap, bidir_s,
             by_kernel = [(name = k, n = v[1], s = v[2]) for (k, v) in sk[1:min(top, end)]],
             by_api = [(name = k, n = v[1], s = v[2]) for (k, v) in sa[1:min(top, end)]])
 end

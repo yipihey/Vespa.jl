@@ -272,6 +272,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     lev = hier.levels[l + 1]
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     isempty(lev.live) && return nothing
+    _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav)   # ADR-0009 S3 (stream.jl)
     # per-substep GROW-ONLY refinement: refinement latency = one substep of the
     # level that wants it (Enzo RebuildHierarchy / RAMSES refine_fine cadence) —
     # kills the Truelove-wall over-heating built by root-cadence regridding.

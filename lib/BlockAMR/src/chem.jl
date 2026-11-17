@@ -237,6 +237,7 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
                      mode::Symbol = :full_u16)
     lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
+    _isstreamed(lev) && _st_unsupported("chem_level! (the stream W-cycle runs chem per chunk)")
     @assert lev.nsp >= 2 "chem_level! needs nsp ≥ 2 (HII, H2I)"
     n = length(lev.live) * lev.B^3
     bufs = _chembufs(lev)

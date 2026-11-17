@@ -67,6 +67,7 @@ power-of-two ratio and fold it into the scale.  Call between root steps only.
 """
 function update_scales!(hier::AMRHierarchy, l::Int; hyst::Int = 1)
     lev = hier.levels[l + 1]
+    _isstreamed(lev) && _st_unsupported("update_scales! (per-block scales are static while streamed)")
     nb = length(lev.live)
     nb == 0 && return nothing
     maxD = device_zeros(lev.be, UInt32, (lev.cap,))     # 0x0 = +0.0f0 (max identity)

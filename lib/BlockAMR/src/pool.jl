@@ -73,6 +73,7 @@ classes(lev::Level)     = (lev.Dsc, lev.Ssc, lev.Ssc, lev.Ssc, lev.Esc, lev.Gsc)
 
 "Swap the R and O gas/species buffers (after a level substep)."
 function swap_buffers!(lev::Level)
+    _isstreamed(lev) && _st_unsupported("swap_buffers!")
     isempty(lev.Do) && return nothing        # gravity_only: no O-twins → nothing to swap
     lev.D, lev.Do = lev.Do, lev.D;   lev.S1, lev.S1o = lev.S1o, lev.S1
     lev.S2, lev.S2o = lev.S2o, lev.S2; lev.S3, lev.S3o = lev.S3o, lev.S3
@@ -503,6 +504,7 @@ function memory_report(hier::AMRHierarchy; io = stdout)
     @printf(io, "%3s %8s %8s | %7.2fG %7.2fG %7.2fG %7.2fG | %9.3f\n",
             "Σ", "", "", tot.gas * GB, tot.species * GB, tot.gravity * GB,
             tot.tables * GB, tot.total * GB)
+    _stream_report(io, hier)
     flush(io)
     return tot.total
 end

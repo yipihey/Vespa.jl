@@ -1,0 +1,222 @@
+# test_stream.jl — ADR-0009 S3/S4: the pinned staging executor (memory mode :stream).
+# The arithmetic is the reference arithmetic (the level kernels run unchanged on chunk Levels), so a streamed level
+# must reproduce device mode BIT FOR BIT on the W-cycle fixtures (hydro, gravity, chem, subcycling, reflux), forced to
+# stream with a tiny chunk size; the only allowed differences are the order of the CIC deposit atomics (particles).
+const BA = BlockAMR
+using Random
+
+# 3-level W-cycle hierarchy, B = 8: L0 nbase³, L1 a centred cube of side s1 (L1 cells), L2 a centred cube of side s2
+function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8)
+    hier = AMRHierarchy(; nbase = (nb, nb, nb), B, ng = 2, backend = BE, T, nsp, gamma = 5 / 3, cfl = 0.3, Lcap = 2,
+                        scheme = :ctu)
+    init_base_level!(hier)
+    for (l, side) in ((1, s1), (2, s2))
+        plev = hier.levels[l]; Pp = Int(plev.P[1]); half = side ÷ 4
+        lo = Pp ÷ 2 - half; hi = Pp ÷ 2 + half
+        parents = [s for s in plev.live if all(d -> lo <= Int(plev.meta[s].origin[d]) < hi, 1:3)]
+        lev = BA.ensure_level!(hier, l)
+        for p in parents, oz in (0, B ÷ 2), oy in (0, B ÷ 2), ox in (0, B ÷ 2)
+            add_block!(hier, l, p, (ox, oy, oz); sync = false)
+        end
+        BA.sync_live!(lev)
+    end
+    for l in 0:2
+        build_level_tables!(hier, l); l >= 1 && build_cf_register!(hier, l)
+    end
+    for l in 1:2                                   # the executor streams Morton-compacted levels: do it in both runs
+        BA.compact_level!(hier, l) && (build_level_tables!(hier, l); build_cf_register!(hier, l))
+    end
+    # smooth IC: an off-centre over-density + a shear flow (crosses the C/F faces and the chunk faces)
+    for (il, lev) in enumerate(hier.levels)
+        l = il - 1; hd = Array(lev.D); hs = Array(lev.S1); ht = Array(lev.Tau); hg = Array(lev.Ge); hs2 = Array(lev.S2)
+        N = nb * 2^l
+        for s in lev.live
+            m = lev.meta[s]; base = (Int(s) - 1) * lev.stride
+            for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                x = (Float64(m.origin[1]) + i + 0.5) / N; y = (Float64(m.origin[2]) + j + 0.5) / N
+                z = (Float64(m.origin[3]) + k + 0.5) / N
+                ρ = 1.0 + 0.5 * exp(-((x - 0.46)^2 + (y - 0.52)^2 + (z - 0.5)^2) / 0.004)
+                idx = base + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1
+                v = 0.3 * sin(2π * y); w = 0.2 * cos(2π * z)
+                p = 0.01 + 0.5 * exp(-((x - 0.5)^2 + (y - 0.5)^2 + (z - 0.55)^2) / 0.002)
+                hd[idx] = T(ρ); hs[idx] = T(ρ * v); hs2[idx] = T(ρ * w)
+                e = p / (2 / 3); hg[idx] = T(e); ht[idx] = T(e + 0.5ρ * (v^2 + w^2))
+            end
+        end
+        copyto!(lev.D, hd); copyto!(lev.S1, hs); copyto!(lev.S2, hs2); copyto!(lev.Tau, ht); copyto!(lev.Ge, hg)
+        for q in 1:nsp
+            fill!(lev.sp[q], BA.ChemistryKernels.encode_log2sp(q == 1 ? 1.0f-4 : 1.0f-6))
+        end
+    end
+    return hier
+end
+
+const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm = true, mg = true, ncycle = 2, nu1 = 2,
+                nu2 = 2, nub = 20, mgeps = 1e-6)
+
+function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
+                 debug = false, kw...)
+    BA.set_memory_mode!(mode === :device ? :device : :stream)
+    BA.stream_debug!(debug)
+    try
+        hier = _st_hier(BE; nsp, kw...)
+        rng = Xoshiro(7); NP = 4000
+        dv(a) = BA.to_device(hier.be, a, Float32)
+        P = (px = dv(0.4f0 .+ 0.2f0 .* rand(rng, Float32, NP)), py = dv(0.4f0 .+ 0.2f0 .* rand(rng, Float32, NP)),
+             pz = dv(0.4f0 .+ 0.2f0 .* rand(rng, Float32, NP)), vx = dv(zeros(Float32, NP)), vy = dv(zeros(Float32, NP)),
+             vz = dv(zeros(Float32, NP)))
+        ax = dv(zeros(Float32, NP)); ay = similar(ax); az = similar(ax)
+        mode === :stream && BA.stream_level!(hier, 2; chunk_blocks = chunk, K, nresident = nres)
+        sg = grav ? (parts ? _ST_SG : merge(_ST_SG, (use_dm = false,))) : nothing
+        for _ in 1:nroot
+            if grav && parts
+                for l in 0:2; deposit_particles_level!(hier, l, P; mass_code = 0.05 / NP); end
+            end
+            λ = compute_lambda!(hier)
+            advance_level_w!(hier, 0, λ; selfgrav = sg, chem)
+            if grav && parts
+                gather_accel_particles!(hier, P, ax, ay, az)
+                particles_kick!(hier, P, ax, ay, az, 0.5 * λ * BA.level_dx(hier, 0))
+            end
+        end
+        out = Dict{Any,Any}()
+        out[:lam] = compute_lambda!(hier)
+        mode === :stream && BA.stream_unconfigure!(hier, 2)
+        for (il, lev) in enumerate(hier.levels), f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, (Symbol("sp", q) for q in 1:nsp)...)
+            a = startswith(String(f), "sp") ? Array(lev.sp[parse(Int, String(f)[3:end])]) : Array(getfield(lev, f))
+            act = Float32[]
+            for s in lev.live                   # active cells only (ghost frames are scratch between phases)
+                b = (Int(s) - 1) * lev.stride
+                for k in 0:lev.B-1, j in 0:lev.B-1, i in 0:lev.B-1
+                    push!(act, Float32(a[b + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1]))
+                end
+            end
+            out[(il - 1, f)] = act
+        end
+        parts && (out[:ax] = Array(ax); out[:vx] = Array(P.vx))
+        out[:nstep] = copy(hier.nstep)
+        return out, hier
+    finally
+        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+    end
+end
+_st_maxdiff(a, b) = maximum(k -> k === :nstep ? 0.0 : Float64(maximum(abs, Float64.(a[k]) .- Float64.(b[k]); init = 0.0)), keys(a))
+function _st_maxrel(a, b)
+    m = 0.0
+    for k in keys(a)
+        k in (:nstep, :lam) && continue
+        s = max(maximum(abs, Float64.(a[k]); init = 0.0), 1e-30)
+        m = max(m, maximum(abs, Float64.(a[k]) .- Float64.(b[k]); init = 0.0) / s)
+    end
+    return m
+end
+_st_det(BE) = BE === :cpu && Threads.nthreads() == 1
+
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: hydro W-cycle (no gravity) ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; grav = false)
+        str, h = _st_run(BE, :stream; grav = false)
+        @test ref[:nstep] == str[:nstep] == [2, 4, 8]
+        @test all(k -> ref[k] == str[k], keys(ref))
+        @test ref[:lam] == str[:lam]
+    end
+    @testset "stream: gas + self-gravity W-cycle (MG, reflux, subcycle) ≡ device [$BE]" begin
+        for kry in ("0", "1")
+            withenv("BAM_BSMG_KRYLOV" => kry) do
+                ref, _ = _st_run(BE, :device; parts = false)
+                str, _ = _st_run(BE, :stream; parts = false)
+                @test all(k -> ref[k] == str[k], keys(ref))
+                str2, _ = _st_run(BE, :stream; parts = false, chunk = 5, K = 3, nres = 0)   # other chunking: same bits
+                @test all(k -> ref[k] == str2[k], keys(ref))
+            end
+        end
+    end
+    @testset "stream: DM deposit + gather W-cycle [$BE]" begin
+        ref, _ = _st_run(BE, :device)
+        ref2, _ = _st_run(BE, :device)
+        str, _ = _st_run(BE, :stream)
+        spread = _st_maxrel(ref, ref2)
+        d = _st_maxrel(ref, str)
+        # the deposits' fold order differs (cross-chunk halves are added after the in-chunk ones): last-bit spread only
+        @test d <= max(10 * spread, 1e-5)
+        _st_det(BE) && @test ref[:nstep] == str[:nstep]
+    end
+    @testset "stream: residency debug (poisoned pools and unloaded classes) [$BE]" begin
+        ref, _ = _st_run(BE, :device; parts = false)
+        str, _ = _st_run(BE, :stream; parts = false, debug = true)
+        @test all(k -> ref[k] == str[k], keys(ref))
+        # an op that bypasses the executor errors instead of reading host-resident data
+        BA.set_memory_mode!(:stream)
+        try
+            h = _st_hier(BE)
+            BA.stream_level!(h, 2; chunk_blocks = 4)
+            @test_throws ErrorException fill_ghosts!(h, 2)
+            @test_throws ErrorException ctu_level!(h, 2, 0.1f0)
+            @test_throws ErrorException BA.update_scales!(h, 2)
+            @test BA.is_streamed(h, 2) && !BA.is_streamed(h, 1)
+            io = IOBuffer(); BA.memory_report(h; io); @test occursin("stream L2", String(take!(io)))
+        finally
+            BA.set_memory_mode!(:device)
+        end
+    end
+    @testset "stream: chemistry W-cycle ≡ device [$BE]" begin
+        ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+        withenv("BAM_TCMB_FLOOR" => "0") do
+            ref, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false)
+            str, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false)
+            @test all(k -> ref[k] == str[k], keys(ref))
+        end
+    end
+    @testset "stream: residency plan [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            h = _st_hier(BE)
+            tot = sum(BA.level_bytes(l).total for l in h.levels)
+            p = BA.stream_plan(h; budget = 100 * tot, reserve = 0)
+            @test p.fits && p.streamed === nothing && BA.stream_apply!(h, p) === nothing   # fits → executor bypassed
+            p = BA.stream_plan(h; budget = 0.9 * tot, chunk_bytes = 4 * BA._st_set_bytes_per_block(h.levels[3]), K = 2,
+                               reserve = 0)
+            @test !p.fits && p.streamed == 2 && p.nchunks >= 2 && 0 <= p.nresident <= p.nchunks
+            @test first(p.rank).l == 2 || first(p.rank).touches / first(p.rank).bytes >= 2.0^2 / BA.level_bytes(h.levels[3]).total
+        finally
+            BA.set_memory_mode!(:device)
+        end
+    end
+end
+
+# HybridZoom (gravity_only levels, global KDK): deposit + init = :parent block-sparse solve + gather on a streamed leaf
+function _st_hz_accel(BE, mode; debug = false)
+    BA.set_memory_mode!(mode === :device ? :device : :stream)
+    BA.stream_debug!(debug)
+    try
+        hz = _make_hz(BE; dyn = false)
+        h = hz.hier
+        BA._ensure_all_tables!(h)
+        BA.compact_level!(h, 2) && (build_level_tables!(h, 2); build_cf_register!(h, 2))
+        mode === :stream && BA.stream_level!(h, 2; chunk_blocks = 5, K = 2, nresident = 1)
+        out = Dict{Symbol,Any}()
+        for (i, a) in enumerate((0.0204, 0.0206))
+            BA.hybrid_compute_accel!(hz, a)
+            out[Symbol(:ax, i)] = Array(hz.ax); out[Symbol(:ay, i)] = Array(hz.ay); out[Symbol(:az, i)] = Array(hz.az)
+        end
+        mode === :stream && BA.stream_unconfigure!(h, 2)
+        lev = h.levels[3]
+        out[:phi] = Array(lev.phi)[1:length(lev.live)*lev.stride]
+        return out
+    finally
+        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+    end
+end
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: HybridZoom deposit / solve / gather on a streamed leaf [$BE]" begin
+        ref = _st_hz_accel(BE, :device); ref2 = _st_hz_accel(BE, :device)
+        str = _st_hz_accel(BE, :stream; debug = true)
+        rel(a, b) = maximum(abs, a .- b; init = 0.0f0) / max(maximum(abs, a; init = 0.0f0), 1.0f-30)
+        for k in (:ax1, :ay1, :az1, :ax2, :ay2, :az2)
+            spread = rel(ref[k], ref2[k])
+            @test rel(ref[k], str[k]) <= max(10 * spread, 1.0f-5)
+        end
+    end
+end

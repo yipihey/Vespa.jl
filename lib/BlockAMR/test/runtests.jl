@@ -35,4 +35,5 @@ const BACKENDS = (:cpu,
     include("test_zoommovie.jl")
     include("test_overlap.jl")      # ADR-0009 S0/S1: instrumentation, host-wait removal, async regrid (bit-identical gates)
     include("test_bsmg.jl")         # ADR-0009 S5: block-sparse masked multigrid vs the dense solver
+    include("test_stream.jl")       # ADR-0009 S3/S4: pinned staging executor (:stream) ≡ device mode, residency plan
 end
