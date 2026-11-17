@@ -1140,7 +1140,7 @@ work vectors of the streamed level (stationary V-cycle + the saved entry defect 
 reported (`rank`) so S6's cost model can see what an unconstrained plan would do.
 """
 function stream_plan(hier::AMRHierarchy; budget::Real, chunk_bytes::Real = 2.0^30, K::Int = 3, touches::Symbol = :wcycle,
-                     mgvec::Int = 4, reserve::Real = 1.5 * 2.0^30)
+                     mgvec::Int = 4, reserve::Real = 1.5 * 2.0^30, warn::Bool = true)
     L = length(hier.levels) - 1
     lv = [(l = l, bytes = _st_device_bytes(hier.levels[l + 1]), blocks = length(hier.levels[l + 1].live),
            touches = touches === :wcycle ? 2.0^l : 1.0) for l in 0:L if !isempty(hier.levels[l + 1].live)]
@@ -1162,7 +1162,7 @@ function stream_plan(hier::AMRHierarchy; budget::Real, chunk_bytes::Real = 2.0^3
     nbo = maximum((x.blocks for x in lv[1:end-1]); init = 0)
     fixed = rest + reserve + mgv(max(nbo, lf.blocks)) + K * cb * perblk + 0.05 * lf.bytes   # + tables/face buffers
     nres = clamp(floor(Int, (budget - fixed) / (cb * perblk)), 0, nch)
-    fixed > budget && @warn "stream_plan: the resident set alone ($(round(fixed / 2^30; digits = 1)) GiB) exceeds the budget"
+    (warn && fixed > budget) && @warn "stream_plan: the resident set alone ($(round(fixed / 2^30; digits = 1)) GiB) exceeds the budget"
     host = _st_host_bytes(lev)
     return (; streamed = lf.l, chunk_blocks = cb, nchunks = nch, nresident = nres, K, rank, budget, total, fits = false,
             device_fixed = fixed, set_bytes = cb * perblk, host_bytes = host,
@@ -1200,6 +1200,7 @@ function _stream_report(io, hier::AMRHierarchy)
             end
             @printf(io, "| budget %.1f GiB, resident fixed %.1f GiB\n", ss.plan.budget * GB, ss.plan.device_fixed * GB)
         end
+        _model_report(io, hier; measured = get(ss.stats, :measured, nothing))
     end
     return nothing
 end

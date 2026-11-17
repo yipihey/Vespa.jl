@@ -86,7 +86,11 @@ if MODE === :stream
                               K = parse(Int, get(ENV, "BENCH_K", "3")))
         plan = merge(plan, (nresident = 0,))
     end
-    haskey(ENV, "BENCH_NRES") && plan.streamed !== nothing && (plan = merge(plan, (nresident = parse(Int, ENV["BENCH_NRES"]),)))
+    if get(ENV, "BENCH_AUTOTUNE", "0") == "1"       # ADR-0009 S6: the cost model picks chunk size, K and the resident chunks
+        plan = BA.stream_autotune(hier; budget, verbose = true)
+        say(@sprintf("autotune: predicted %.2f s per root step", plan.predicted.T))
+    end
+    haskey(ENV, "BENCH_NRES") && get(ENV, "BENCH_AUTOTUNE", "0") != "1" && plan.streamed !== nothing && (plan = merge(plan, (nresident = parse(Int, ENV["BENCH_NRES"]),)))
     say("plan: ", plan.streamed === nothing ? "everything fits — executor bypassed" :
         @sprintf("stream L%d, %d chunks of %d blocks, %d resident, K = %d", plan.streamed, plan.nchunks, plan.chunk_blocks, plan.nresident, plan.K))
     tc = time(); BA.stream_apply!(hier, plan); CUDA.synchronize()
@@ -174,6 +178,14 @@ finally
     sleep(2.5); kill(dmon)
 end
 summary["walls"] = walls
+if MODE === :stream
+    wm = mean(walls[2:end])                            # ADR-0009 S6: predicted (cost model) vs measured root-step time
+    BA.stream_set_measured!(hier, wm)
+    pr = BA.stream_predict(hier)
+    say(@sprintf("COSTMODEL predicted %.2f s (kernels %.2f, copies %.2f; H2D %.0f GB, D2H %.0f GB) vs measured %.2f s: %+.1f %%", pr.T, pr.K, pr.X, pr.H / 1e9, pr.D / 1e9, wm, 100 * (pr.T / wm - 1)))
+    summary["costmodel"] = Dict("predicted" => pr.T, "measured" => wm, "K" => pr.K, "X" => pr.X, "H_GB" => pr.H / 1e9, "D_GB" => pr.D / 1e9)
+    io = IOBuffer(); BA.memory_report(hier; io); say(String(take!(io)))
+end
 function dmon_rows(f)
     rows = NamedTuple[]; hdr = String[]
     for ln in eachline(f)

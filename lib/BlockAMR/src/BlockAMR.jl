@@ -74,6 +74,7 @@ export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_part
 export psort_particles!, enable_psort!, disable_psort!, psort!, psort_state
 export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
+export stream_predict, stream_predict_counts, stream_set_measured!, stream_autotune, calibrate_stream!, STREAM_CAL
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, set_time_bins!, clear_time_bins!
 export set_overlap!, set_overlap_managed!, overlap_mode, hybrid_check!, invalidate_mass_cache!
@@ -193,6 +194,7 @@ include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
 include("stream.jl")           # ADR-0009 S3/S4: pinned staging executor (memory mode :stream) + residency policy
+include("stream_model.jl")     # ADR-0009 S6: cost model, predicted-vs-measured line, auto-tuner
 
 __init__() = (_overlap_from_env!(); _mgsolver_from_env!())
 

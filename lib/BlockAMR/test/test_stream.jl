@@ -290,3 +290,37 @@ for BE in BACKENDS
         @test 0 < d < 0.05 * disp
     end
 end
+
+# ── ADR-0009 S6: the cost model and the auto-tuner ────────────────────────────────────────────────────────────────────────────
+@testset "S6 cost model: the three benchmark sizes, calibration, auto-tuner" begin
+    # measured root steps (A6000, ADR-0009 S3/S4/S6): block counts per level, chunks, resident chunks, wall seconds
+    for (blocks, nch, nres, meas) in (([32768, 21952, 21952], 8, 0, 4.03), ([32768, 32768, 110592], 64, 0, 14.90), ([4096, 32768, 216000], 125, 0, 27.44))
+        pr = BA.stream_predict_counts(blocks; streamed = 2, nchunks = nch, nres)
+        @test abs(pr.T / meas - 1) < 0.30
+        @test pr.T >= pr.K && pr.X > 0
+    end
+    fits = BA.stream_predict_counts([32768, 21952, 21952])              # nothing streamed: the kernel time alone
+    @test fits.streamed === nothing && fits.T == fits.K && fits.X == 0
+    # more resident chunks => fewer bytes => faster
+    a = BA.stream_predict_counts([100, 1000, 8000]; streamed = 2, nchunks = 40, nres = 0)
+    b = BA.stream_predict_counts([100, 1000, 8000]; streamed = 2, nchunks = 40, nres = 20)
+    @test b.H == a.H / 2 && b.T < a.T
+    for BE in BACKENDS
+        BE === :metal && continue
+        hier = _st_hier(BE; s1 = 32, s2 = 32)
+        full = BA.stream_plan(hier; budget = 1e30)
+        @test full.fits && full.streamed === nothing
+        budget = 0.9 * sum(BA._st_device_bytes(l) for l in hier.levels)
+        p = BA.stream_autotune(hier; budget, chunk_gb = (2.0^-26, 2.0^-24, 2.0^-22), Ks = (2, 3), reserve = 0.0, margin = 0.0)
+        @test p.streamed == 2 && p.device_fixed <= budget && p.predicted.T > 0 && p.predicted.streamed == 2
+        # calibration: refitting k_unit from a "measured" wall reproduces it
+        old = BA.STREAM_CAL[]
+        try
+            pr0 = BA.stream_predict(hier; plan = p)
+            BA.calibrate_stream!(hier, 2 * pr0.T; kernel_s = 2 * pr0.K)
+            @test BA.stream_predict(hier; plan = p).K ≈ 2 * pr0.K
+        finally
+            BA.STREAM_CAL[] = old
+        end
+    end
+end
