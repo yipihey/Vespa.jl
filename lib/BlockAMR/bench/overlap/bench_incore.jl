@@ -15,6 +15,8 @@
 #   prof   BENCH_NP steps (default 8)      — device timeline (profile_device: busy fraction, syncs, bytes), timers off
 #   plain  BENCH_NW steps (default 8)      — wall time per step with no instrumentation at all (the number to compare)
 # BENCH_NSYS=1: instead, 4 steps inside CUDA.@profile external=true (run under `nsys profile --capture-range=cudaProfilerApi`).
+# BENCH_DUMP=1 (ADR-0009 S5): dump one step's level-MG solve inputs + the solver's result (mgdump_<case>_L<l>.h5) for bsmg_offline.jl, exit.
+# BENCH_EQUIV=1 BENCH_EQUIV_SOLVER=1: the three equivalence runs are dense, dense, sparse; =tight: sparse 1e-5, sparse 1e-5, sparse 1e-6.
 # BENCH_MOVIE=1 (default): the production zoom-movie tap every step (written to <outdir>/movie_<tag>).
 # S1 switches are read by BlockAMR from the environment (see ADR-0009 S1 / BASELINE.md).
 using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates
@@ -41,13 +43,14 @@ xrel0, prel0, astart = h5open(snap, "r") do h; (read(h["xrel"]), read(h["prel"])
 xrel0 = Float64.(xrel0); prel0 = Float64.(prel0)
 say("overlap switches: ", string(BA.overlap_mode()), "; threads ", Threads.nthreads())
 say("case $case tag $tag: restart from $snap at a = $astart (z = $(round(1 / astart - 1, digits = 3))), production step $step0; lmax $lmax (static $lstat + dyn $NDYN)")
+const MGEPS = Ref(1e-5)
 function build()
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = 3, B = BBLK, backend = :cuda, T = Float32, nsp = 0, gamma = 5/3, cfl = 0.3, Lcap = max(lmax, 1), scheme = :ctu, gravity_only = true)
 init_base_level!(hier); build_level_tables!(hier, 0)
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0
 pol = BlockRefinementPolicy(; dthresh = NREF / 8.0^lstat, nbuf = NBUF, every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5)
 hz = HybridZoom(hier, spec, it; x_rel = xrel0, p_rel = prel0, V = ic.V, a0 = astart, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
-                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true)
+                mg = (ncycle = 12, mgeps = MGEPS[]), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 # The tier-following STATIC levels refine by presence of the FROZEN a_start positions (set_tier_refinement! caches the driving particles' positions at
 # their first use).  A restart that froze the z = 12 positions instead would build a different (much smaller) static footprint than the production run
@@ -111,7 +114,14 @@ if get(ENV, "BENCH_EQUIV", "0") == "1"
     MW === nothing || (zoommovie_hybrid_detach!(); global MW = nothing)
     NE = parse(Int, get(ENV, "BENCH_NE", "8"))
     function runN(mode)
-        BA.set_overlap!(mode)
+        # BENCH_EQUIV=solver (ADR-0009 S5): the three runs are dense, dense, sparse (S1 switches on) instead of ref, ref, s1
+        if get(ENV, "BENCH_EQUIV_SOLVER", "0") == "1"
+            BA.set_overlap!(:s1); BA.set_mgsolver!(mode === :s1 ? :sparse : :dense)
+        elseif get(ENV, "BENCH_EQUIV_SOLVER", "0") == "tight"   # sparse, sparse, sparse at mgeps 1e-6 (is the 1e-5 solve converged?)
+            BA.set_overlap!(:s1); BA.set_mgsolver!(:sparse); MGEPS[] = mode === :s1 ? 1e-6 : 1e-5
+        else
+            BA.set_overlap!(mode)
+        end
         global hz = nothing; global hier = nothing; GC.gc(true); CUDA.reclaim()
         h, hi = build()
         global hz = h; global hier = hi; global st = core_state(hz)

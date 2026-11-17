@@ -106,3 +106,76 @@ L0 512³ (32 768 blocks of 16³), L1 and L2 centred cubes tiled by lattice-align
 `nsys` is installed (`/opt/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin/nsys`) but no timeline was taken (GPU budget); the busy
 fractions above come from the CUPTI device timeline (`BlockAMR.profile_device`), the same data nsys records.
 `BENCH_NSYS=1` in bench_incore.jl wraps 4 steps in `CUDA.@profile external = true` for an nsys capture.
+
+## S5: block-sparse multigrid (16 Nov 2026)
+
+Raw logs and TOML summaries: `/zpool/nvme/data/tabel_scratch/overlap/s5/{a,b,dump}/`.  "s5" = the S5 defaults (block-sparse MG with CG and
+communication-avoiding smoothing on top of the S1 switches); "dense" = `BAM_MGSOLVER=dense` (the S1 path).
+
+```
+# level-solve dump of one step (inputs of every level MG solve + the dense result), then the offline CPU study of both solvers
+BENCH_DUMP=1 BENCH_MOVIE=0 ... bench_incore.jl N1|M1 <outdir> dump          # -> <outdir>/mgdump_<case>_L<l>.h5
+FFTW_NUM_THREADS=1 julia -t 8 --project=lib/ZoomLPT/scripts/p10 lib/BlockAMR/bench/overlap/bsmg_offline.jl <dump.h5> [dense = 1]
+#   BSMG_SWEEP="W0=1.3,WC=1.3;NU1=3,NU2=3;KRYLOV=0" runs a parameter sweep (BAM_BSMG_* variables) from the same state
+# production-trajectory checks: BENCH_EQUIV=1 BENCH_EQUIV_SOLVER=1 (dense, dense, sparse) | =tight (sparse 1e-5, sparse 1e-5, sparse 1e-6)
+# W-cycle: BENCH_MANAGED_FORCE=1 (set_overlap_managed!(true)), BENCH_MGHIST=1 (per-solve defect history)
+```
+
+### Offline: the dense solver on the dumped production solves (one step, CPU)
+
+| level solve | blocks | dense clusters: cycles, outcome | sparse CG iterations (ρ per it) | max\|φ_sparse − φ_dense\| / max\|φ\| |
+|---|---|---|---|---|
+| M1 L2 | 1 624 | 1 cluster, 60 (cap), not at tol (f32 floor) | 8 (0.17) | 8·10⁻⁶ |
+| M1 L5 | 18 244 | 1 cluster, 23 cycles, **REVERTED** (φ = parent interpolation) | 9 (0.17) | 4.4·10⁻³ |
+| M1 L6 | 8 348 | 51 clusters, all 60 (cap), none at tol | 9 (0.16) | 8·10⁻⁶ |
+| N1 L1 | 1 219 | 1 cluster (production defect 1.7·10⁻⁷ > tol) | 8 (0.16) | 1.4·10⁻⁵ |
+| N1 L4 | 18 213 | 1 cluster, 60 (cap), not at tol | 9 (0.19) | 2.6·10⁻⁵ |
+| N1 L5 | 25 563 | 2 clusters: 15 cycles + **REVERTED** (25 547 blocks) | 9 (0.17) | **1.8·10⁻²** |
+
+Sparse CPU parameter sweep, iterations to 1e-5 on M1 L6 / N1 L5: ω = 1.6 (default) 9 / 9; ω 1.3 10 / 10; ω 2.0 10 / 10; ω 1.0 12 / 13;
+ν = 1 15 / 16; ν = 3 7 / 7; 4 coarsest sweeps instead of 12: 9 / 9; stationary V-cycle 11 / 11 (ρ 0.25); stationary ν = 3 8 / 9.
+
+### (a) N1 and M1 after S5
+
+| | N1 s1 | N1 s5 (no CA) | **N1 s5** | M1 s1 | M1 s5 (no CA) | **M1 s5** |
+|---|---|---|---|---|---|---|
+| wall per step, plain mean (normal / regrid) | 2.03 (1.64 / 3.19) | 0.647 (0.408 / 1.36) | **0.648 (0.381 / 1.45)** | 5.0 (4.98 / 6.69) | 0.556 (0.395 / 1.04) | **0.556 (0.361 / 1.14)** |
+| level MG `hz_lsolve` per step | 1.21 | 0.151 | **0.112** | ≈ 3.9 (L6 ≈ 3.5) | 0.124 | **0.106** (L6 0.017) |
+| MG cluster cache per regrid | 1.02 | 0.006 | 0.006 | 0.22 /step | 0.007 | 0.006 |
+| GPU busy fraction | 0.70 | 0.36 | 0.32 | 0.59 | 0.30 | 0.26 |
+| kernel launches per step | 14.5 k | 3.76 k | **2.27 k** | 153 k | 4.36 k | **2.75 k** |
+| synchronizing driver calls per step | 208 | 92 | 96 | 231 | 106 | 121 |
+| MG iterations per solve (capped / reverted) | ≤ 60 cycles per cluster | 8.4 (0 / 0) | 10.2 (0 / 0) | 60 per L6 cluster | 8.0 (0 / 0) | 10.3 (0 / 0) |
+
+(CA with ν = 3 on N1: 9.8 iterations, 0.598 s/step mean, normal 0.368 — same as ν = 2.)  The busy fraction falls because the step is no longer
+MG-bound: N1's 0.38 s normal step is ≈ 0.11 MG, 0.2 movie tap, the rest frame/deposit/gather/kick; the regrid (≈ 0.5–0.55 s exposed per
+regrid on the main thread) is now the largest single item.
+
+Production trajectories, N1, 8 steps from the restart (`EQUIV`): dense vs dense 3.2·10⁻⁹ h⁻¹Mpc, **dense vs sparse 2.9·10⁻⁵** (the dense
+L5 solve is reverted); sparse 1e-5 vs sparse 1e-5 1.9·10⁻⁹, **sparse 1e-5 vs sparse 1e-6 2.0·10⁻⁹** (converged).  Timing of these runs:
+dense 2.0 s/step vs sparse 0.41 s/step without the movie tap.
+
+### (b) The W-cycle after S5 (B = 16: per-sweep smoothing; mgeps 1e-6, ≤ 6 iterations)
+
+| size | mode | solver | root step | PCIe H2D + D2H per root step | grav_solve / ghost / grav_kick (root 2) |
+|---|---|---|---|---|---|
+| fit 0.8× | device | dense (S0 ref) | 2.3 s | — | 1.32 / 0.75 / 0.14 |
+| fit 0.8× | device | dense (S5 code) | 2.9 s | — | 1.46 / — / — (solves REVERT on L1 + L2, `BAM_NANSTAGE=1`) |
+| fit 0.8× | device | **sparse CG** | 3.4 s | 0.1 GB | 1.84 / 0.75 / 0.14 (36 it, 3 of 6 solves capped) |
+| fit 0.8× | managed | dense ref (S0) / S1 | 5.4 / 5.7 s | 27 + 33 / 53 + 9 GB | |
+| fit 0.8× | managed | dense, `set_overlap_managed!(true)` | 7.0 s | 41 + 28 GB | 1.46 / 0.75 / 0.14 |
+| fit 0.8× | managed | sparse CG | 8.5 s | 43 + 52 GB | 1.83 / — / 0.14 |
+| over 1.9× | managed | dense ref (S0) | 83 s | 1101 + 574 GB | 13.2 / 24.6 / 11.9 |
+| over 1.9× | managed | dense, `set_overlap_managed!(true)` | 169 s | 1182 + 850 GB | 27.5 / 41.1 / 48.0 |
+| over 1.9× | managed | sparse CG | 172 s | 1103 + 782 GB | 26.8 / 43.3 / 53.9 |
+| over 1.9× | managed | **sparse stationary (managed default)** | **124 s** | 1015 + 660 GB | 17.0 / 35.8 / 26.8 |
+
+The sparse solver does real work where the dense reverts (entry defect 0.27‖rhs‖ on the first substep of a level → 5·10⁻⁵ after the 6-iteration
+cap), so the device-mode W-cycle is slower, not faster.  Under `:managed` memory every extra GB of freshly touched unified pages
+(the S1 pyramid extras, the CG vectors) shows up in the phases after the solve (ghost, grav_kick), which page the 46 GB L2 pools back; the
+3-vector stationary iteration halves that.  The guarded S1 dense configuration (mgpipe/mgfuse off under managed) is the S0 reference MG path.
+
+### Tests and GPU time (S5)
+
+Full suite CPU + CUDA: **1781/1781** (1689 at the end of S1, 92 new: test_bsmg.jl), 7.5 min.  GPU time used by S5: ≈ 1.5 h (dumps 8 min, N1/M1 benchmarks and variants 25 min,
+production EQUIV 7 min, W-cycle 50 min, tests).

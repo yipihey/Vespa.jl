@@ -24,7 +24,8 @@ NB, S1, S2 = size_ == "fit" ? (512, 448, 448) : size_ == "full" ? (512, 512, 512
 MODE = Symbol(get(ENV, "BENCH_MEM", "managed")); NP = parse(Int, get(ENV, "BENCH_NP", size_ == "tiny" ? "1000000" : "32000000"))
 BA.set_memory_mode!(MODE)
 MODE === :managed && BA.disable_kernel_prefetch!()
-say("size $size_ tag $tag: memory mode $MODE, overlap ", string(BA.overlap_mode()), ", threads ", Threads.nthreads(), ", particles $NP, root steps $NROOT")
+get(ENV, "BENCH_MANAGED_FORCE", "0") == "1" && BA.set_overlap_managed!(true)     # S1's :mgpipe/:mgfuse also under :managed (dense solver)
+say("size $size_ tag $tag: memory mode $MODE, level-MG solver $(BA.mgsolver()), managed force $(BA._MANAGED_FORCE[]), overlap ", string(BA.overlap_mode()), ", threads ", Threads.nthreads(), ", particles $NP, root steps $NROOT")
 B = 16
 t0 = time()
 hier = AMRHierarchy(; nbase = (NB, NB, NB), B, ng = 2, backend = :cuda, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap = 2, scheme = :ctu)
@@ -95,7 +96,7 @@ function root_step!(i)
     CUDA.synchronize()
     return time() - ts
 end
-summary = Dict{String,Any}("size" => size_, "tag" => tag, "mode" => string(MODE), "blocks" => [length(l.live) for l in hier.levels], "np" => NP,
+summary = Dict{String,Any}("mgsolver" => string(BA.mgsolver()), "managed_force" => BA._MANAGED_FORCE[], "size" => size_, "tag" => tag, "mode" => string(MODE), "blocks" => [length(l.live) for l in hier.levels], "np" => NP,
                            "overlap" => Dict(string(k) => v for (k, v) in BA.overlap_mode()))
 walls = Float64[]
 try
@@ -103,6 +104,7 @@ try
         timers = i == 2
         if timers
             BA.reset_timers!(); BA.enable_timers!(true); BA.reset_instrumentation!(); BA.enable_instrumentation!(true)
+            BA.reset_bsmg_stats!(); get(ENV, "BENCH_MGHIST", "0") == "1" && (BA._BSMG_HIST[] = Any[])
         end
         tw = time(); w = root_step!(i); push!(walls, w); push!(marks, ("root$i", tw, tw + w))
         say(@sprintf("root step %d: %.2f s%s; GPU used %.2f GiB", i, w, timers ? " (timers)" : "", (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
@@ -112,6 +114,14 @@ try
             iob = IOBuffer(); BA.instrumentation_report(ins; nsteps = 1, io = iob); say(String(take!(iob)))
             summary["host_waits_per_root"] = ins.host_waits; summary["host_waits_by_site"] = Dict(string(k) => v for (k, v) in ins.by_site)
             summary["timers"] = Dict(string(p, "_L", l) => v for ((p, l), v) in BA._TIMERS)
+            bs = BA.bsmg_stats(); summary["bsmg_per_root"] = Dict(string(k) => v for (k, v) in bs)
+            say("block-sparse MG per root step: ", string(bs))
+            h = BA._BSMG_HIST[]
+            if h !== nothing
+                for x in h; x[2] <= 0 && say(@sprintf("  MG L%d %s r/‖rhs‖ %.2e", x[1], x[2] == 0 ? "entry" : "final", x[3] / x[4])); end
+                say("  iterations per solve: ", string([count(y -> y[2] > 0, h[i:something(findnext(y -> y[2] == -1, h, i), length(h))]) for i in findall(y -> y[2] == 0, h)]))
+                BA._BSMG_HIST[] = nothing
+            end
         end
     end
 finally

@@ -154,3 +154,87 @@ What S2–S6 should know:
 - Under subcycled W-cycles L2 (the largest level) dominates every phase at 1.9×; residency (S4) should stream it and keep L0/L1 resident.
 - GPU timings are not reproducible bit-for-bit (atomic CIC deposits): equivalence tests on device need a run-to-run spread, or atomics-free
   fixtures.
+
+### S5 — block-sparse multigrid, communication-avoiding smoothing (16 Nov 2026; done before S2–S4, see S1's findings)
+
+Design (`lib/BlockAMR/src/gravity_bsmg.jl`; selected by `set_mgsolver!(:sparse | :dense)` / ENV `BAM_MGSOLVER`, **default `:sparse`**;
+`solve_gravity_level_mg!` dispatches after its unchanged pre-pass — rhs, Dirichlet ring from the parent, `init = :parent` seed):
+- **Hierarchy from the blocks** (`_bsmg_host`, O(blocks) on the host, built by the asynchronous-regrid worker): MG level 0 is the level's pool;
+  level 1 is one C³ block (C = B/2) per pool block; level k + 1 agglomerates C³ blocks 2:1 (key ÷ 2, keys shifted ≥ 0) with child, parent and
+  face-neighbour tables; it stops at the first level where no block has a neighbour (every component is one C³ block, solved by a palindromic
+  sweep sequence in one workgroup per block, `_bs_coarsest_k!`).  Stencils read across block faces through the face table; where there is no
+  sibling the pool's own ghost is the Dirichlet value — no ghost exchange inside the solve.  Non-B-aligned origins (hand-placed `add_block!`
+  offsets; the regrid never makes them) fall back to the dense solver.
+- **Galerkin coarse operators for piecewise-constant aggregation** (`_bs_gal1_k!`, `_bs_galc_k!`, on the device): variable-coefficient 7-point
+  stencils whose diagonal counts every fine face leaving an aggregate's masked children, including faces into Dirichlet cells, so the coarse
+  problem knows where the irregular union ends.  The dense solver's rediscretised coarse grids with the expansive mask put a Dirichlet-0 wall a
+  coarse cell beyond the true boundary — the non-contraction that 236f542b's guard catches.  Restriction Pᵀ (sum), correction × ω = 1.6.
+- **Defect correction:** r0 = rhs − Lφ once, solve L e = r0 with homogeneous BCs on compact (nb·B³, ghost-free) vectors, φ += e.  The dense
+  solver iterates on φ itself, and a f32 φ has a residual floor ~6ε|φ| that is ABOVE mgeps·‖rhs‖ on the deep levels (|φ| ≫ h²ρ) — the other half
+  of the 60-cycle cap.
+- **All clusters of a level are one system: one launch per smoother / residual / transfer step per MG level, whatever the number of clusters.**
+- The symmetric V-cycle (RB pre-sweeps, BR post-sweeps, ν = 2) preconditions **CG** (`BAM_BSMG_KRYLOV=1`, default; `=0` stationary V-cycle).
+  CG scalars live on the device; the convergence test (‖r‖∞ ≤ mgeps‖rhs‖∞ over the level + the BAM_MGEPS2/EPSREL legs) is read one iteration
+  late while the next is already queued (an extra CG iteration only improves e, nothing is restored).  **Monotone guard kept, on the device**
+  (`_bs_guard_k!`): e is applied only if finite, bounded and the explicit defect ‖r0 − L e‖∞ did not grow (or meets tol).  Residual
+  replacement was tried and dropped: once the explicit residual sits at its f32 floor, replaced CG diverges.
+- **Communication-avoiding smoothing** (`_bs_relax0_ca_k!`, `_bs_relaxc_ca_k!`; `BAM_BSMG_CA=1`, default on GPU for B = 8): all half sweeps of a
+  smoothing phase in ONE launch per MG level — one workgroup per block holds the block and its 6 face halos in shared memory, halos frozen for
+  the phase (block-local GS, block Jacobi across faces; pre/post pair stays symmetric), ping-pong output so no workgroup reads a partial update.
+- Memory: per level the integer tables and the coarse coefficients (≈ 0.75 of one compact fine vector); the fine work vectors (CG: x r z p q
+  [+ CA temp]; stationary: x r z; the default under `:managed` memory) are ONE set shared by all levels (`_bs_scratch`).  The cluster cache (`:mgd`, 1 s per regrid on N1) is gone.
+
+Offline study first (`bench_incore.jl BENCH_DUMP=1` dumps one step's level-solve inputs; `bench/overlap/bsmg_offline.jl` runs both solvers on the
+CPU): **the production dense solves were not converging, and on the finest levels they were not applied at all.**
+- M1 L6: 51 clusters, every one at the 60-cycle cap, none at tolerance (the defect sat at the f32 φ floor).
+- **N1 L5 (25.5 k of 25.6 k blocks) and M1 L5 (all 18 k blocks): the monotone guard REVERTED the solve** — the level φ stayed the parent's
+  trilinear interpolation.  The converged φ differs from it by 7.7·10⁻⁴ (1.8 % of max|φ|) on N1 L5.  N1 L4 and the L1–L3 solves hit the cap at the
+  f32 floor (agreement with the sparse solve 2·10⁻⁷–1·10⁻⁶ in φ, i.e. converged up to that floor).  The P15 runs (ADR-0008) therefore ran with
+  their finest level's φ from the parent level on (at least) these steps; worth a look before P16.
+- Block-sparse on the same inputs: 7–9 CG iterations to 1e-5 on every level, contraction 0.16–0.19 per iteration (CPU, per-sweep smoothing).
+  ω sweep (M1 L6 / N1 L5): ω 1.0 → 12–13 it, 1.3 → 10, **1.6 → 9**, 2.0 → 10; ν = 1 → 15–16, **ν = 2 → 9**, ν = 3 → 7 (same cost per
+  solve as ν = 2); stationary V-cycle 11 (ρ 0.25); coarsest sweeps 4 vs 12: no change.
+
+Tests (`test/test_bsmg.jl`): hierarchy tables (child/parent/face symmetry, isolated coarsest, non-aligned → `nothing`); sparse ≡ dense to
+tolerance on the compact fixture (φ 2e-5, gradient 2e-3 relative), the fixed-cycle mode, the Schwarz-split stress (dense split to single-block
+parts, 10 passes), a percolated sponge (35 %) and a fragmented one (4 %, ≥ 3 clusters); contraction per iteration (CPU CG 0.20 / 0.09, stationary
+0.41 / 0.15; CUDA with CA 0.27 / 0.17, stationary 0.53 / 0.32) with zero reverts and caps and the explicit defect at tolerance or its f32 floor;
+CA ≡ per-sweep launches to tolerance (CUDA); the non-aligned fallback bit-identical to dense; HybridZoom 7 steps sparse vs dense: positions
+6·10⁻⁸ (box units) = the dense solver's own run-to-run spread on CUDA, accelerations 1.7·10⁻⁵ relative.  The S1 bit-identity gates of
+`:mgpipe`/`:mgfuse` and the split-cluster gravsolve test now force `:dense` (those are dense-solver features).
+
+Results (`bench/overlap/BASELINE.md`, S5 section):
+- **N1: 2.03 → 0.65 s per step (normal 1.64 → 0.38, regrid 3.19 → 1.45)**; level MG 1.2 → 0.11 s/step; cluster cache 1.0 → 0.006 s per regrid;
+  launches 14.5 k → 2.3 k per step; synchronizing calls 208 → 96; 10.2 CG iterations per solve, none capped, none reverted.
+- **M1: 5.0 → 0.56 s per step (normal 4.98 → 0.36, regrid 6.69 → 1.14)**; L6 MG ≈ 3.5 → 0.017 s/step; launches 153 k → 2.8 k; 10.3 it/solve.
+- GPU busy fraction drops (N1 0.70 → 0.32, M1 0.59 → 0.26): the step is now regrid- and host-bound (N1: regrid 0.53 s per regrid exposed,
+  movie tap, syncs), not MG-bound.  Communication-avoiding smoothing: −40 % launches, −27 % MG time, +25 % iterations (8.4 → 10.2);
+  ν = 3 with CA: 9.8 it, same time.
+- Production trajectories (N1, 8 steps, `BENCH_EQUIV_SOLVER`): sparse vs dense 2.9·10⁻⁵ h⁻¹Mpc vs the dense run-to-run 3.2·10⁻⁹ — NOT within the
+  spread, because the dense L5 solve is reverted (physics fix, not noise); **sparse at mgeps 1e-5 vs 1e-6: 2.0·10⁻⁹, inside the run-to-run
+  spread (1.9·10⁻⁹)**: the sparse solve is converged.
+- (b) W-cycle (B = 16, so per-sweep smoothing; mgeps 1e-6, cap 6): device mode 0.8× 2.3 → 3.4 s per root step — the sparse solver does the work
+  the dense one skipped (the dense W-cycle solves REVERT on L1 and L2 every substep, `BAM_NANSTAGE=1`; sparse: 5–6 CG iterations per solve,
+  entry defect 0.27 → 5·10⁻⁵ of ‖rhs‖ on the cold substeps).  Managed 0.8×: 8.5 s (dense ref 5.4, S1 5.7, dense with `set_overlap_managed!(true)`
+  7.0).  Managed 1.9×: CG 172 s (dense ref 83 — its solves revert; the guarded S1 configuration runs the same reference MG path, not re-measured; **dense with `set_overlap_managed!(true)` 169 s**); the extra time is in
+  the phases AFTER the solve (ghost 25 → 43 s, grav_kick L2 12 → 54 s): any MG working set of ~10 GB of fresh unified pages (pyramids + S1
+  extras, or the sparse work vectors) changes the driver's eviction of the 46 GB L2 pools.  With the stationary V-cycle (3 work vectors instead of 5)
+  the 1.9× root step is **124 s**, so that is the default under `:managed` (`BAM_BSMG_KRYLOV` overrides).  Managed memory stays the legacy path;
+  S3's explicit staging is the answer.
+- Topgrid: the isolated Hockney topgrid holds ≈ 14·Np³ bytes (Np = good_size(2N + 4); pad + spectrum + Ĝ + cuFFT work): N = 192 (P15) ≈ 1 GB,
+  the largest deep-zoom configuration so far N = 224 ≈ 1.3 GB, N = 512 ≈ 15 GB; it exceeds the 44 GB device only at N ≳ 730, and S0 measured it
+  well under 0.06 s/step.  **In-core-bounded and small: the StreamFFT (Path B) route is deferred** until a configuration needs N ≳ 700.
+
+What S2–S4 need from the gravity side:
+- Every block-sparse kernel is block-local plus face-neighbour reads; levels ≥ 1 of the MG hierarchy are ≤ 1/8 of the fine data and can stay
+  resident.  A chunk (Morton range of blocks) plus the 1-cell face halo of its neighbours is sufficient for the defect, a k-sweep CA smoothing
+  phase (exactly what `_bs_relax0_ca_k!` reads), the level-1 restriction and the prolongation — the seam S3's chunk streaming needs.
+- The pool φ/rhs are read twice per solve (entry defect, exit apply + guard); the iterations touch only compact vectors (1/5.4 of the pool
+  volume at B = 8, ng = 3; 1/2 at B = 16, ng = 2).  CG adds two global dot products per iteration (per-chunk partial sums are enough); the
+  stationary V-cycle needs only the convergence norm and three vectors — the better choice when the level is streamed.
+- Per iteration ≈ 12 fine-level passes (ν = 2 with CA: pre 1 + restrict 1 + prolong 1 + post 1 + A·p 1 + 2 dots + 3 vector updates, each reading
+  1–3 vectors); 8–10 iterations per cold solve.  Under S4's per-tier time bins the solves warm-start and exit at entry more often.
+- B = 16 levels (the W-cycle) run per-sweep smoothing: the CA kernel needs a 2-D tiled variant (16³ = 4096 > 1024 threads per workgroup).
+- Remaining host waits: one entry read + one lagged read per iteration (overlapped with the next iteration); none in fixed-cycle mode.
+
+Full BlockAMR suite, CPU + CUDA: **1781/1781** (1689 at the end of S1; 92 new).  GPU time used by S5: ≈ 1.5 h (budget 2.5 h).

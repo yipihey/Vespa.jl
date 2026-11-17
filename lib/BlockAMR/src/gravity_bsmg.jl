@@ -544,7 +544,9 @@ function _bsmg_params(nu1::Int, nu2::Int)
     ω0 = Float32(parse(Float64, get(ENV, "BAM_BSMG_W0", "1.6")))
     ωc = Float32(parse(Float64, get(ENV, "BAM_BSMG_WC", "1.6")))
     nbc = parse(Int, get(ENV, "BAM_BSMG_NUB", "12"))
-    kry = get(ENV, "BAM_BSMG_KRYLOV", "1") == "1"
+    # CG by default; under :managed memory the stationary V-cycle (3 work vectors instead of 5: the 1.9× W-cycle measured
+    # 124 s vs 172 s per root step — every GB of fresh unified pages changes the driver's eviction of the pools)
+    kry = get(ENV, "BAM_BSMG_KRYLOV", memory_mode() === :managed ? "0" : "1") == "1"
     ca = get(ENV, "BAM_BSMG_CA", "1") == "1" && !(_BSMG_BE[] isa KA.CPU)
     return (; ν1, ν2, ω0, ωc, nbc, kry, ca)
 end
@@ -638,9 +640,13 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
     tolmode = mgeps > 0 || eps2 > 0.0f0 || εrel > 0.0f0
     maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
     B = Int32(H.B); n = H.n0
-    sc = _bs_scratch(be, n, pr.ca ? 6 : 5)
-    x, r, zz, p, q = sc[1], sc[2], sc[3], sc[4], sc[5]
-    ze = pr.ca ? sc[6] : zz
+    # CG: x r z p q (+ the CA ping-pong buffer); the stationary iteration needs only x r z (+CA) — q aliases z (q is used
+    # only at entry and exit, z only inside the iterations)
+    nv = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
+    sc = _bs_scratch(be, n, nv)
+    x, r, zz = sc[1], sc[2], sc[3]
+    p, q = pr.kry ? (sc[4], sc[5]) : (zz, zz)
+    ze = pr.ca ? sc[nv] : zz
     Sd = H.S.dev
     _BSMG_STATS[:solves] += 1
     # entry defect + norms (one read, overlapped with the speculative first iteration)
