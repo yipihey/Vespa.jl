@@ -133,6 +133,7 @@ function BlockAMR._st_host_alloc(::CUDABackend, ::Type{T}, n::Integer) where {T}
     CUDA.pin(a)
     return a
 end
+const _CuV{T} = Union{CuArray{T}, SubArray{T,1,<:CuArray{T}}}
 mutable struct StEngine
     h2d  :: CuStream
     d2h  :: CuStream
@@ -172,16 +173,25 @@ function BlockAMR._st_comp_end!(e::StEngine, s::Int, stores::Bool)
 end
 BlockAMR._st_d2h_begin!(e::StEngine, s::Int) = (CUDA.wait(e.evc[s], e.d2h); nothing)
 BlockAMR._st_d2h_end!(e::StEngine, s::Int) = (CUDA.record(e.evf[s], e.d2h); nothing)
-function BlockAMR._st_h2d!(e::StEngine, d::CuArray{T}, doff::Int, h::Vector{T}, hoff::Int, n::Int) where {T}
+function BlockAMR._st_h2d!(e::StEngine, d::_CuV{T}, doff::Int, h::Vector{T}, hoff::Int, n::Int) where {T}
     n > 0 || return nothing
     GC.@preserve d h unsafe_copyto!(pointer(d, doff), pointer(h, hoff), n; stream = e.h2d, async = true)
     return nothing
 end
-function BlockAMR._st_d2h!(e::StEngine, h::Vector{T}, hoff::Int, d::CuArray{T}, doff::Int, n::Int) where {T}
+function BlockAMR._st_d2h!(e::StEngine, h::Vector{T}, hoff::Int, d::_CuV{T}, doff::Int, n::Int) where {T}
     n > 0 || return nothing
     GC.@preserve d h unsafe_copyto!(pointer(h, hoff), pointer(d, doff), n; stream = e.d2h, async = true)
     return nothing
 end
+function BlockAMR._st_h2d_ordered!(e::StEngine, d::_CuV{T}, doff::Int, h::Vector{T}, hoff::Int, n::Int) where {T}
+    n > 0 || return nothing
+    ev = _ev(); CUDA.record(ev, CUDA.stream()); CUDA.wait(ev, e.h2d)
+    e.haslast && CUDA.wait(e.last, e.h2d)                 # the parked data was written by the D2H stream
+    GC.@preserve d h unsafe_copyto!(pointer(d, doff), pointer(h, hoff), n; stream = e.h2d, async = true)
+    ev2 = _ev(); CUDA.record(ev2, e.h2d); CUDA.wait(ev2, CUDA.stream())
+    return nothing
+end
+BlockAMR._st_compute_wait_d2h!(e::StEngine) = (e.haslast && CUDA.wait(e.last, CUDA.stream()); nothing)
 BlockAMR._st_sync!(e::StEngine) = (CUDA.synchronize(e.h2d); CUDA.synchronize(e.d2h); CUDA.synchronize(); nothing)
 
 # ── ADR-0009 S0: device-timeline summary (CUPTI via CUDA.jl's integrated profiler) ──────────────

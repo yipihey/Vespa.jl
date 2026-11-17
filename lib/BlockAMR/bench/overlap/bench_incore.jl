@@ -41,7 +41,10 @@ lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in tier_h5.d); l
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(LT.bg, :all))
 xrel0, prel0, astart = h5open(snap, "r") do h; (read(h["xrel"]), read(h["prel"]), read(HDF5.attributes(h)["a"])); end
 xrel0 = Float64.(xrel0); prel0 = Float64.(prel0)
-say("overlap switches: ", string(BA.overlap_mode()), "; threads ", Threads.nthreads())
+# ADR-0009 S3/S4 no-regression check: BENCH_MEM=stream selects the staging executor; the residency plan (budget = the
+# device) finds that everything fits, so nothing streams and the executor is bypassed
+get(ENV, "BENCH_MEM", "device") == "stream" && BA.set_memory_mode!(:stream)
+say("overlap switches: ", string(BA.overlap_mode()), "; threads ", Threads.nthreads(), "; memory mode ", BA.memory_mode())
 say("case $case tag $tag: restart from $snap at a = $astart (z = $(round(1 / astart - 1, digits = 3))), production step $step0; lmax $lmax (static $lstat + dyn $NDYN)")
 const MGEPS = Ref(1e-5)
 function build()
@@ -80,6 +83,11 @@ return hz, hier
 end
 t0 = time()
 hz, hier = build()
+if BA.memory_mode() === :stream
+    plan = BA.stream_plan(hier; budget = 44 * 2.0^30, touches = :global)
+    say("stream plan: ", plan.fits ? "everything fits (executor bypassed)" : "stream L$(plan.streamed)")
+    BA.stream_apply!(hier, plan)
+end
 MW = nothing
 if MOVIE
     mv_ = ZoomMovie(); global MW = ZoomMovieWriter(joinpath(outdir, "movie_$(case)_$(tag)"), mv_, hier; eps_gas = 0.01, eps_dm = 0.05, mstep = 1, burst = 3,

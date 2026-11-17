@@ -6,7 +6,7 @@ const BA = BlockAMR
 using Random
 
 # 3-level W-cycle hierarchy, B = 8: L0 nbase³, L1 a centred cube of side s1 (L1 cells), L2 a centred cube of side s2
-function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8)
+function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, defer = false)
     hier = AMRHierarchy(; nbase = (nb, nb, nb), B, ng = 2, backend = BE, T, nsp, gamma = 5 / 3, cfl = 0.3, Lcap = 2,
                         scheme = :ctu)
     init_base_level!(hier)
@@ -14,7 +14,7 @@ function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8)
         plev = hier.levels[l]; Pp = Int(plev.P[1]); half = side ÷ 4
         lo = Pp ÷ 2 - half; hi = Pp ÷ 2 + half
         parents = [s for s in plev.live if all(d -> lo <= Int(plev.meta[s].origin[d]) < hi, 1:3)]
-        lev = BA.ensure_level!(hier, l)
+        lev = defer && l == 2 ? BA.defer_pools(() -> BA.ensure_level!(hier, l)) : BA.ensure_level!(hier, l)
         for p in parents, oz in (0, B ÷ 2), oy in (0, B ÷ 2), ox in (0, B ÷ 2)
             add_block!(hier, l, p, (ox, oy, oz); sync = false)
         end
@@ -28,6 +28,7 @@ function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8)
     end
     # smooth IC: an off-centre over-density + a shear flow (crosses the C/F faces and the chunk faces)
     for (il, lev) in enumerate(hier.levels)
+        length(lev.D) == 0 && continue                  # deferred (pool-less) level: filled after stream_level!
         l = il - 1; hd = Array(lev.D); hs = Array(lev.S1); ht = Array(lev.Tau); hg = Array(lev.Ge); hs2 = Array(lev.S2)
         N = nb * 2^l
         for s in lev.live
@@ -217,6 +218,36 @@ for BE in BACKENDS
         for k in (:ax1, :ay1, :az1, :ax2, :ay2, :az2)
             spread = rel(ref[k], ref2[k])
             @test rel(ref[k], str[k]) <= max(10 * spread, 1.0f-5)
+        end
+    end
+end
+
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: a level born pool-less (defer_pools) + stream_map! ≡ device [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            h = _st_hier(BE; defer = true)
+            @test length(h.levels[3].D) == 0 && length(h.levels[3].live) == 64
+            BA.stream_level!(h, 2; chunk_blocks = 6, K = 2)
+            h0 = _st_hier(BE)                                   # the same IC, resident (source of the fill)
+            l2 = h0.levels[3]; st = l2.stride
+            BA.stream_map!(h, 2, Symbol[], [:D, :S1, :S2, :S3, :Tau, :Ge]) do cl, s0
+                for f in (:D, :S1, :S2, :S3, :Tau, :Ge)
+                    copyto!(getfield(cl, f), 1, getfield(l2, f), (s0 - 1) * st + 1, cl.cap * st)
+                end
+            end
+            for _ in 1:2
+                λ = compute_lambda!(h); advance_level_w!(h, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+            end
+            BA.stream_unconfigure!(h, 2)
+            ref2, _ = _st_run(BE, :device; parts = false)
+            lev = h.levels[3]
+            act(a) = [Float32(a[(Int(s) - 1) * lev.stride + ((k + 2) * lev.nd + (j + 2)) * lev.nd + (i + 2) + 1])
+                      for s in lev.live for k in 0:7 for j in 0:7 for i in 0:7]
+            @test all(f -> act(Array(getfield(lev, f))) == ref2[(2, f)], (:D, :S1, :Tau, :phi))
+        finally
+            BA.set_memory_mode!(:device)
         end
     end
 end

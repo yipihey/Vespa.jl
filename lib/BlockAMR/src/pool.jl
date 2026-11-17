@@ -89,14 +89,19 @@ function Level(; l::Int, B::Int, ng::Int = 2, nbase::NTuple{3,Int}, be,
     @assert all(nbase .% B .== 0) "nbase must be divisible by B"
     nd = B + 2ng; stride = _slot_stride(nd)
     P  = level_period(nbase, l); th = B ÷ 2
-    zed() = device_zeros(be, T, (cap0 * stride,))
+    # ADR-0009 S3: under `defer_pools` (memory mode :stream) a NEW level is born with zero-length pools (they stay
+    # zero-length through growth): its topology and tables are built on the host, its data is born in pinned host memory
+    # by `stream_level!` — a level larger than the device can be created.
+    dfr = _DEFER_POOLS[]
+    cp0 = dfr ? 0 : cap0
+    zed() = device_zeros(be, T, (cp0 * stride,))
     # gravity_only (DM/gravity runs): the 5 momentum/energy R fields + all 6 O-twins
     # are NEVER touched (no hydro advance) — allocate them ZERO-SIZE so they never
     # cost device RAM.  D is kept (the Poisson rhs reads it, =0 with no gas).  The
     # regrid/compact/prolong paths skip zero-length gas fields (isempty guards).
     gz() = gravity_only ? device_zeros(be, T, (0,)) : zed()
-    zu()  = (gravity_only ? device_zeros(be, UInt16, (0,)) : device_zeros(be, UInt16, (cap0 * stride,)))
-    zf()  = (gravity_only ? device_zeros(be, Float32, (0,)) : device_zeros(be, Float32, (cap0 * stride,)))
+    zu()  = (gravity_only ? device_zeros(be, UInt16, (0,)) : device_zeros(be, UInt16, (cp0 * stride,)))
+    zf()  = (gravity_only ? device_zeros(be, Float32, (0,)) : device_zeros(be, Float32, (cp0 * stride,)))
     ones32(n) = to_device(be, ones(Float32, n), Float32)
     lev = Level{typeof(zed()),typeof(zu()),typeof(ones32(1)),typeof(to_device(be, Int32[], Int32))}(
         l, B, ng, nd, stride, P, th, cap0, nsp, be,
@@ -107,15 +112,34 @@ function Level(; l::Int, B::Int, ng::Int = 2, nbase::NTuple{3,Int}, be,
         [zu() for _ in 1:nsp], [zu() for _ in 1:nsp],
         [zf() for _ in 1:nsp],
         ones32(cap0), ones32(cap0), ones32(cap0), ones32(cap0),
-        device_zeros(be, Float32, (cap0 * stride,)),
-        device_zeros(be, Float32, (cap0 * stride,)),
+        device_zeros(be, Float32, (cp0 * stride,)),
+        device_zeros(be, Float32, (cp0 * stride,)),
         device_zeros(be, Float32, (0,)),     # dm: lazy — only levels that deposit pay for it
         to_device(be, Int32[], Int32), Dict{Symbol,Any}())
+    dfr && (lev.tabs[:deferred] = gravity_only)
     # out-of-core: pools are born host-preferred so allocation + checkpoint
     # restore land in host RAM (not device) — prefetch_level! pulls the working
     # set to the GPU per advance.  No-op unless memory_mode() === :managed.
     advise_level_host!(lev)
     return lev
+end
+
+const _DEFER_POOLS = Ref(false)
+"""
+    defer_pools(f)
+
+Run `f()` with new levels born pool-less (memory mode `:stream` only): `ensure_level!`/`add_block!` inside `f` build
+topology and host tables without allocating device pools; `stream_level!` then creates the level's data in pinned
+host memory (zero-initialised; fill it with `stream_map!`).
+"""
+function defer_pools(f)
+    memory_mode() === :stream || error("defer_pools: memory mode :stream required")
+    _DEFER_POOLS[] = true
+    try
+        return f()
+    finally
+        _DEFER_POOLS[] = false
+    end
 end
 
 # ── slot management ───────────────────────────────────────────────────────────

@@ -54,6 +54,10 @@ _st_comp_end!(eng, s::Int, stores::Bool) = nothing
 _st_d2h_begin!(eng, s::Int) = nothing
 _st_d2h_end!(eng, s::Int) = nothing
 _st_sync!(eng) = nothing
+"The compute stream waits for every D2H issued so far (before overwriting a buffer a pass is still copying out)."
+_st_compute_wait_d2h!(eng) = nothing
+"Ordered H2D on the copy stream: after all earlier compute, and later compute waits for it (CPU: plain copy)."
+_st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
 
 # ── data structures ──────────────────────────────────────────────────────────────────────────────────────────────
 mutable struct StChunk
@@ -233,10 +237,10 @@ end
 end
 # the guard's explicit defect from the saved entry defect: q = r0 − L x (= _bs_defect_x_k!'s value: its first term is
 # the same f32 expression the entry defect stored)
-@kernel function _bs_defect_xc_k!(q, @Const(r0), @Const(x), @Const(nbr), B::Int32)
+@kernel function _bs_defect_xc_k!(q, @Const(x), @Const(nbr), B::Int32)      # in place: q holds r0 on entry
     t = @index(Global)
     b, i, j, k = _bs_cell(t, B)
-    @inbounds q[t] = r0[t] - (_bs_sum6(x, nbr, b, i, j, k, B) - 6.0f0 * x[t])
+    @inbounds q[t] = q[t] - (_bs_sum6(x, nbr, b, i, j, k, B) - 6.0f0 * x[t])
 end
 
 function _sx_run!(k, be, A, fb, tab::RectJobTable, args...)
@@ -257,14 +261,21 @@ _sx_import_sc!(be, A, fb, scg, tab::RectJobTable, nd, stride) =
 # ── configuration ────────────────────────────────────────────────────────────────────────────────────────────────
 "Bytes of one chunk slot set per block (all classes a stage may touch, R + O twins, species, φ, dm)."
 function _st_set_bytes_per_block(lev::Level)
-    T = eltype(lev.D); go = isempty(lev.Do)
+    T = eltype(lev.D); go = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
     b = go ? sizeof(T) : 12 * sizeof(T)
     b += lev.nsp * (2 * sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
     return b * lev.stride
 end
+"Device bytes of a level if it were resident (projected for pool-less deferred and for streamed levels)."
+function _st_device_bytes(lev::Level)
+    (haskey(lev.tabs, :deferred) || _isstreamed(lev)) || return Float64(level_bytes(lev).total)
+    T = eltype(lev.D); go = get(lev.tabs, :deferred, false) === true || (_isstreamed(lev) && _stream(lev).gravity_only)
+    b = (go ? 1 : 12) * sizeof(T) + lev.nsp * (2 * sizeof(UInt16) + sizeof(Float32)) + 3 * sizeof(Float32)
+    return Float64(b * lev.stride * length(lev.live))
+end
 "Pinned host bytes of a streamed level (gas R, species R + residuals, φ, dm)."
 function _st_host_bytes(lev::Level)
-    T = eltype(lev.D); go = isempty(lev.Do)
+    T = eltype(lev.D); go = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
     b = go ? 0 : 6 * sizeof(T)
     b += lev.nsp * (sizeof(UInt16) + sizeof(Float32)) + 2 * sizeof(Float32)
     return b * lev.stride * length(lev.live)
@@ -296,9 +307,9 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     haskey(lev.tabs, :cf) || build_cf_register!(hier, l)
     nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; stride = lev.stride; nsp = lev.nsp
-    go = isempty(lev.Do)
+    go = get(lev.tabs, :deferred, isempty(lev.Do))::Bool       # a deferred (pool-less) level knows its own kind
     T = eltype(lev.D)
-    if go && length(lev.D) > 0
+    if go && length(lev.D) >= nb * stride
         mx = mapreduce(x -> abs(Float32(x)), max, view(lev.D, 1:nb*stride); init = 0.0f0)
         mx == 0.0f0 || error("stream_level!: gravity_only level with nonzero D")
     end
@@ -435,9 +446,9 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     fb = Dict{Symbol,Any}()
     nxa = max(nx, 1)
     if !go
-        for k in _ST_GAS; fb[k] = [device_zeros(be, T, (nxa,)), device_zeros(be, T, (nxa,))]; end
+        for k in _ST_GAS; fb[k] = [device_zeros(be, T, (nxa,))]; end      # 2nd buffer only for gravity-free hydro
     end
-    for q in 1:nsp; fb[_spk(q)] = [device_zeros(be, UInt16, (nxa,)), device_zeros(be, UInt16, (nxa,))]; end
+    for q in 1:nsp; fb[_spk(q)] = [device_zeros(be, UInt16, (nxa,))]; end
     fb[:phi] = [device_zeros(be, Float32, (nxa,)), device_zeros(be, Float32, (nxa,))]
     fb[:dm] = device_zeros(be, Float32, (nxa,))
     ss = StreamLevel(l, nb, cb, stride, nsp, go, host, hostkeys, setkeys, chunks, sets, shared, fb, nx,
@@ -490,7 +501,7 @@ One pipelined pass over the chunks of a streamed level: H2D the `loads` classes 
 `f(ch, cl)` (kernel launches only — no host synchronization) on the compute stream, D2H the `stores` classes back.
 Resident chunks are computed in place without transfers.
 """
-function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass)
+function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing)
     eng = ss.eng; K = length(ss.sets); st = ss.stride
     lev_be = ss.chunks[1].cl.be
     _t = _tic(lev_be)
@@ -499,6 +510,9 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass)
     for ch in ss.chunks
         if ch.resident
             f(ch, ch.cl)
+            if xd2h !== nothing                    # (rare: compact-vector parking of a resident chunk — plain copies)
+                for (h, hoff, d, doff, nx_) in xd2h(ch); KA.synchronize(ch.cl.be); copyto!(h, hoff, d, doff, nx_); end
+            end
             continue
         end
         k += 1; s = mod1(k, K); set = ss.sets[s]
@@ -522,9 +536,14 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass)
             end
         end
         f(ch, ch.cl)
-        _st_comp_end!(eng, s, !isempty(stores))
-        if !isempty(stores)
+        xs = xd2h === nothing ? () : xd2h(ch)
+        _st_comp_end!(eng, s, !isempty(stores) || !isempty(xs))
+        if !isempty(stores) || !isempty(xs)
             _st_d2h_begin!(eng, s)
+            for (h, hoff, d, doff, nx_) in xs
+                _st_d2h!(eng, h, hoff, d, doff, nx_)
+                ss.stats[:d2h] += nx_ * sizeof(eltype(h)); ss.stats[:d2h_n] += 1
+            end
             for key in stores
                 h = ss.host[key]
                 _st_d2h!(eng, h, off, _st_arr(ch.cl, key), 1, n)
@@ -619,11 +638,16 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
     B = Int32(H.B); n = H.n0; ng = lev.ng; nd = lev.nd; st = lev.stride
     nv = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
-    sc = _bs_scratch(be, n, nv + 1)
+    sc = _bs_scratch(be, n, nv)
     x, r, zz = sc[1], sc[2], sc[3]
     p, q = pr.kry ? (sc[4], sc[5]) : (zz, zz)
     ze = pr.ca ? sc[nv] : zz
-    r0c = sc[nv + 1]
+    # the entry defect r0 (the guard's reference) is PARKED in pinned host memory: written back chunk by chunk by
+    # stage A's D2H stream, brought back into q at the exit — one compact vector less on the device
+    r0h = get(ss.shared, :r0h, nothing)
+    if r0h === nothing || length(r0h) < n
+        r0h = _st_host_alloc(be, Float32, n); ss.shared[:r0h] = r0h
+    end
     Sd = H.S.dev
     _BSMG_STATS[:solves] += 1
     proxy = _st_proxy!(ss, hier)
@@ -632,7 +656,8 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     ss.gravity_only || push!(loadsA, :D)
     use_dm && push!(loadsA, :dm)
     init === :warm && push!(loadsA, :phi)
-    _st_pass!(ss, loadsA, Symbol[]; tag = :st_gravA) do ch, cl
+    xpark = ch -> ((r0h, first(ch.rng), r, first(ch.rng), length(ch.rng)),)
+    _st_pass!(ss, loadsA, Symbol[]; tag = :st_gravA, xd2h = xpark) do ch, cl
         proxy.levels[l + 1] = cl
         solve_gravity_level!(proxy, l; source_coef, rho_mean, use_dm, rho_ext, nsweep = 0, init, residual = false,
                              bc_phi)
@@ -647,6 +672,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         _bs_rhscopy_k!(be)(view(q, ch.rng), cl.rhs, cl.live_d, B, Int32(ng), Int32(nd), Int32(st); ndrange = nn)
     end
     proxy.levels[l + 1] = lev
+    _st_compute_wait_d2h!(ss.eng)                       # r is overwritten by the iterations: its parking must be done
     Ed = H.E.dev
     _devreduce!(view(Ed, 1:1), _absfin_inf, max, r; init = 0.0f0)
     _devreduce!(view(Ed, 2:2), abs, max, q)
@@ -656,7 +682,6 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     end
     issue!(H.E)
     fill!(x, 0.0f0)
-    copyto!(r0c, r)
     hist = _BSMG_HIST[]
     function iter!(it)
         if pr.kry
@@ -721,7 +746,8 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         it = maxit
     end
     _BSMG_STATS[:iters] += it
-    _bs_defect_xc_k!(be)(q, r0c, x, H.nbr0, B; ndrange = n)
+    _st_h2d_ordered!(ss.eng, q, 1, r0h, 1, n)
+    _bs_defect_xc_k!(be)(q, x, H.nbr0, B; ndrange = n)
     _devreduce!(view(Sv, 5:5), _absfin_inf, max, q; init = 0.0f0)
     _devreduce!(view(Sv, 6:6), _absfin_inf, max, x; init = 0.0f0)
     fill!(view(Sv, 8:8), tol)
@@ -743,7 +769,7 @@ function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply:
     proxy = _st_proxy!(ss, hier)
     dokick = kick !== nothing && !ss.gravity_only
     loads = init === :warm ? Symbol[:phi] : Symbol[]
-    dokick && append!(loads, (:D, :S1, :S2, :S3, :Tau))
+    dokick && append!(loads, vcat(collect(_ST_GAS), _st_spkeys(ss)))      # all of R: B re-exports the gas faces
     stores = Symbol[:phi]
     dokick && append!(stores, _ST_KICK)
     _st_pass!(ss, loads, stores; tag = :st_gravB) do ch, cl
@@ -762,13 +788,13 @@ function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply:
                                              ndrange = X.total)
         if dokick
             grav_kick_level_pool!(proxy, l, kick)
-            _st_export_gas!(ss, ch, cl, _ST_KICK, 2)
+            _st_export_gas!(ss, ch, cl, vcat(collect(_ST_GAS), _st_spkeys(ss)), 1)   # read by the hydro stage C
         end
         _sx_export!(be, ss.fb[:phi][2], cl.phi, ch.xexp, nd, st)
     end
     proxy.levels[l + 1] = lev
     _st_fbswap!(ss, (:phi,))
-    dokick && (_st_fbswap!(ss, _ST_KICK); ss.smax_ok = false)
+    dokick && (ss.smax_ok = false)
     return nothing
 end
 
@@ -778,6 +804,11 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
     ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
     proxy = _st_proxy!(ss, hier)
     gk = vcat(collect(_ST_GAS), _st_spkeys(ss))
+    if k2 === nothing                                    # gravity-free hydro imports [1] and exports [2] in one pass
+        for k in gk
+            length(ss.fb[k]) == 1 && push!(ss.fb[k], similar(ss.fb[k][1]))
+        end
+    end
     loads = vcat(gk, [_sprk(q) for q in 1:ss.nsp])
     k2 === nothing || push!(loads, :phi)
     stores = vcat(gk, [_sprk(q) for q in 1:ss.nsp])
@@ -799,10 +830,10 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
         k2 === nothing || grav_kick_level_pool!(proxy, l, k2)
         chem === nothing || chem_level!(proxy, l, cdt; chemargs...)
         _st_maxsig!(ss, ch, cl, γ)
-        _st_export_gas!(ss, ch, cl, gk, 2)
+        k2 === nothing && _st_export_gas!(ss, ch, cl, gk, 2)   # gravity on: the next stage B re-exports after K1
     end
     proxy.levels[l + 1] = lev
-    _st_fbswap!(ss, gk)
+    k2 === nothing && _st_fbswap!(ss, gk)
     ss.smax_ok = true
     return nothing
 end
@@ -849,10 +880,10 @@ function _stream_kick!(hier::AMRHierarchy, l::Int, halfdt::Real)
     _st_pass!(ss, Symbol[:phi, :D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_kick) do ch, cl
         proxy.levels[l + 1] = cl
         grav_kick_level_pool!(proxy, l, halfdt)
-        _st_export_gas!(ss, ch, cl, _ST_KICK, 2)
+        _st_export_gas!(ss, ch, cl, _ST_KICK, 1)          # no gas import in this pass: write the current buffer
     end
     proxy.levels[l + 1] = lev
-    _st_fbswap!(ss, _ST_KICK); ss.smax_ok = false
+    ss.smax_ok = false
     return nothing
 end
 
@@ -968,8 +999,24 @@ function stream_unconfigure!(hier::AMRHierarchy, l::Int)
         end
     end
     KA.synchronize(be)
-    delete!(lev.tabs, :stream); delete!(lev.tabs, :bsmg)
+    delete!(lev.tabs, :stream); delete!(lev.tabs, :bsmg); delete!(lev.tabs, :deferred)
     build_level_tables!(hier, l)
+    return nothing
+end
+
+"""
+    stream_map!(f, hier, l, loads, stores)
+
+Run `f(cl, s0)` on every chunk of the streamed level `l` (`cl` = the chunk Level with the `loads` classes on the device,
+`s0` = the chunk's first global slot) and write the `stores` classes back — e.g. to initialise a level that was born
+pool-less (`defer_pools`).  Refreshes the face buffers and invalidates the cached max signal.
+"""
+function stream_map!(f, hier::AMRHierarchy, l::Int, loads, stores)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    _st_pass!(ss, collect(Symbol, loads), collect(Symbol, stores); tag = :st_map) do ch, cl
+        f(cl, ch.s0)
+    end
+    _st_export_all!(ss, hier)
     return nothing
 end
 
@@ -998,7 +1045,7 @@ reported (`rank`) so S6's cost model can see what an unconstrained plan would do
 function stream_plan(hier::AMRHierarchy; budget::Real, chunk_bytes::Real = 2.0^30, K::Int = 3, touches::Symbol = :wcycle,
                      mgvec::Int = 4, reserve::Real = 1.5 * 2.0^30)
     L = length(hier.levels) - 1
-    lv = [(l = l, bytes = Float64(level_bytes(hier.levels[l + 1]).total), blocks = length(hier.levels[l + 1].live),
+    lv = [(l = l, bytes = _st_device_bytes(hier.levels[l + 1]), blocks = length(hier.levels[l + 1].live),
            touches = touches === :wcycle ? 2.0^l : 1.0) for l in 0:L if !isempty(hier.levels[l + 1].live)]
     rank = sort(lv; by = x -> -x.touches / max(x.bytes, 1.0))
     total = sum(x.bytes for x in lv) + reserve

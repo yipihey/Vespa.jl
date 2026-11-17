@@ -306,10 +306,11 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     order = sort(lev.live; by = s -> _morton(lev.meta[s], lev.B))
     order == Int32.(1:n) && return false           # already dense + Morton
     perm_d = to_device(lev.be, order, Int32)
+    dfr = haskey(lev.tabs, :deferred) && isempty(lev.phi)      # ADR-0009 S3: pool-less (deferred) level: topology only
     # gravity_only (no O-twins): skip the gas/species permute entirely — D is 0 in
     # every slot (no hydro), so its slot order is irrelevant; φ/dm/scales below still
     # compact.  Otherwise permute the gas + species R fields through their O-twins.
-    if !isempty(lev.Do)
+    if !dfr && !isempty(lev.Do)
         for (r, o) in zip(gasfields(lev), gasfields_o(lev))
             _permute_slots!(lev.be, o, r, perm_d, n, lev.stride)
         end
@@ -325,8 +326,10 @@ function compact_level!(hier::AMRHierarchy, l::Int)
             lev.spr[q], lev.rhs = lev.rhs, lev.spr[q]
         end
     end
-    _permute_slots!(lev.be, lev.rhs, lev.phi, perm_d, n, lev.stride)
-    lev.phi, lev.rhs = lev.rhs, lev.phi
+    if !dfr
+        _permute_slots!(lev.be, lev.rhs, lev.phi, perm_d, n, lev.stride)
+        lev.phi, lev.rhs = lev.rhs, lev.phi
+    end
     if !isempty(lev.dm)                            # dm is lazy (deposit levels only)
         _permute_slots!(lev.be, lev.rhs, lev.dm, perm_d, n, lev.stride)
         lev.dm, lev.rhs = lev.rhs, lev.dm          # rhs ends as scratch garbage
