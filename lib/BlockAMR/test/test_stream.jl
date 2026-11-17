@@ -187,7 +187,7 @@ for BE in BACKENDS
 end
 
 # HybridZoom (gravity_only levels, global KDK): deposit + init = :parent block-sparse solve + gather on a streamed leaf
-function _st_hz_accel(BE, mode; debug = false)
+function _st_hz_accel(BE, mode; debug = false, sorted = false)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -196,10 +196,11 @@ function _st_hz_accel(BE, mode; debug = false)
         BA._ensure_all_tables!(h)
         BA.compact_level!(h, 2) && (build_level_tables!(h, 2); build_cf_register!(h, 2))
         mode === :stream && BA.stream_level!(h, 2; chunk_blocks = 5, K = 2, nresident = 1)
+        sorted && enable_psort!(hz; fetch_cum = true)
         out = Dict{Symbol,Any}()
         for (i, a) in enumerate((0.0204, 0.0206))
             BA.hybrid_compute_accel!(hz, a)
-            out[Symbol(:ax, i)] = Array(hz.ax); out[Symbol(:ay, i)] = Array(hz.ay); out[Symbol(:az, i)] = Array(hz.az)
+            out[Symbol(:ax, i)] = BA._orig_host(hz, hz.ax); out[Symbol(:ay, i)] = BA._orig_host(hz, hz.ay); out[Symbol(:az, i)] = BA._orig_host(hz, hz.az)
         end
         mode === :stream && BA.stream_unconfigure!(h, 2)
         lev = h.levels[3]
@@ -219,6 +220,16 @@ for BE in BACKENDS
             spread = rel(ref[k], ref2[k])
             @test rel(ref[k], str[k]) <= max(10 * spread, 1.0f-5)
         end
+        # ADR-0009 S2: the same streamed run with the particles sorted by owner block: per-chunk particle ranges, O(N_part) in total
+        fill!(BA._PSORT_STATS, 0)
+        srt = _st_hz_accel(BE, :stream; debug = true, sorted = true)
+        for k in (:ax1, :ay1, :az1, :ax2, :ay2, :az2)
+            spread = rel(ref[k], ref2[k])
+            @test rel(ref[k], srt[k]) <= max(10 * spread, 1.0f-5)
+        end
+        st_ = BA._PSORT_STATS
+        @test st_[1] > 0 && st_[3] > 0                                      # the ranges were used by deposit and gather
+        @test st_[2] <= 2 * 12_000 * 2 && st_[4] <= 2 * 12_000 * 2           # 2 evaluations x one sweep over the (12 000) particles, not x the chunk count
     end
 end
 

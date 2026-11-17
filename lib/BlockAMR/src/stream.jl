@@ -963,7 +963,14 @@ function _stream_deposit!(hier::AMRHierarchy, l::Int, parts; mass_code)
     fbd = ss.fb[:dm]
     _st_pass!(ss, Symbol[], Symbol[:dm]; tag = :st_deposit) do ch, cl
         proxy.levels[l + 1] = cl
-        deposit_particles_level!(proxy, l, parts; mass_code)
+        # ADR-0009 S2: with the particles sorted by owner block, the chunk's particles are ONE range of the SoA (O(N_part) over all chunks)
+        rng = psort_slot_range(hier, l, ch.s0, ch.s1, parts)
+        if rng === nothing
+            deposit_particles_level!(proxy, l, parts; mass_code)
+        else
+            _PSORT_STATS[1] += 1; _PSORT_STATS[2] += length(rng)
+            deposit_particles_level!(proxy, l, map(a -> view(a, rng), parts); mass_code = mass_code isa AbstractVector ? view(mass_code, rng) : mass_code)
+        end
         _sx_export!(be, fbd, cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
     end
     _st_pass!(ss, Symbol[:dm], Symbol[:dm]; tag = :st_fold) do ch, cl
@@ -982,7 +989,10 @@ function _stream_gather!(hier::AMRHierarchy, l::Int, parts, ax, ay, az, done; or
     fac = order == 4 ? Float32(1.0 / (12.0 * h)) : Float32(1.0 / (2.0 * h))
     np = length(parts.px)
     _st_pass!(ss, Symbol[:phi], Symbol[]; tag = :st_gather) do ch, cl
-        for r in ptile_ranges(np)
+        rng = psort_slot_range(hier, l, ch.s0, ch.s1, parts)          # ADR-0009 S2: sorted particles -> this chunk's range only
+        rng === nothing || (_PSORT_STATS[3] += 1; _PSORT_STATS[4] += length(rng))
+        for r in (rng === nothing ? ptile_ranges(np) : _sub_ranges(rng))
+            isempty(r) && continue
             (order == 4 ? _pgather4_k! : _pgather_k!)(cl.be)(view(ax, r), view(ay, r), view(az, r), view(done, r),
                 view(parts.px, r), view(parts.py, r), view(parts.pz, r), cl.phi, cl.tabs[:pkey], cl.tabs[:pslot],
                 Int32(ch.n), N, fac, Int32(hier.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = length(r))

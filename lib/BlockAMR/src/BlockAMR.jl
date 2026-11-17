@@ -70,6 +70,7 @@ export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, 
        attach_gas!, detach_gas!, hole_weight, gaszoom_step!, gaszoom_run!, gas_timestep, gas_uniform_kick!, gas_gravity_kick!, install_bc!
 export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_layers, zoommovie_composite, zoommovie_dump, set_zoommovie_units!
 export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!, HYBRIDMOVIE
+export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_particle
 export enable_psort!, disable_psort!, psort!, psort_state
 export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
 export memory_mode, set_memory_mode!, memory_report
@@ -187,6 +188,7 @@ include("zoom_external.jl")    # OPT-IN: Φ_ext, taper hole, zone-S shell, FD4 g
 include("zoom_hybrid.jl")      # OPT-IN: DM-only hybrid-zoom driver (frame + KDK)
 include("zoom_tiers.jl")       # OPT-IN (ADR-0008 P9): particle tiers (refinement restriction, cube-averaged softening, contamination diagnostics)
 include("particle_sort.jl")    # ADR-0009 S2: particles sorted by owner block (Morton pre-order), ranges per chunk
+include("particle_compact.jl") # ADR-0009 S2: compact particle format (16-bit block offsets + f16 velocities), opt-in
 include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (per-level additive E/S images, gas moments + NGP DM)
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)

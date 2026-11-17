@@ -36,6 +36,13 @@ const _PTILE = Ref(0)                       # 0 ⇒ streaming off (one whole-arr
 set_particle_tile!(n::Integer) = (_PTILE[] = Int(n); nothing)
 particle_tile() = _PTILE[]
 
+"Sub-ranges of the contiguous index range `rng` of at most `particle_tile()` particles (the whole range when tiling is off)."
+function _sub_ranges(rng::UnitRange{Int})
+    t = _PTILE[]
+    (t <= 0 || length(rng) <= t) && return (rng,)
+    return (i:min(i + t - 1, last(rng)) for i in first(rng):t:last(rng))
+end
+
 """
     ptile_ranges(np) -> iterable of contiguous UnitRanges
 
@@ -242,6 +249,7 @@ function deposit_particles_level!(hier::AMRHierarchy, l::Int, parts; mass_code)
     nkey = Int32(length(lev.live))
     for r in ptile_ranges(length(parts.px))               # stream: tile the deposit
         cnt = length(r)
+        cnt == 0 && continue
         pxr = view(parts.px, r); pyr = view(parts.py, r); pzr = view(parts.pz, r)
         if mass_code isa AbstractVector                   # multi-mass DM (per particle)
             invdx3 = Float32(1.0 / level_dx(hier, l)^3)

@@ -16,6 +16,7 @@
 # be called afterwards: they map their original-order inputs through `ids`).
 
 const _PSORT = IdDict{Any,Any}()
+const _PSORT_STATS = zeros(Int, 4)               # streamed paths: [deposit chunks, deposit particles, gather chunks, gather particles] processed through sorted ranges
 const _PSORTPLAN = IdDict{Any,Any}()          # hier -> PSortPlan of the last sort (read by the streamed deposit / gather)
 
 mutable struct PSortPlan
@@ -29,6 +30,7 @@ mutable struct PSortPlan
     cum::Vector{Int32}                        # host (nord + 2): cum[o + 1] = number of particles with ordinal < o  (valid after a sort)
     px::Any                                   # the sorted SoA's x array (identity check for the streamed paths)
     np::Int
+    tabs::Dict{Symbol,Any}                    # derived per-topology tables (compact format)
 end
 
 mutable struct PSortState
@@ -86,7 +88,7 @@ function build_psort_plan(hier::AMRHierarchy)
         push!(ordtab, to_device(be, ord_slot[l + 1][sl], Int32))
     end
     return PSortPlan(lmaxp, [_topo_epoch(hier.levels[l + 1]) for l in 0:lmaxp], [length(hier.levels[l + 1].live) for l in 0:lmaxp], n,
-                     ordtab, ord_slot, end_slot, Int32[], nothing, 0)
+                     ordtab, ord_slot, end_slot, Int32[], nothing, 0, Dict{Symbol,Any}())
 end
 
 _psort_plan_ok(plan::PSortPlan, hier::AMRHierarchy) =
@@ -232,6 +234,9 @@ function psort!(hz::HybridZoom)
     lat === nothing || foreach(f -> _psort_permute!(st, be, getfield(lat.qparts, f), dest), keys(lat.qparts))
     st.inv_ok = false
     if st.fetch_cum
+        os_ = get!(st.scratch, :ord_sorted) do; similar(ordp); end
+        length(os_) == np || (os_ = st.scratch[:ord_sorted] = similar(ordp))
+        _psort_scatter_k!(be)(os_, ordp, dest; ndrange = np)          # the ordinal of every SLOT (compact format, tests)
         c = Array(incl)                                 # one small D2H per force evaluation (nord + 1 Int32)
         plan.cum = vcat(Int32(0), c)
     end
