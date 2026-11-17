@@ -55,7 +55,7 @@ end
 end
 
 @kernel function _cpk_unpack_k!(px, py, pz, cx, cy, cz, vx, vy, vz, @Const(qx), @Const(qy), @Const(qz), @Const(svx), @Const(svy), @Const(svz),
-                                @Const(ordp), @Const(e), @Const(blev), @Const(bk), nbase::Float64, B::Float64, usec::Bool)
+                                @Const(ordp), @Const(e), @Const(blev), @Const(bk), nbase::Float64, B::Float64, usec::Bool, dopos::Bool, dovel::Bool)
     p = @index(Global)
     @inbounds begin
         o = ordp[p]
@@ -65,12 +65,16 @@ end
             yy = (Float64(bk[3 * (o - 1) + 2]) + (Float64(qy[p]) + 0.5) / 65536.0) * B / Nl
             zz = (Float64(bk[3 * (o - 1) + 3]) + (Float64(qz[p]) + 0.5) / 65536.0) * B / Nl
             hx = Float32(xx); hy = Float32(yy); hz_ = Float32(zz)
-            px[p] = hx; py[p] = hy; pz[p] = hz_
-            if usec
-                cx[p] = Float32(xx - Float64(hx)); cy[p] = Float32(yy - Float64(hy)); cz[p] = Float32(zz - Float64(hz_))
+            if dopos
+                px[p] = hx; py[p] = hy; pz[p] = hz_
+                if usec
+                    cx[p] = Float32(xx - Float64(hx)); cy[p] = Float32(yy - Float64(hy)); cz[p] = Float32(zz - Float64(hz_))
+                end
             end
-            sc = exp2(Float32(e[o]))
-            vx[p] = Float32(svx[p]) * sc; vy[p] = Float32(svy[p]) * sc; vz[p] = Float32(svz[p]) * sc
+            if dovel
+                sc = exp2(Float32(e[o]))
+                vx[p] = Float32(svx[p]) * sc; vy[p] = Float32(svy[p]) * sc; vz[p] = Float32(svz[p]) * sc
+            end
         end
     end
 end
@@ -119,25 +123,25 @@ function compact_pack(hz::HybridZoom)
 end
 
 "Unpack `cs` into `hz`'s live state (positions as the double-float pair when the drift is compensated)."
-function compact_unpack!(hz::HybridZoom, cs::CompactParticles)
+function compact_unpack!(hz::HybridZoom, cs::CompactParticles; pos::Bool = true, vel::Bool = true)
     st = _PSORT[hz]; plan = st.plan; hier = hz.hier; be = hier.be; P = hz.parts
     np = length(P.px); tabs = _compact_tables!(hier, plan); ordp = st.scratch[:ord_sorted]
     usec = hasproperty(P, :cx)
     cx = usec ? P.cx : P.px; cy = usec ? P.cy : P.py; cz = usec ? P.cz : P.pz
     _cpk_unpack_k!(be)(P.px, P.py, P.pz, cx, cy, cz, P.vx, P.vy, P.vz, cs.qx, cs.qy, cs.qz, cs.vx, cs.vy, cs.vz, ordp, cs.e, tabs.blev, tabs.bk,
-                       Float64(hier.nbase[1]), Float64(hier.B), usec; ndrange = np)
+                       Float64(hier.nbase[1]), Float64(hier.B), usec, pos, vel; ndrange = np)
     return hz
 end
 
 """
-    compact_roundtrip!(hz) -> hz
+    compact_roundtrip!(hz; pos = true, vel = true) -> hz
 
 Replace the live particle state by what the compact format stores (sorts first if the state is not at the current positions).
 Used by the accuracy study (every step) and by the tests.
 """
-function compact_roundtrip!(hz::HybridZoom)
+function compact_roundtrip!(hz::HybridZoom; pos::Bool = true, vel::Bool = true)
     st = _PSORT[hz]
     (st.plan === nothing || st.plan.np != length(hz.parts.px)) && psort!(hz)
-    compact_unpack!(hz, compact_pack(hz))
+    compact_unpack!(hz, compact_pack(hz); pos, vel)
     return hz
 end

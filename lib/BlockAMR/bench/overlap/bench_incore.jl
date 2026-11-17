@@ -119,6 +119,45 @@ function steps!(seg, n)
     end
     return w
 end
+if get(ENV, "BENCH_COMPACT", "0") == "1"
+    # ADR-0009 S2 accuracy study: N steps from the same restart; ref, ref (the run-to-run spread of the device atomics), then the sorted run and
+    # the sorted runs that replace the live state by what the compact format stores (16-bit block offsets / f16 velocities) after EVERY step.
+    MW === nothing || (zoommovie_hybrid_detach!(); global MW = nothing)
+    NE = parse(Int, get(ENV, "BENCH_NE", "16"))
+    function runC(mode)
+        if hz !== nothing       # the per-HybridZoom registries are IdDicts: drop them or the previous run's pools stay alive
+            for d in (BA._TIERS, BA._LATHOLE, BA._TIERREF, BA._DYNFRAME, BA._TIMEBINS, BA._MASSSUM, BA._PSORT); delete!(d, hz); end
+            delete!(BA._PSORTPLAN, hz.hier)
+        end
+        global hz = nothing; global hier = nothing; GC.gc(true); CUDA.reclaim()
+        h, hi = build(); global hz = h; global hier = hi; global st = core_state(hz)
+        mode === :ref || BA.enable_psort!(hz; fetch_cum = true)
+        ts = time()
+        for _ in 1:NE
+            an = hz.a * exp(dlna_of(hz.a, st)); BA.hybrid_step!(hz, an)
+            mode in (:cpos, :cvel, :cboth) && BA.compact_roundtrip!(hz; pos = mode !== :cvel, vel = mode !== :cpos)
+        end
+        CUDA.synchronize(); w = time() - ts
+        x = BA.hybrid_positions_rel(hz; to = :target); p = BA.hybrid_momenta_rel(hz)
+        say(@sprintf("COMPACT %s: %d steps in %.1f s, z -> %.4f", string(mode), NE, w, 1 / hz.a - 1))
+        return x, p
+    end
+    res = Dict{Symbol,Any}()
+    for m in (:ref, :ref2, :psort, :cpos, :cvel, :cboth); res[m] = runC(m === :ref2 ? :ref : m); end
+    x0, p0 = res[:ref]
+    sets = (("tier0 core (r < R_L)", coreidx), ("tier 0", findall(==(0), mtier)), ("tier 1", findall(==(1), mtier)), ("tier 2", findall(==(2), mtier)), ("tier >= 3", findall(>=(3), mtier)))
+    sm = Dict{String,Any}()
+    for m in (:ref2, :psort, :cpos, :cvel, :cboth), (nm, sel) in sets
+        isempty(sel) && continue
+        x, p = res[m]
+        dd = vec(sqrt.(sum(abs2, x0[:, sel] .- x[:, sel]; dims = 1))); dp = vec(sqrt.(sum(abs2, p0[:, sel] .- p[:, sel]; dims = 1))); pn = vec(sqrt.(sum(abs2, p0[:, sel]; dims = 1)))
+        say(@sprintf("COMPACTERR %-6s %-22s n %8d: |dx| rms %.3e max %.3e h^-1Mpc ; |dp|/|p| rms %.3e max %.3e", string(m), nm, length(sel), sqrt(sum(abs2, dd) / length(dd)), maximum(dd),
+                     sqrt(sum(abs2, dp ./ max.(pn, 1e-30)) / length(dp)), maximum(dp ./ max.(pn, 1e-30))))
+        sm["$(m)_$(nm)_dx_rms"] = sqrt(sum(abs2, dd) / length(dd)); sm["$(m)_$(nm)_dx_max"] = maximum(dd)
+    end
+    open(joinpath(outdir, "compact_$(case)_$(tag).toml"), "w") do io; TOML.print(io, sm); end
+    exit(0)
+end
 if get(ENV, "BENCH_EQUIV", "0") == "1"
     # ADR-0009 S1 acceptance on the production case: the same N steps from the same restart under the reference path, again under the
     # reference path (the run-to-run spread: device atomics in the CIC deposits make GPU runs non-reproducible at the last bit), and under S1.

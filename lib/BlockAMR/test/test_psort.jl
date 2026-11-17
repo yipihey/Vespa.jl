@@ -109,3 +109,51 @@ end
     @test m_orig == Float64.(BA._orig_host(hz0, hz0.mass))
 end
 end
+
+# ── compact format (16-bit block offsets + f16 velocities with a power-of-two scale per block) ──────────────────────────────
+for BE in BACKENDS
+@testset "S2 compact particle format: round trip within the quantum, idempotent, 12 B per particle [$BE]" begin
+    BA.set_overlap!(:s1)
+    hz = _make_hz(BE; dyn = false, n = 6000)
+    enable_psort!(hz; fetch_cum = true)
+    BA.hybrid_compute_accel!(hz, 0.02)
+    P = hz.parts; hier = hz.hier
+    pos(hz) = [Float64.(Array(getfield(hz.parts, f))) .+ Float64.(Array(getfield(hz.parts, c))) for (f, c) in ((:px, :cx), (:py, :cy), (:pz, :cz))]
+    vel(hz) = [Float64.(Array(getfield(hz.parts, f))) for f in (:vx, :vy, :vz)]
+    x0 = pos(hz); v0 = vel(hz)
+    ord = Int.(Array(BA.psort_state(hz).scratch[:ord_sorted])); plan = BA.psort_state(hz).plan
+    lvl = zeros(Int, plan.nord)
+    for l in 0:plan.lmaxp, s in hier.levels[l + 1].live; lvl[plan.ord_slot[l + 1][s]] = l; end
+    compact_roundtrip!(hz)
+    x1 = pos(hz); v1 = vel(hz)
+    B = hier.B
+    # position error in cells of the covering block's level: at most half a quantum, B/65536/2 (+ the pair's rounding)
+    emax = 0.0
+    for p in eachindex(ord)
+        ord[p] == 0 && continue
+        Nl = hier.nbase[1] * 2.0^lvl[ord[p]]
+        for c in 1:3; emax = max(emax, abs(x1[c][p] - x0[c][p]) * Nl); end
+    end
+    @test emax <= 0.5 * B / 65536 * 1.01
+    # velocity error: half a Float16 ulp of the scaled value; scale <= 2 max|v| of the block
+    vm = zeros(plan.nord)
+    for p in eachindex(ord); ord[p] == 0 && continue; vm[ord[p]] = max(vm[ord[p]], abs(v0[1][p]), abs(v0[2][p]), abs(v0[3][p])); end
+    ok = all(p -> ord[p] == 0 || all(c -> abs(v1[c][p] - v0[c][p]) <= 2.0^-10 * vm[ord[p]] * 1.001, 1:3), eachindex(ord))
+    @test ok
+    @test compact_bytes_per_particle() == 12
+    compact_roundtrip!(hz)                                           # a fixed point of the quantisation
+    @test pos(hz) == x1 && vel(hz) == v1
+    # a short run with the round trip every step stays on the reference orbit (the physics study is bench/overlap/bench_incore.jl BENCH_COMPACT=1)
+    function run(compact)
+        h = _make_hz(BE; dyn = false, n = 6000); enable_psort!(h; fetch_cum = true)
+        a = 0.02
+        for _ in 1:5
+            a *= 1.02; BA.hybrid_step!(h, a); compact && compact_roundtrip!(h)
+        end
+        return BA.hybrid_positions(h), BA.hybrid_momenta(h)
+    end
+    xr, pr = run(false); xc, pc = run(true)
+    @info "compact round trip every step, 5 steps" BE max_dx = maximum(abs, xr .- xc) max_dp = maximum(abs, pr .- pc) scale_p = maximum(abs, pr)
+    @test maximum(abs, xr .- xc) < 1e-4 && maximum(abs, pr .- pc) < 1e-2 * maximum(abs, pr)
+end
+end
