@@ -1,6 +1,6 @@
 # ADR-0009: BlockAMR — overlap of transfer and compute, host memory as the capacity limit
 
-- Status: Accepted (implemented on branch `blockamr-overlap`; S0–S6 done, with the restrictions listed in the final summary)
+- Status: Accepted (implemented on branch `blockamr-overlap`; S0–S6 done, with the restrictions listed in the final summary; S7 general streaming on branch `blockamr-stream`, see "Results S7")
 - Date: 2026-11-16
 - Deciders: T. Abel
 - Extends: ADR-0001 (architecture: fixed-point positions, single host), roadmap Track E (E0/E1), ADR-0008 (deep zooms: the first consumer)
@@ -470,3 +470,122 @@ async tap byte-identical; `test_stream.jl` — sorted streamed deposit / gather 
 model on the three benchmark sizes, calibration, the auto-tuner), 15.9 min.  GPU time used by S2 + S6 ≈ 2.8 h (budget 4 h): tests ≈ 45 min,
 in-core benchmarks and the accuracy study ≈ 1.2 h, out-of-core benchmarks ≈ 50 min (two OOMs from the 1 GiB margin: the sorted-particle
 temporaries, then the planner's 0.9 GiB under-estimate that the auto-tuner now carries as a margin).
+
+### Results S7 — general streaming (17 Nov 2026, branch `blockamr-stream`)
+
+Goal: lift the S3–S6 restrictions so that production runs (deep HybridZoom zooms, gas W-cycles) are bounded by host RAM.
+
+**1. Particles as a streamed class** (`src/particle_stream.jl`).  `enable_particle_stream!(hz; tile, K)` after the setup
+calls, or `HybridZoom(...; pstream = (tile, K))` (the SoA is born in pinned host memory; `set_tiers!`,
+`set_lattice_hole!`, `set_tier_refinement!`, `set_time_bins!`, `set_dynamic_frame!` work on the host store).  Every
+per-particle array — positions, compensated low parts, velocities, accelerations, masses, the tiers' main mass, the
+refinement-driving mass, time bins, the Lagrangian positions — lives in pinned host memory in the original order; the
+device holds K tile slot sets (`_ps_pass!`, StEngine copy streams, buffers created before the pass).  Per step: pass A
+= the deferred per-particle ops (K2 with the frame / zero-mean subtraction, K1, drift, recentring) + Rmax + topgrid
+CIC + cube-averaged tier sub-points (per-tile group lists, one accumulator per group = the reference's `rhoext`) + all
+level deposits l ≤ ldm; pass B = gather + tier gather + frame forces + the frame's Σm·a partial sums.  The K2 kick is
+deferred to the next pass A; the readers flush it.  The lattice hole's particle deposit is computed once (cached);
+the static tier selections live in their own pinned stores (deposited by streaming at regrid); the movie DM tap
+streams (`zoommovie_dm!(mv, hier, ::PSel)`).  The f32 format is kept.  Every kernel is the reference kernel on tile
+views: **bit-identical on one CPU thread** (also with tiers, time bins, lattice hole, static refinement, host-built
+setup); with the dynamic frame / zero-mean the Float64 sums are re-associated over tiles (within the spread).
+
+**2. Streamed parents** (`src/stream_parent.jl`).  Any level ≥ 1 may stream, leaf or not (configure parents first).
+A child unit (a chunk of a streamed child, or a whole resident child) reads a streamed parent through a WINDOW Level
+holding exactly the parent blocks it needs (prolongation / Dirichlet ring / :parent seed / dm-injection sources); its
+tables are built against the window.  Windows load per chunk on the child's copy stream, or once per parent state for
+a resident child (`_st_with_parent!`, also wrapping the HybridZoom level loop and `advance_level_w!`).  A streamed
+parent stores its gas and species R **and** O unpacked (children read the parent's ghost frames; θ·O must see the
+reference's O — exact zeros keep their sign), captures the coarse fluxes into the children's register in stage C,
+and runs stage D' per chunk: the children's restriction through a resident 1/8 buffer (children write the 2³ means
+exactly as `_rect_restrict_sc_k!` / `_rect_restrict_sp_k!` compute them before the store; the parent pass divides by
+its scale and narrows) + the reflux of the register entries targeting the chunk (groups contiguous: the register is
+sorted by target block).  `dm_from_parent!` on streamed levels.  Parents keep no resident chunks.
+
+**3. Dynamic topology** (`src/stream_regrid.jl`).  `regrid!` with streamed levels in place: chunk-wise criterion
+flags (flag + export the cross rectangles; recompute + import + intra copy + dilate + octants), the topology change
+treats a streamed level as pool-less (metadata, registries, scales; `:st_regrid`), then every streamed level whose
+topology or parent changed is RE-STREAMED coarse → fine: pinned pools migrated by block origin (threaded block
+copies), new blocks prolonged from the parent exactly as `_rebuild_level!` (resident parent or window), chunk
+machinery rebuilt (`stream_level!(…; host_in)`); resident levels under a streamed parent get their new blocks through
+the window; the streamed φ ring is refreshed (`_stream_refresh_phi!`).  Packing rule (`_st_pack_rule`): gas packs only
+on levels that can never have children (l = Lcap); gravity-only levels pack dm unless they have children.
+
+**Bugs found on the way (reference changes, all levels / modes):**
+- **MG face table / dense clusters cut wide unions** (`_bsmg_host`, `_mgd_clusters_host`): block keys were unwrapped
+  about the FIRST block ± P/2, so any union wider than half the level period lost the faces across anchor + P/2 (they
+  read stale ghosts as Dirichlet values).  Now unwrapped at the largest cyclic gap — identical where the old keys
+  were right.  Production deep zooms are near the limit (P16 L1 spans ≈ 0.47 of the box).
+- **Compaction left O twins unpermuted** (`compact_level!`): after a regrid the O twins held other blocks' frames, and
+  children read them as parent ghost frames after the parent's next swap.  Now O := R after the permutation.
+- S3 `:parent` chunk solves were already exact; S3 particle tile buffers raced their zero fill (fixed in S7 code).
+
+**Tests** (`test/test_pstream.jl`, `test/test_stream_parent.jl`): streamed particles ≡ device (bit-identical on one
+CPU thread; within spread on CUDA) incl. tiers/bins/lattice hole/static refinement/movie tap/residency debug/host
+build; W-cycle hydro, gas+gravity, chemistry with L1 or L1+L2 streamed **bit-identical on CPU and CUDA**; DM and
+HybridZoom (resident and chunk windows, dm injection) within the spread; **gas + gravity W-cycle with L2, L1, L1+L2
+streamed and two regrids between root steps bit-identical**; HybridZoom dynamic regrid with L1 / L1+L2 streamed
+within the spread.  Residency debug extended to particles (poisoned SoA, store-only tile buffers) and windows
+(poisoned outside the loaded runs).
+
+**Benchmarks** (`bench/overlap/bench_s7_hz.jl`, `bench_stream.jl BENCH_LEVELS=1,2`; data `/zpool/.../overlap/s7/`):
+
+(a) P16 level 26, run A restarted from its last checkpoint (z = 15.5), 20 steps on a fixed a-sequence, 18.85 M
+particles, NDYN 1, dynamic frame, tiers, lattice hole, static refinement:
+
+| | s/step median (mean after step 1) | device peak | PCIe per step | positions vs device (max / rms) |
+|---|---|---|---|---|
+| `:device`, 44 GiB | 0.137 (0.18) | 8.2–8.6 GiB | — | spread 1.9e-6 / 6.5e-9 (box units) |
+| streamed particles, **8 GiB hard limit** | 0.168 (0.27) | **5.24 GiB** | H2D 1.63 GB, D2H 1.15 GB, 4 passes, 5 tiles of 4.2 M | 1.8e-6 / 6.5e-9 |
+
+Momenta 2.1e-5 max vs spread 6.9e-6 (rms equal).  The extra time is the regrid steps (the static selections are
+re-deposited by streaming every 4 steps, one pass per static level) — caching the static levels' flags removes it.
+
+(b) Synthetic gas + DM W-cycle (B = 16, stationary V-cycle, L1 AND L2 streamed — the S7 capability; S3 streamed L2
+only, 14.8 s at 1.8×):
+
+| pools as if resident | s / root step | H2D / D2H per root step vs ideal per dir | GB/s active (H2D/D2H) | busy | copies∩kernels | model |
+|---|---|---|---|---|---|---|
+| 78.8 GiB (1.8×) | 27.3 | 433 / 149 GB vs 82 | 20.5 / 21.5 | 0.39 | 0.27 | 15.3 (−46 %) |
+| 133.7 GiB (3.0×) | 57.9 | 917 / 283 vs 171 | 20.7 / 22.1 | 0.40 | 0.28 | 32.1 (−45 %) |
+| 172.8 GiB (3.9×; K = 2, 0.5 GB chunks, 16 M particles) | 77.3 | 1187 / 405 vs 210 | 20.6 / 22.1 | 0.34 | 0.23 | 35.3 (−54 %) |
+| ~5× / 8× | OOM | — the resident fine MG work vectors (3 × 6–14 GB), MG coarse levels and the 1/8 restriction buffer | | | | |
+
+The streamed parent costs: a parent is stored unpacked with both twins (children read its ghost frames), so L1's
+stage C moves ~4× the bytes of a packed leaf; H2D is 5.3–5.6× the ideal (S3, L2 only: 2.6×).  The S6 cost model
+knows one streamed level only (its −45…−54 % here).  Configure: 24–56 s (single-threaded host tables).
+
+**Level 27 (P17).**  The P17 level-27 ICs/table did not exist during S7 (`deepzoom/p17/prep` has the MUSIC output and a
+finished GPU stage log but no `ics.h5`/`table.h5`), so no probe was run.  Projection from (a): with
+`HybridZoom(...; pstream)` nothing O(N_part) is on the device, so the device holds the grid (7–14 GiB, P16 §9) + the
+NB 224 topgrid (≈1.3 GB) + 0.6 GiB of tile sets ⇒ **~10–16 GiB, well inside 44 GiB**; pinned host ≈ 122 B/particle
+(P16 measured 2.15 GiB for 18.85 M) ⇒ ~15 GiB for 1.2e8; PCIe ≈ 147 B/particle/step ⇒ 17.6 GB/step (~0.75 s at
+the copy-engine rates, partly hidden) on top of the ~2 s/step projected in P16 §9.  Recipe: `pstream = (tile = 2^22,
+K = 3)` in `HybridZoom(...)`, the setup calls unchanged, `numactl --cpunodebind=6 --preferred=6`.
+
+**Remaining restrictions (with a plan):**
+1. *Streamed particles together with streamed GRID levels* (`_stream_deposit_ps!` errors): needs the particle sort
+   on the host store (per-tile ordinal keys on the device, host counting-sort scatter of the classes on CPU threads,
+   ~1 s per 1e8 particles; or bucket by the coarsest streamed level's chunk only) so a grid chunk's particles are one
+   range of the store.  Resident particles + streamed grid levels (any level ≥ 1, parents included) work.
+2. *MG work vectors* (restriction 5, not done): the fine compact vectors (stationary x r z, 3 × nb·B³ f32) stay
+   resident; they cap the W-cycle at ~4× (5× OOMs at 3 × 6 GB + coarse + buffers).  Plan: park x on the host
+   (its update `x += z` fused into the smoother pass), stream z/r per chunk inside the V-cycle's fine-level steps
+   (block-local + face halos — the same face-buffer pattern), coarse levels resident.
+3. *Traffic* (restriction 6, not done): a streamed parent moves R+O unpacked (exactness of the children's ghost
+   reads); the bit-exact alternative to storing O is to store only R's ghost shell; the fusions of S6 (B into C, the
+   restriction pass (a) into the child's last stage C) remain unmeasured.  Extend the cost model to several streamed
+   levels (its error here is −45…−54 %).
+4. *Movie tap on streamed GRID levels* (restriction 4): the DM tap works with streamed particles; the per-level
+   projection layers (`zl.cnt`, the gas moments) of a streamed grid level are not chunked yet.
+5. Resident (S4) chunks are disabled on levels that are parents or under a streamed parent (windows and D' read the
+   host stores); level 0 cannot stream; `BAM_EVAR=internal`, `BAM_PSPREAD=1` with streamed particles, `enable_psort!`
+   with streamed particles, gravk / MG2 / RK2 on streamed levels error as before.
+6. Configure / re-stream is single-threaded host table work (24–56 s at 110–260 k blocks); the regrid of a streamed
+   level re-streams it whole.  Threading the per-chunk host builds (uploads on the main task) is the next step; the
+   migration itself is threaded.
+
+**Suite and GPU time (S7).**  Full BlockAMR suite, CPU + CUDA (one thread): **2095/2095** (1940 at the start; 155 new:
+`test_pstream.jl`, `test_stream_parent.jl`; the existing S5 sparse-vs-dense HybridZoom gate passes again after the
+dense-cluster unwrap fix), 29.5 min.  GPU time ≈ 1.5 h of the 5 h budget: tests ≈ 45 min, P16 runs ≈ 15 min, W-cycle
+benchmarks ≈ 35 min (three OOM attempts while sizing the 4× and 5× cases).

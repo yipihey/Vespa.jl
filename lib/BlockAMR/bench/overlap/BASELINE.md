@@ -331,3 +331,35 @@ Constants (`STREAM_CAL`): kernel 21 µs per touch-weighted block (U = Σ blocks_
 (identical at all three sizes), 24.8 / 22.0 GB/s, 62 % of the copy time hidden, 55 % of the D2H time concurrent with H2D.  The 1.8× point
 calibrated the kernel constant (the 0.9× device run costs 18 µs per unit, which is the +16 %).  The auto-tuned plan (smaller chunks,
 K = 2, three resident chunks) is within 2 % of the hand-tuned plan: the optimum is flat.
+
+## S7 — general streaming (17 Nov 2026, branch `blockamr-stream`)
+
+Data: `/zpool/nvme/data/tabel_scratch/overlap/s7/` (`p16_*.h5`, `wc/stream_*_L12*.{log,toml,dmon}`).
+
+**(a) HybridZoom P16 level 26, streamed particles under a forced device budget** (`bench_s7_hz.jl`):
+```
+JULIA_CUDA_HARD_MEMORY_LIMIT=8GiB S7_MODE=stream numactl --cpunodebind=6 --preferred=6 julia -t 16 \
+  --project=lib/ZoomLPT/scripts/p10 lib/BlockAMR/bench/overlap/bench_s7_hz.jl /zpool/nvme/data/tabel_scratch/deepzoom/p16/prep out.h5
+```
+Restart of run A from `runA/ckpt_latest.h5` (z = 15.5), 20 steps of Δln a = 0.003, 18 853 066 particles.
+
+| mode | median s/step | mean (steps 2–20) | device peak | PCIe per step |
+|---|---|---|---|---|
+| device (two runs) | 0.138 / 0.137 | 0.191 / 0.177 | 8.18 / 8.61 GiB | — |
+| stream, 8 GiB limit, tile 2^22, K 3 | 0.168 | 0.270 | 5.24 GiB | H2D 1.63 GB, D2H 1.15 GB |
+
+Final positions vs device: max 1.76e-6, rms 6.54e-9 (device run-to-run: 1.92e-6, 6.49e-9, box units); momenta max
+2.07e-5 (spread 6.86e-6), rms 3.25e-8 (3.22e-8).  Live blocks identical.
+
+**(b) Synthetic W-cycle with L1 and L2 streamed** (`bench_stream.jl <size> stream <out> 4` with `BENCH_LEVELS=1,2`,
+`BAM_BSMG_KRYLOV=0`):
+
+| size | blocks L0/L1/L2 | pools | root step (2–4) | H2D / D2H vs ideal | busy | NVML SM busy |
+|---|---|---|---|---|---|---|
+| over | 32768 / 32768 / 110592 | 78.8 GiB | 27.2 / 29.8 (CUPTI) / 27.3 s | 433 / 149 GB vs 82 | 0.389 | 0.93–0.96 |
+| big (x4 at NB 256) | 4096 / 32768 / 262144 | 133.7 GiB | 56.8 / 62.9 / 57.9 s | 917 / 283 vs 171 | 0.393 | 0.96–0.97 |
+| x4 (NB 384, K 2, 0.5 GB, 16 M part.) | 13824 / 110592 / 262144 | 172.8 GiB | 73.1 / 81.4 s | 1187 / 405 vs 210 | 0.344 | 0.95–0.99 |
+| x4 with L2 side 1152 (5×) | 13824 / 110592 / 373248 | ~200 GiB | OOM (resident MG vectors) | | | |
+
+Host pinned: 28.8 / 49.5 / 81.9 GiB.  Configure 24 / 35 / 56 s.  MG: 6 solves per root step, all at the 6-cycle cap
+(BAM_MGMAXCYC = 6, as in S3).
