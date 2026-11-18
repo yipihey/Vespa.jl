@@ -85,6 +85,31 @@ end
     end
 end
 
+@testset "P18 threaded static-selection helpers == serial findall / gather (chunked path forced)" begin
+    n = 3_000_017; rt = Int8[mod(i * 7919, 9) for i in 1:n]; x = Float32[sin(0.001i) for i in 1:n]
+    for nt in (1, 3, 7, 16)
+        @test BA._ps_tfind(i -> rt[i] >= 4, n; nt, nmin = 1) == findall(>=(Int8(4)), rt)
+        ids = findall(==(Int8(2)), rt); h = zeros(Float32, length(ids))
+        @test BA._ps_tgather!(h, x, ids; nt) == x[ids]
+    end
+    @test BA._ps_tfind(i -> false, n; nt = 5, nmin = 1) == Int[]
+end
+
+@testset "P18 static tier selections cache positions + mass only (device mode) [$BE]" begin
+    hz = _pst_setup(BE; tref = true)
+    tref = BA._TIERREF[hz]
+    cached = collect(keys(tref.cache.cache)); @test !isempty(cached)
+    for l in cached
+        e = tref.cache.cache[l]
+        @test keys(e.parts) == (:px, :py, :pz)                      # no velocities (the refinement deposit reads only positions)
+        @test length(e.mass) == length(e.parts.px)
+        @test tref.static_parts(l) === e.parts                      # the regrid's view of the selection
+    end
+    # the deposit the selection serves is unchanged: the same live blocks as a full SoA (positions + velocities) would give
+    hz2 = _pst_setup(BE; tref = true)
+    @test [copy(l.live) for l in hz.hier.levels] == [copy(l.live) for l in hz2.hier.levels]
+end
+
 @testset "S7 streamed particles: dynamic frame and zero-mean (tile partial sums) within the spread [$BE]" begin
     for cfg in ((dyn = true, tiers = true), (zero_mean = true,))
         r0 = _pst_run(BE, false; cfg...); r1 = _pst_run(BE, false; cfg...)

@@ -411,6 +411,30 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
     return qdep
 end
 
+# P18: order-preserving threaded findall over 1:n (chunked by thread, concatenated in chunk order = the serial result)
+function _ps_tfind(pred, n::Int; nt::Int = Threads.nthreads(), nmin::Int = 1 << 20)
+    (nt == 1 || n < nmin) && return Int[i for i in 1:n if pred(i)]
+    ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); v = Int[]
+        @inbounds for i in lo:hi; pred(i) && push!(v, i); end
+        parts[t] = v
+    end
+    return reduce(vcat, parts)
+end
+# (function barriers: the host store is a Dict{Symbol,Any}; indexing an `Any` array per element boxed every value — ~40 min of setup at level 28)
+function _ps_trim(ids::Vector{Int}, rt::AbstractVector, jm, px::AbstractVector, py::AbstractVector, pz::AbstractVector, L::Float64, rcut::Float64)
+    drop(i) = @inbounds(rt[i] == jm && sqrt((Float64(px[i]) - 0.5)^2 + (Float64(py[i]) - 0.5)^2 + (Float64(pz[i]) - 0.5)^2) * L > rcut)
+    return _ps_tfind(a -> !drop(@inbounds ids[a]), length(ids))
+end
+function _ps_tgather!(h, src, ids; nt::Int = Threads.nthreads())
+    n = length(ids); ch = cld(max(n, 1), nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch)
+        @inbounds for a in lo:hi; h[a] = src[ids[a]]; end
+    end
+    return h
+end
 function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2,
                                   marg_fac::Real = 3.0)
     ps = _PSTREAM[hz]; tr = _TIERS[hz]
@@ -428,17 +452,18 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
     pxh = copy(H[:px]); pyh = copy(H[:py]); pzh = copy(H[:pz])
     function sel(l)
         haskey(ps.subs, l) && return PSel(ps, ps.subs[l], _PS_X, :mass)
-        ids = findall(t -> lj[Int(t)+1] >= l + 1, rt)
-        isempty(ids) && (ids = findall(==(0), rt))
+        # P18: threaded and order-preserving (the same ids, in the same order, as the serial findall / mask of the reference; level 28's
+        # 8.3e8 particles took minutes per static level single-threaded)
+        ids = _ps_tfind(i -> lj[Int(rt[i])+1] >= l + 1, length(rt))
+        isempty(ids) && (ids = _ps_tfind(i -> rt[i] == 0, length(rt)))
         if r_out !== nothing
             jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
-            rad = [sqrt((Float64(pxh[i]) - 0.5)^2 + (Float64(pyh[i]) - 0.5)^2 + (Float64(pzh[i]) - 0.5)^2) * hz.L for i in ids]
-            keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
-            any(keep) && (ids = ids[keep])
+            kept = _ps_trim(ids, rt, jm, pxh, pyh, pzh, Float64(hz.L), r_out[Int(jm)+1] - marg)
+            isempty(kept) || (ids = ids[kept])
         end
         _ps_flush!(ps; positions = true); _ps_sync!(ps)        # frozen at the first use: the CURRENT positions (as the reference)
         ns = length(ids)
-        g(k) = (h = _st_host_alloc(be, Float32, ns); src = H[k]; @inbounds for (a, i) in enumerate(ids); h[a] = src[i]; end; h)
+        g(k) = (h = _st_host_alloc(be, Float32, ns); src = H[k]; _ps_tgather!(h, src, ids); h)
         ps.subs[l] = PStore(ns, Dict{Symbol,Any}(:px => g(:px), :py => g(:py), :pz => g(:pz), :mass => g(:mass)))
         return PSel(ps, ps.subs[l], _PS_X, :mass)
     end

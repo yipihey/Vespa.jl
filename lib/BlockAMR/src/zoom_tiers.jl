@@ -271,7 +271,10 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
                 any(keep) && (ids = ids[keep])
             end
             ix = to_device(be, Int32.(_slots_of(hz, ids)), Int32)
-            (parts = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix], vx = p0.vx[ix], vy = p0.vy[ix], vz = p0.vz[ix]), mass = m0[ix])
+            # P18: positions + mass only — the frozen selection feeds only the refinement deposit (deposit_particles_level!: px, py, pz, mass);
+            # the velocities were 3 of the 7 cached arrays per static level (~6 GiB of P17b's ~15 GiB at level 27)
+            sp = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix]); ms = m0[ix]; ix = nothing
+            (parts = sp, mass = ms)
         end
     end
     _TIERREF[hz] = TierRefinement(lj, l -> sel(l).parts, l -> sel(l).mass, lst, rt, (cache = cache, sel = sel))
