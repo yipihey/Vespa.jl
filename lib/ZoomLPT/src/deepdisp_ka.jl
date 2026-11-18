@@ -315,9 +315,30 @@ end
 ka_release_owner!() = lock(() -> (KA_TASK[] = nothing; nothing), KA_TASK_LOCK)
 const KA_DEVTOT = Ref{Union{Nothing,Float64}}(nothing)
 _devtot() = (KA_DEVTOT[] === nothing && (KA_DEVTOT[] = parse(Float64, get(ENV, "DEEPDISP_KA_DEV_GIB", "28")) * 2^30); KA_DEVTOT[]::Float64)
+# IC-fast 5 (P18's CUFFT_INTERNAL_ERROR at plan creation, level 28 with 8 tiers): cuFFT allocates its plans' work areas OUTSIDE the CUDA.jl pool (~15 GB
+# for the level-27 coarse-footprint solve, P ~ 1160, resident 23.3 GiB), so a resident solve that fits the pool budgets can still exceed the card.
+# The resident path is taken only if  pool bytes (solve + the level's fields) + the cuFFT work of its plans + a reserve  <= the card's memory;
+# CUFFT_WORK[](T, P, n3, pruned) = the work-area bytes of the solve's plans (CUDA ext: cufftEstimateMany per plan, summed; 0 elsewhere),
+# KA_CARD[]() = the card's bytes (CUDA ext: total memory), DEEPDISP_KA_CARD_RESERVE_GIB (default 4: context, the handle cache's idle work areas, slack).
+const CUFFT_WORK = Ref{Any}((T, P, n3, pruned) -> 0.0)
+const KA_CARD = Ref{Any}(() -> Inf)
+const KA_RESERVE = Ref{Union{Nothing,Float64}}(nothing)
+_card_reserve() = (KA_RESERVE[] === nothing && (KA_RESERVE[] = parse(Float64, get(ENV, "DEEPDISP_KA_CARD_RESERVE_GIB", "4")) * 2^30); KA_RESERVE[]::Float64)
+"does a resident (pruned if `pruned`) solve on grid P (n3 data planes) fit the card next to the level's fields, cuFFT work areas included?"
+const CARD_REROUTED = Set{Any}()
+function _iso_card_ok(T, P, n3, pruned)
+    wk = Float64(CUFFT_WORK[](T, P, n3, pruned)); ok = _iso_bytes(T, P) + KA_FIELDS[] + wk + _card_reserve() <= KA_CARD[]()
+    if !ok && !((T, P, n3) in CARD_REROUTED)          # logged once per grid (the routes of levels 26/27 are unchanged: check the log)
+        push!(CARD_REROUTED, (T, P, n3))
+        @info @sprintf("DeepDisp: resident solve P = %s rerouted (pool %.1f GiB + fields %.1f GiB + cuFFT work %.1f GiB + reserve > card %.1f GiB)",
+                       string(P), _iso_bytes(T, P) / 2^30, KA_FIELDS[] / 2^30, wk / 2^30, KA_CARD[]() / 2^30)
+    end
+    return ok
+end
 function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     be = w.backend; n = size(src); P = n .+ 2pad
-    if !(be isa KA.CPU) && (_iso_bytes(w.T, P) > KA_FFT_BUDGET[] || _iso_bytes(w.T, P) + KA_FIELDS[] > _devtot())
+    if !(be isa KA.CPU) && (_iso_bytes(w.T, P) > KA_FFT_BUDGET[] || _iso_bytes(w.T, P) + KA_FIELDS[] > _devtot() ||
+                            !_iso_card_ok(w.T, P, n[3], pad > 0 && _prune()))
         _parity() && all(iseven, P) && return @kprof w "iso_par" _iso_par!(w, outs, src, pad, h; win, ftab)
         return @kprof w "iso_host" _iso_host!(w, outs, src, pad, h; win, filter=ftab[6])
     end

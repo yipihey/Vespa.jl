@@ -112,7 +112,7 @@ over budget.  Host RSS is that of the GPU-stage process; MUSIC is a separate pro
 """
 function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget=600e9, music_threads=32, music_cell_threads=music_threads, cal=IC_PLAN_CAL,
                  conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9,
-                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false, ooc_group::Int=0, ics_v2::Bool=false)
+                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false, ooc_group::Int=0, ics_v2::Bool=false, cufft_frac::Real=0.0)
     # ooc_group = 1: DeepDisp Path B one output spectrum pinned at a time (DEEPDISP_OOC_GROUP); ics_v2: particles written as produced (deepzoom-ics/2, P17_ICS_FORMAT=2)
     # IC-fast 5: pan_ts = bytes per real of the stored PANPHASIA spectra (8: round 4, 4: Float32, the round-5 default); pan_fused = the spectrum hand-off
     # (in-core levels: device spectrum, no noise array; out-of-core levels: pan_nspec_fused blocked host spectra, pinned, that also hold the convolution's
@@ -166,7 +166,10 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     h_dd = cal["h_deepdisp"] * (fields + geo + blocks + lvl_fields) + base
     # host levels: the engine budget during the fine solves (the footprint blocks wait on the host), the coarse-footprint solves before them
     # (parent state 14 (n/2)^3 Float32 + the parity buffers 3 Q^3 complex, Q = n/2)
-    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))
+    # IC-fast 5: + the cuFFT work areas of the level's resident solve (outside the pool; cufft_frac x the Float32 half spectrum of P = 2n, measured with
+    # cufftEstimateMany in scripts/icfast/test_cardroute_gpu.jl); the routing (deepdisp_ka.jl _iso_card_ok) sends a solve that would exceed the card elsewhere
+    cwork(m) = cufft_frac * 8.0 * (m + 1) * (2m)^2
+    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) + cwork(n[i]) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))
     ddmode[1] = DeepDisp.ka_root_bytes((n[1], n[1], n[1]), 2) > resident_budget ? "host" : "in-core"
     ddmode[1] == "host" && pushfirst!(ih, 1)
     w_dd = sum(i -> (ddmode[i] == "host" ? cal["t_dd_host"] : cal["t_dd_core"]) * N[i] * (12 + 3 + 3), 2:nl)      # outputs per level: order-2 9 + 3, order-1 3 (x2 fields / 2)
