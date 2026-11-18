@@ -504,7 +504,8 @@ function apply_fill!(e::Engine{T}, src_fill, outs, P, c, kmul, store, Ts) where 
     len = nb * c * P[2] * P[3]
     Houts = store === nothing ? [acq(e, (:O, i), Complex{Ts}, len) for i in eachindex(ods)] : store
     all(length(H) >= len for H in Houts) || error("StreamFFT.spectral_apply_fill!: output store shorter than nb c P2 P3 = $len")
-    all(H -> SF.is_pinned(H), Houts) || error("StreamFFT.spectral_apply_fill!: output store must be page-locked (StreamFFT.pinned_array / CUDA.pin)")
+    # (the store should be page-locked for overlap -- StreamFFT.pinned_array or CUDA.pin, e.g. Panphasia's blocked spectra; StreamFFT's registry only knows
+    # its own pins, so this is not checked: pageable memory is still correct, cudaMemcpyAsync then stages synchronously)
     t0 = time_ns()
     pass2!(e, nothing, Houts, ods, P, c, nb, P1h, P[3], 0, false, true, true, nothing, 1.0, slots; kmul, ios=1:length(ods), src_fill); freeslots!(slots; gc=false)
     t1 = time_ns()
