@@ -171,12 +171,16 @@ is_pinned(a::AbstractArray) = gpu_available() && GPU_BACKEND[].is_pinned(a)
 
 # ------------------------------------------------------------------------------------------ public entry
 """
-    spectral_apply!(eng, src, outs; P=size(src), off=(0,0,0), h=1.0, filter=nothing)
+    spectral_apply!(eng, src, outs; P=size(src), off=(0,0,0), h=1.0, filter=nothing, kmul=nothing)
 
 `src` (host array, real or complex of size n) is zero-embedded in the forward grid `P` at offset `off`, transformed, and every `Out` is produced (see `Out`).
 `filter` = optional k -> B(|k|) (physical k = 2 pi |q| / h) applied to the spectrum (host-evaluated per chunk) before the multipliers.
+`kmul` (IC-fast 4, Path B only, Q = P): a DEVICE callback `kmul(io, y, x, i0, c)` that REPLACES the multiplier of output `io`: `x` is the forward spectrum
+of the pencil block (c, P2, P3) whose dim-1 rows are the global half-axis indices i0+1 .. i0+c (rows > P1h are padding), `y` (same shape) receives the
+spectrum to be inverted UNNORMALISED (the callback carries any 1/prod(P)); it runs on the block's CUDA stream (task-local: KernelAbstractions launches
+inside it are ordered with the copies).  The user's own kernels make the out-of-core result use exactly the in-core multiplier arithmetic.
 """
-function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},3}, outs::AbstractVector; P=size(src), off=(0, 0, 0), h::Real=1.0, filter=nothing) where {T}
+function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},3}, outs::AbstractVector; P=size(src), off=(0, 0, 0), h::Real=1.0, filter=nothing, kmul=nothing) where {T}
     P = NTuple{3,Int}(P); off = NTuple{3,Int}(off); n = size(src)
     all(off .>= 0) && all(off .+ n .<= P) || error("StreamFFT: input of size $n at offset $off does not fit in the forward grid $P")
     for o in outs
@@ -186,6 +190,11 @@ function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},
     real_in = eltype(src) <: Real
     path = choose_path(e, P, n, length(outs); Q=maximum_grid(outs, P), m=maxsize(outs), real=real_in)
     path == :B && any(o.mult.win != 0 for o in outs) && error("StreamFFT: Mult(win=...) is not supported on Path B")
+    if kmul !== nothing
+        path == :B || error("StreamFFT: `kmul` (device spectrum callback) needs Path B (Engine(path = :B))")
+        filter === nothing || error("StreamFFT: `kmul` and `filter` are exclusive")
+        all(o -> o.Q === nothing || o.Q == P, outs) || error("StreamFFT: `kmul` needs Q == P for every output")
+    end
     e.last = path
     if path == :cpu || path == :cpumt
         return cpu_apply!(e, src, outs, P, off, h, filter)
@@ -198,7 +207,8 @@ function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},
     if path == :A && est.devA > e.budget && e.path == :A
         error(@sprintf("StreamFFT: Path A forced but needs ~%.1f GB of device memory > budget %.1f GB", est.devA / 2^30, e.budget / 2^30))
     end
-    return e.backend.apply!(e, path, src, outs, P, off, Float64(h), filter, est)
+    kmul === nothing && return e.backend.apply!(e, path, src, outs, P, off, Float64(h), filter, est)
+    return e.backend.apply_kmul!(e, src, outs, P, off, Float64(h), est, kmul)
 end
 maximum_grid(outs, P) = ntuple(d -> maximum(o.Q === nothing ? P[d] : o.Q[d] for o in outs), 3)
 maxsize(outs) = ntuple(d -> maximum(size(o.dest, d) for o in outs), 3)

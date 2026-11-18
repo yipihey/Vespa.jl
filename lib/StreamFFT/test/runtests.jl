@@ -62,6 +62,24 @@ relerr(a, b) = norm(a .- b) / norm(b)
             for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < 5e-6; end
         end
     end
+    @testset "kmul device callback (IC-fast 4) == the built-in multipliers, output groups" begin
+        n = (20, 24, 18); P = (40, 48, 36); off = (10, 12, 9); h = 0.37; Random.seed!(5); src = randn(n...)
+        mk() = [Out(zeros(n...); mult=Mult(:grad, 1; coef=0.7), off), Out(zeros(n...); mult=Mult(:tide, 2, 3), off), Out(zeros(n...); mult=Mult(:grad, 3), off)]
+        ref = mk(); spectral_apply!(StreamFFT.Engine(Float64; path=:cpu), src, ref; P, off, h)
+        for T in (Float64, Float32), hb in (2^40, 1)
+            ms = [(1, 1, 0, T(0.7 * h / (2π) / prod(P))), (2, 2, 3, T(1 / prod(P))), (1, 3, 0, T(h / (2π) / prod(P)))]
+            q2 = CuArray(T.(StreamFFT.qtab(P[2], false))); q3 = CuArray(T.(StreamFFT.qtab(P[3], false))); P1h = P[1] ÷ 2 + 1
+            kmul = function (io, y, x, i0, c)
+                code, a, b, cf = ms[io]
+                q1 = CuArray(T.([i0 + i <= P1h ? (i0 + i - 1) / P[1] : 0.0 for i in 1:c]))
+                y .= x .* StreamFFT.mulfac.(T, code, a, b, cf, reshape(q1, :, 1, 1), reshape(q2, 1, :, 1), reshape(q3, 1, 1, :), true)
+            end
+            o = mk(); e = StreamFFT.Engine(T; budget=2^26, path=:B, chunk=5, host_budget=hb)
+            spectral_apply!(e, src, o; P, off, h, kmul)
+            for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < (T == Float64 ? 1e-13 : 5e-6); end
+        end
+        @test_throws ErrorException spectral_apply!(StreamFFT.Engine(Float32; path=:A), src, mk(); P, off, h, kmul=(a...) -> nothing)
+    end
     @testset "host-memory error" begin
         e = StreamFFT.Engine(Float32; path=:B, host_budget=1000)
         @test_throws ErrorException spectral_apply!(e, randn(Float32, 16, 16, 16), [Out(zeros(Float32, 16, 16, 16))])

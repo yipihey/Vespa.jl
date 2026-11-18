@@ -268,7 +268,7 @@ function pass1_fwd!(e::Engine{T}, src, H, P, n, off, real_in, c, nb, P1h, n3e, s
 end
 
 # ---------------------------------------------------------------------------------------- pass 2 (pencil blocks along dim 3)
-function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, do_inv, real_in, filter, h, slots) where {T}
+function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, do_inv, real_in, filter, h, slots; kmul=nothing, ios=1:length(ods)) where {T}
     P2, P3 = P[2], P[3]
     q1all = CuArray(T.([i <= length(qtab(P[1], real_in)) ? qtab(P[1], real_in)[i] : 0.0 for i in 1:c*nb]))
     q2 = dev_q(T, P2, false); q3 = dev_q(T, P3, false)
@@ -309,7 +309,10 @@ function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, 
                 Q2, Q3 = od.Q[2], od.Q[3]
                 code, ma, mb = od.code, od.a, od.b; coef = T(od.coef); zn = od.zn
                 trivial = Q2 == P2 && Q3 == P3 && length(od.pairs2) == 1 && length(od.pairs3) == 1 && length(od.pairs2[1]) == P2 && length(od.pairs3[1]) == P3
-                if code == 0 && trivial && length(ods) == 1
+                if kmul !== nothing                                  # IC-fast 4: the caller's device multiplier (Q == P)
+                    y = reshape(view(B.yb, 1:c*P2*P3), c, P2, P3)
+                    kmul(ios[io], y, B.xp, (b - 1) * c, c)
+                elseif code == 0 && trivial && length(ods) == 1
                     y = B.xp; coef != 1 && (B.xp .*= coef)          # identity operator: scale in place, no copy
                 else
                     y = reshape(view(B.yb, 1:c*Q2*Q3), c, Q2, Q3)
@@ -423,6 +426,39 @@ function apply_B!(e::Engine{T}, src, outs, P, off, h, filter, est) where {T}
     return nothing
 end
 
+"IC-fast 4: Path B with the caller's device multiplier `kmul` (see StreamFFT.spectral_apply!); outputs in groups bounded by the host budget"
+function apply_kmul!(e::Engine{T}, src, outs, P, off, h, est, kmul) where {T}
+    real_in = eltype(src) <: Real; n = size(src)
+    ods0 = [make_od(T, o, P, h, real_in, 1, e.prune, :mult) for o in outs]
+    sz = sizing(e, P, n, ods0, real_in); c, nb, P1h = sz.c, sz.nb, sz.P1h
+    ods = [make_od(T, o, P, h, real_in, c, e.prune, :mult) for o in outs]
+    n3e = e.prune ? n[3] : P[3]; off3e = e.prune ? off[3] : 0
+    slots = [Slot() for _ in 1:e.nslots]
+    t0 = time_ns()
+    H = acq(e, :H, Complex{T}, c * P[2] * n3e * nb)
+    t1 = time_ns()
+    pass1_fwd!(e, src, H, P, n, off, real_in, c, nb, P1h, n3e, slots); freeslots!(slots; gc=false)
+    t2 = time_ns()
+    addstat!(e, "B_alloc_pin_s", (t1 - t0) * 1e-9); addstat!(e, "B_pass1_s", (t2 - t1) * 1e-9)
+    hostO = [od.nbo * c * od.Q[2] * od.m3e * 2 * sizeof(T) for od in ods]
+    ig = 1
+    while ig <= length(ods)
+        grp = Int[]; tot = 0
+        while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= e.host_budget); push!(grp, ig); tot += hostO[ig]; ig += 1; end
+        Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
+        ta = time_ns()
+        pass2!(e, H, Houts, ods[grp], P, c, nb, P1h, n3e, off3e, true, true, real_in, nothing, h, slots; kmul, ios=grp); freeslots!(slots; gc=false)
+        tb = time_ns()
+        for (gi, i) in enumerate(grp)
+            pass3_inv!(e, Houts[gi], ods[i], outs[i].dest, outs[i], c, real_in, slots); freeslots!(slots; gc=false)
+        end
+        tc = time_ns()
+        addstat!(e, "B_pass2_s", (tb - ta) * 1e-9); addstat!(e, "B_pass3_s", (tc - tb) * 1e-9)
+    end
+    freeslots!(slots)
+    return nothing
+end
+
 # ---------------------------------------------------------------------------------------- plain transforms
 function transform!(e::Engine{T}, path, dir, A, X, n, real_in) where {T}
     dir === :inv && ((A, X) = (X, A))      # inverse is called as (spectrum, out): below A = real/complex field, X = spectrum
@@ -489,6 +525,6 @@ end
 
 function __init__()
     SF.GPU_BACKEND[] = (; functional = () -> CUDA.functional(), default_budget, pin, apply! = (e, path, src, outs, P, off, h, filter, est) ->
-        path == :A ? apply_A!(e, src, outs, P, off, h, filter) : apply_B!(e, src, outs, P, off, h, filter, est), transform!, fft_blocked = (e, A, tag) -> fft_blocked(e, A, tag), ifft_blocked = (e, B, out) -> ifft_blocked(e, B, out), is_pinned)
+        path == :A ? apply_A!(e, src, outs, P, off, h, filter) : apply_B!(e, src, outs, P, off, h, filter, est), apply_kmul! = apply_kmul!, transform!, fft_blocked = (e, A, tag) -> fft_blocked(e, A, tag), ifft_blocked = (e, B, out) -> ifft_blocked(e, B, out), is_pinned)
 end
 end # module
