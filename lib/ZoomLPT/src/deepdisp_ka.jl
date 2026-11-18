@@ -29,17 +29,47 @@ end
     i0 = unsafe_trunc(Int, u); t = u - i0
     return @inbounds (1 - t) * Float64(ft[i0+1]) + t * Float64(ft[i0+2])
 end
+# IC-fast 3: the same table lookup without Float64 transcendentals (log k in Float64 per mode was ~70 % of the filtered chains' _kmul_k! on the A6000).
+# A Float32 log only picks the node i0 (its absolute error ~1e-6 in u is a small fraction of du); the fraction is then t = log1p(k / k_i0 - 1) / du, with
+# |k / k_i0 - 1| <~ 2 du ~ 6e-5, from a two-term series (third term ~1e-13), so t carries the Float32 error of k itself (6e-8 relative), not of log k.
+# fk = Float32 (2, nt): row 1 the filter values, row 2 the node wave numbers exp(u0 + (i - 1) du).
+@inline function _ftab32(fk, u0, du, nt, kk::Float32)
+    k = sqrt(kk)
+    ua = (log(k) - Float32(u0)) / Float32(du)
+    ua <= 0f0 && return @inbounds fk[1, 1]
+    ua >= Float32(nt - 1) && return @inbounds fk[1, nt]
+    i0 = unsafe_trunc(Int, ua)
+    x = @inbounds k / fk[2, i0+1] - 1f0
+    t = (x - 0.5f0 * x * x) / Float32(du)
+    if t >= 1f0
+        i0 += 1; i0 >= nt - 1 && return @inbounds fk[1, nt]
+        x = @inbounds k / fk[2, i0+1] - 1f0; t = (x - 0.5f0 * x * x) / Float32(du)
+    elseif t < 0f0
+        i0 -= 1; i0 < 0 && return @inbounds fk[1, 1]
+        x = @inbounds k / fk[2, i0+1] - 1f0; t = (x - 0.5f0 * x * x) / Float32(du)
+    end
+    t = clamp(t, 0f0, 1f0)
+    return @inbounds (1f0 - t) * fk[1, i0+1] + t * fk[1, i0+2]
+end
+const KA_F32FILT = Ref{Union{Nothing,Bool}}(nothing)     # DEEPDISP_KA_F64FILT=1: the round-2 Float64 log/interpolation lookup on the device
+_f32filt() = (KA_F32FILT[] === nothing && (KA_F32FILT[] = get(ENV, "DEEPDISP_KA_F64FILT", "0") != "1"); KA_F32FILT[]::Bool)
 @inline _sfreq(i, N) = (f = i - 1; f <= N ÷ 2 ? f : f - N)          # signed frequency, Nyquist counted positive
 @inline _isnyq(f, N) = iseven(N) && f == N ÷ 2
 
 # IC-fast 2: the Poisson multiplier in the FIELD precision RT (Float32 on the device: FP64 division per mode was the cost of _kmul_k! on the A6000;
 # Float64 on the CPU oracle, unchanged arithmetic there).  The filter table lookup (log k) stays Float64.
-@inline function _mfac(::Type{RT}, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt) where {RT}
+@inline function _mfac(::Type{RT}, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt, fk=nothing) where {RT}
     k1 = RT(2π) * RT(f1) / (RT(P1) * RT(h)); k2 = RT(2π) * RT(f2) / (RT(P2) * RT(h)); k3 = RT(2π) * RT(f3) / (RT(P3) * RT(h))     # (Float64: the round-1 expressions)
     kk = k1 * k1 + k2 * k2 + k3 * k3
     kk > 0 || return zero(RT)
     g = RT(coef) / (kk * (RT(P1) * RT(P2) * RT(P3)))
-    usef && (g *= RT(_ftab(ft, u0, du, nt, sqrt(Float64(kk)))))
+    if usef
+        if RT === Float32 && fk !== nothing
+            g *= _ftab32(fk, u0, du, nt, kk)
+        else
+            g *= RT(_ftab(ft, u0, du, nt, sqrt(Float64(kk))))
+        end
+    end
     ka = a == 1 ? k1 : a == 2 ? k2 : k3
     fa = a == 1 ? f1 : a == 2 ? f2 : f3; Pa = a == 1 ? P1 : a == 2 ? P2 : P3
     if kind == 1
@@ -55,12 +85,13 @@ _f32mult() = (KA_F32MULT[] === nothing && (KA_F32MULT[] = get(ENV, "DEEPDISP_KA_
 
 # Y = X * M(k) / prod(P) ; kind 1 = grad_a (coef i k_a / k^2), 2 = tide_ab (coef k_a k_b / k^2); zeronyq: odd factors vanish on Nyquist planes
 @kernel function _kmul_k!(Y, @Const(X), P1::Int, P2::Int, P3::Int, kind::Int, a::Int, b::Int, coef::Float64, h::Float64,
-                          usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int, lowp::Bool)
+                          usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int, lowp::Bool, @Const(fk), f32f::Bool)
     i, j, k = @index(Global, NTuple)
     f1 = i - 1; f2 = _sfreq(j, P2); f3 = _sfreq(k, P3)
     @inbounds x = X[i, j, k]
     TT = typeof(real(x))
-    fac = TT(lowp ? _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt) : _mfac(Float64, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt))
+    fac = TT(lowp ? (f32f ? _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt, fk) : _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt)) :
+                 _mfac(Float64, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt))
     @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * fac, real(x) * fac) : x * fac      # i * fac * x for grad
 end
 
@@ -105,6 +136,65 @@ end
     @inbounds dest[i, j, k] += TT(v)
 end
 
+# IC-fast 3: the fine evaluation without host slabs and with SEPARABLE footprint interpolation (fit_eval was ~40 % of the level step at every level):
+#   the (n1, n2, D+2) slab A2 = Fx C Fy^T is formed on the device from A1 = Fx C (host, n1 x (D+1)^2, small), and the order-4 interpolation of the footprint
+#   data is applied axis by axis (x: n1 x fpn2 x fpn3, y: n1 x n2 x fpn3, z in the blend kernel), 3 x 4 Float64 taps per cell instead of 64 (FP64 is 1/64 rate
+#   on the A6000).  Same weights and blend; only the Float64 summation order differs (the Float32 results agree to the last bit almost everywhere).
+@kernel function _slab_k!(A2, @Const(A1), @Const(Fy), D1::Int)
+    i, j, c = @index(Global, NTuple)
+    s = 0.0
+    for b in 1:D1
+        @inbounds s += A1[i, b, c] * Fy[j, b]
+    end
+    @inbounds A2[i, j, c] = s
+end
+@kernel function _sepx_k!(T1, @Const(B), @Const(lx), @Const(wx))
+    i, J, K = @index(Global, NTuple)
+    @inbounds bx = lx[i]
+    s = 0.0
+    for aa in 0:3
+        @inbounds s += wx[aa+1, i] * Float64(B[bx+aa, J, K])
+    end
+    @inbounds T1[i, J, K] = s
+end
+@kernel function _sepy_k!(T2, @Const(T1), @Const(ly), @Const(wy))
+    i, j, K = @index(Global, NTuple)
+    @inbounds by = ly[j]
+    s = 0.0
+    for bb in 0:3
+        @inbounds s += wy[bb+1, j] * T1[i, by+bb, K]
+    end
+    @inbounds T2[i, j, K] = s
+end
+@kernel function _fine_eval3_k!(dest, @Const(A2), @Const(Fz), D1::Int, @Const(ux), @Const(uy), @Const(uz), r1::Float64, r2::Float64,
+                                afs::Float64, afc::Float64, ad::Int, @Const(xc1), @Const(xc2), @Const(xc3), @Const(T2), @Const(lz), @Const(wz))
+    i, j, k = @index(Global, NTuple)
+    r = sqrt(Float64(ux[i])^2 + Float64(uy[j])^2 + Float64(uz[k])^2)
+    wb = r <= r1 ? 1.0 : r >= r2 ? 0.0 : cos(π / 2 * (r - r1) / (r2 - r1))^2
+    v = 0.0
+    if wb > 0
+        H = 0.0
+        for c in 1:D1
+            @inbounds H += A2[i, j, c] * Fz[k, c]
+        end
+        xa = ad == 1 ? xc1[i] : ad == 2 ? xc2[j] : ad == 3 ? xc3[k] : 0.0
+        v += wb * (H + afs + afc * xa)
+    end
+    TT = eltype(dest)
+    if wb < 1
+        @inbounds bz = lz[k]
+        s = 0.0
+        for c in 0:3
+            @inbounds s += wz[c+1, k] * T2[i, j, bz+c]
+        end
+        v += (1 - wb) * s
+    end
+    @inbounds dest[i, j, k] += TT(v)
+end
+const KA_FE3 = Ref{Union{Nothing,Bool}}(nothing)     # DEEPDISP_KA_FE3=0: the round-2 evaluation (host slabs, 64-tap Float64 interpolation per cell)
+const FE3_CPU = Ref(false)
+_fe3() = (KA_FE3[] === nothing && (KA_FE3[] = get(ENV, "DEEPDISP_KA_FE3", "1") == "1"); KA_FE3[]::Bool)
+
 # S = (tr T)^2 - tr T^2 (Float64 arithmetic) and the edge-windowed source Sw = S * wx wy wz
 @kernel function _S_k!(S, Sw, @Const(T1), @Const(T2), @Const(T3), @Const(T4), @Const(T5), @Const(T6), @Const(wx), @Const(wy), @Const(wz))
     i, j, k = @index(Global, NTuple)
@@ -146,7 +236,16 @@ mutable struct KAWork
 end
 KAWork(backend, ::Type{T}) where {T} = KAWork(backend, T, Dict{Any,Any}(), Dict{String,Float64}())
 _dev(w::KAWork, A::AbstractArray) = (B = KA.allocate(w.backend, eltype(A), size(A)...); copyto!(B, A); B)
-_devT(w::KAWork, A::AbstractArray) = _dev(w, w.T.(A))
+# IC-fast 3: the host conversion to the field precision threaded over the last axis (the same per-element conversion as w.T.(A); levels of 410^3-792^3 cells)
+function _devT(w::KAWork, A::AbstractArray)
+    eltype(A) === w.T && return _dev(w, A)
+    (ndims(A) == 3 && !(w.backend isa KA.CPU) && length(A) >= 1 << 20) || return _dev(w, w.T.(A))
+    B = Array{w.T}(undef, size(A)); nk = size(A, 3)
+    Threads.@threads for k in 1:nk
+        @inbounds for j in axes(A, 2), i in axes(A, 1); B[i, j, k] = w.T(A[i, j, k]); end
+    end
+    return _dev(w, B)
+end
 function _work(w::KAWork, P::NTuple{3,Int})
     haskey(w.cache, P) && return w.cache[P]
     length(w.cache) >= 2 && _ka_release!(w)          # at most two grids (coarse P/2 and fine P of one level) resident
@@ -173,11 +272,13 @@ end
 
 "filter table on the device: u = log k from the box fundamental of the smallest h to the largest |k| (sqrt(3) pi / h_min); `nothing` -> no filter"
 function _filter_table(w::KAWork, filter, kmin, kmax; nt=1 << 20)
-    filter === nothing && return (false, KA.zeros(w.backend, Float64, 2), 0.0, 1.0, 2, nothing)
+    filter === nothing && return (false, KA.zeros(w.backend, Float64, 2), 0.0, 1.0, 2, nothing, KA.zeros(w.backend, Float32, 2, 2))
     u0 = log(kmin) - 1e-6; u1 = log(kmax) + 1e-6; du = (u1 - u0) / (nt - 1)
     ft = [Float64(filter(exp(u0 + (i - 1) * du))) for i in 1:nt]
-    return (true, _dev(w, ft), u0, du, nt, filter)
+    fk = Float32.(vcat(ft', [exp(u0 + (i - 1) * du) for i in 1:nt]'))        # IC-fast 3: the Float32 lookup (_ftab32)
+    return (true, _dev(w, ft), u0, du, nt, filter, _dev(w, fk))
 end
+_fk(ftab) = length(ftab) >= 7 ? ftab[7] : nothing
 
 # _iso_ka!(w, outs, src, pad, h; win = nothing, ftab)
 # Zero-padded spectral solve of lap phi = src (device array, size n) on the grid P = n + 2 pad, cell size h.  `outs` = vector of (dest, kind, a, b, coef, alpha, acc):
@@ -201,7 +302,7 @@ function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     @kprof w "ka_fft" mul!(ws.X, ws.pf, ws.xp)
     usef, ft, u0, du, nt = ftab[1:5]
     for (dest, kind, a, b, coef, alpha, acc) in outs
-        @kprof w "ka_kmul" _launch!(_kmul_k!, be, size(ws.X), ws.Y, ws.X, P[1], P[2], P[3], kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult())
+        @kprof w "ka_kmul" _launch!(_kmul_k!, be, size(ws.X), ws.Y, ws.X, P[1], P[2], P[3], kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult(), _fk(ftab), _f32filt())
         @kprof w "ka_fft" mul!(ws.xp, ws.pb, ws.Y)
         @kprof w "ka_crop" _launch!(_crop_k!, be, n, dest, ws.xp, pad, pad, pad, Float64(alpha), acc)
     end
@@ -235,12 +336,13 @@ end
     @inbounds Z[r1, r2, r3] = v * c
 end
 @kernel function _kmulp_k!(Y, @Const(X), P1::Int, P2::Int, P3::Int, p1::Int, p2::Int, p3::Int, kind::Int, a::Int, b::Int, coef::Float64, h::Float64,
-                           usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int, lowp::Bool)
+                           usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int, lowp::Bool, @Const(fk), f32f::Bool)
     i, j, k = @index(Global, NTuple)
     f1 = _sfreq(2 * (i - 1) + p1 + 1, P1); f2 = _sfreq(2 * (j - 1) + p2 + 1, P2); f3 = _sfreq(2 * (k - 1) + p3 + 1, P3)
     @inbounds x = X[i, j, k]
     TT = typeof(real(x))
-    fac = TT(lowp ? _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt) : _mfac(Float64, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt))
+    fac = TT(lowp ? (f32f ? _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt, fk) : _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt)) :
+                 _mfac(Float64, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt))
     @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * fac, real(x) * fac) : x * fac
 end
 @kernel function _unfold_k!(dest, @Const(Y), pad::Int, Q1::Int, Q2::Int, Q3::Int, alpha::Float64, init::Bool, @Const(t1), @Const(t2), @Const(t3))
@@ -280,7 +382,7 @@ function _iso_par!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab
         @kprof w "par_fold" _launch!(_fold_k!, be, Q, Z, src, pad, n..., Q..., p1, p2, p3, wx, wy, wz, tf...)
         @kprof w "par_fft" (pf * Z)
         for (dest, kind, a, b, coef, alpha, acc) in outs
-            @kprof w "par_kmul" _launch!(_kmulp_k!, be, Q, Y, Z, P..., p1, p2, p3, kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult())
+            @kprof w "par_kmul" _launch!(_kmulp_k!, be, Q, Y, Z, P..., p1, p2, p3, kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult(), _fk(ftab), _f32filt())
             @kprof w "par_fft" (pb * Y)
             @kprof w "par_unfold" _launch!(_unfold_k!, be, n, dest, Y, pad, Q..., Float64(alpha), first && !acc, tb...)
         end
@@ -410,6 +512,12 @@ function _fit_eval_ka!(w::KAWork, dpsi, dT, B, BT, fpn, cstart, fstart, fn, hc; 
         Wm = interp_mats(fl, fpl, 4); bands = map(_band4, Wm)
         dux, duy, duz = _dev(w, uf[1]), _dev(w, uf[2]), _dev(w, uf[3]); dxc = map(v -> _dev(w, v), xc); dFz = _dev(w, Ff[3])
         dl = map(b -> _dev(w, b[1]), bands); dw = map(b -> _dev(w, b[2]), bands)
+        fe3 = _fe3() && (!(be isa KA.CPU) || FE3_CPU[])          # (the CPU Float64 oracle keeps the round-2 evaluation unless FE3_CPU[] is set: tests)
+        if fe3
+            dFy = _dev(w, Ff[2]); D1 = hb.D + 1
+            A2 = KA.allocate(be, Float64, fn[1], fn[2], D1)
+            T1 = KA.allocate(be, Float64, fn[1], fpn[2], fpn[3]); T2 = KA.allocate(be, Float64, fn[1], fn[2], fpn[3])
+        end
         jobs = Any[]
         dpsi === nothing || for d in 1:3
             push!(jobs, (view(dpsi, :, :, :, d), ops(d) * q ./ sigma, -af * hc, d, view(B, :, :, :, d)))      # psi: H - af hc x_d
@@ -419,12 +527,26 @@ function _fit_eval_ka!(w::KAWork, dpsi, dT, B, BT, fpn, cstart, fstart, fn, hc; 
             push!(jobs, (view(dT, :, :, :, qq), -(ops(a) * ops(b) * q) ./ sigma^2, qq <= 3 ? af : 0.0, 0, view(BT, :, :, :, qq)))   # T: H + af delta_ab
         end
         for (dst, coef, afv, ad, src) in jobs
-            A2 = _dev(w, _slab(_tensor(hb, coef), Ff[1], Ff[2]))
             afs, afc = ad == 0 ? (afv, 0.0) : (0.0, afv)
-            _launch!(_fine_eval_k!, be, fn, dst, A2, dFz, hb.D + 1, dux, duy, duz, r1, r2, afs, afc, ad, dxc[1], dxc[2], dxc[3],
-                     src, dl[1], dl[2], dl[3], dw[1], dw[2], dw[3])
-            KA.synchronize(be); _free!(A2)
+            if fe3
+                @kprof w "fe_slab" begin
+                    C = _tensor(hb, coef); A1 = reshape(Ff[1] * reshape(C, D1, D1 * D1), fn[1], D1, D1)
+                    dA1 = _dev(w, A1); _launch!(_slab_k!, be, (fn[1], fn[2], D1), A2, dA1, dFy, D1); KA.synchronize(be); _free!(dA1)
+                end
+                @kprof w "fe_kern" begin
+                    _launch!(_sepx_k!, be, (fn[1], fpn[2], fpn[3]), T1, src, dl[1], dw[1])
+                    _launch!(_sepy_k!, be, (fn[1], fn[2], fpn[3]), T2, T1, dl[2], dw[2])
+                    _launch!(_fine_eval3_k!, be, fn, dst, A2, dFz, D1, dux, duy, duz, r1, r2, afs, afc, ad, dxc[1], dxc[2], dxc[3], T2, dl[3], dw[3])
+                end
+                KA.synchronize(be)
+            else
+                A2 = @kprof w "fe_slab" _dev(w, _slab(_tensor(hb, coef), Ff[1], Ff[2]))
+                @kprof w "fe_kern" _launch!(_fine_eval_k!, be, fn, dst, A2, dFz, hb.D + 1, dux, duy, duz, r1, r2, afs, afc, ad, dxc[1], dxc[2], dxc[3],
+                         src, dl[1], dl[2], dl[3], dw[1], dw[2], dw[3])
+                KA.synchronize(be); _free!(A2)
+            end
         end
+        fe3 && (_free!(A2); _free!(T1); _free!(T2); _free!(dFy))
     end
     return nothing
 end
@@ -436,6 +558,12 @@ struct KAState
     fpψ::Any; fpT::Any; fpψ2::Any; fpS::Any; fpδ::Any     # child footprint blocks (device) or nothing at the last level
     sumδfp::Float64                                       # Float64 sum of the parent delta over the child footprint (host, exact)
     V::Vector{Float64}; V2::Vector{Float64}
+end
+
+"copy the footprint blocks of a KAState with `mv` (Array: to the host; A -> _dev(w, A): back), freeing the source device arrays"
+function _state_move(s::KAState, mv)
+    f(A) = A === nothing ? nothing : (B = mv(A); _free!(A); B)
+    return KAState(s.l, s.start, s.n, f(s.fpψ), f(s.fpT), f(s.fpψ2), f(s.fpS), f(s.fpδ), s.sumδfp, s.V, s.V2)
 end
 
 function _fpblocks(w, lv_n, lv_start, child, ψ, T, ψ2, S, δhost)
@@ -609,6 +737,10 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
     state = Ref{Any}(nothing); lmin = Ref(0); ftab = Ref{Any}(nothing)
     lays = collect(levels_layout)
     return function (ld)
+        # IC-fast 3 (single pass over the levels for several chains): `:offload` moves the carried footprint state to host memory, `:reload` back, so that only
+        # the chain being stepped holds device memory at the finest level
+        ld === :offload && (state[] isa KAState && (state[] = _state_move(state[], Array)); return nothing)
+        ld === :reload && (state[] isa KAState && (state[] = _state_move(state[], A -> _dev(w, A))); return nothing)
         ld.first && (lmin[] = ld.level)
         nl = Int64(2)^ld.level; f = Int64(2)^(ld.level - lmin[])
         st = ld.first ? (0, 0, 0) : ntuple(d -> Int64(mod(Int64(ld.start[d]) + Int64(ld.shift[d]) * f, nl)), 3)
@@ -618,7 +750,7 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
             cl, cst, cn = lays[il+1]; ncl = Int64(2)^cl; fc = Int64(2)^(cl - lmin[])
             child = DLevel(cl, ntuple(d -> Int64(mod(Int64(cst[d]) + Int64(ld.shift[d]) * fc, ncl)), 3), Tuple(cn), zeros(0, 0, 0))
         end
-        lv = DLevel(ld.level, st, ld.n, Array{Float64,3}(ld.delta))
+        lv = DLevel(ld.level, st, ld.n, ld.delta isa Array{Float64,3} ? ld.delta : Array{Float64,3}(ld.delta))     # (IC-fast 3: no copy; the chain only reads it)
         gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)
         gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
         c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
