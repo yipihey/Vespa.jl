@@ -99,7 +99,7 @@ SLEV = (s_ = get(ENV, "P18_STREAM", ""); isempty(s_) ? Int[] : parse.(Int, split
 isempty(SLEV) || BA.set_memory_mode!(:stream)
 lmax > 0 && for k_ in 1:lmax+1
     newl = length(hier.levels)
-    if newl in SLEV && newl <= lmax
+    if !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax       # (the shallower streamed levels exist resident until then: parents are streamed first, unpacked)
         BA.defer_pools(() -> BA.tier_regrid!(hz)); BA._ensure_all_tables!(hier)
         for l in sort(SLEV)
             (l < length(hier.levels) && !BA.is_streamed(hier, l)) || continue

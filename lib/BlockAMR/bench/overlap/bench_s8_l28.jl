@@ -48,7 +48,7 @@ ic = nothing; GC.gc()
 TCONF = Dict{Int,Float64}()
 for k in 1:lmax+1
     newl = length(hier.levels)                      # the level this regrid may create
-    if newl in SLEV && newl <= lmax
+    if !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax       # (the shallower streamed levels exist resident until then: parents are streamed first, unpacked)
         BA.defer_pools(() -> BA.tier_regrid!(hz))   # S8: the level is born pool-less ...
         BA._ensure_all_tables!(hier)
         for l in sort(SLEV)                          # ... and streamed (parents first) right after
