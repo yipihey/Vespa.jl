@@ -66,9 +66,10 @@ _st_compute_wait_d2h!(eng) = nothing
 _st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
 
 "S7: pack the streamed classes (B³ actives only) unless the level is (or can become) a parent: children read their
-parent's ghost frames.  Gravity-only levels pack dm (regenerated every evaluation) unless they have children."
+parent's ghost frames.  S8: gravity-only levels too pack only when they can never have children (l = Lcap): a level
+streamed before its children exist (born, deep zooms) must serve their windows without a re-stream."
 _st_pack_rule(hier::AMRHierarchy, l::Int, go::Bool, haskids::Bool) =
-    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && !haskids && (go || l >= hier.Lcap)
+    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && !haskids && l >= hier.Lcap
 
 # ── data structures ──────────────────────────────────────────────────────────────────────────────────────────────
 mutable struct StChunk

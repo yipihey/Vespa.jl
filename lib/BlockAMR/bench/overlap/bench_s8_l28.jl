@@ -48,16 +48,15 @@ ic = nothing; GC.gc()
 TCONF = Dict{Int,Float64}()
 for k in 1:lmax+1
     newl = length(hier.levels)                      # the level this regrid may create
-    if !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax       # (the shallower streamed levels exist resident until then: parents are streamed first, unpacked)
-        BA.defer_pools(() -> BA.tier_regrid!(hz))   # S8: the level is born pool-less ...
-        BA._ensure_all_tables!(hier)
-        for l in sort(SLEV)                          # ... and streamed (parents first) right after
-            (l < length(hier.levels) && !BA.is_streamed(hier, l)) || continue
-            tc = time(); withenv("BAM_STPROF" => "1") do; BA.stream_level!(hier, l; chunk_blocks = CB, K = KS); end; TCONF[l] = time() - tc
-            say(@sprintf("  stream_level!(%d): %d blocks, %d chunks, configure %.1f s", l, length(hier.levels[l+1].live), length(BA._stream(hier.levels[l+1]).chunks), TCONF[l]))
-        end
-    else
-        BA.tier_regrid!(hz)
+    # S8: the deepest streamed level is born pool-less; every requested level is streamed right after the regrid that creates it
+    # (parents first: a level streamed before its children exist stores unpacked pools, so it serves their windows)
+    dfr = !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax
+    dfr ? BA.defer_pools(() -> BA.tier_regrid!(hz)) : BA.tier_regrid!(hz)
+    BA._ensure_all_tables!(hier)
+    for l in sort(SLEV)
+        (l < length(hier.levels) && !isempty(hier.levels[l+1].live) && !BA.is_streamed(hier, l)) || continue
+        tc = time(); withenv("BAM_STPROF" => "1") do; BA.stream_level!(hier, l; chunk_blocks = CB, K = KS); end; TCONF[l] = time() - tc
+        say(@sprintf("  stream_level!(%d): %d blocks, %d chunks, configure %.1f s", l, length(hier.levels[l+1].live), length(BA._stream(hier.levels[l+1]).chunks), TCONF[l]))
     end
     tsay("tier_regrid! $k  live $(string([length(lv.live) for lv in hier.levels]))")
 end

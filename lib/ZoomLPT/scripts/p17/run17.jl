@@ -99,14 +99,13 @@ SLEV = (s_ = get(ENV, "P18_STREAM", ""); isempty(s_) ? Int[] : parse.(Int, split
 isempty(SLEV) || BA.set_memory_mode!(:stream)
 lmax > 0 && for k_ in 1:lmax+1
     newl = length(hier.levels)
-    if !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax       # (the shallower streamed levels exist resident until then: parents are streamed first, unpacked)
-        BA.defer_pools(() -> BA.tier_regrid!(hz)); BA._ensure_all_tables!(hier)
-        for l in sort(SLEV)
-            (l < length(hier.levels) && !BA.is_streamed(hier, l)) || continue
-            BA.stream_level!(hier, l; chunk_blocks = parse(Int, get(ENV, "P18_CHUNK", "16384")), K = 3); tsay("stream_level!($l)")
-        end
-    else
-        BA.tier_regrid!(hz)
+    # S8: the deepest streamed level is born pool-less; every requested level is streamed right after the regrid that creates it
+    dfr = !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax
+    dfr ? BA.defer_pools(() -> BA.tier_regrid!(hz)) : BA.tier_regrid!(hz)
+    isempty(SLEV) || BA._ensure_all_tables!(hier)
+    for l in sort(SLEV)
+        (l < length(hier.levels) && !isempty(hier.levels[l+1].live) && !BA.is_streamed(hier, l)) || continue
+        BA.stream_level!(hier, l; chunk_blocks = parse(Int, get(ENV, "P18_CHUNK", "16384")), K = 3); tsay("stream_level!($l)")
     end
     tsay("tier_regrid! $k_")
 end
