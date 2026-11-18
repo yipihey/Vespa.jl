@@ -215,7 +215,7 @@ end
 `ms[f]`, `geos[f]` = the MusicFields and `tiered_geometry` of field f (same level layout); `make_provider(filter, order)` -> provider (or a vector, one per field).
 Returns, per field, what `tiered_sources_law_geo(ms[f], geos[f]; ...)` returns.  `tm["chains"]` = total sweep time, `tm["assembly"]` the assembly.
 """
-function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta=fill(true, length(ms)), verbose=false, unity_tol=1e-12, tm=nothing, offload=true)
+function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta=fill(true, length(ms)), verbose=false, unity_tol=1e-12, tm=nothing, offload=true, offload_cells=typemax(Int))
     r = size(law.c, 1); nf = length(ms); nlev = length(ms[1].levels)
     Bs = [ZLf.lin_Bfun(law, i) for i in 1:r]; unity = [is_unity(B; tol=unity_tol) for B in Bs]
     comps = [i for i in 1:r if !unity[i]]
@@ -227,15 +227,17 @@ function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta
     psi = [[Matrix{Float64}[] for _ in 1:(length(chains[f]) + 1)] for f in 1:nf]     # [f][slot][level]: slot 1 = o2 psi1, 2 = o2 psi2, 2+j = chain j+1 psi1
     Vs = [[Matrix{Float64}[] for _ in chains[f]] for f in 1:nf]
     dl = [Vector{Float64}[] for _ in 1:nf]
+    big = false
     for il in 1:nlev
         last = il == nlev
+        big = big || prod(ms[1].levels[il].n) >= offload_cells            # (sticky: once states move to the host they stay there between levels)
         for f in 1:nf
             lev = ms[f].levels[il]; g = geos[f][il]; g.level == lev.level || error("geometry/level mismatch")
             dlt = haskey(lev.fields, :delta) ? _tdelta(lev, D) : nothing
             ld0 = (; level=g.level, dx=g.dx, n=lev.n, start=g.start, shift=ms[f].shift, boxlength=L, delta=dlt, q_ref=Float64.(q_ref), D=Float64(D), first=il == 1, sel=g.sel)
             ne = length(g.sel)
             for (jc, (o, ci, p)) in enumerate(chains[f])
-                if last && offload
+                if (last || big) && offload                   # IC-fast 4: also at the big (host-resident) levels below the finest
                     for (ff, chs) in enumerate(chains), (jj, ch) in enumerate(chs); (ff, jj) == (f, jc) || ch[3](:offload); end
                     p(:reload)
                 end

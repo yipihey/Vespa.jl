@@ -681,13 +681,30 @@ function _fpblocks(w, lv_n, lv_start, child, ψ, T, ψ2, S, δhost)
     return (cp(ψ), cp(T), cp(ψ2), cp(S), _devT(w, δfp), sum(δfp))
 end
 
+# IC-fast 4 (opt-in, DEEPDISP_KA_SMOOTHPAD=1): FFT-friendly padded grids.  The rule p = n/2 per side gives P = 2n, e.g. 818 = 2 x 409 or 1016 = 8 x 127 at the
+# level-27/28 coarse levels: CUFFT's Bluestein path, ~120 s of the level-27 DeepDisp.  The padding is enlarged to the smallest P' >= P with
+# P' and P'/2 7-smooth and P' - n divisible by 4 (the coarse-footprint solve uses half the padding, P'/2), for cubic levels (at most +25 %).  More zero padding: a different
+# (larger) periodic image box, i.e. a change of the result within the padding rule's tolerance, not round-off (measured in IC_fast4.md §5).
+const KA_SMOOTHPAD = Ref{Union{Nothing,Bool}}(nothing)
+_smoothpad() = (KA_SMOOTHPAD[] === nothing && (KA_SMOOTHPAD[] = get(ENV, "DEEPDISP_KA_SMOOTHPAD", "0") == "1"); KA_SMOOTHPAD[]::Bool)
+_is7smooth(x::Integer) = (x > 0 || return false; for q in (2, 3, 5, 7); while x % q == 0; x ÷= q; end; end; x == 1)
+"the fine padding of a level (even; the rule's p2, or with DEEPDISP_KA_SMOOTHPAD the smallest FFT-friendly enlargement)"
+function _pad2(n, p2::Int)
+    (_smoothpad() && all(==(n[1]), n)) || return p2
+    m = n[1]; P = m + 2p2
+    for Pn in P:(P + P ÷ 4)
+        (Pn - m) % 4 == 0 && _is7smooth(Pn) && _is7smooth(Pn ÷ 2) && return (Pn - m) ÷ 2
+    end
+    return p2
+end
+
 """
     ka_level!(w, pr, lv, child, L, c; order, filter, ftab, last, hdeg, rfit, r1, r2, sring_max, padfrac, filter_B0) -> (state, ψ_host, ψ2_host)
 One `_deep_step` on the device.  `pr` = the parent's KAState (footprint blocks), `lv` = DLevel (host Float64 delta, stored frame), `child` = the next DLevel (layout only) or nothing.
 """
 function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true, sel=nothing)
     be = w.backend; T = w.T
-    h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = 2 * (p ÷ 2); hc = 2h
+    h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = _pad2(lv.n, 2 * (p ÷ 2)); hc = 2h
     fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
     needT = order >= 2 || child !== nothing
     n = lv.n
@@ -859,15 +876,24 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
         gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)
         gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
         c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
-        sel = haskey(ld, :sel) && ld.sel !== nothing ? _dev(w, Vector{Int64}(ld.sel)) : nothing     # IC-fast 2: gather only these cells (3 x ne results)
-        if ld.first
+        hostlev = ld.first ? _host_root(ld.n, order, w.backend) : _host_level(ld.n, order, child !== nothing, w.backend)      # IC-fast 4: the level's fields host-resident (deepdisp_ooc.jl)
+        sel = haskey(ld, :sel) && ld.sel !== nothing ? (hostlev ? Vector{Int64}(ld.sel) : _dev(w, Vector{Int64}(ld.sel))) : nothing     # IC-fast 2: gather only these cells (3 x ne results)
+        if hostlev && ld.first
+            hmin = ld.boxlength / 2.0^lays[end][1]
+            ftab[] = _filter_table(w, filter, 2π / ld.boxlength * 0.5, sqrt(3.0) * π / hmin * 1.01)
+            s, ψh, ψ2h = ka_root_host!(w, lv, child, ld.boxlength, c; order, ftab=ftab[], sel)
+            w.prof["host_levels"] = get(w.prof, "host_levels", 0.0) + 1
+        elseif hostlev
+            s, ψh, ψ2h = ka_level_host!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), sel, kw...)
+            w.prof["host_levels"] = get(w.prof, "host_levels", 0.0) + 1
+        elseif ld.first
             hmin = ld.boxlength / 2.0^lays[end][1]
             ftab[] = _filter_table(w, filter, 2π / ld.boxlength * 0.5, sqrt(3.0) * π / hmin * 1.01)
             s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter, ftab=ftab[], sel)
         else
             s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), sel, kw...)
         end
-        _free!(sel)
+        sel isa Array || _free!(sel)
         state[] = s
         child === nothing && _ka_release!(w)
         ψout = ψh === nothing ? (haskey(ld, :sel) && ld.sel !== nothing ? zeros(3, length(ld.sel)) : zeros(ld.n..., 3)) : ψh
