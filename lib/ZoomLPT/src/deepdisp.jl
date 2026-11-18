@@ -559,4 +559,5 @@ function deepdisp_provider(; order=2, filter=nothing, engine=nothing, kw...)
     end
 end
 include("deepdisp_ka.jl")
+include("musicconv.jl")
 end # module

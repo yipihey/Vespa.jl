@@ -32,30 +32,36 @@ end
 @inline _sfreq(i, N) = (f = i - 1; f <= N ÷ 2 ? f : f - N)          # signed frequency, Nyquist counted positive
 @inline _isnyq(f, N) = iseven(N) && f == N ÷ 2
 
+# IC-fast 2: the Poisson multiplier in the FIELD precision RT (Float32 on the device: FP64 division per mode was the cost of _kmul_k! on the A6000;
+# Float64 on the CPU oracle, unchanged arithmetic there).  The filter table lookup (log k) stays Float64.
+@inline function _mfac(::Type{RT}, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt) where {RT}
+    k1 = RT(2π) * RT(f1) / (RT(P1) * RT(h)); k2 = RT(2π) * RT(f2) / (RT(P2) * RT(h)); k3 = RT(2π) * RT(f3) / (RT(P3) * RT(h))     # (Float64: the round-1 expressions)
+    kk = k1 * k1 + k2 * k2 + k3 * k3
+    kk > 0 || return zero(RT)
+    g = RT(coef) / (kk * (RT(P1) * RT(P2) * RT(P3)))
+    usef && (g *= RT(_ftab(ft, u0, du, nt, sqrt(Float64(kk)))))
+    ka = a == 1 ? k1 : a == 2 ? k2 : k3
+    fa = a == 1 ? f1 : a == 2 ? f2 : f3; Pa = a == 1 ? P1 : a == 2 ? P2 : P3
+    if kind == 1
+        return _isnyq(fa, Pa) ? zero(RT) : g * ka
+    end
+    kb = b == 1 ? k1 : b == 2 ? k2 : k3
+    fb = b == 1 ? f1 : b == 2 ? f2 : f3; Pb = b == 1 ? P1 : b == 2 ? P2 : P3
+    return (a != b && (_isnyq(fa, Pa) || _isnyq(fb, Pb))) ? zero(RT) : g * ka * kb
+end
+# env switches read at RUN time (a Ref initialised from ENV at top level is frozen into the precompiled image)
+const KA_F32MULT = Ref{Union{Nothing,Bool}}(nothing)     # DEEPDISP_KA_F64MULT=1: the round-1 Float64 multiplier on the device too
+_f32mult() = (KA_F32MULT[] === nothing && (KA_F32MULT[] = get(ENV, "DEEPDISP_KA_F64MULT", "0") != "1"); KA_F32MULT[]::Bool)
+
 # Y = X * M(k) / prod(P) ; kind 1 = grad_a (coef i k_a / k^2), 2 = tide_ab (coef k_a k_b / k^2); zeronyq: odd factors vanish on Nyquist planes
 @kernel function _kmul_k!(Y, @Const(X), P1::Int, P2::Int, P3::Int, kind::Int, a::Int, b::Int, coef::Float64, h::Float64,
-                          usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int)
+                          usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int, lowp::Bool)
     i, j, k = @index(Global, NTuple)
     f1 = i - 1; f2 = _sfreq(j, P2); f3 = _sfreq(k, P3)
-    k1 = 2π * f1 / (P1 * h); k2 = 2π * f2 / (P2 * h); k3 = 2π * f3 / (P3 * h)
-    kk = k1 * k1 + k2 * k2 + k3 * k3
-    fac = 0.0
-    if kk > 0
-        g = coef / (kk * (Float64(P1) * P2 * P3))
-        usef && (g *= _ftab(ft, u0, du, nt, sqrt(kk)))
-        ka = a == 1 ? k1 : a == 2 ? k2 : k3
-        fa = a == 1 ? f1 : a == 2 ? f2 : f3; Pa = a == 1 ? P1 : a == 2 ? P2 : P3
-        if kind == 1
-            fac = _isnyq(fa, Pa) ? 0.0 : g * ka
-        else
-            kb = b == 1 ? k1 : b == 2 ? k2 : k3
-            fb = b == 1 ? f1 : b == 2 ? f2 : f3; Pb = b == 1 ? P1 : b == 2 ? P2 : P3
-            fac = (a != b && (_isnyq(fa, Pa) || _isnyq(fb, Pb))) ? 0.0 : g * ka * kb
-        end
-    end
     @inbounds x = X[i, j, k]
     TT = typeof(real(x))
-    @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * TT(fac), real(x) * TT(fac)) : x * TT(fac)      # i * fac * x for grad
+    fac = TT(lowp ? _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt) : _mfac(Float64, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt))
+    @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * fac, real(x) * fac) : x * fac      # i * fac * x for grad
 end
 
 @kernel function _crop_k!(dest, @Const(r), o1::Int, o2::Int, o3::Int, alpha::Float64, acc::Bool)
@@ -81,8 +87,9 @@ end
         xa = ad == 1 ? xc1[i] : ad == 2 ? xc2[j] : ad == 3 ? xc3[k] : 0.0
         v += wb * (H + afs + afc * xa)
     end
+    TT = eltype(dest)
     if wb < 1
-        s = 0.0
+        s = 0.0          # (Float64: Float32 taps tripled the chain error, 6e-7 -> 1.7e-6, in test_ka_gpu.jl)
         @inbounds bx = lx[i]; by = ly[j]; bz = lz[k]
         for c in 0:3
             @inbounds wzc = wz[c+1, k]
@@ -95,7 +102,6 @@ end
         end
         v += (1 - wb) * s
     end
-    TT = eltype(dest)
     @inbounds dest[i, j, k] += TT(v)
 end
 
@@ -183,7 +189,7 @@ const KA_FFT_BUDGET = Ref{Float64}(parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB"
 function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     be = w.backend; n = size(src); P = n .+ 2pad
     if !(be isa KA.CPU) && _iso_bytes(w.T, P) > KA_FFT_BUDGET[]
-        KA_PARITY[] && all(iseven, P) && return @kprof w "iso_par" _iso_par!(w, outs, src, pad, h; win, ftab)
+        _parity() && all(iseven, P) && return @kprof w "iso_par" _iso_par!(w, outs, src, pad, h; win, ftab)
         return @kprof w "iso_host" _iso_host!(w, outs, src, pad, h; win, filter=ftab[6])
     end
     ws = _work(w, P)
@@ -195,7 +201,7 @@ function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     @kprof w "ka_fft" mul!(ws.X, ws.pf, ws.xp)
     usef, ft, u0, du, nt = ftab[1:5]
     for (dest, kind, a, b, coef, alpha, acc) in outs
-        @kprof w "ka_kmul" _launch!(_kmul_k!, be, size(ws.X), ws.Y, ws.X, P[1], P[2], P[3], kind, a, b, Float64(coef), h, usef, ft, u0, du, nt)
+        @kprof w "ka_kmul" _launch!(_kmul_k!, be, size(ws.X), ws.Y, ws.X, P[1], P[2], P[3], kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult())
         @kprof w "ka_fft" mul!(ws.xp, ws.pb, ws.Y)
         @kprof w "ka_crop" _launch!(_crop_k!, be, n, dest, ws.xp, pad, pad, pad, Float64(alpha), acc)
     end
@@ -229,28 +235,13 @@ end
     @inbounds Z[r1, r2, r3] = v * c
 end
 @kernel function _kmulp_k!(Y, @Const(X), P1::Int, P2::Int, P3::Int, p1::Int, p2::Int, p3::Int, kind::Int, a::Int, b::Int, coef::Float64, h::Float64,
-                           usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int)
+                           usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int, lowp::Bool)
     i, j, k = @index(Global, NTuple)
     f1 = _sfreq(2 * (i - 1) + p1 + 1, P1); f2 = _sfreq(2 * (j - 1) + p2 + 1, P2); f3 = _sfreq(2 * (k - 1) + p3 + 1, P3)
-    k1 = 2π * f1 / (P1 * h); k2 = 2π * f2 / (P2 * h); k3 = 2π * f3 / (P3 * h)
-    kk = k1 * k1 + k2 * k2 + k3 * k3
-    fac = 0.0
-    if kk > 0
-        g = coef / (kk * (Float64(P1) * P2 * P3))
-        usef && (g *= _ftab(ft, u0, du, nt, sqrt(kk)))
-        ka = a == 1 ? k1 : a == 2 ? k2 : k3
-        fa = a == 1 ? f1 : a == 2 ? f2 : f3; Pa = a == 1 ? P1 : a == 2 ? P2 : P3
-        if kind == 1
-            fac = _isnyq(fa, Pa) ? 0.0 : g * ka
-        else
-            kb = b == 1 ? k1 : b == 2 ? k2 : k3
-            fb = b == 1 ? f1 : b == 2 ? f2 : f3; Pb = b == 1 ? P1 : b == 2 ? P2 : P3
-            fac = (a != b && (_isnyq(fa, Pa) || _isnyq(fb, Pb))) ? 0.0 : g * ka * kb
-        end
-    end
     @inbounds x = X[i, j, k]
     TT = typeof(real(x))
-    @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * TT(fac), real(x) * TT(fac)) : x * TT(fac)
+    fac = TT(lowp ? _mfac(TT, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt) : _mfac(Float64, f1, f2, f3, P1, P2, P3, h, kind, a, b, coef, usef, ft, u0, du, nt))
+    @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * fac, real(x) * fac) : x * fac
 end
 @kernel function _unfold_k!(dest, @Const(Y), pad::Int, Q1::Int, Q2::Int, Q3::Int, alpha::Float64, init::Bool, @Const(t1), @Const(t2), @Const(t3))
     i, j, k = @index(Global, NTuple)                    # output cell (data region), P-grid index j_P = i - 1 + pad; t = w_P^(-j.p) tables over the data region
@@ -271,7 +262,8 @@ function _twid(w::KAWork, m, j0, p, P, sign)
 end
 "device bytes of the parity solve on grid P (two Q^3 complex buffers + the CUFFT work area ~ one buffer)"
 _par_bytes(T, P) = 3 * 2 * sizeof(T) * prod(P .÷ 2)
-const KA_PARITY = Ref(get(ENV, "DEEPDISP_KA_PARITY", "1") == "1")     # 0: grids beyond the budget go out of core through StreamFFT (round 1)
+const KA_PARITY = Ref{Union{Nothing,Bool}}(nothing)     # DEEPDISP_KA_PARITY=0: grids beyond the budget go out of core through StreamFFT (round 1)
+_parity() = (KA_PARITY[] === nothing && (KA_PARITY[] = get(ENV, "DEEPDISP_KA_PARITY", "1") == "1"); KA_PARITY[]::Bool)
 function _iso_par!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     be = w.backend; n = size(src); P = n .+ 2pad
     all(iseven, P) || error("_iso_par!: odd padded grid $P")
@@ -288,7 +280,7 @@ function _iso_par!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab
         @kprof w "par_fold" _launch!(_fold_k!, be, Q, Z, src, pad, n..., Q..., p1, p2, p3, wx, wy, wz, tf...)
         @kprof w "par_fft" (pf * Z)
         for (dest, kind, a, b, coef, alpha, acc) in outs
-            @kprof w "par_kmul" _launch!(_kmulp_k!, be, Q, Y, Z, P..., p1, p2, p3, kind, a, b, Float64(coef), h, usef, ft, u0, du, nt)
+            @kprof w "par_kmul" _launch!(_kmulp_k!, be, Q, Y, Z, P..., p1, p2, p3, kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult())
             @kprof w "par_fft" (pb * Y)
             @kprof w "par_unfold" _launch!(_unfold_k!, be, n, dest, Y, pad, Q..., Float64(alpha), first && !acc, tb...)
         end

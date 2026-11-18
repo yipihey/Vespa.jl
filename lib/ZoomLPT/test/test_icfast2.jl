@@ -66,3 +66,13 @@ end
     raw = randn(13, 11, 9); n = (9 - 4, 11 - 4, 13 - 4)
     @test ZL2._crop_permute(raw, n, 2) == permutedims(raw, (3, 2, 1))[3:end-2, 3:end-2, 3:end-2]
 end
+
+@testset "IC-fast 2: tophat_profile_binned == tophat_profile (round-off)" begin
+    Random.seed!(11); N = 200_000
+    q = randn(3, N) .* 3; d = randn(N); V = rand(N)
+    radii = exp.(range(log(0.05), log(12.0); length=120))
+    a = ZL2.tophat_profile(q, d, V, radii); b = ZL2.tophat_profile_binned(q, d, V, radii)
+    ok = .!isnan.(a)
+    @test isnan.(a) == isnan.(b)
+    @test maximum(abs.(a[ok] .- b[ok])) <= 1e-12 * maximum(abs.(a[ok]))
+end

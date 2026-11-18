@@ -109,6 +109,28 @@ function tophat_profile(qrel::AbstractMatrix, delta::AbstractVector, V::Abstract
     return y
 end
 
+"""
+    tophat_profile_binned(qrel, delta, V, radii) -> y
+
+`tophat_profile` without the global sort (IC-fast 2): every element's V and V delta are binned at the first radius >= its distance (threaded), the profile is the
+ratio of the cumulative sums.  Same quantity; the summation order differs (round-off, ~1e-16 relative).  `radii` must be increasing.
+"""
+function tophat_profile_binned(qrel::AbstractMatrix, delta::AbstractVector, V::AbstractVector, radii::AbstractVector)
+    nr = length(radii); N = size(qrel, 2); r = Float64.(radii)
+    nch = max(1, min(N, 4 * Threads.nthreads())); bv = [zeros(nr) for _ in 1:nch]; bd = [zeros(nr) for _ in 1:nch]
+    Threads.@threads for ch in 1:nch
+        lo = div((ch - 1) * N, nch) + 1; hi = div(ch * N, nch); a = bv[ch]; b = bd[ch]
+        @inbounds for e in lo:hi
+            se = sqrt(qrel[1, e]^2 + qrel[2, e]^2 + qrel[3, e]^2)
+            k = searchsortedfirst(r, se)
+            k <= nr || continue
+            a[k] += V[e]; b[k] += V[e] * delta[e]
+        end
+    end
+    cv = cumsum(sum(bv)); cd = cumsum(sum(bd))
+    return [cv[i] > 0 ? cd[i] / cv[i] : NaN for i in 1:nr]
+end
+
 "First crossing of `y` from ≥ τ to < τ (log-linear interpolation in r), starting at `rstart`; NaN if none (T4 `env_t4.jl`)."
 function crossing_radius(r::AbstractVector, y::AbstractVector, τ::Real; rstart::Real=first(r))
     i0 = findfirst(>=(rstart), r)
@@ -633,4 +655,31 @@ function merged_lattice_tiling(N::Int, h::Real, sfun, cfun, sizes::AbstractVecto
         rec!(M, I, J, K)
     end
     return blocks
+end
+
+"""
+    music_conv_fields(dir; backend, T = Float64, wait = true, shift = (0, 0, 0)) -> (; fields::Vector{MusicFields}, times)
+
+T = Float64 by default: the device convolution then reproduces MUSIC to 1e-11 (Float32: 1-2e-6 rms, the FFT round-off).
+
+IC-fast 2: the density hierarchies of a MUSIC noise dump (`[setup] noise_only = yes`, `noise_dump = dir`; DeepDisp.music_conv on `backend`, then MUSIC's
+coarsening / patch cut / normalisation on the host), one MusicFields per transfer function (tf1 = the run's transfer_file, tf2 = density_tf2_file), in the
+layout `read_music_generic` returns (Poisson grids, `:delta` only).
+"""
+function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0))
+    t0 = time()
+    r = DeepDisp.music_conv(dir; backend, T, wait)
+    t1 = time(); out = MusicFields[]; meta = r.meta
+    for t in 1:r.ntf
+        g = DeepDisp.music_conv_finish(meta, r.data[t])          # (consumes r.data[t]; levels are deleted as they are converted)
+        levs = MusicLevel[]
+        for l in meta.levelmin:meta.levelmax
+            p = meta.lev[l]; n = p.p_n; o = p.p_off
+            st = l == meta.levelmin ? (0, 0, 0) : ntuple(a -> 2 * (levs[end].start[a] + o[a]), 3)
+            push!(levs, MusicLevel(l, l == meta.levelmin ? (0, 0, 0) : o, st, n, Dict{Symbol,Array{Float64,3}}(:delta => _crop_permute(g[l], n, 0))))
+            delete!(g, l)
+        end
+        push!(out, MusicFields(meta.levelmin, meta.levelmax, meta.boxlength, 4, Tuple(shift), levs))
+    end
+    return (; fields=out, times=merge(r.times, Dict("finish" => time() - t1, "total" => time() - t0)))
 end

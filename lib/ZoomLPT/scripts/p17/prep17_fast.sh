@@ -10,7 +10,7 @@ export P16_LEVEL=$LEV P13_ZEND=15 P13_RF_KPC=32.8247 P13_NTIERS=$NT P13_RT_RL=33
 TGT=${P17_TARGET:-$D/prep_target.toml}
 pgrep -u tabel -x 'MUSIC|music_capi|class' > /dev/null && { echo "a MUSIC/class job is running"; exit 1; }
 nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && { echo "GPU busy"; exit 1; }
-[ "${P17_REUSE_MUSIC:-0}" = 1 ] || rm -f $W/music_inside/ic.hdf5.done $W/music_outside/ic.hdf5.done
+[ "${P17_REUSE_MUSIC:-0}" = 1 ] || { rm -f $W/music_inside/ic.hdf5.done $W/music_outside/ic.hdf5.done; [ -d $W/music_noise ] && find $W/music_noise -name "*.done" -delete; }
 T0=$(date +%s.%N)
 ( JULIA_CUDA_HARD_MEMORY_LIMIT=2GiB P13_STAGE=music numactl --cpunodebind=$MN --preferred=${MN%%,*} /usr/bin/time -v $HOME/.juliaup/bin/julia -t 16 --project=../p10 prepare17.jl $W $TGT > $W/stage_music.out 2>&1; echo "===== EXIT $? =====" >> $W/stage_music.out ) &
 MPID=$!

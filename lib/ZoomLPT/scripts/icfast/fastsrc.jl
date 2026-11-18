@@ -101,7 +101,7 @@ function tiered_geometry(m1; q_ref, origin, rin::AbstractDict, smax::Real=Inf)
                 end
             end
         end
-        sel = reduce(vcat, per; init=Int[]); ne = length(sel)
+        sel = reduce(vcat, per); ne = length(sel)            # (no init: the specialised vcat; with init it is a quadratic fold)
         qm = Matrix{Float64}(undef, 3, ne)
         Threads.@threads for e in 1:ne
             q = sel[e] - 1; i = q % n[1] + 1; j = (q ÷ n[1]) % n[2] + 1; k = q ÷ (n[1] * n[2]) + 1

@@ -1,0 +1,250 @@
+# musicconv.jl — IC-fast 2 (docs/zoomlpt/reports/IC_fast2.md): MUSIC's density hierarchy (GenerateDensityHierarchy + coarsen_density +
+# normalize_density of the density_only branch, PANPHASIA, Fourier splicing) computed on the device from MUSIC's per-level white noise.
+# Included inside `module DeepDisp` (KernelAbstractions helpers).  MUSIC (music2-deep-fast, `[setup] noise_only = yes, noise_dump = <dir>`)
+# writes meta.txt (both grid structures), tf1.bin / tf2.bin (the convolution kernels T(k) = sqrt(pnorm) k^(n_s/2) T_tf(k), uniform in log k)
+# and noise_LXX.bin (+ .done) level by level, as PANPHASIA produces them; this code convolves each level as soon as its noise exists, for
+# every transfer function at once (one noise upload and one forward FFT per level).
+#
+# Per level (MUSIC densities.cc / convolution_kernel.cc, same order of operations):
+#   y = IFFT[ FFT(noise) T(kfac |k|) fftnorm ], DC = 0  (fftnorm = (2pi)^1.5 / sqrt(lx ly lz) / sqrt(nx ny nz), unnormalised FFTs, dc_fix = yes)
+#   fft_interpolate(coarse, fine): fine spectrum blended with 8 e^(-i pi/2 (k/nc)) x the coarse spectrum of the overlapping coarse block,
+#     weight prod_a Meyer(k_a, nc_a/4); IFFT / (nx ny nz)
+#   the unpadded interior is the level's TF-grid data; the padded grid is the next level's coarse grid.
+# Then on the host (Float64, deterministic): restriction of the finest level onto lmax-1 (2x2x2 means), cut_patch to the Poisson grid with
+# the coarse-mean correction (ascending levels), the top-grid mean subtracted from the top grid, then from every level.
+# Device arithmetic: Float32 FFTs and fields (CUDA), Float64 multipliers/blend weights; CPU backend with Float64 arrays = the parity oracle.
+
+"meta.txt of a MUSIC noise dump"
+function noise_meta(dir)
+    lines = readlines(joinpath(dir, "meta.txt"))
+    kv = Dict{String,String}()
+    lev = Dict{Int,Any}()
+    for l in lines
+        startswith(l, "#") && continue
+        t = split(l)
+        if t[1] == "L"
+            v = parse.(Int, t[2:end]); L_ = v[1]
+            lev[L_] = (; tf_off=Tuple(v[2:4]), tf_abs=Tuple(v[5:7]), tf_n=Tuple(v[8:10]), p_off=Tuple(v[11:13]), p_abs=Tuple(v[14:16]), p_n=Tuple(v[17:19]))
+        else
+            kv[t[1]] = t[2]
+        end
+    end
+    return (; levelmin=parse(Int, kv["levelmin"]), levelmax=parse(Int, kv["levelmax"]), boxlength=parse(Float64, kv["boxlength"]), margin=parse(Int, kv["margin"]), lev)
+end
+
+"kernel table (log kmin, log kmax, n; T values) -> (u0, du, logT) for linear interpolation of log T in log k"
+function read_tf_table(path)
+    io = open(path, "r"); hd = Vector{Float64}(undef, 3); read!(io, hd); n = Int(hd[3])
+    t = Vector{Float64}(undef, n); read!(io, t); close(io)
+    all(>(0), t) || error("read_tf_table: non-positive kernel values in $path")
+    return (; u0=hd[1], du=(hd[2] - hd[1]) / (n - 1), lt=log.(t), n)
+end
+
+@inline function _tk_interp(lt, u0, du, n, k)
+    u = (log(k) - u0) / du
+    u <= 0 && return exp(@inbounds lt[1])
+    u >= n - 1 && return exp(@inbounds lt[n])
+    i0 = unsafe_trunc(Int, u); t = u - i0
+    return exp(@inbounds (1 - t) * lt[i0+1] + t * lt[i0+2])
+end
+
+# Y = X * T(kfac |k|) * fftnorm on the r2c half spectrum of an (n1, n2, n3) grid; |k| from the signed integer indices (MUSIC: kz >= 0 half axis is the FIRST
+# Julia axis here: Julia's rfft halves axis 1, MUSIC's r2c halves its last (z) axis; the noise arrives in C order, i.e. Julia axes (z, y, x))
+@kernel function _conv_k!(Y, @Const(X), n1::Int, n2::Int, n3::Int, kfac::Float64, fftnorm::Float64, @Const(lt), u0::Float64, du::Float64, nt::Int)
+    i, j, k = @index(Global, NTuple)
+    f1 = i - 1; f2 = j - 1 > n2 ÷ 2 ? j - 1 - n2 : j - 1; f3 = k - 1 > n3 ÷ 2 ? k - 1 - n3 : k - 1
+    kv = sqrt(Float64(f3) * f3 + Float64(f2) * f2 + Float64(f1) * f1)          # MUSIC: sqrt(kx^2 + ky^2 + kz^2), x = Julia axis 3
+    fac = (i == 1 && j == 1 && k == 1) ? 0.0 : _tk_interp(lt, u0, du, nt, kfac * kv) * fftnorm
+    TT = typeof(real(X[1]))
+    @inbounds Y[i, j, k] = X[i, j, k] * TT(fac)
+end
+
+@inline function _meyer(k, kmax)
+    x = abs(k) / kmax * 2π
+    x < 2π / 3 && return 1.0
+    x < 4π / 3 && return cos(0.5π * clamp(3x / (2π) - 1, 0.0, 1.0))
+    return 0.0
+end
+# fine half spectrum (n1 = nz_f/2+1 along the halved Julia axis 1 = MUSIC z): blend with 8 e^{i phase} x coarse (half spectrum of the (nc1..3) block)
+@kernel function _splice_k!(F, @Const(C), nf1::Int, nf2::Int, nf3::Int, nc1::Int, nc2::Int, nc3::Int)
+    i, j, k = @index(Global, NTuple)
+    # signed fine frequencies (Julia axis 1 = z half axis, 2 = y, 3 = x)
+    fz = i - 1; fy = j - 1 > nf2 ÷ 2 ? j - 1 - nf2 : j - 1; fx = k - 1 > nf3 ÷ 2 ? k - 1 - nf3 : k - 1
+    # coarse modes visited by MUSIC: kz in 0..nc/2, ky, kx in (-nc/2, nc/2] (i <= nc/2 positive)
+    inz = fz <= nc1 ÷ 2; iny = (fy <= nc2 ÷ 2) & (fy > -(nc2 ÷ 2)) | (fy == nc2 ÷ 2); inx = (fx <= nc3 ÷ 2) & (fx > -(nc3 ÷ 2)) | (fx == nc3 ÷ 2)
+    if inz & iny & inx
+        b = _meyer(Float64(fx), Float64(nc3 ÷ 4)) * _meyer(Float64(fy), Float64(nc2 ÷ 4)) * _meyer(Float64(fz), Float64(nc1 ÷ 4))     # MUSIC: nxc / 4 is an int division
+        if b > 0
+            ci = fz + 1; cj = fy >= 0 ? fy + 1 : fy + nc2 + 1; ck = fx >= 0 ? fx + 1 : fx + nc3 + 1
+            ph = -0.5π * (fx / nc3 + fy / nc2 + fz / nc1)
+            @inbounds c = C[ci, cj, ck]
+            cr = (Float64(real(c)) * cos(ph) - Float64(imag(c)) * sin(ph)) * 8; cim = (Float64(real(c)) * sin(ph) + Float64(imag(c)) * cos(ph)) * 8
+            @inbounds f = F[i, j, k]
+            TT = typeof(real(f))
+            @inbounds F[i, j, k] = Complex{TT}((1 - b) * Float64(real(f)) + b * cr, (1 - b) * Float64(imag(f)) + b * cim)
+        end
+    end
+end
+@kernel function _scale_k!(A, s::Float64)
+    i = @index(Global, Linear)
+    @inbounds A[i] = eltype(A)(Float64(A[i]) * s)
+end
+@kernel function _cblock_k!(dst, @Const(src), o1::Int, o2::Int, o3::Int)
+    i, j, k = @index(Global, NTuple)
+    @inbounds dst[i, j, k] = src[i+o1, j+o2, k+o3]
+end
+
+"read a noise dump level (C order [x][y][z_p], Float64) as a Julia (nz, ny, nx) Array{T} (the r2c padding dropped)"
+function _read_noise(dir, l, n::NTuple{3,Int}, ::Type{T}) where {T}
+    nzp = 2 * (n[3] ÷ 2 + 1)
+    raw = Array{Float64,3}(undef, nzp, n[2], n[1])
+    open(io -> read!(io, raw), joinpath(dir, @sprintf("noise_L%02d.bin", l)))
+    out = Array{T,3}(undef, n[3], n[2], n[1])
+    Threads.@threads for x in 1:n[1]
+        @inbounds for y in 1:n[2], z in 1:n[3]; out[z, y, x] = T(raw[z, y, x]); end
+    end
+    return out
+end
+function _wait_file(f; timeout=4 * 3600, poll=0.5)
+    t0 = time()
+    while !isfile(f)
+        time() - t0 > timeout && error("musicconv: timeout waiting for $f")
+        sleep(poll)
+    end
+end
+
+"""
+    music_conv(dir; backend, T=Float32, tfs=["tf1.bin", "tf2.bin" (if present)], wait=true) -> (; meta, data, times)
+
+The density hierarchies (one per transfer function) from MUSIC's noise dump: `data[t][l]` = the level-l density on the MUSIC TF grid (host Float64,
+Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
+`.done` file (MUSIC still running).
+"""
+function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true)
+    wait && _wait_file(joinpath(dir, "meta.done"))
+    meta = noise_meta(dir)
+    tfiles = tfs === nothing ? filter(f -> isfile(joinpath(dir, f)), ["tf1.bin", "tf2.bin"]) : tfs
+    tabs = [read_tf_table(joinpath(dir, f)) for f in tfiles]; nT = length(tabs)
+    w = KAWork(backend, T)
+    dlt = [_dev(w, tb.lt) for tb in tabs]
+    L = meta.boxlength; lmin = meta.levelmin; m = meta.margin
+    data = [Dict{Int,Array{Float64,3}}() for _ in 1:nT]
+    coarse = Any[nothing for _ in 1:nT]; coarse_n = nothing
+    times = Dict{String,Float64}()
+    tadd(k, t0) = (times[k] = get(times, k, 0.0) + time() - t0)
+    for l in lmin:meta.levelmax
+        lv = meta.lev[l]
+        np = l == lmin ? lv.tf_n : lv.tf_n .+ 2m                       # padded patch (MUSIC x, y, z)
+        t0 = time(); wait && _wait_file(joinpath(dir, @sprintf("noise_L%02d.bin.done", l))); tadd("wait_noise", t0)
+        t0 = time(); h = _read_noise(dir, l, np, T); tadd("read_noise", t0)
+        t0 = time()
+        jn = (np[3], np[2], np[1])                                        # Julia axes (z, y, x)
+        x = _dev(w, h); h = nothing
+        X = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); pf = plan_rfft(x); mul!(X, pf, x)
+        Y = similar(X); pb = plan_brfft(Y, jn[1])
+        lx = ntuple(d -> np[d] / 2.0^l * L, 3)
+        kfac = 2π / lx[1]
+        fftnorm = (2π)^1.5 / sqrt(lx[1] * lx[2] * lx[3]) / sqrt(Float64(np[1]) * np[2] * np[3])
+        for t in 1:nT
+            tb = tabs[t]
+            _launch!(_conv_k!, backend, size(X), Y, X, jn..., kfac, fftnorm, dlt[t], tb.u0, tb.du, tb.n)
+            y = similar(x); mul!(y, pb, Y)                                 # convolved padded patch (unnormalised c2r, as FFTW in MUSIC)
+            if l > lmin
+                # fft_interpolate(coarse, fine, margin, from_basegrid = (l == lmin + 1)): the coarse block under the padded fine patch
+                o = l == lmin + 1 ? lv.tf_off .- m ÷ 2 : lv.tf_off .+ m ÷ 2           # MUSIC x, y, z offsets into the coarse (padded) grid
+                nc = np .÷ 2; jc = (nc[3], nc[2], nc[1])
+                cb = KA.allocate(backend, T, jc...)
+                _launch!(_cblock_k!, backend, jc, cb, coarse[t], o[3], o[2], o[1])
+                C = KA.allocate(backend, Complex{T}, jc[1] ÷ 2 + 1, jc[2], jc[3]); mul!(C, plan_rfft(cb), cb); _free!(cb)
+                F = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); mul!(F, pf, y)
+                _launch!(_splice_k!, backend, size(F), F, C, jn..., jc...)
+                _free!(C)
+                mul!(y, pb, F); _free!(F)
+                _launch!(_scale_k!, backend, length(y), y, 1.0 / (Float64(np[1]) * np[2] * np[3]))
+            end
+            # level data on the TF grid: the interior (margin m) of the padded patch; the top grid is the whole periodic box
+            if l == lmin
+                data[t][l] = Array{Float64,3}(Array(y))
+            else
+                ji = (lv.tf_n[3], lv.tf_n[2], lv.tf_n[1]); yi = KA.allocate(backend, T, ji...)
+                _launch!(_cblock_k!, backend, ji, yi, y, m, m, m)
+                data[t][l] = Array{Float64,3}(Array(yi)); _free!(yi)
+            end
+            coarse[t] === nothing || _free!(coarse[t]); coarse[t] = y
+        end
+        _free!(x); _free!(X); _free!(Y)
+        tadd("device", t0)
+    end
+    foreach(c -> c === nothing || _free!(c), coarse); foreach(_free!, dlt)
+    return (; meta, data, times, ntf=nT)
+end
+
+"""
+    music_conv_finish(meta, d::Dict{Int,Array}) -> Dict{Int,Array{Float64,3}}
+
+MUSIC's coarsen_density(rh_Poisson, f, false, true) + normalize_density on one hierarchy (TF grids, Julia (z, y, x) order) -> the Poisson-grid levels.
+"""
+function music_conv_finish(meta, d)
+    lmin = meta.levelmin; lmax = meta.levelmax; lev = meta.lev
+    g = d                                                                # (consumed: the TF-grid arrays are modified / replaced in place)
+    off = Dict(l => lev[l].tf_off for l in lmin:lmax)                  # current relative offsets (MUSIC x, y, z) of level l in its parent
+    absf = Dict(l => lev[l].tf_abs for l in lmin:lmax)
+    # restrict the finest level onto lmax - 1 (mg_straight: 0.125 x the 8 children, MUSIC's summation order)
+    let v = g[lmax], V = g[lmax-1], o = off[lmax], n = size(v)          # n = (nz, ny, nx)
+        Threads.@threads for i in 0:n[3]÷2-1
+            i2 = 2i
+            @inbounds for j in 0:n[2]÷2-1, k in 0:n[1]÷2-1
+                j2 = 2j; k2 = 2k
+                vv(a, b, c) = v[c+1, b+1, a+1]
+                V[k+o[3]+1, j+o[2]+1, i+o[1]+1] = 0.125 * (vv(i2 + 1, j2, k2) + vv(i2, j2 + 1, k2) + vv(i2, j2, k2 + 1) + vv(i2 + 1, j2 + 1, k2) +
+                                                         vv(i2 + 1, j2, k2 + 1) + vv(i2 + 1, j2 + 1, k2 + 1) + vv(i2, j2 + 1, k2 + 1) + vv(i2, j2, k2))
+            end
+        end
+    end
+    # cut_patch (ascending), enforce_coarse_mean = true (PANPHASIA: no Fourier coarsening)
+    for l in lmin+1:lmax
+        p = lev[l]
+        (p.p_abs == absf[l] && p.p_n == p.tf_n) && continue
+        dx = p.p_abs .- absf[l]; all(iseven, dx) || error("cut_patch: odd shift")
+        nx = p.p_n
+        old = g[l]
+        new = Array{Float64,3}(undef, nx[3], nx[2], nx[1])
+        part = zeros(nx[1])
+        Threads.@threads for i in 1:nx[1]
+            s = 0.0
+            @inbounds for j in 1:nx[2], k in 1:nx[3]
+                v = old[k+dx[3], j+dx[2], i+dx[1]]; new[k, j, i] = v; s += v
+            end
+            part[i] = s
+        end
+        finesum = 0.0; for i in 1:nx[1]; finesum += part[i]; end
+        g[l] = new
+        absf[l] = absf[l] .+ dx
+        off[l] = off[l] .+ dx .÷ 2
+        l < lmax && (off[l+1] = off[l+1] .- dx)
+        o = off[l]; V = g[l-1]
+        cpart = zeros(nx[1] ÷ 2)
+        Threads.@threads for i in 0:nx[1]÷2-1
+            s = 0.0
+            @inbounds for j in 0:nx[2]÷2-1, k in 0:nx[3]÷2-1; s += V[k+o[3]+1, j+o[2]+1, i+o[1]+1]; end
+            cpart[i+1] = s
+        end
+        coarsesum = 0.0; for s in cpart; coarsesum += s; end
+        coarsesum /= (nx[1] ÷ 2) * (nx[2] ÷ 2) * (nx[3] ÷ 2); finesum /= prod(nx)
+        _tadd!(new, coarsesum - finesum)
+        off[l] == p.p_off || error("cut_patch: level $l offset $(off[l]) != Poisson $(p.p_off)")
+    end
+    # normalize_levelmin_density, then normalize_density (top-grid mean, per-plane partial sums in order)
+    topmean(A) = (n = size(A); s = 0.0; part = zeros(n[3]); Threads.@threads for x in 1:n[3]; q = 0.0; @inbounds for y in 1:n[2], z in 1:n[1]; q += A[z, y, x]; end; part[x] = q; end; (for q in part; s += q; end); s / length(A))
+    _tadd!(g[lmin], -topmean(g[lmin]))
+    s = topmean(g[lmin])
+    for l in lmin:lmax; _tadd!(g[l], -s); end
+    return g
+end
+"A .+= c, threaded over the last axis (A .-= s in MUSIC: x - s == x + (-s) exactly)"
+function _tadd!(A::Array{Float64,3}, c::Float64)
+    Threads.@threads for k in axes(A, 3)
+        @inbounds for j in axes(A, 2), i in axes(A, 1); A[i, j, k] += c; end
+    end
+    return A
+end

@@ -1757,7 +1757,8 @@ end
 # usually share the base mesh cell (the finest ~12 levels of the inner set fall into a few cells of the 48^3/144^3 image mesh): the 64 weights are then
 # summed across the warp (shuffles) and one lane does the 64 atomics instead of 32 x 64 contended ones.  Otherwise per-lane atomics as `k_nest_dep!`.
 # Same per-element products; only the Float32 summation order of the mesh values changes (the atomics' order is already run-dependent).
-const NEST_DEP_WARP = Ref(get(ENV, "ZOOMLPT_NEST_DEP_WARP", "1") == "1")
+const NEST_DEP_WARP = Ref{Union{Nothing,Bool}}(nothing)     # read at run time (ZOOMLPT_NEST_DEP_WARP=0: the per-element atomics)
+_depwarp() = (NEST_DEP_WARP[] === nothing && (NEST_DEP_WARP[] = get(ENV, "ZOOMLPT_NEST_DEP_WARP", "1") == "1"); NEST_DEP_WARP[]::Bool)
 function k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     j = _tid()
     valid = j <= n
@@ -1798,7 +1799,7 @@ function k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fa
 end
 function _nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     n > 0 || return nothing
-    if NEST_DEP_WARP[]
+    if _depwarp()
         @cuda threads = 256 blocks = cld(n, 256) k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     else
         @cuda threads = 256 blocks = cld(n, 256) k_nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)

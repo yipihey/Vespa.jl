@@ -27,11 +27,16 @@ include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DI
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
 const FAST = get(ENV, "IC_FAST", "1") == "1"; const GEO = FAST && get(ENV, "P17_GEO", "1") == "1";   # IC-fast 2: shared tier geometry + device gather (P17_GEO=0: round-1 tiered_sources)
   const CACHE = get(ENV, "P17_CACHE", FAST ? "0" : "1") == "1"; const PADMODE = get(ENV, "P17_PADMODE", "global")
-const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", "/zpool/nvme/data/tabel_scratch/icfast/build-music2/MUSIC")     # music2-deep-fast 695ebec (round 1: icfast/build-music)
+const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", "/zpool/nvme/data/tabel_scratch/icfast/build-music2-aocl/MUSIC")     # music2-deep-fast, tools/vespa/build_icfast2.sh (one FFTW, RPATH); round 1: icfast/build-music
 # IC-fast 2: ONE MUSIC run writes both density hierarchies (same PANPHASIA noise, the outside transfer function as density_tf2_file; bit-identical to two runs).
 # P17_MUSIC_COMBINED=0: two runs as round 1.  With the combined run, stage `all` started while stage `music` is still running WAITS for `<dir>/ic.hdf5.done`
 # (prep17_fast.sh starts both: the GPU stage reads the inside hierarchy as soon as it is written, while MUSIC convolves the outside one).
 const COMBINED = FAST && get(ENV, "P17_MUSIC_COMBINED", "1") == "1"
+# IC-fast 2: MUSIC only generates the PANPHASIA white noise (noise_only, dumped level by level to music_noise/), the GPU stage convolves it with both transfer
+# functions on the device as it arrives (ZoomLPT.music_conv_fields, Float64 device arithmetic: = MUSIC's density to 1e-11).  P17_MUSIC_CONV=0: MUSIC writes the
+# densities (combined run, round-2 a).
+const CONV = COMBINED && get(ENV, "P17_MUSIC_CONV", "1") == "1"
+const OUT_CONV = Ref{Any}(nothing)
 # BLAS threads: 16 BLAS threads on the 8 cores of the --cpunodebind=6 binding made every new harmonic design matrix take 80-120 s instead of 1.6 s (IC_fast.md §2): 4 on the fast path
 FFTW.set_num_threads(1); LinearAlgebra.BLAS.set_num_threads(parse(Int, get(ENV, "P17_BLAS_THREADS", get(ENV, "IC_FAST", "1") == "1" ? "4" : "16")))
 wd = ARGS[1]; mkpath(wd); mkpath(joinpath(wd, "cache")); tgt = TOML.parsefile(ARGS[2])
@@ -100,8 +105,8 @@ cfg_fp() = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s lmin=%d tf=%s", pad, lmax, 
 # long-wave content (the low-k tails of the finer PANPHASIA levels through the filtered transfer function; IC_fast.md §3), so truncating changes the outside field at ~1 %.
 LCUT = haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax
 FAST && LCUT < lmax && lg(@sprintf("IC-fast: OUTSIDE TRUNCATED at level %d of %d (P17_LCUT; approximation: changes the outside field at the %% level)", LCUT, lmax))
-function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=16)
-    wd_ = dirname(conf); out = joinpath(wd_, "ic.hdf5")
+function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=16, out=joinpath(dirname(conf), "ic.hdf5"))
+    wd_ = dirname(conf)
     while music_busy(); @info "MUSIC/CLASS busy, waiting"; sleep(30); end
     p = run(pipeline(setenv(Cmd(`$exe $conf`; dir=wd_), merge(ENV, Dict("OMP_NUM_THREADS" => string(threads)))), stdout=joinpath(wd_, "stdout.txt"), stderr=joinpath(wd_, "stderr.txt")); wait=false)
     t0 = time(); while process_running(p) && time() - t0 < timeout; sleep(2); end
@@ -109,8 +114,26 @@ function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=16)
     isfile(out) || error("MUSIC failed; see $wd_/stderr.txt and stdout.txt")
     out
 end
-music_fpstr(name) = cfg_fp() * (FAST ? " fast=density_only" * (name == "outside" ? " lcut=$LCUT" : "") : "")
+music_fpstr(name) = cfg_fp() * (FAST ? " fast=density_only" * (name == "outside" ? " lcut=$LCUT" : "") : "") * (name == "noise" ? " noise_only tf2=$(repr(s8_out))" : "")
 "the combined MUSIC run (stage music): both hierarchies from one PANPHASIA evaluation; writes the layout fingerprints and the outside log copy at the end"
+function music_noise()
+    d = joinpath(wd, "music_inside"); dn = joinpath(wd, "music_noise"); mkpath(dn)
+    fpn = joinpath(dn, "layout.txt")
+    fresh = isfile(fpn) && read(fpn, String) == music_fpstr("noise") && isfile(joinpath(dn, "noise.done"))
+    t0 = time()
+    if !fresh
+        for f in readdir(dn); rm(joinpath(dn, f); force=true); end
+        conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf=tf_in, sigma8=s8_in)
+        txt = read(conf, String)
+        LCUT < lmax && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
+        add = "density_only = yes\nnoise_only = yes\nnoise_dump = $(dn)\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" *
+              (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
+        write(conf, replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add)))
+        run_music_fast(conf; out=joinpath(dn, "noise.done"))
+    end
+    write(fpn, music_fpstr("noise"))
+    lg(@sprintf("MUSIC noise only (PANPHASIA, both transfer-function tables) %.1f s%s", time() - t0, fresh ? " (cached)" : ""))
+end
 function music_combined()
     d_in = joinpath(wd, "music_inside"); d_out = joinpath(wd, "music_outside"); mkpath(d_out)
     fresh = all(nm -> (fp = joinpath(wd, "music_" * nm, "layout.txt"); isfile(fp) && read(fp, String) == music_fpstr(nm) && isfile(joinpath(wd, "music_" * nm, "ic.hdf5.done"))), ("inside", "outside"))
@@ -146,7 +169,27 @@ function music_job(name, tf, s8)
     d = isempty(ext) ? joinpath(wd, "music_" * name) : ext
     fpstr = music_fpstr(name)
     fp = joinpath(d, "layout.txt"); stale = isempty(ext) && !(isfile(fp) && read(fp, String) == fpstr); t0 = time()
-    if COMBINED && isempty(ext)
+    if CONV && isempty(ext)
+        stale = false; out = ""
+        if name == "inside"
+            dn = joinpath(wd, "music_noise"); f = joinpath(dn, "meta.done"); tw = time()
+            while !isfile(f)
+                time() - tw > 4 * 3600 && error("timeout waiting for $f")
+                (time() - tw > 600 && !music_busy()) && error("no $f and no MUSIC running (run the music stage first)")
+                sleep(1)
+            end
+            lg(@sprintf("  noise dump started after %.1f s; device convolution as the levels arrive", time() - tw))
+            sh = ZL.music_domain_shift(joinpath(d, "music.conf_log.txt"))
+            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh)
+            lg("  music_conv: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", "))
+            OUT_CONV[] = r.fields[2]; m = r.fields[1]
+        else
+            m = OUT_CONV[]; OUT_CONV[] = nothing; d = joinpath(wd, "music_inside")
+        end
+        lg(@sprintf("MUSIC %-8s %.1f s (device convolution of the noise dump)", name, time() - t0))
+        D_ = ZL.music_dplus_start(joinpath(d, "music.conf_log.txt")); abs(D_ / Din - 1) < 2e-4 || error("D+ mismatch $D_ vs $Din")
+        return m
+    elseif COMBINED && isempty(ext)
         wait_done(d); stale = false
         out = joinpath(d, "ic.hdf5")
         name == "outside" && !isfile(joinpath(d, "music.conf_log.txt")) && (cp(joinpath(wd, "music_inside", "music.conf_log.txt"), joinpath(d, "music.conf_log.txt"); force=true))
@@ -170,6 +213,7 @@ function music_job(name, tf, s8)
     D_ = ZL.music_dplus_start(joinpath(d, "music.conf_log.txt")); abs(D_ / Din - 1) < 2e-4 || error("D+ mismatch $D_ vs $Din")
     return m
 end
+if stage == "music" && CONV; tic("music_noise"); music_noise(); toc("music_noise"); write_timing(); lg("stage music done"); exit(0); end
 if stage == "music" && COMBINED; tic("music_combined"); music_combined(); toc("music_combined"); write_timing(); lg("stage music done"); exit(0); end
 tic("music_inside"); in1 = music_job("inside", tf_in, s8_in); toc("music_inside")
 if stage == "music"; tic("music_outside"); music_job("outside", tf_out, s8_out); toc("music_outside"); lg("stage music done"); exit(0); end
@@ -194,7 +238,7 @@ else
 end
 toc("rtau")
 tic("rtau_profile"); radii = exp.(range(log(2 * dxf), log(30 * R_T0), length=300))
-dbar = ZL.tophat_profile(src0.qrel, src0.delta, src0.V, radii)
+dbar = GEO ? ZL.tophat_profile_binned(src0.qrel, src0.delta, src0.V, radii) : ZL.tophat_profile(src0.qrel, src0.delta, src0.V, radii)
 Dr = [Dend_k(2.5 / r) for r in radii]                       # D_eff(k = 2.5/r, z_end) in the same normalisation as Dtau
 y = Dr .* dbar; yN = Dtau .* dbar                           # scale-matched (used) and fine-Nyquist (the P12/P13b convention; logged only)
 function last_crossing(r, y, tau; rmax)                      # outermost downward crossing y: >= tau -> < tau with r <= rmax; NaN if none
