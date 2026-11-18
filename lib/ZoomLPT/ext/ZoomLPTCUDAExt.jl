@@ -1623,15 +1623,18 @@ end
 
 function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, wF::Vector{Float64})
     src = NS.src; n = length(ids)
-    q = Matrix{Float64}(undef, n, 3); A = similar(q); B = zeros(n, 3)
+    # IC-fast 3: the Float32 hi/lo split, A, B and W formed in the threaded loop (the same per-element conversions as Float32.(q), Float32.(q .- Float64.(Qh)), ...)
+    Qh = Matrix{Float32}(undef, n, 3); Ql = similar(Qh); A32 = similar(Qh); B32 = zeros(Float32, n, 3); W = Vector{Float32}(undef, n)
     bm = src.bulk .- NS.mean_psi                  # P6b: the small difference (target bulk ψ − frame mean) is formed first, never (ψ + bulk) − mean
     Threads.@threads for a in 1:n          # IC-fast 2: threaded (1.6e8 inner + 1.0e8 remainder elements at level 27)
         e = ids[a]
         @inbounds for c in 1:3
-            q[a, c] = src.qrel[c, e]
-            A[a, c] = src.psi[1][c, e] + bm[c, 1]
-            src.order >= 2 && (B[a, c] = src.psi[2][c, e] + bm[c, 2])
+            q = src.qrel[c, e]; qh = Float32(q)
+            Qh[a, c] = qh; Ql[a, c] = Float32(q - Float64(qh))
+            A32[a, c] = Float32(src.psi[1][c, e] + bm[c, 1])
+            src.order >= 2 && (B32[a, c] = Float32(src.psi[2][c, e] + bm[c, 2]))
         end
+        @inbounds W[a] = Float32(src.V[e] * wvec[a])
     end
     src.order <= 2 || NS.law !== nothing || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂); orders 3.. only with a growth law (P7a)")
     Cs = CuMatrix{Float32}[]
@@ -1640,9 +1643,7 @@ function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, 
         Threads.@threads for a in 1:n; e = ids[a]; @inbounds for c in 1:3; Co[a, c] = src.psi[o][c, e] + bm[c, o]; end; end
         push!(Cs, CuArray(Float32.(Co)))
     end
-    Qh = Float32.(q); Ql = Float32.(q .- Float64.(Qh))
-    W = Float32.(src.V[ids] .* wvec)
-    return NestSet(n, CuArray(Qh), CuArray(Ql), CuArray(Float32.(A)), CuArray(Float32.(B)), Cs, CuArray(W), CuArray(Float32.(wF)), CUDA.zeros(Float32, n, 3))
+    return NestSet(n, CuArray(Qh), CuArray(Ql), CuArray(A32), CuArray(B32), Cs, CuArray(W), CuArray(Float32.(wF)), CUDA.zeros(Float32, n, 3))
 end
 _nest_free!(s::NestSet) = (for a in (s.Qh, s.Ql, s.A, s.B, s.W, s.wF, s.X, s.C...); CUDA.unsafe_free!(a); end)
 
@@ -1742,6 +1743,97 @@ function k_nest_direct!(partial, n, chunk, X, W, invrho, lmax, stride, ca, cb, f
     return nothing
 end
 
+# IC-fast 3: the same direct sum with the Kahan accumulators in REGISTERS (l unrolled at compile time, one kernel per l_max) instead of 4 x 33 x 32
+# shared arrays per warp: shared memory (17 KB per one-warp block) held the A6000 at ~5 warps per SM on a dependent recurrence chain.  NW warps per block,
+# warp w of block b sums chunk (b - 1) NW + w exactly as `k_nest_direct!` sums its block's chunk (same chunk boundaries, same element order, same per-lane
+# arithmetic: the l = m and l = m + 1 terms and the l >= m + 2 recurrence are evaluated branch-free and selected, inactive slots keep their value), so the
+# per-chunk partials, and the host Float64 sum over chunks, are those of `k_nest_direct!`.
+const NEST_DIRECT_REG = Ref{Union{Nothing,Bool}}(nothing)     # ZOOMLPT_NEST_DIRECT_REG=0: the round-2 shared-memory kernel
+_directreg() = (NEST_DIRECT_REG[] === nothing && (NEST_DIRECT_REG[] = get(ENV, "ZOOMLPT_NEST_DIRECT_REG", "1") == "1"); NEST_DIRECT_REG[]::Bool)
+const _NW_DIRECT = 4
+for LM in 0:31
+    accs = [Symbol("aC", l) for l in 0:LM]; cmpc = [Symbol("cC", l) for l in 0:LM]; accs2 = [Symbol("aS", l) for l in 0:LM]; cmps2 = [Symbol("cS", l) for l in 0:LM]
+    init = Expr(:block, [:($(x) = 0f0) for x in vcat(accs, cmpc, accs2, cmps2)]...)
+    body = Expr(:block)
+    for l in 0:LM
+        aC, cC, aS, cS = accs[l+1], cmpc[l+1], accs2[l+1], cmps2[l+1]
+        push!(body.args, quote
+            is0 = $l == m; is1 = $l == m + 1; is2 = $l >= m + 2
+            ii_ = li($l, m)
+            a_ = @inbounds(ca[ii_]) * sinv; b_ = @inbounds(cb[ii_]) * sinv
+            nc = a_ * z * pc1 - b_ * pc2
+            ns = a_ * z * ps1 - b_ * ps2
+            vC = is0 ? w * c : is1 ? w * v1c : w * nc
+            vS = is0 ? w * sn : is1 ? w * v1s : w * ns
+            actC = is0 | is1 | is2; actS = actC & (m > 0)
+            y = vC - $cC; tt = $aC + y; cn = (tt - $aC) - y
+            $aC = actC ? tt : $aC; $cC = actC ? cn : $cC
+            y = vS - $cS; tt = $aS + y; cn = (tt - $aS) - y
+            $aS = actS ? tt : $aS; $cS = actS ? cn : $cS
+            npc2 = is1 ? c : is2 ? pc1 : pc2; npc1 = is1 ? v1c : is2 ? nc : pc1
+            nps2 = is1 ? sn : is2 ? ps1 : ps2; nps1 = is1 ? v1s : is2 ? ns : ps1
+            pc2 = npc2; pc1 = npc1; ps2 = nps2; ps1 = nps1
+        end)
+    end
+    outw = Expr(:block)
+    for l in 0:LM
+        push!(outw.args, quote
+            if m <= $l
+                @inbounds partial[li($l, m), ch] = $(accs[l+1])
+                m > 0 && (@inbounds partial[li($l, -m), ch] = $(accs2[l+1]))
+            end
+        end)
+    end
+    @eval function k_nest_direct_reg!(::Val{$LM}, partial, n, chunk, nchunk, X, W, invrho, ca, cb, fm, km)
+        lane = (threadIdx().x - 1) % 32; wid = (threadIdx().x - 1) ÷ 32
+        ch = (blockIdx().x - 1) * $_NW_DIRECT + wid + 1
+        sx = CuStaticSharedArray(Float32, 32 * $_NW_DIRECT); sy = CuStaticSharedArray(Float32, 32 * $_NW_DIRECT)
+        sz = CuStaticSharedArray(Float32, 32 * $_NW_DIRECT); sw = CuStaticSharedArray(Float32, 32 * $_NW_DIRECT)
+        sb = wid * 32
+        m = lane
+        $init
+        start = (ch - 1) * chunk
+        stop = ch <= nchunk ? min(n, start + chunk) : start
+        ntile = cld(max(stop - start, 0), 32)
+        for tile in 0:ntile-1
+            idx = start + tile * 32 + lane + 1
+            @inbounds if idx <= stop
+                sx[sb+lane+1] = X[idx, 1] * invrho; sy[sb+lane+1] = X[idx, 2] * invrho; sz[sb+lane+1] = X[idx, 3] * invrho; sw[sb+lane+1] = W[idx]
+            else
+                sx[sb+lane+1] = 1f0; sy[sb+lane+1] = 0f0; sz[sb+lane+1] = 0f0; sw[sb+lane+1] = 0f0
+            end
+            sync_warp()
+            if m <= $LM
+                for q in 1:32
+                    @inbounds begin
+                        w = sw[sb+q]
+                        w == 0f0 && continue
+                        x = sx[sb+q]; y0 = sy[sb+q]; z = sz[sb+q]
+                    end
+                    r2 = x * x + y0 * y0 + z * z
+                    sinv = 1f0 / r2
+                    c = sqrt(sinv); sn = 0f0
+                    for mm in 1:m
+                        f = @inbounds(fm[mm+1]) * sinv
+                        c0 = c; s0 = sn
+                        c = f * (x * c0 - y0 * s0)
+                        sn = f * (x * s0 + y0 * c0)
+                    end
+                    k_ = m < $LM ? @inbounds(km[m+1]) * sinv * z : 0f0
+                    v1c = k_ * c; v1s = k_ * sn
+                    pc2 = 0f0; pc1 = 0f0; ps2 = 0f0; ps1 = 0f0
+                    $body
+                end
+            end
+            sync_warp()
+        end
+        if ch <= nchunk
+            $outw
+        end
+        return nothing
+    end
+end
+
 # PCS deposit of an explicit element list; mesh coordinate of element j = (i0 + u), u = X ihm + f0   (x_c/hm = i0 + f0)
 function k_nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     j = _tid()
@@ -1797,9 +1889,55 @@ function k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fa
     end
     return nothing
 end
+# IC-fast 3: SEGMENTED warp aggregation.  Lanes with the same base cell form runs (consecutive elements of a level row); each run is reduced with the
+# descending-offset shuffle tree restricted to the run (lane + off <= run end) and its head lane does the 64 atomics.  A warp that is one run reproduces
+# `k_nest_dep_warp!` bit for bit (lane 0's tree is unchanged); a warp spanning a few base cells (the coarse levels of the remainder and of the image mesh,
+# ~10 elements per mesh cell) does a few x 64 atomics instead of 32 x 64 contended ones.
+const NEST_DEP_SEG = Ref{Union{Nothing,Bool}}(nothing)     # ZOOMLPT_NEST_DEP_SEG=0: the round-2 kernel (uniform warps only)
+_depseg() = (NEST_DEP_SEG[] === nothing && (NEST_DEP_SEG[] = get(ENV, "ZOOMLPT_NEST_DEP_SEG", "1") == "1"); NEST_DEP_SEG[]::Bool)
+function k_nest_dep_seg!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    j = _tid()
+    valid = j <= n
+    jj_ = valid ? j : 1
+    @inbounds begin
+        u1 = X[jj_, 1] * ihm + f01; u2 = X[jj_, 2] * ihm + f02; u3 = X[jj_, 3] * ihm + f03
+        ww = valid ? W[jj_] * fac : 0f0
+    end
+    ia, wa = _pcs_stencil(u1); ib, wb = _pcs_stencil(u2); ic, wc = _pcs_stencil(u3)
+    lane = (threadIdx().x - 1) % 32
+    pa = CUDA.shfl_up_sync(0xffffffff, ia, 1); pb = CUDA.shfl_up_sync(0xffffffff, ib, 1); pc = CUDA.shfl_up_sync(0xffffffff, ic, 1)
+    pv = CUDA.shfl_up_sync(0xffffffff, valid, 1)
+    head = valid & ((lane == 0) | !pv | (ia != pa) | (ib != pb) | (ic != pc))
+    heads = CUDA.vote_ballot_sync(0xffffffff, head)
+    after = heads & ~((UInt32(2) << lane) - UInt32(1))                # heads strictly after this lane
+    segend = after == 0 ? 31 : trailing_zeros(after) - 1
+    for c in 1:4
+        k = mod(i03 + ic + c - 1, M) + 1
+        wk = ww * wc[c]
+        for b in 1:4
+            jm = mod(i02 + ib + b - 1, M) + 1
+            wjk = wk * wb[b]
+            for a in 1:4
+                v = wjk * wa[a]
+                t = CUDA.shfl_down_sync(0xffffffff, v, 16); lane + 16 <= segend && (v += t)
+                t = CUDA.shfl_down_sync(0xffffffff, v, 8); lane + 8 <= segend && (v += t)
+                t = CUDA.shfl_down_sync(0xffffffff, v, 4); lane + 4 <= segend && (v += t)
+                t = CUDA.shfl_down_sync(0xffffffff, v, 2); lane + 2 <= segend && (v += t)
+                t = CUDA.shfl_down_sync(0xffffffff, v, 1); lane + 1 <= segend && (v += t)
+                if head
+                    ii = mod(i01 + ia + a - 1, M) + 1
+                    @inbounds CUDA.@atomic rho[ii, jm, k] += v
+                end
+            end
+        end
+    end
+    return nothing
+end
 function _nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     n > 0 || return nothing
-    if _depwarp()
+    if _depwarp() && _depseg()
+        @cuda threads = 256 blocks = cld(n, 256) k_nest_dep_seg!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    elseif _depwarp()
         @cuda threads = 256 blocks = cld(n, 256) k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     else
         @cuda threads = 256 blocks = cld(n, 256) k_nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
@@ -1873,7 +2011,11 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
             partial = CUDA.zeros(Float32, ZL.nlm(lmax), nblk)
             stride = iseven(lmax + 1) ? lmax + 2 : lmax + 1
             tm(:direct) do
-                @cuda threads = 32 blocks = nblk k_nest_direct!(partial, SI.n, chunk, SI.X, SI.W, Float32(1 / rho0), lmax, stride, ca, cb, fm, km)
+                if _directreg()
+                    @cuda threads = 32 * _NW_DIRECT blocks = cld(nblk, _NW_DIRECT) k_nest_direct_reg!(Val(lmax), partial, SI.n, chunk, nblk, SI.X, SI.W, Float32(1 / rho0), ca, cb, fm, km)
+                else
+                    @cuda threads = 32 blocks = nblk k_nest_direct!(partial, SI.n, chunk, SI.X, SI.W, Float32(1 / rho0), lmax, stride, ca, cb, fm, km)
+                end
             end
             raw = vec(sum(Float64.(Array(partial)); dims = 2)); CUDA.unsafe_free!(partial)
             for l in 0:lmax, m in -l:l
@@ -1943,6 +2085,88 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     _nest_free!(SI); _nest_free!(SR); empty!(solvers)
     timers[:total] = time() - tm0
     return alm, Rv, (; M, R_proj, rmin, timers, infos, ninner = SI.n, nrem = SR.n, alm_lattice = alm_lat)
+end
+
+# ================================================================================================
+# IC-fast 3: nested_r2_extrema on the device (nested_valid_range at level 27: 3.7e8 elements x 120 D on the 8 host cores, 20 s)
+# ================================================================================================
+# Element data (q, ψ_o + bulk_o − m_o; Float64, gathered on the host with threads in chunks) streamed to the device; block = up to 128 D values (thread k
+# = D index), each block sweeps a tile of elements (staged in shared memory, read by all threads), keeps op over its tile per D and writes one partial;
+# op (max/min) of the partials is order-independent, and the per-element arithmetic is that of `nested_r2_extrema` (no FMA contraction), so the result
+# is bit-identical to the CPU.
+function k_r2ext!(part, q, dp, n, order, W, nD, ismax, tile, legacy, Dsf)
+    k = threadIdx().x; blk = blockIdx().x
+    sq = CuStaticSharedArray(Float64, (3, 64)); sd = CuStaticSharedArray(Float64, (3, 4, 64))
+    acc = ismax ? -Inf : Inf
+    lo = (blk - 1) * tile
+    hi = min(n, lo + tile)
+    e0 = lo
+    while e0 < hi
+        m = min(64, hi - e0)
+        t = threadIdx().x
+        while t <= 3 * m
+            e = (t - 1) ÷ 3 + 1; c = (t - 1) % 3 + 1
+            @inbounds sq[c, e] = q[c, e0+e]
+            for o in 1:order; @inbounds sd[c, o, e] = dp[c, o, e0+e]; end
+            t += blockDim().x
+        end
+        sync_threads()
+        if k <= nD
+            for e in 1:m
+                @inbounds begin
+                    v1 = sq[1, e]; v2 = sq[2, e]; v3 = sq[3, e]
+                    if legacy
+                        Dn = 1.0; D = Dsf[k]
+                        for o in 1:order
+                            Dn *= D
+                            v1 += Dn * sd[1, o, e]; v2 += Dn * sd[2, o, e]; v3 += Dn * sd[3, o, e]
+                        end
+                    else
+                        for o in 1:order
+                            w = W[o, k]
+                            v1 += w * sd[1, o, e]; v2 += w * sd[2, o, e]; v3 += w * sd[3, o, e]
+                        end
+                    end
+                    r2 = v1 * v1 + v2 * v2 + v3 * v3
+                    acc = ismax ? max(acc, r2) : min(acc, r2)
+                end
+            end
+        end
+        sync_threads()
+        e0 += m
+    end
+    k <= nD && (@inbounds part[k, blk] = acc)
+    return nothing
+end
+function ZL.gpu_r2_extrema(NS::ZL.NestedSetup, idx::AbstractVector{Int}, Ds::AbstractVector{<:Real}, op::F) where {F}
+    src = NS.src; order = src.order; nD = length(Ds)
+    (order <= 4 && nD <= 1024) || return ZL.nested_r2_extrema(NS, idx, Ds, op)
+    ismax = op === max; init = ismax ? -Inf : Inf
+    isempty(idx) && return fill(init, nD)
+    legacy = NS.law === nothing
+    W = legacy ? zeros(order, nD) : reduce(hcat, [Float64.(ZL.order_weights(NS.law, D, order)) for D in Ds])
+    bm = [src.bulk[c, o] - NS.mean_psi[c, o] for c in 1:3, o in 1:order]
+    dW = CuArray(W); dD = CuArray(Float64.(Ds))
+    res = fill(init, nD); CH = 1 << 24; tile = 4096; nthr = max(32, 32 * cld(nD, 32))
+    qh = Matrix{Float64}(undef, 3, min(CH, length(idx))); dh = Array{Float64}(undef, 3, order, min(CH, length(idx)))
+    for c0 in 1:CH:length(idx)
+        c1 = min(length(idx), c0 + CH - 1); m = c1 - c0 + 1
+        Threads.@threads for a in 1:m
+            e = idx[c0+a-1]
+            @inbounds for c in 1:3
+                qh[c, a] = src.qrel[c, e]
+                for o in 1:order; dh[c, o, a] = src.psi[o][c, e] + bm[c, o]; end
+            end
+        end
+        dq = CuArray(view(qh, :, 1:m)); ddp = CuArray(view(dh, :, :, 1:m))
+        nb = cld(m, tile); part = CUDA.fill(init, nD, nb)
+        @cuda threads = nthr blocks = nb k_r2ext!(part, dq, ddp, m, order, dW, nD, ismax, tile, legacy, dD)
+        r = Array(ismax ? maximum(part; dims = 2) : minimum(part; dims = 2))
+        for k in 1:nD; res[k] = op(res[k], r[k]); end
+        CUDA.unsafe_free!(dq); CUDA.unsafe_free!(ddp); CUDA.unsafe_free!(part)
+    end
+    CUDA.unsafe_free!(dW); CUDA.unsafe_free!(dD)
+    return res
 end
 
 include("pm_stream.jl")
