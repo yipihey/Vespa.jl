@@ -168,9 +168,10 @@ footprint state and coarse solves out of core, and §8 + savings 1/3/5/6; with a
 
 ## 10. Tests, suites, GPU time, problems
 
-- New tests: `scripts/icfast/test_fast4_gpu.jl` (135 IC-fast 4 assertions + 49 included), `test_conv_ooc.jl` (60 on the level-28 dump), StreamFFT kmul (12).
-- Suites: ZoomLPT and StreamFFT re-run CPU-only (`CUDA_VISIBLE_DEVICES=`; results in `icfast/r4/logs/suite_*.log`, see the final note); BlockAMR (unchanged
-  code) and the GPU parts of the StreamFFT suite were not re-run (GPU budget).
+- New tests: `scripts/icfast/test_fast4_gpu.jl` (135 IC-fast 4 assertions + 49 included), `test_conv_ooc.jl` (60 on the level-28 dump), StreamFFT kmul (12, not executed: see Suites).
+- Suites: **ZoomLPT 701 pass / 2 broken** (the pre-existing GPU-subprocess skips; CPU-only run, `CUDA_VISIBLE_DEVICES=`). The StreamFFT suite did **not run**:
+  its `scripts/gpufft` environment fails to load FFTW (environment, not a test failure), so the new kmul assertions are unexecuted there; the kmul path
+  is exercised by `test_fast4_gpu.jl` (host levels/root, 135 pass) and `test_conv_ooc.jl` (60 pass). BlockAMR (code unchanged) not re-run (GPU budget).
 - **GPU time: ≈ 5.0 h** (level 28: two complete runs 47 + 47 min and four failed attempts ≈ 70 min: the layout stop, two device OOMs, the finalizer crash, the
   swap-bound run; level 26: 7 runs ≈ 28 min incl. the warm-up bisection; level 27 8 min; tests and the conv test ≈ 45 min).
 - Open: Path B pools (378 GB pinned at level 28) are the largest single item; the warm-up race is avoided, not explained; `P17_GATHER32` and
