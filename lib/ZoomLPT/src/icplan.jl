@@ -111,7 +111,8 @@ over budget.  Host RSS is that of the GPU-stage process; MUSIC is a separate pro
 """
 function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget=600e9, music_threads=32, music_cell_threads=music_threads, cal=IC_PLAN_CAL,
                  conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9,
-                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false)
+                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false, ooc_group::Int=0, ics_v2::Bool=false)
+    # ooc_group = 1: DeepDisp Path B one output spectrum pinned at a time (DEEPDISP_OOC_GROUP); ics_v2: particles written as produced (deepzoom-ics/2, P17_ICS_FORMAT=2)
     # IC-fast 5: pan_ts = bytes per real of the stored PANPHASIA spectra (8: round 4, 4: Float32, the round-5 default); pan_fused = the spectrum hand-off
     # (in-core levels: device spectrum, no noise array; out-of-core levels: pan_nspec_fused blocked host spectra, pinned, that also hold the convolution's
     # output spectra: no noise array, no Path B input spectrum / output pool); geo_qm = false: the tier geometry stores sel only (round-5 saving #5)
@@ -160,7 +161,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     ih = findall(==("host"), ddmode)
     Nh = isempty(ih) ? 0.0 : N[ih[end]]
     lvl_fields = isempty(ih) ? 0.0 : 4.0 * 11 * Nh + 8 * Nh          # the host level's Float32 fields (psi 3, T 6, S, Sw) + the delta / D copy
-    pin_dd = isempty(ih) ? 0.0 : maximum(i -> (P = 2n[i]; 8.0 * (P ÷ 2 + 1) * P * n[i] * (1 + min(3, floor(Int, ooc_host_group / (8.0 * (P ÷ 2 + 1) * P * n[i]))))), ih)
+    pin_dd = isempty(ih) ? 0.0 : maximum(i -> (P = 2n[i]; 8.0 * (P ÷ 2 + 1) * P * n[i] * (1 + min(ooc_group > 0 ? ooc_group : 3, floor(Int, ooc_host_group / (8.0 * (P ÷ 2 + 1) * P * n[i]))))), ih)
     h_dd = cal["h_deepdisp"] * (fields + geo + blocks + lvl_fields) + base
     # host levels: the engine budget during the fine solves (the footprint blocks wait on the host), the coarse-footprint solves before them
     # (parent state 14 (n/2)^3 Float32 + the parity buffers 3 Q^3 complex, Q = n/2)
@@ -182,6 +183,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     pin_tab = tabmode == "streamed" ? 76.0 * nab : 0.0
     ns_b = (8.0 * 4) * lay.N_out                                    # nested_setup: index / weight vectors over the outside set
     part_b = (24.0 * 4 + 16) * lay.N_part                           # hybrid particles: xrel, p, prel, qrel (3 Float64 each), V, level
+    ics_v2 && (part_b = 1.0 * lay.N_part)                          # deepzoom-ics/2 streamed writer: O(block) + the level byte
     h_tab = cal["h_table"] * (srcb + ns_b + 4.0 * 19 * nab + part_b) + base
     dev_tab = tabmode == "streamed" ? 80.0 * min(nab, 2.0^26) + 2 * 33 * 4 * (3 * 48)^3 : nb + 2 * 4 * (3 * 48)^3
     w_tab = 33 * (cal["t_table_direct"] * lay.N_inner + cal["t_table_other"] * nab) + cal["t_table_upload"] * 80 * nab * (tabmode == "streamed" ? 1 : 1)

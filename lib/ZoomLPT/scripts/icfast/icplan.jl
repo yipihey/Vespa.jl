@@ -19,7 +19,8 @@ for lev in (26, 27, 28, 29)
     end
     # IC-fast 5 (IC_fast5.md): the round-5 steps one by one (Float32 spectra, the hand-off, no qm, the cropped splice spectrum)
     for (nm, kw) in (("+ Float32 spectra", (; pan_ts=4)), ("+ spectrum hand-off", (; pan_ts=4, pan_fused=true)),
-                     ("+ geometry without qm", (; pan_ts=4, pan_fused=true, geo_qm=false)), ("+ cropped splice spectrum (round-5 default)", (; pan_ts=4, pan_fused=true, geo_qm=false, cropC=true)))
+                     ("+ geometry without qm", (; pan_ts=4, pan_fused=true, geo_qm=false)), ("+ cropped splice spectrum", (; pan_ts=4, pan_fused=true, geo_qm=false, cropC=true)),
+                     ("+ Path B one output per group + ics v2 streamed (all round-5 steps)", (; pan_ts=4, pan_fused=true, geo_qm=false, cropC=true, ooc_group=1, ics_v2=true)))
         q = ZL.ic_plan(lay; noise_gen=:gpu, pan_nspec=2, kw...); println("  -- round 5 $nm:"); ZL.print_plan(q)
     end
     if haskey(runs, lev) && isfile(joinpath(runs[lev], "mem.toml"))
