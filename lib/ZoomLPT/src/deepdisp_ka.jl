@@ -116,6 +116,21 @@ end
 end
 
 _launch!(kern, be, ndr, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
+# IC-fast 2: gather the selected cells (linear indices `sel` into the n^3 grid) of a (n..., 3) field into a 3 x ne block, so only the tier cells leave the device
+@kernel function _gather3_k!(out, @Const(A), @Const(sel), N::Int)
+    e = @index(Global, Linear)
+    @inbounds begin
+        q = sel[e]
+        out[1, e] = A[q]; out[2, e] = A[q+N]; out[3, e] = A[q+2N]
+    end
+end
+"host Float64 3 x length(sel) of the field A (n..., 3) at the linear cell indices `sel` (device vector); = Float64.(Array(A))[sel, :]' exactly"
+function _gather_host(w, A, sel)
+    ne = length(sel); out = KA.allocate(w.backend, eltype(A), 3, ne)
+    ne > 0 && _launch!(_gather3_k!, w.backend, ne, out, A, sel, prod(size(A)[1:3]))
+    h = Array{Float64}(Array(out)); _free!(out); return h
+end
+_download(w, A, sel) = sel === nothing ? Array{Float64}(Array(A)) : _gather_host(w, A, sel)
 
 # ------------------------------------------------------------------------------------------------- workspace: FFT plans + buffers per padded grid P
 mutable struct KAWork
@@ -168,6 +183,7 @@ const KA_FFT_BUDGET = Ref{Float64}(parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB"
 function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     be = w.backend; n = size(src); P = n .+ 2pad
     if !(be isa KA.CPU) && _iso_bytes(w.T, P) > KA_FFT_BUDGET[]
+        KA_PARITY[] && all(iseven, P) && return @kprof w "iso_par" _iso_par!(w, outs, src, pad, h; win, ftab)
         return @kprof w "iso_host" _iso_host!(w, outs, src, pad, h; win, filter=ftab[6])
     end
     ws = _work(w, P)
@@ -185,6 +201,104 @@ function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     end
     return nothing
 end
+# ------------------------------------------------------------------------------------------------- IC-fast 2: parity-decomposed padded solve on the device
+# For P = 2Q per axis the P-point DFT splits into the 2^3 parity classes k = 2m + p (p in {0,1}^3): X(2m+p) = DFT_Q[ fold_p(x) ](m), fold_p(x)_r = w_P^(r.p) sum_s (-1)^(p.s) x_(r+sQ),
+# and the inverse y_j = sum_p w_P^(-j.p) IDFT_Q[Y_p](j mod Q).  So the zero-padded solve on P^3 needs only Q^3 complex buffers (C2C): per class one forward FFT and
+# one inverse per output, all on the device.  Same multiplier (the _kmul_k! conventions on the P grid); round-off differs from the R2C P^3 transform.
+# Level 27 (n = 792, P = 1584): 2 x 4 GB complex buffers instead of the 64 GB resident R2C solve, which went out of core through the host StreamFFT engine.
+@kernel function _fold_k!(Z, @Const(src), pad::Int, n1::Int, n2::Int, n3::Int, Q1::Int, Q2::Int, Q3::Int, p1::Int, p2::Int, p3::Int,
+                          @Const(wx), @Const(wy), @Const(wz), @Const(t1), @Const(t2), @Const(t3))
+    r1, r2, r3 = @index(Global, NTuple)                 # 1-based, r - 1 in 0..Q-1
+    TT = eltype(t1)
+    v = zero(TT)
+    for s3 in 0:1
+        j3 = r3 - 1 + s3 * Q3 - pad
+        (0 <= j3 < n3) || continue
+        for s2 in 0:1
+            j2 = r2 - 1 + s2 * Q2 - pad
+            (0 <= j2 < n2) || continue
+            for s1 in 0:1
+                j1 = r1 - 1 + s1 * Q1 - pad
+                (0 <= j1 < n1) || continue
+                x = @inbounds TT(src[j1+1, j2+1, j3+1]) * (TT(wx[j1+1]) * TT(wy[j2+1]) * TT(wz[j3+1]))
+                v = isodd(p1 * s1 + p2 * s2 + p3 * s3) ? v - x : v + x
+            end
+        end
+    end
+    @inbounds c = Complex(t1[1, r1], t1[2, r1]) * Complex(t2[1, r2], t2[2, r2]) * Complex(t3[1, r3], t3[2, r3])     # w_P^(r.p), tables per axis
+    @inbounds Z[r1, r2, r3] = v * c
+end
+@kernel function _kmulp_k!(Y, @Const(X), P1::Int, P2::Int, P3::Int, p1::Int, p2::Int, p3::Int, kind::Int, a::Int, b::Int, coef::Float64, h::Float64,
+                           usef::Bool, @Const(ft), u0::Float64, du::Float64, nt::Int)
+    i, j, k = @index(Global, NTuple)
+    f1 = _sfreq(2 * (i - 1) + p1 + 1, P1); f2 = _sfreq(2 * (j - 1) + p2 + 1, P2); f3 = _sfreq(2 * (k - 1) + p3 + 1, P3)
+    k1 = 2π * f1 / (P1 * h); k2 = 2π * f2 / (P2 * h); k3 = 2π * f3 / (P3 * h)
+    kk = k1 * k1 + k2 * k2 + k3 * k3
+    fac = 0.0
+    if kk > 0
+        g = coef / (kk * (Float64(P1) * P2 * P3))
+        usef && (g *= _ftab(ft, u0, du, nt, sqrt(kk)))
+        ka = a == 1 ? k1 : a == 2 ? k2 : k3
+        fa = a == 1 ? f1 : a == 2 ? f2 : f3; Pa = a == 1 ? P1 : a == 2 ? P2 : P3
+        if kind == 1
+            fac = _isnyq(fa, Pa) ? 0.0 : g * ka
+        else
+            kb = b == 1 ? k1 : b == 2 ? k2 : k3
+            fb = b == 1 ? f1 : b == 2 ? f2 : f3; Pb = b == 1 ? P1 : b == 2 ? P2 : P3
+            fac = (a != b && (_isnyq(fa, Pa) || _isnyq(fb, Pb))) ? 0.0 : g * ka * kb
+        end
+    end
+    @inbounds x = X[i, j, k]
+    TT = typeof(real(x))
+    @inbounds Y[i, j, k] = kind == 1 ? Complex(-imag(x) * TT(fac), real(x) * TT(fac)) : x * TT(fac)
+end
+@kernel function _unfold_k!(dest, @Const(Y), pad::Int, Q1::Int, Q2::Int, Q3::Int, alpha::Float64, init::Bool, @Const(t1), @Const(t2), @Const(t3))
+    i, j, k = @index(Global, NTuple)                    # output cell (data region), P-grid index j_P = i - 1 + pad; t = w_P^(-j.p) tables over the data region
+    a1 = i - 1 + pad; a2 = j - 1 + pad; a3 = k - 1 + pad
+    TT = eltype(t1)
+    @inbounds y = Y[a1 % Q1 + 1, a2 % Q2 + 1, a3 % Q3 + 1]
+    @inbounds c = Complex(t1[1, i], t1[2, i]) * Complex(t2[1, j], t2[2, j]) * Complex(t3[1, k], t3[2, k])
+    v = TT(alpha) * (TT(real(y)) * real(c) - TT(imag(y)) * imag(c))
+    @inbounds dest[i, j, k] = init ? eltype(dest)(v) : dest[i, j, k] + eltype(dest)(v)
+end
+"per-axis twiddle table (2, m): cos, sin of sign * 2 pi p (j + j0) / P for j = 0..m-1 (exact cospi/sinpi, Float64)"
+function _twid(w::KAWork, m, j0, p, P, sign)
+    t = zeros(Float64, 2, m)
+    for j in 0:m-1
+        x = sign * 2 * p * (j + j0) / P; t[1, j+1] = cospi(x); t[2, j+1] = sinpi(x)
+    end
+    return _dev(w, t)              # Float64 tables: the fold/unfold arithmetic is Float64 (Float32 twiddles cost a factor 3 in the psi2 error)
+end
+"device bytes of the parity solve on grid P (two Q^3 complex buffers + the CUFFT work area ~ one buffer)"
+_par_bytes(T, P) = 3 * 2 * sizeof(T) * prod(P .÷ 2)
+const KA_PARITY = Ref(get(ENV, "DEEPDISP_KA_PARITY", "1") == "1")     # 0: grids beyond the budget go out of core through StreamFFT (round 1)
+function _iso_par!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
+    be = w.backend; n = size(src); P = n .+ 2pad
+    all(iseven, P) || error("_iso_par!: odd padded grid $P")
+    Q = P .÷ 2; TT = w.T
+    _ka_release!(w)
+    Z = KA.allocate(be, Complex{TT}, Q...); Y = similar(Z)
+    pf = plan_fft!(Z); pb = plan_bfft!(Y)
+    wx, wy, wz = win === nothing ? (_ones(w, n[1]), _ones(w, n[2]), _ones(w, n[3])) : win
+    usef, ft, u0, du, nt = ftab[1:5]
+    first = true
+    for p3 in 0:1, p2 in 0:1, p1 in 0:1
+        pp = (p1, p2, p3)
+        tf = ntuple(d -> _twid(w, Q[d], 0, pp[d], P[d], -1), 3); tb = ntuple(d -> _twid(w, n[d], pad, pp[d], P[d], 1), 3)
+        @kprof w "par_fold" _launch!(_fold_k!, be, Q, Z, src, pad, n..., Q..., p1, p2, p3, wx, wy, wz, tf...)
+        @kprof w "par_fft" (pf * Z)
+        for (dest, kind, a, b, coef, alpha, acc) in outs
+            @kprof w "par_kmul" _launch!(_kmulp_k!, be, Q, Y, Z, P..., p1, p2, p3, kind, a, b, Float64(coef), h, usef, ft, u0, du, nt)
+            @kprof w "par_fft" (pb * Y)
+            @kprof w "par_unfold" _launch!(_unfold_k!, be, n, dest, Y, pad, Q..., Float64(alpha), first && !acc, tb...)
+        end
+        foreach(_free!, tf); foreach(_free!, tb)
+        first = false
+    end
+    _free!(Z); _free!(Y)
+    return nothing
+end
+
 "the same solve through the active StreamFFT engine (`use_engine!`) with host Float64 arrays: for padded grids beyond the device budget (level 27: 1584^3)"
 function _iso_host!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, filter=nothing)
     eng = ENGINE[]; eng === nothing && error("_iso_host!: no StreamFFT engine (DeepDisp.use_engine!)")
@@ -346,7 +460,7 @@ end
     ka_level!(w, pr, lv, child, L, c; order, filter, ftab, last, hdeg, rfit, r1, r2, sring_max, padfrac, filter_B0) -> (state, ψ_host, ψ2_host)
 One `_deep_step` on the device.  `pr` = the parent's KAState (footprint blocks), `lv` = DLevel (host Float64 delta, stored frame), `child` = the next DLevel (layout only) or nothing.
 """
-function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true)
+function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true, sel=nothing)
     be = w.backend; T = w.T
     h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = 2 * (p ÷ 2); hc = 2h
     fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
@@ -396,7 +510,7 @@ function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, fta
     for d in 1:3; view(ψ, :, :, :, d) .-= T(Vn[d]); end
     _free!(pr.fpS); _free!(pr.fpδ)
     blk = @kprof w "fpblocks" _fpblocks(w, n, lv.start, child, ψ, Tf, ψ2, S, lv.δ)
-    ψh, ψ2h = @kprof w "download" (out_psi1 ? Array{Float64}(Array(ψ)) : nothing, ψ2 === nothing ? nothing : Array{Float64}(Array(ψ2)))
+    ψh, ψ2h = @kprof w "download" (out_psi1 ? _download(w, ψ, sel) : nothing, ψ2 === nothing ? nothing : _download(w, ψ2, sel))
     for a in (ψ, Tf, ψ2, S); _free!(a); end
     st = KAState(lv.l, lv.start, n, blk[1:5]..., blk[6], pr.V .+ Vn, pr.V2 .+ V2n)
     return st, ψh, ψ2h
@@ -447,8 +561,9 @@ function _S_dealiased_ka(w::KAWork, T6)
 end
 
 "root (periodic full box): psi, T (filtered), and for order 2 the 3/2-rule S and psi2, all on the device; then the child footprint blocks.  `host = true`: the original `deep_root` through StreamFFT."
-function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing, ftab=nothing, host=false)
+function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing, ftab=nothing, host=false, sel=nothing)
     if host || ftab === nothing
+        sel === nothing || error("ka_root!: the host root path has no cell selection")
         return _ka_root_host!(w, r, child, L, c; order, filter)
     end
     be = w.backend; T = w.T; n = r.n; h = L / n[1]
@@ -466,7 +581,7 @@ function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing, ft
     end
     V = Float64.(Array(ψ[c..., :])); for d in 1:3; view(ψ, :, :, :, d) .-= T(V[d]); end
     blk = _fpblocks(w, n, r.start, child, ψ, Tt, ψ2, S, r.δ)
-    ψh = Array{Float64}(Array(ψ)); ψ2h = ψ2 === nothing ? nothing : Array{Float64}(Array(ψ2))
+    ψh = _download(w, ψ, sel); ψ2h = ψ2 === nothing ? nothing : _download(w, ψ2, sel)
     for a in (ψ, Tt, ψ2, S); _free!(a); end
     return KAState(r.l, r.start, r.n, blk[1:5]..., blk[6], V, Float64.(V2)), ψh, ψ2h
 end
@@ -515,16 +630,18 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
         gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3)
         gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
         c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
+        sel = haskey(ld, :sel) && ld.sel !== nothing ? _dev(w, Vector{Int64}(ld.sel)) : nothing     # IC-fast 2: gather only these cells (3 x ne results)
         if ld.first
             hmin = ld.boxlength / 2.0^lays[end][1]
             ftab[] = _filter_table(w, filter, 2π / ld.boxlength * 0.5, sqrt(3.0) * π / hmin * 1.01)
-            s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter, ftab=ftab[])
+            s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter, ftab=ftab[], sel)
         else
-            s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), kw...)
+            s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), sel, kw...)
         end
+        _free!(sel)
         state[] = s
         child === nothing && _ka_release!(w)
-        ψout = ψh === nothing ? zeros(ld.n..., 3) : ψh
+        ψout = ψh === nothing ? (haskey(ld, :sel) && ld.sel !== nothing ? zeros(3, length(ld.sel)) : zeros(ld.n..., 3)) : ψh
         return (ψout, order >= 2 ? ψ2h : nothing, copy(s.V), copy(s.V2))
     end
 end
