@@ -1026,6 +1026,34 @@ end
 dx ≤ h_top, else this throws with the offending level and distance (extend the finest MUSIC region).  `mean_psi` (3×order) overrides the frame
 (`nested_mean_psi` of the inside run); default = V-weighted mean over s < R_N of THIS (filtered) source.
 """
+# IC-fast 3: threaded findall / map / per-level counts (results identical to findall, the comprehension and count; chunks in index order)
+const _TCHUNK = Ref(65536)          # minimum elements per chunk (tests lower it to exercise the threaded paths)
+function _tfindall(f::F, v::AbstractVector) where {F}
+    n = length(v); nch = max(1, min(n ÷ _TCHUNK[], 8 * Threads.nthreads()))
+    nch == 1 && return findall(f, v)
+    parts = Vector{Vector{Int}}(undef, nch)
+    Threads.@threads for c in 1:nch
+        lo = div((c - 1) * n, nch) + 1; hi = div(c * n, nch); out = Int[]
+        @inbounds for i in lo:hi; f(v[i]) && push!(out, i); end
+        parts[c] = out
+    end
+    return reduce(vcat, parts)
+end
+function _tmap(f::F, idx::AbstractVector) where {F}
+    out = Vector{Float64}(undef, length(idx))
+    Threads.@threads for a in eachindex(idx); @inbounds out[a] = f(idx[a]); end
+    return out
+end
+function _level_counts(li::AbstractVector, idx::AbstractVector{Int}, nlev::Int)
+    nt = Threads.nthreads(); n = length(idx); nch = max(1, min(n ÷ _TCHUNK[], 4nt))
+    parts = [zeros(Int, nlev) for _ in 1:nch]
+    Threads.@threads for c in 1:nch
+        lo = div((c - 1) * n, nch) + 1; hi = div(c * n, nch); h = parts[c]
+        @inbounds for a in lo:hi; l = Int(li[idx[a]]); 1 <= l <= nlev && (h[l] += 1); end
+    end
+    return reduce(+, parts)
+end
+
 function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_top::Real, t=nothing, R_out=nothing, t_out=nothing,
                       l_max::Int=24, R_proj::Real=0.0, image_mesh::Int=48, mean_psi=nothing, normalize_profile::Bool=true, law=nothing)
     L = src.L
@@ -1038,36 +1066,41 @@ function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_t
     RS + tt / 2 < Ro - to / 2 || @warn "R_out − t_out/2 ≤ R_S + t/2: the inner part is empty/thin" RS tt Ro to
     N = length(src)
     s = Vector{Float64}(undef, N)
-    @inbounds for e in 1:N
-        s[e] = sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2)
+    Threads.@threads for e in 1:N          # IC-fast 3: the heavy loops of nested_setup threaded (bit-identical: per-element arithmetic, same index order)
+        @inbounds s[e] = sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2)
     end
     # ---- zone S coverage by cells of spacing ≤ h_top
     Rcov = RS + tt / 2
     for (il, dx) in enumerate(src.level_dx)
         dx <= h_top * (1 + 1e-9) && continue
-        o = src.level_offsets[il]
-        for e in o+1:o+src.level_sizes[il]
+        o = src.level_offsets[il]; ne = src.level_sizes[il]
+        bad = Threads.Atomic{Bool}(false)
+        Threads.@threads for e in o+1:o+ne
+            @inbounds (_cell_dmin(src.qrel[1, e], src.qrel[2, e], src.qrel[3, e], dx) < Rcov) && (bad[] = true)
+        end
+        bad[] || continue
+        for e in o+1:o+ne                  # (the first offending element, for the message)
             d = _cell_dmin(src.qrel[1, e], src.qrel[2, e], src.qrel[3, e], dx)
             d < Rcov && error("nested_setup: level $(src.levels[il]) (dx = $(round(dx, sigdigits=4)) > h_top = $(round(h_top, sigdigits=4))) has an own cell " *
                               "at distance $(round(d, sigdigits=4)) < R_S + t/2 = $(round(Rcov, sigdigits=4)) from the target: the finest outside level must cover zone S " *
                               "(extend the MUSIC refinement region or lower the zone-S radius)")
         end
     end
-    idxN = findall(<(R_N), s)
+    idxN = _tfindall(<(R_N), s)
     isempty(idxN) && error("nested_setup: no element inside R_N = $R_N (the finest level does not resolve zone N)")
-    idxS = findall(x -> x >= R_N && x < RS + tt / 2, s)
-    wS = [taper_weight(s[e]; R=RS, t=tt) for e in idxS]
-    idxF0 = findall(>(RS - tt / 2), s)
-    wF0 = [1 - taper_weight(s[e]; R=RS, t=tt) for e in idxF0]
-    keep = wF0 .> 0
-    idxF = idxF0[keep]; wF = wF0[keep]
-    Tout = [taper_weight(s[e]; R=Ro, t=to) for e in idxF]
-    win = wF .* Tout; wrm = wF .* (1 .- Tout)
-    ii = findall(>(0), win); ir = findall(>(0), wrm)
+    idxS = _tfindall(x -> x >= R_N && x < RS + tt / 2, s)
+    wS = _tmap(e -> taper_weight(s[e]; R=RS, t=tt), idxS)
+    idxF0 = _tfindall(>(RS - tt / 2), s)
+    wF0 = _tmap(e -> 1 - taper_weight(s[e]; R=RS, t=tt), idxF0)
+    keep = _tfindall(>(0), wF0)
+    idxF = idxF0[keep]; wF = wF0[keep]; idxF0 = nothing; wF0 = nothing
+    Tout = _tmap(e -> taper_weight(s[e]; R=Ro, t=to), idxF)
+    win = _tmap(i -> wF[i] * Tout[i], 1:length(wF)); wrm = _tmap(i -> wF[i] * (1 - Tout[i]), 1:length(wF)); Tout = nothing
+    ii = _tfindall(>(0), win); ir = _tfindall(>(0), wrm)
     mp = mean_psi === nothing ? nested_mean_psi(src, R_N) : Matrix{Float64}(mean_psi)
     size(mp) == (3, src.order) || throw(ArgumentError("mean_psi must be 3×$(src.order)"))
     nlev = length(src.levels)
-    cnt(idx) = [count(e -> src.li[e] == il, idx) for il in 1:nlev]
+    cnt(idx) = _level_counts(src.li, idx, nlev)
     info = (; n_total=N, n_N=length(idxN), n_S=length(idxS), n_inner=length(ii), n_rem=length(ir),
             per_level_own=copy(src.level_sizes), per_level_S=cnt(idxS), per_level_inner=cnt(idxF[ii]), per_level_rem=cnt(idxF[ir]),
             n_rem_nonroot=count(e -> src.li[e] != 1, idxF[ir]), tiling_err=nested_check_tiling(src))
@@ -1305,11 +1338,14 @@ Validity of the interior multipole expansion in D (ADR-0008 P5): `r_N(D)` = larg
 over the F elements with weight 1 − W_S > 1e-3 (the definition of the table's `R_valid`).  The table is valid while `R_valid(D) ≥ r_N(D)/rho` (the T2a/auto_shell_width rule,
 rho = 0.7).  `Dmax` = the largest D of the grid up to which this holds at every smaller grid D (NaN if already violated at the first D).
 """
-function nested_valid_range(NS::NestedSetup; rho::Real=0.7, Dgrid=range(0.01, 1.0; length=100))
+# GPU engine (ZoomLPTCUDAExt): gpu_r2_extrema(NS, idx, Ds, op) = nested_r2_extrema on the device (Float64, same per-element arithmetic)
+function gpu_r2_extrema end
+function nested_valid_range(NS::NestedSetup; rho::Real=0.7, Dgrid=range(0.01, 1.0; length=100), device::Symbol=:cpu)
     Ds = collect(Float64, Dgrid); nD = length(Ds)
     idF = NS.idxF[NS.wF .> 1e-3]; idN = NS.idxN
-    rN = sqrt.(nested_r2_extrema(NS, idN, Ds, max))
-    Rv = sqrt.(nested_r2_extrema(NS, idF, Ds, min))
+    ext = device === :gpu ? gpu_r2_extrema : nested_r2_extrema          # IC-fast 3: device = :gpu (20 s -> a few s at level 27)
+    rN = sqrt.(ext(NS, idN, Ds, max))
+    Rv = sqrt.(ext(NS, idF, Ds, min))
     ok = Rv .>= rN ./ rho
     kf = findfirst(!, ok)
     Dmax = kf === nothing ? Ds[end] : (kf == 1 ? NaN : Ds[kf-1])

@@ -335,25 +335,31 @@ end
 function _hybrid_particles_law(src::NestedSources, R_T::Real, a0::Real, order::Int, law)
     D0 = lt_D(law, a0); w = lt_weights(law, D0)[1:order]; dwda = lt_dWda(law, D0)[1:order]
     pref = a0^3 * lt_E(law, a0)
-    ids = [e for e in 1:length(src) if sqrt(src.qrel[1, e]^2 + src.qrel[2, e]^2 + src.qrel[3, e]^2) < R_T]
+    # IC-fast 3: threaded selection and per-particle loop (bit-identical: per-element arithmetic, ids in index order)
+    rT = Float64(R_T); qr = src.qrel
+    ids = _tfindall(e -> sqrt(qr[1, e]^2 + qr[2, e]^2 + qr[3, e]^2) < rT, 1:length(src))
     isempty(ids) && error("hybrid_particles: no cell inside R_T = $R_T")
     n = length(ids)
     mloc = _mean_psi_local(src, R_T); m = mloc .+ src.bulk
-    xrel = Matrix{Float64}(undef, 3, n); prel = zeros(3, n); qrel = src.qrel[:, ids]
-    for (a, e) in enumerate(ids), c in 1:3
-        v = src.qrel[c, e]
-        for o in 1:order
-            dpsi = src.psi[o][c, e] - mloc[c, o]
-            prel[c, a] += pref * dwda[o] * dpsi
-            v += w[o] * dpsi
+    xrel = Matrix{Float64}(undef, 3, n); prel = zeros(3, n); qrel = Matrix{Float64}(undef, 3, n)
+    Threads.@threads for a in 1:n
+        e = ids[a]
+        @inbounds for c in 1:3
+            qrel[c, a] = src.qrel[c, e]
+            v = src.qrel[c, e]
+            for o in 1:order
+                dpsi = src.psi[o][c, e] - mloc[c, o]
+                prel[c, a] += pref * dwda[o] * dpsi
+                v += w[o] * dpsi
+            end
+            xrel[c, a] = v
         end
-        xrel[c, a] = v
     end
     xc0_rel = zeros(3); pf = zeros(3)
     for o in 1:order
         pf .+= pref * dwda[o] .* m[:, o]; xc0_rel .+= w[o] .* m[:, o]
     end
-    lev = [src.levels[Int(src.li[e])] for e in ids]
+    lev = Vector{eltype(src.levels)}(undef, n); Threads.@threads for a in 1:n; @inbounds lev[a] = src.levels[Int(src.li[ids[a]])]; end
     return (; xrel, prel, p=prel .+ pf, V=src.V[ids], level=lev, qrel, x_c0_rel=xc0_rel, x_c0=src.q_ref .+ xc0_rel, a_start=Float64(a0), D0, mean_psi=m, q_ref=copy(src.q_ref), R_T=Float64(R_T), p_f0=pf)
 end
 
