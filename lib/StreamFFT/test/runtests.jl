@@ -16,6 +16,22 @@ relerr(a, b) = norm(a .- b) / norm(b)
         @test relerr(rfft3(e, A), rfft(A)) < 1e-14
         @test relerr(irfft3(e, rfft3(e, A), 16), A) < 1e-14
     end
+    @testset "multithreaded CPU FFT (cpu_mt.jl, per-thread single-threaded plans) == FFTW single-threaded" begin
+        FFTW.set_num_threads(1)
+        for T in (Float64, Float32), n in ((32, 40, 28), (17, 12, 9), (64, 64, 64))
+            tol = T == Float64 ? 1e-13 : 2e-6
+            Random.seed!(7); A = randn(T, n...)
+            X = mt_rfft(A); R = rfft(A); @test relerr(X, R) < tol
+            @test relerr(mt_brfft(X, n[1]), brfft(R, n[1])) < tol
+            C = randn(Complex{T}, n...); @test relerr(mt_fft(C), fft(C)) < tol; @test relerr(mt_bfft(C), bfft(C)) < tol
+            e = StreamFFT.Engine(T; path=:cpumt); @test relerr(rfft3(e, A), R) < tol; @test relerr(irfft3(e, rfft3(e, A), n[1]), A) < tol
+        end
+        mko(m, off) = [Out(zeros(m...); mult=Mult(:grad, 1; coef=0.7), off), Out(zeros(m...); mult=Mult(:tide, 1, 3), off), Out(zeros(m...); mult=Mult(:id), Q=(60, 72, 54), off=(15, 18, 13))]
+        n = (20, 24, 18); P = (40, 48, 36); off = (10, 12, 9); Random.seed!(4); src = randn(n...)
+        ref = mko(n, off); spectral_apply!(StreamFFT.Engine(Float64; path=:cpu), src, ref; P, off, h=0.37, filter=k -> exp(-(k / 9.0)^2))
+        o = mko(n, off); spectral_apply!(StreamFFT.Engine(Float64; path=:cpumt), src, o; P, off, h=0.37, filter=k -> exp(-(k / 9.0)^2))
+        for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < 1e-13; end
+    end
     HAVE_GPU || (@info "no functional GPU: GPU StreamFFT tests skipped"; return)
     mkouts(m, off) = [Out(zeros(m...); mult=Mult(:grad, 1; coef=0.7), off), Out(zeros(m...); mult=Mult(:tide, 1, 3), off),
                       Out(zeros(m...); mult=Mult(:id), Q=(60, 72, 54), off=(15, 18, 13))]

@@ -8,13 +8,14 @@
 #                        chunk of pass 2 is one contiguous range of memory, so the "transpose" between the passes is done on the device while the slab is resident
 #                        (no host transposes, no strided PCIe copies).
 #   Path :cpu            FFTW reference with identical semantics (no CUDA needed).
+#   Path :cpumt          the same on the CPU with the multithreaded slab/pencil FFT of cpu_mt.jl (per-thread single-threaded FFTW plans, no FFTW.jl threading).
 #
 # The one workhorse is `spectral_apply!`:   dest_o = crop_o( IFFT_{Q_o}( resize_{P->Q_o}( M_o(k) * FFT_P( embed(src) ) ) ) )   for a list of outputs o,
 # which covers the zero-padded isolated Poisson solve (psi = i k/k^2, T_ab = k_a k_b/k^2), the 3/2-rule resampling and plain forward / inverse transforms.
 # See `Out`, `Mult`, `rfft3`, `irfft3`, `fft3`, `ifft3`.
 module StreamFFT
 using FFTW, LinearAlgebra, Printf
-export release!, Blocked, fft3_blocked, ifft3_blocked, is_pinned, Engine, Mult, Out, spectral_apply!, rfft3, irfft3, fft3, ifft3, estimate_bytes, choose_path, last_path, reset_stats!, report, pinned_array, kept_pairs, gpu_available
+export mt_rfft, mt_brfft, mt_fft, mt_bfft, release!, Blocked, fft3_blocked, ifft3_blocked, is_pinned, Engine, Mult, Out, spectral_apply!, rfft3, irfft3, fft3, ifft3, estimate_bytes, choose_path, last_path, reset_stats!, report, pinned_array, kept_pairs, gpu_available
 
 """
     Mult(kind, a=0, b=0; coef=1.0)
@@ -65,8 +66,8 @@ function Engine(::Type{T}=Float32; budget=nothing, host_budget=nothing, path::Sy
     gpu = gpu_available()
     b = budget === nothing ? (gpu ? GPU_BACKEND[].default_budget() : 0) : Int(budget)
     hb = host_budget === nothing ? floor(Int, 0.6 * Sys.free_memory()) : Int(host_budget)
-    path in (:auto, :A, :B, :cpu) || error("path must be :auto, :A, :B or :cpu")
-    (!gpu && path != :cpu) && (path = :cpu)
+    path in (:auto, :A, :B, :cpu, :cpumt) || error("path must be :auto, :A, :B, :cpu or :cpumt")
+    (!gpu && !(path in (:cpu, :cpumt))) && (path = :cpu)
     return Engine{T}(b, hb, path, nslots, chunk, prune, threads, verbose, Dict{String,Float64}(), :none, gpu ? GPU_BACKEND[] : nothing, Dict{Any,Any}())
 end
 Engine(T::Type, budget; kw...) = Engine(T; budget, kw...)
@@ -186,7 +187,7 @@ function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},
     path = choose_path(e, P, n, length(outs); Q=maximum_grid(outs, P), m=maxsize(outs), real=real_in)
     path == :B && any(o.mult.win != 0 for o in outs) && error("StreamFFT: Mult(win=...) is not supported on Path B")
     e.last = path
-    if path == :cpu
+    if path == :cpu || path == :cpumt
         return cpu_apply!(e, src, outs, P, off, h, filter)
     end
     est = estimate_bytes(e, P, n, length(outs); Q=maximum_grid(outs, P), m=maxsize(outs), real=real_in)
@@ -209,7 +210,7 @@ function cpu_apply!(e::Engine{T}, src, outs, P, off, h, filter) where {T}
     n = size(src)
     A = zeros(real_in ? T : Complex{T}, P...)
     A[off[1]+1:off[1]+n[1], off[2]+1:off[2]+n[2], off[3]+1:off[3]+n[3]] .= src
-    F = real_in ? rfft(A, [1, 2, 3]) : fft(A)
+    F = real_in ? _rfft3(e, A) : _fft3(e, A)
     q = (qtab(P[1], real_in), qtab(P[2], false), qtab(P[3], false))
     if filter !== nothing
         B = [T(filter(2π * sqrt(q[1][i]^2 + q[2][j]^2 + q[3][k]^2) / h)) for i in eachindex(q[1]), j in eachindex(q[2]), k in eachindex(q[3])]
@@ -225,7 +226,7 @@ function cpu_apply!(e::Engine{T}, src, outs, P, off, h, filter) where {T}
         for (a1, b1) in pr[1], (a2, b2) in pr[2], (a3, b3) in pr[3]
             Z[b1, b2, b3] .= Y[a1, a2, a3]
         end
-        R = real_in ? brfft(Z, Q[1]) : bfft(Z)
+        R = real_in ? _brfft3(e, Z, Q[1]) : _bfft3(e, Z)
         mm = size(o.dest)
         o.dest .= R[o.off[1]+1:o.off[1]+mm[1], o.off[2]+1:o.off[2]+mm[2], o.off[3]+1:o.off[3]+mm[3]]
     end
@@ -276,17 +277,26 @@ function spectral_fwd!(e::Engine{T}, A, X, n, real_in) where {T}
     path = choose_path(e, n, n, 1; real=real_in)
     path = (e.path == :auto && path == :B) ? :B : path
     e.last = path
-    if path == :cpu
-        X .= real_in ? rfft(Array{T}(A), [1, 2, 3]) : fft(Array{Complex{T}}(A)); return X
+    if path == :cpu || path == :cpumt
+        X .= real_in ? _rfft3(e, Array{T}(A)) : _fft3(e, Array{Complex{T}}(A)); return X
     end
     e.backend.transform!(e, path, :fwd, A, X, n, real_in)
 end
 function spectral_inv!(e::Engine{T}, X, out, n, real_in) where {T}
     path = choose_path(e, n, n, 1; real=real_in)
     e.last = path
-    if path == :cpu
+    if path == :cpu || path == :cpumt
+        if _mt(e)
+            out .= (real_in ? mt_brfft(Array{Complex{T}}(X), n[1]) : mt_bfft(Array{Complex{T}}(X))) .* (one(T) / prod(n)); return out
+        end
         out .= (real_in ? irfft(Array{Complex{T}}(X), n[1], [1, 2, 3]) : ifft(Array{Complex{T}}(X))); return out
     end
     e.backend.transform!(e, path, :inv, X, out, n, real_in)
 end
+include("cpu_mt.jl")
+_mt(e) = e.path == :cpumt
+_rfft3(e, A) = _mt(e) ? mt_rfft(A) : rfft(A, [1, 2, 3])
+_fft3(e, A) = _mt(e) ? mt_fft(A) : fft(A)
+_brfft3(e, Z, n1) = _mt(e) ? mt_brfft(Z, n1) : brfft(Z, n1)
+_bfft3(e, Z) = _mt(e) ? mt_bfft(Z) : bfft(Z)
 end # module
