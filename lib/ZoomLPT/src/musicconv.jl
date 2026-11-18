@@ -94,6 +94,61 @@ end
     @inbounds dst[i, j, k] = src[i+o1, j+o2, k+o3]
 end
 
+# IC-fast 4: levels whose in-core Float64 convolution does not fit the device (level 28: the finest padded patch ~1564^3, 31 GB per real array) go through
+# StreamFFT Path B with this kernel as the device multiplier of every pencil block.  MUSIC's splice F' = (1 - b) F + b 8 e^{i ph} C with F = FFT(y) and
+# y = IFFT[X T fftnorm] is folded into ONE spectrum: F = N X T fftnorm exactly in exact arithmetic (X, T radial: Hermitian), so the spliced level is
+# y' = IFFT_unnorm[(1 - b) X T fftnorm + b 8 e^{i ph} C / N] -- no second transform pair of the np^3 grid; the same per-mode Float64 arithmetic otherwise
+# (_conv_k! factor, _splice_k! weights / phases).  Round-off differs from the in-core path (different FFT factorisation, one transform pair less).
+@kernel function _conv_ooc_k!(Y, @Const(X), i0::Int, P1h::Int, n2::Int, n3::Int, kfac::Float64, fftnorm::Float64, @Const(lt), u0::Float64, du::Float64, nt::Int,
+                              splice::Bool, @Const(C), nc1::Int, nc2::Int, nc3::Int, invN::Float64)
+    il, j, k = @index(Global, NTuple)
+    i = i0 + il
+    TT = typeof(real(X[1]))
+    if i > P1h
+        @inbounds Y[il, j, k] = zero(eltype(Y))
+    else
+        f1 = i - 1; f2 = j - 1 > n2 ÷ 2 ? j - 1 - n2 : j - 1; f3 = k - 1 > n3 ÷ 2 ? k - 1 - n3 : k - 1
+        kv = sqrt(Float64(f3) * f3 + Float64(f2) * f2 + Float64(f1) * f1)
+        fac = (i == 1 && j == 1 && k == 1) ? 0.0 : _tk_interp(lt, u0, du, nt, kfac * kv) * fftnorm
+        @inbounds y = X[il, j, k] * TT(fac)
+        if splice
+            fz = f1; fy = f2; fx = f3
+            inz = fz <= nc1 ÷ 2; iny = (fy <= nc2 ÷ 2) & (fy > -(nc2 ÷ 2)) | (fy == nc2 ÷ 2); inx = (fx <= nc3 ÷ 2) & (fx > -(nc3 ÷ 2)) | (fx == nc3 ÷ 2)
+            if inz & iny & inx
+                b = _meyer(Float64(fx), Float64(nc3 ÷ 4)) * _meyer(Float64(fy), Float64(nc2 ÷ 4)) * _meyer(Float64(fz), Float64(nc1 ÷ 4))
+                if b > 0
+                    ci = fz + 1; cj = fy >= 0 ? fy + 1 : fy + nc2 + 1; ck = fx >= 0 ? fx + 1 : fx + nc3 + 1
+                    ph = -0.5π * (fx / nc3 + fy / nc2 + fz / nc1)
+                    @inbounds c = C[ci, cj, ck]
+                    cr = (Float64(real(c)) * cos(ph) - Float64(imag(c)) * sin(ph)) * 8; cim = (Float64(real(c)) * sin(ph) + Float64(imag(c)) * cos(ph)) * 8
+                    y = Complex{TT}((1 - b) * Float64(real(y)) + b * cr * invN, (1 - b) * Float64(imag(y)) + b * cim * invN)
+                end
+            end
+        end
+        @inbounds Y[il, j, k] = y
+    end
+end
+"in-core device bytes of one music_conv level (Float64: x, X, Y, the per-TF y and F, the coarse spectra) and of the carried coarse grids"
+_conv_bytes(np, np_prev, nT) = 8 * prod(Float64.(np)) * 5 + 8 * prod(Float64.(np_prev)) * (nT + 1)
+"device budget of an in-core music_conv level (env DEEPDISP_CONV_GIB, default 24; 0 forces every level after the top grid out of core)"
+_conv_budget() = parse(Float64, get(ENV, "DEEPDISP_CONV_GIB", "24")) * 2^30
+const CONV_ENGINE = Ref{Any}(nothing)
+"the Float64 StreamFFT engine of the out-of-core convolution (Path B; DEEPDISP_CONV_OOC_GIB device budget, default 20 GiB)"
+function _conv_engine()
+    CONV_ENGINE[] === nothing && (CONV_ENGINE[] = StreamFFT.Engine(Float64; budget=Int(round(parse(Float64, get(ENV, "DEEPDISP_CONV_OOC_GIB", "20")) * 2^30)),
+                                                                host_budget=Int(round(parse(Float64, get(ENV, "DEEPDISP_CONV_HOST_GIB", "200")) * 2^30)), path=:B))
+    return CONV_ENGINE[]
+end
+"the coarse block (MUSIC offsets o, Julia size jc) of a carried coarse grid (device array or, after an out-of-core level, a host Array) on the device"
+function _conv_cblock(w, cg, o, jc)
+    if cg isa Array
+        return _dev(w, cg[o[3]+1:o[3]+jc[1], o[2]+1:o[2]+jc[2], o[1]+1:o[1]+jc[3]])
+    end
+    cb = KA.allocate(w.backend, eltype(cg), jc...)
+    _launch!(_cblock_k!, w.backend, jc, cb, cg, o[3], o[2], o[1])
+    return cb
+end
+
 "read a noise dump level (C order [x][y][z_p], Float64) as a Julia (nz, ny, nx) Array{T} (the r2c padding dropped)"
 function _read_noise(dir, l, n::NTuple{3,Int}, ::Type{T}) where {T}
     nzp = 2 * (n[3] ÷ 2 + 1)
@@ -120,7 +175,7 @@ The density hierarchies (one per transfer function) from MUSIC's noise dump: `da
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
 `.done` file (MUSIC still running).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true)
+function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_force::Bool=false)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
     tfiles = tfs === nothing ? filter(f -> isfile(joinpath(dir, f)), ["tf1.bin", "tf2.bin"]) : tfs
@@ -139,6 +194,36 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true)
         t0 = time(); h = _read_noise(dir, l, np, T); tadd("read_noise", t0)
         t0 = time()
         jn = (np[3], np[2], np[1])                                        # Julia axes (z, y, x)
+        np_prev = l == lmin ? (0, 0, 0) : (l == lmin + 1 ? meta.lev[lmin].tf_n : meta.lev[l-1].tf_n .+ 2m)
+        if !(backend isa KA.CPU) && (ooc_force || _conv_bytes(np, np_prev, nT) > _conv_budget())     # (the top grid too: levelmin 10 = 1024^3)
+            # IC-fast 4: out of core (StreamFFT Path B, Float64), see _conv_ooc_k!
+            eng = _conv_engine(); lx = ntuple(d -> np[d] / 2.0^l * L, 3); kfac = 2π / lx[1]; Nf = Float64(np[1]) * np[2] * np[3]
+            fftnorm = (2π)^1.5 / sqrt(lx[1] * lx[2] * lx[3]) / sqrt(Nf)
+            o = l == lmin + 1 ? lv.tf_off .- m ÷ 2 : lv.tf_off .+ m ÷ 2; nc = np .÷ 2; jc = (nc[3], nc[2], nc[1])
+            top = l == lmin
+            Cs = top ? [KA.zeros(backend, Complex{T}, 1, 1, 1) for _ in 1:nT] : map(1:nT) do t
+                cb = _conv_cblock(w, coarse[t], o, jc)
+                C = KA.allocate(backend, Complex{T}, jc[1] ÷ 2 + 1, jc[2], jc[3]); mul!(C, plan_rfft(cb), cb); _free!(cb); C
+            end
+            fin = l == meta.levelmax
+            dests = [(fin && !top) ? Array{Float64,3}(undef, lv.tf_n[3], lv.tf_n[2], lv.tf_n[1]) : Array{Float64,3}(undef, jn...) for _ in 1:nT]
+            outs = [StreamFFT.Out(dests[t]; off=(fin && !top) ? (m, m, m) : (0, 0, 0)) for t in 1:nT]
+            P1h = jn[1] ÷ 2 + 1
+            kmul = (io, y, x, i0, c) -> (tb = tabs[io]; _launch!(_conv_ooc_k!, backend, size(y), y, x, i0, P1h, jn[2], jn[3], kfac, fftnorm, dlt[io], tb.u0, tb.du, tb.n,
+                                                                  !top, Cs[io], jc..., 1.0 / Nf))
+            StreamFFT.spectral_apply!(eng, h, outs; P=jn, kmul); h = nothing
+            foreach(_free!, Cs)
+            for t in 1:nT
+                if fin || top
+                    data[t][l] = dests[t]           # (top grid: the whole periodic box; also the next level's coarse grid, read before music_conv_finish)
+                else
+                    data[t][l] = dests[t][m+1:m+lv.tf_n[3], m+1:m+lv.tf_n[2], m+1:m+lv.tf_n[1]]
+                end
+                coarse[t] === nothing || _free!(coarse[t]); coarse[t] = fin ? nothing : dests[t]
+            end
+            tadd("device_ooc", t0); times["ooc_levels"] = get(times, "ooc_levels", 0.0) + 1
+            continue
+        end
         x = _dev(w, h); h = nothing
         X = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); pf = plan_rfft(x); mul!(X, pf, x)
         Y = similar(X); pb = plan_brfft(Y, jn[1])
@@ -154,7 +239,7 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true)
                 o = l == lmin + 1 ? lv.tf_off .- m ÷ 2 : lv.tf_off .+ m ÷ 2           # MUSIC x, y, z offsets into the coarse (padded) grid
                 nc = np .÷ 2; jc = (nc[3], nc[2], nc[1])
                 cb = KA.allocate(backend, T, jc...)
-                _launch!(_cblock_k!, backend, jc, cb, coarse[t], o[3], o[2], o[1])
+                coarse[t] isa Array ? copyto!(cb, coarse[t][o[3]+1:o[3]+jc[1], o[2]+1:o[2]+jc[2], o[1]+1:o[1]+jc[3]]) : _launch!(_cblock_k!, backend, jc, cb, coarse[t], o[3], o[2], o[1])
                 C = KA.allocate(backend, Complex{T}, jc[1] ÷ 2 + 1, jc[2], jc[3]); mul!(C, plan_rfft(cb), cb); _free!(cb)
                 F = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); mul!(F, pf, y)
                 _launch!(_splice_k!, backend, size(F), F, C, jn..., jc...)
@@ -170,12 +255,13 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true)
                 _launch!(_cblock_k!, backend, ji, yi, y, m, m, m)
                 data[t][l] = Array{Float64,3}(Array(yi)); _free!(yi)
             end
-            coarse[t] === nothing || _free!(coarse[t]); coarse[t] = y
+            coarse[t] === nothing || (coarse[t] isa Array || _free!(coarse[t])); coarse[t] = y
         end
         _free!(x); _free!(X); _free!(Y)
         tadd("device", t0)
     end
-    foreach(c -> c === nothing || _free!(c), coarse); foreach(_free!, dlt)
+    foreach(c -> (c === nothing || c isa Array) || _free!(c), coarse); foreach(_free!, dlt)
+    CONV_ENGINE[] === nothing || StreamFFT.release!(CONV_ENGINE[])
     return (; meta, data, times, ntf=nT)
 end
 
