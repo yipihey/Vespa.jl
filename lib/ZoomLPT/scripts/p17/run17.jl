@@ -31,7 +31,8 @@ NREF = parse(Float64, get(ENV, "P13C_NREF", "8")); BBLK = 8; NBUF = parse(Int, g
 out = joinpath(wd, TAG); mkpath(out)
 logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
 cfg = TOML.parsefile(joinpath(wd, get(ENV, "P13C_RUNTOML", "run.toml"))); be = BA.backend(:cuda)
-tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
+CUDA.zeros(Float32, 1); CUDA.synchronize()     # P18: claim the GPU (a context visible to nvidia-smi) BEFORE the minute-long IC read: the shared-GPU check of other jobs saw an idle card
+tread_ = time(); tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"]); say(@sprintf("read table + ics: %.1f s", time() - tread_))
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
 LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
@@ -42,6 +43,10 @@ get(ENV, "P16_STOP_AT_LAST_OUTPUT", "0") == "1" && !isempty(aout) && (a_end = ao
 if !isempty(aout) && abs(aout[end] / a_end - 1) < ATOL; a_end = aout[end]; end   # a_end snaps to the last output
 n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
 d_tier = tier_h5.d
+# P18: P18_LSTAT_MAX=<l> caps the static tier levels at l (the tiers finer than h_top/2^l refine only to l): level-28 ICs with the finest cell of P16 A / P17b
+# (0.122 kpc/h = level 7 at h_top 15.6 kpc/h) instead of the tier-0 spacing (level 8).  NREF keeps its meaning (tier-0 masses per cell at the finest static level).
+LSTAT_MAX = parse(Int, get(ENV, "P18_LSTAT_MAX", "99"))
+LSTAT_MAX < 99 && (d_tier = max.(d_tier, h_top / 2.0^LSTAT_MAX))
 lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + (get(ENV, "P13C_NOAMR", "0") == "1" ? -lstat : NDYN)
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(LT.bg, :all))      # P13: ALL-MATTER Poisson source
 restart = get(ENV, "P13C_RESTART", "")
@@ -71,16 +76,21 @@ const PSTR = PSTREAM !== nothing
 function pos_host(hz); ps = BA._PSTREAM[hz]; BA._ps_flush!(ps; positions = true); BA._ps_sync!(ps); h = ps.main.host; return (h[:px], h[:py], h[:pz]); end
 part_host(hz, f) = PSTR ? BA._hz_host(hz, f) : BlockAMR.to_host(getfield(hz.parts, f))
 acc_host(hz, f) = PSTR ? BA._hz_host(hz, f) : BlockAMR.to_host(getfield(hz, f))
+_rss_gb() = (for l in eachline("/proc/self/status"); startswith(l, "VmRSS:") && return parse(Int, split(l)[2]) / 1e6; end; NaN)
+_hwm_gb() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM:") && return parse(Int, split(l)[2]) / 1e6; end; NaN)
 t0 = time()
 hz = HybridZoom(hier, spec, it; x_rel = xrel0, p_rel = prel0, V = ic.V, a0 = astart, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = PSTREAM === nothing ? BA.to_device(be, Int32.(tier0), Int32) : nothing, compensated = get(ENV, "P17_NOCOMP", "0") != "1",
                 pstream = PSTREAM)     # P17b: P17_PSTREAM=tile,K -> streamed particles (ADR-0009 S7; as bench_s7_hz.jl); the diagnostics read the host store (pos_host, part_host)
-BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
+tsay(tag) = say(@sprintf("  setup %-28s %7.1f s  (host RSS %.1f GB, CUDA used %.2f GiB)", tag, time() - t0, _rss_gb(), (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+tsay("HybridZoom")
+BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0); tsay("set_tiers!")
 if lmax > 0
     BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
 end
-BA.set_lattice_hole!(hz, ic.q)
-lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+tsay("set_tier_refinement!")
+BA.set_lattice_hole!(hz, ic.q); tsay("set_lattice_hole!")
+lmax > 0 && for k_ in 1:lmax+1; BA.tier_regrid!(hz); tsay("tier_regrid! $k_"); end
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
 w0 = ic.V ./ sum(ic.V)
 D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
@@ -166,10 +176,12 @@ let pl = mem_report("start")
 end
 RCORE = 1.0RL     # P13c: 25.9 particles per R_L: the core = tier-0 particles with Lagrangian s < R_L (~7e4)
 coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE))
-coredev = BA.to_device(be, Int32.(coreidx), Int32); t0dev = BA.to_device(be, Int32.(tier0), Int32)
+# P18: with streamed particles the tracker selects on the host (below), so no O(N_part) script arrays live on the device (6.6 GB at level 28)
+coredev = PSTR ? nothing : BA.to_device(be, Int32.(coreidx), Int32); t0dev = PSTR ? nothing : BA.to_device(be, Int32.(tier0), Int32)
 say("core (tier 0, Lagrangian s < R_L): $(length(coreidx)) particles; tier 0: $(length(tier0))")
 # ---- on-device halo tracker (P15): shrinking sphere on the particles within RSEL of the core centre, spherical overdensity (P14 analyze14.so_index logic), coarse-particle census
-VDEV = BA.to_device(be, Float32.(ic.V), Float32); TDEV = BA.to_device(be, mtier, Int8); RSEL = parse(Float64, get(ENV, "P15_RSEL", "0.012")); RHOCOMOVING = 1.0
+VDEV = PSTR ? Float32.(ic.V) : BA.to_device(be, Float32.(ic.V), Float32); TDEV = PSTR ? mtier : BA.to_device(be, mtier, Int8);     # (host copies when streamed)
+ RSEL = parse(Float64, get(ENV, "P15_RSEL", "0.012")); RHOCOMOVING = 1.0
 
 # ---- P17 memory probe: build, k steps, device inventory, exit
 function devinv!(acc, seenp, seeno, x, path, depth)
@@ -231,7 +243,8 @@ if PROBE > 0
     let a = astart
         for k in 1:PROBE
             ts = time(); BA.hybrid_step!(hz, a * exp(0.004)); CUDA.synchronize(); a = hz.a
-            say(@sprintf("  probe step %d: %.3f s, CUDA pool used %.2f GiB reserved %.2f GiB, device used %.2f GiB", k, time() - ts, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
+            say(@sprintf("  probe step %d: %.3f s, CUDA pool used %.2f GiB reserved %.2f GiB, device used %.2f GiB, host RSS %.1f GB (HWM %.1f), pinned %.1f GB, z %.3f", k, time() - ts, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30,
+                        _rss_gb(), _hwm_gb(), PSTR ? BA.particle_stream_stats(hz).host_bytes / 1e9 : 0.0, 1 / a - 1))
         end
     end
     r = probe_report("after $PROBE steps"); mem_report("probe end")
@@ -256,20 +269,31 @@ function _ss_sums(w, x, y, z, c1::Float32, c2::Float32, c3::Float32, r2::Float32
 end
 _count_coarse(tr, dd, R::Float32) = mapreduce((t, d) -> (t >= 1) & (d < R) ? 1 : 0, +, tr, dd; init = 0)
 _min_coarse(tr, dd) = mapreduce((t, d) -> t >= 1 ? d : Inf32, min, tr, dd; init = Inf32)
+function _host_sel(hx, hy, hz_, cx::Float32, cy::Float32, cz::Float32, r2::Float32)      # = findall((px - cx)^2 + ... < r2) on the host, threaded, in order
+    n = length(hx); nt = Threads.nthreads(); ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
+    Threads.@threads :static for t in 1:nt
+        v = Int[]; @inbounds for i in (t-1)*ch+1:min(n, t*ch); (hx[i] - cx)^2 + (hy[i] - cy)^2 + (hz_[i] - cz)^2 < r2 && push!(v, i); end; parts[t] = v
+    end
+    return reduce(vcat, parts)
+end
 function halo_track(hz, st, step)
-    if PSTR      # P17b: upload the host positions for the device tracker (3 x 4 B/particle, freed at the end)
-        hx, hy, hz_ = pos_host(hz); P = (px = CuArray(hx), py = CuArray(hy), pz = CuArray(hz_))
+    fL = Float32(L); r2 = Float32((RSEL / L)^2)
+    if PSTR      # P18: seed + RSEL selection on the host store (threaded, order-preserving), only the selection is uploaded (was: all positions, 9.9 GB at level 28)
+        hx, hy, hz_ = pos_host(hz)
+        cgx = Float32(median(Float64.(hx[coreidx]))); cgy = Float32(median(Float64.(hy[coreidx]))); cgz = Float32(median(Float64.(hz_[coreidx])))
+        idh = _host_sel(hx, hy, hz_, cgx, cgy, cgz, r2); nsel = length(idh)
+        nsel < 300 && return nothing
+        x = CuArray((hx[idh] .- cgx) .* fL); y = CuArray((hy[idh] .- cgy) .* fL); z = CuArray((hz_[idh] .- cgz) .* fL)     # (Float32 ops: = the device path)
+        w = CuArray(VDEV[idh]); tr = CuArray(TDEV[idh]); P = nothing
     else
         P = hz.parts
+        cgx = Float32(median(Float64.(Array(P.px[coredev])))); cgy = Float32(median(Float64.(Array(P.py[coredev])))); cgz = Float32(median(Float64.(Array(P.pz[coredev]))))
+        msk = @. (P.px - cgx)^2 + (P.py - cgy)^2 + (P.pz - cgz)^2 < r2
+        idx = findall(msk); CUDA.unsafe_free!(msk); nsel = length(idx)
+        nsel < 300 && (CUDA.unsafe_free!(idx); return nothing)
+        x = (P.px[idx] .- cgx) .* fL; y = (P.py[idx] .- cgy) .* fL; z = (P.pz[idx] .- cgz) .* fL
+        w = VDEV[idx]; tr = TDEV[idx]; CUDA.unsafe_free!(idx)
     end
-    cgx = Float32(median(Float64.(Array(P.px[coredev])))); cgy = Float32(median(Float64.(Array(P.py[coredev])))); cgz = Float32(median(Float64.(Array(P.pz[coredev]))))
-    r2 = Float32((RSEL / L)^2)
-    msk = @. (P.px - cgx)^2 + (P.py - cgy)^2 + (P.pz - cgz)^2 < r2
-    idx = findall(msk); CUDA.unsafe_free!(msk); nsel = length(idx)
-    nsel < 300 && (CUDA.unsafe_free!(idx); return nothing)
-    fL = Float32(L)
-    x = (P.px[idx] .- cgx) .* fL; y = (P.py[idx] .- cgy) .* fL; z = (P.pz[idx] .- cgz) .* fL
-    w = VDEV[idx]; tr = TDEV[idx]; CUDA.unsafe_free!(idx)
     c = (0.0, 0.0, 0.0); r = RSEL
     for _ in 1:200
         cnt, sw, sx, sy, sz = _ss_sums(w, x, y, z, Float32.(c)..., Float32(r^2))
@@ -294,7 +318,6 @@ function halo_track(hz, st, step)
     nc2 = isnan(R200) ? -1 : _count_coarse(tr, dd, 2R2f)
     dmin = _min_coarse(tr, dd); mdc = isfinite(dmin) ? dmin / R200 : Inf
     CUDA.unsafe_free!(dd); CUDA.unsafe_free!(w); CUDA.unsafe_free!(tr)
-    PSTR && (CUDA.unsafe_free!(P.px); CUDA.unsafe_free!(P.py); CUDA.unsafe_free!(P.pz))
     cabs = (Float64(cgx) * L + c[1], Float64(cgy) * L + c[2], Float64(cgz) * L + c[3])
     @printf(iot, "%d,%.8f,%.4f,%.9f,%.9f,%.9f,%.6e,%.6e,%d,%d,%d,%.4f,%d,%.1f\n", step, hz.a, 1 / hz.a - 1, cabs[1] / L, cabs[2] / L, cabs[3] / L, R200, M200, i200, nc1, nc2, mdc, nsel, TAPS === nothing ? 0.0 : TAPS.secs)
     step % 10 == 0 && flush(iot)
@@ -356,6 +379,7 @@ say("step rule: ", STEPRULE)
 @diag :warm halo_track(hz, st, step0)      # P17: compile the device tracker before the loop (one-time, reported separately)
 LASTCK = step0
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
+PSTR && BA.particle_stream_reset_stats!(hz)      # P18: count the loop's particle traffic only
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
 try
     while a < a_end * (1 - 1e-12) && (maxsteps == 0 || step - step0 < maxsteps) && time() - T0 < MAXWALL
@@ -437,6 +461,9 @@ u = hcat([Float64.(part_host(hz, f)) for f in (:px, :py, :pz)]...)'
 bad = count(!isfinite, u)
 fr = norm(hz.xc .- ZL.table_eval(tab, ZL.lt_D(LT, hz.a))[2])
 dfs = BA.dynamic_frame_state(hz); dfs === nothing || say(@sprintf("dynamic frame at the end: |x_dyn - x_c(table)| = %.3e h^-1Mpc = %.3e R_T", norm(dfs.drift), norm(dfs.drift) / R_T))
+PSTR && let s_ = BA.particle_stream_stats(hz), ns_ = max(step - step0, 1)      # P18: PCIe traffic of the particle stream in the loop
+    say(@sprintf("particle stream: H2D %.1f GB, D2H %.1f GB, %d passes over %d steps (%.1f / %.1f GB per step), pinned host %.1f GB", s_.h2d / 1e9, s_.d2h / 1e9, s_.passes, ns_, s_.h2d / 1e9 / ns_, s_.d2h / 1e9 / ns_, s_.host_bytes / 1e9))
+end
 say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
 say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))
 if lmax > 0
