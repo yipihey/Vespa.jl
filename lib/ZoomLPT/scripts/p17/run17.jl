@@ -93,7 +93,23 @@ if lmax > 0
 end
 tsay("set_tier_refinement!")
 BA.set_lattice_hole!(hz, ic.q); tsay("set_lattice_hole!")
-lmax > 0 && for k_ in 1:lmax+1; BA.tier_regrid!(hz); tsay("tier_regrid! $k_"); end
+# S8 (ADR-0009): P18_STREAM=<levels> (e.g. "7,8") streams those grid levels together with the streamed particles; a level that cannot
+# exist on the device is born pool-less in the regrid that creates it and streamed right after (P18_CHUNK blocks per chunk, K = 3)
+SLEV = (s_ = get(ENV, "P18_STREAM", ""); isempty(s_) ? Int[] : parse.(Int, split(s_, ",")))
+isempty(SLEV) || BA.set_memory_mode!(:stream)
+lmax > 0 && for k_ in 1:lmax+1
+    newl = length(hier.levels)
+    if newl in SLEV && newl <= lmax
+        BA.defer_pools(() -> BA.tier_regrid!(hz)); BA._ensure_all_tables!(hier)
+        for l in sort(SLEV)
+            (l < length(hier.levels) && !BA.is_streamed(hier, l)) || continue
+            BA.stream_level!(hier, l; chunk_blocks = parse(Int, get(ENV, "P18_CHUNK", "16384")), K = 3); tsay("stream_level!($l)")
+        end
+    else
+        BA.tier_regrid!(hz)
+    end
+    tsay("tier_regrid! $k_")
+end
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
 w0 = ic.V ./ sum(ic.V)
 D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
