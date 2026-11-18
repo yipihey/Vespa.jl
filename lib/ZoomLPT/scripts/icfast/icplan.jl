@@ -17,6 +17,11 @@ for lev in (26, 27, 28, 29)
     for ns in (3, 2)
         q = ZL.ic_plan(lay; noise_gen=:gpu, pan_nspec=ns); println("  -- noise_gen = gpu, nspec = $ns:"); ZL.print_plan(q)
     end
+    # IC-fast 5 (IC_fast5.md): the round-5 steps one by one (Float32 spectra, the hand-off, no qm, the cropped splice spectrum)
+    for (nm, kw) in (("+ Float32 spectra", (; pan_ts=4)), ("+ spectrum hand-off", (; pan_ts=4, pan_fused=true)),
+                     ("+ geometry without qm", (; pan_ts=4, pan_fused=true, geo_qm=false)), ("+ cropped splice spectrum (round-5 default)", (; pan_ts=4, pan_fused=true, geo_qm=false, cropC=true)))
+        q = ZL.ic_plan(lay; noise_gen=:gpu, pan_nspec=2, kw...); println("  -- round 5 $nm:"); ZL.print_plan(q)
+    end
     if haskey(runs, lev) && isfile(joinpath(runs[lev], "mem.toml"))
         m = TOML.parsefile(joinpath(runs[lev], "mem.toml"))
         println("  measured per-stage peaks (GB, RSS / pinned / device): ", join([@sprintf("%s %.0f/%.0f/%.1f", k, v["rss"], v["pinned"], v["device"]) for (k, v) in sort(collect(m); by=first) if v["rss"] > 5], ", "))

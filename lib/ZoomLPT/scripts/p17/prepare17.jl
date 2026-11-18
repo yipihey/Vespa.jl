@@ -47,10 +47,41 @@ function panphasia_noise(dn)
         lp = l - 1; npp = l == meta.levelmin ? 0.0 : prod(Float64.(lp == meta.levelmin ? meta.lev[lp].tf_n : meta.lev[lp].tf_n .+ 2 * meta.margin))
         room = devgib * 2^30 - 2 * 8 * npp - 6e9
         st, ns = Panphasia._hostbytes(g.n[1], 3) <= room ? (:device, 3) : Panphasia._hostbytes(g.n[1], 2) <= room ? (:device, 2) : (:host, hostns)
-        t0 = time(); R = Panphasia.level_noise(eng, g; storage=st, nspec=ns, timer=PAN_TIMES)
-        lg(@sprintf("  Panphasia L%02d %d^3 (%s, %d spectra): %.1f s", l, g.n[1], st, ns, time() - t0))
+        t0 = time(); R = Panphasia.level_noise(eng, g; storage=st, nspec=ns, timer=PAN_TIMES, Ts=PAN_TS)
+        lg(@sprintf("  Panphasia L%02d %d^3 (%s, %d spectra, %s): %.1f s", l, g.n[1], st, ns, PAN_TS, time() - t0))
         return R
     end
+end
+# IC-fast 5: storage precision of the PANPHASIA spectra (P17_PAN_TS = 32 (default; T. Abel: "F32 is plenty for noise") or 64 = round 4)
+const PAN_TS = get(ENV, "P17_PAN_TS", "32") == "64" ? Float64 : Float32
+# IC-fast 5: the spectrum hand-off (P17_PAN_FUSED = 1, default with P17_NOISE_GEN = gpu): music_conv gets PANPHASIA's spectrum N(k) instead of the noise
+#   in-core levels: the device half spectrum (3 / 2 spectra on the device as above) or, when the spectra do not fit, the noise array (host spectra, PAN_TS);
+#   out-of-core levels: the blocked host spectra (PAN_TS, P17_PAN_NSPEC_FUSED = 2 default) filled into the convolution's Path B pencils on the device;
+#   the convolution's output spectra overwrite the noise spectra block by block (no noise array, no forward FFT, no separate Path B spectrum).
+const PAN_FUSED = get(ENV, "P17_PAN_FUSED", "1") == "1"
+function panphasia_spec(dn)
+    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "38"))
+    hostns = parse(Int, get(ENV, "P17_PAN_NSPEC", "3")); fns = parse(Int, get(ENV, "P17_PAN_NSPEC_FUSED", "2"))
+    geom(l, np) = (g = Panphasia.level_geom(meta, l); g.n == Tuple(np) || error("Panphasia: level $l patch $(g.n) != music_conv's $np"); g)
+    incore = function (l, np)
+        g = geom(l, np)
+        lp = l - 1; npp = l == meta.levelmin ? 0.0 : prod(Float64.(lp == meta.levelmin ? meta.lev[lp].tf_n : meta.lev[lp].tf_n .+ 2 * meta.margin))
+        room = devgib * 2^30 - 2 * 8 * npp - 6e9
+        t0 = time()
+        ns = Panphasia._hostbytes(g.n[1], 3) <= room ? 3 : Panphasia._hostbytes(g.n[1], 2) <= room ? 2 : 0
+        R = ns > 0 ? Panphasia.level_spectrum(eng, g; nspec=ns, timer=PAN_TIMES) : Panphasia.level_noise(eng, g; storage=:host, nspec=hostns, timer=PAN_TIMES, Ts=PAN_TS)
+        lg(@sprintf("  Panphasia L%02d %d^3 (%s): %.1f s", l, g.n[1], ns > 0 ? "device spectrum hand-off, $ns spectra" : "host, noise array", time() - t0))
+        return R
+    end
+    blocked = function (l, np, c)
+        g = geom(l, np); t0 = time()
+        bs = Panphasia.level_spectrum_blocked(eng, g; c, Ts=PAN_TS, nspec=fns, timer=PAN_TIMES)
+        pb = sum(sizeof, bs.As); ZL.PINNED_EXTRA[] += pb
+        lg(@sprintf("  Panphasia L%02d %d^3 (blocked host spectra, %d x %.1f GB %s, c = %d): %.1f s", l, g.n[1], fns, sizeof(bs.As[1]) / 1e9, PAN_TS, c, time() - t0))
+        return (; c, fill=(xp, i0, cc, slot) -> Panphasia.spec_fill!(bs, xp, i0, cc, slot), store=bs.As,
+                free=() -> (Panphasia.release!(bs); ZL.PINNED_EXTRA[] -= pb; Panphasia.release_staging!(); GC.gc(true); nothing))
+    end
+    return (; incore, blocked)
 end
 # IC-fast 2: ONE MUSIC run writes both density hierarchies (same PANPHASIA noise, the outside transfer function as density_tf2_file; bit-identical to two runs).
 # P17_MUSIC_COMBINED=0: two runs as round 1.  With the combined run, stage `all` started while stage `music` is still running WAITS for `<dir>/ic.hdf5.done`
@@ -246,7 +277,8 @@ function music_job(name, tf, s8)
             end
             lg(@sprintf("  noise dump started after %.1f s; device convolution as the levels arrive", time() - tw))
             sh = ZL.music_domain_shift(joinpath(d, "music.conf_log.txt"))
-            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh, noise=NOISE_GEN == "gpu" ? panphasia_noise(dn) : nothing)
+            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh, noise=(NOISE_GEN == "gpu" && !PAN_FUSED) ? panphasia_noise(dn) : nothing,
+                                     noise_spec=(NOISE_GEN == "gpu" && PAN_FUSED) ? panphasia_spec(dn) : nothing)
             NOISE_GEN == "gpu" && lg("  Panphasia: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(PAN_TIMES); by=first)], ", "))
             lg("  music_conv: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", "))
             OUT_CONV[] = r.fields[2]; m = r.fields[1]
@@ -349,7 +381,7 @@ dummy = ld -> (zeros(ld.n..., 3), nothing, zeros(3), zeros(3))
 tic("rtau")
 if GEO        # the rtau profile needs only qrel, delta, V of the selection: no provider, no zero psi arrays
     geo0 = tiered_geometry(in1; q_ref, origin, rin=rin0, smax=40 * R_T0)
-    src0 = (; qrel=reduce(hcat, [g.qm for g in geo0]), delta=reduce(vcat, [ZL.music_delta(lev, Din)[g.sel] for (lev, g) in zip(in1.levels, geo0)]),
+    src0 = (; qrel=_qrel_cat(geo0), delta=reduce(vcat, [ZL.music_delta(lev, Din)[g.sel] for (lev, g) in zip(in1.levels, geo0)]),
             V=reduce(vcat, [fill(g.dx^3, length(g.sel)) for g in geo0])); geo0 = nothing
 else
     src0 = tiered_sources(in1, nothing; q_ref, D=Din, provider=dummy, origin, rin=rin0, smax=40 * R_T0)
@@ -557,20 +589,34 @@ end
 toc("frames")
 # IC-fast 3 (P17_OVERLAP=1): the particles (hybrid_particles + the ics.h5 / ics_tiers.h5 writes) are made on a host task while the GPU builds the table
 ip = joinpath(wd, "ics.h5")
+# Round 5: P17_ICS_FORMAT = 2: deepzoom-ics/2 (ZoomLPT/src/deepzoom_ics2.jl, 31 B/particle: Float32 xrel - qrel and prel, Int16 lattice offsets,
+# UInt8 level), the particles made block by block from src_in and written as produced (no hybrid_particles arrays: 112 B/particle less on the host);
+# P17_ICS_FORMAT = 1 (default for now): the legacy hybrid_particles + deepzoom-ics/1 file.  Both are read by ZL.read_deep_zoom_ics (run17.jl).
+const ICS_FORMAT = parse(Int, get(ENV, "P17_ICS_FORMAT", "1"))
 function make_ics()
-    t0 = time(); ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT); th = time() - t0
-    for k in (:xrel, :p, :prel, :qrel, :V, :level); haskey(ic, k) && DD.ledger!("particles $(k)", getfield(ic, k); tag="hybrid (host task)"); end
-    tier_of = lmax .- ic.level; nzone = NS.info.n_N
-    length(ic.V) == nzone || error("particle count $(length(ic.V)) != table zone-N element count $nzone")
-    sumV_in = sum(ic.V); sumV_N = sum(NS.src.V[NS.idxN]); abs(sumV_in / sumV_N - 1) < 1e-12 || error("particle volume differs from the table's zone N")
-    lg(@sprintf("S2(a) partition: %d particles = table zone-N elements, sum V ratio - 1 = %.2e", length(ic.V), sumV_in / sumV_N - 1))
-    lg("particles per tier: ", join([@sprintf("t%d:%d", j, count(==(j), tier_of)) for j in 0:J-1], " "), @sprintf(" ; total %d ; |p_f0| %.3e", length(ic.V), norm(ic.p_f0)))
-    t1 = time()
-    ZL.write_deep_zoom_ics(ip, ic; attrs=Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13), origin)
-    h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
-        h["tier"] = Int8.(tier_of); h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
+    t0 = time(); nzone = NS.info.n_N; sumV_N = sum(NS.src.V[NS.idxN])
+    ats = Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13)
+    if ICS_FORMAT == 2
+        w = ZL.write_deep_zoom_ics_streamed(ip, src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT, attrs=ats, origin)
+        th = time() - t0; t1 = time(); n_ = w.n; levv = w.level; sumV_in = w.sumV; pf0 = w.p_f0
+        DD.ledger!("particles level (UInt8, v2 writer)", levv; tag="hybrid (host task)")
+        lg(@sprintf("ics.h5 deepzoom-ics/2: %d particles, %.1f B/particle, qrel %s (%s), V %s, Float32 error max %.2e h^-1Mpc, per level (own cells) max %.2e, prel rel %.2e, written in %.1f s",
+                    n_, filesize(ip) / n_, w.qrel_mode, string(w.qidx_type), w.V_mode, w.dxq_err_max, maximum(w.dxq_err_cells), w.prel_relerr_max, th))
+    else
+        ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT); th = time() - t0
+        for k in (:xrel, :p, :prel, :qrel, :V, :level); haskey(ic, k) && DD.ledger!("particles $(k)", getfield(ic, k); tag="hybrid (host task)"); end
+        n_ = length(ic.V); levv = ic.level; sumV_in = sum(ic.V); pf0 = ic.p_f0
+        t1 = time(); ZL.write_deep_zoom_ics(ip, ic; attrs=ats, origin); ic = nothing
     end
-    return (; n=length(ic.V), th, tw=time() - t1)
+    tier_of = Int8.(lmax .- levv); levv = nothing
+    n_ == nzone || error("particle count $n_ != table zone-N element count $nzone")
+    abs(sumV_in / sumV_N - 1) < 1e-12 || error("particle volume differs from the table's zone N")
+    lg(@sprintf("S2(a) partition: %d particles = table zone-N elements, sum V ratio - 1 = %.2e", n_, sumV_in / sumV_N - 1))
+    lg("particles per tier: ", join([@sprintf("t%d:%d", j, count(==(j), tier_of)) for j in 0:J-1], " "), @sprintf(" ; total %d ; |p_f0| %.3e", n_, norm(pf0)))
+    h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
+        h["tier"] = tier_of; h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
+    end
+    return (; n=n_, th, tw=time() - t1)
 end
 ics_task = OVERLAP ? Threads.@spawn(make_ics()) : nothing
 if !OVERLAP
