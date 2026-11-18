@@ -44,8 +44,27 @@ levelmin = parse(Int, get(ENV, "P13_LEVELMIN", "9")); RF_RL = parse(Float64, get
 stage = get(ENV, "P13_STAGE", "all"); z_run = parse(Float64, get(ENV, "P14_ZRUN", "10")); DSTART = parse(Float64, get(ENV, "P14_DSTART", "1.0")); NTAB = parse(Int, get(ENV, "P14_NT", "32")); tau = 0.4; w_factor = 0.64; USED = 0.7; NT = get(ENV, "P13_NTIERS", "")
 const LOGSUF = (stage == "music" && get(ENV, "IC_FAST", "1") == "1" && get(ENV, "P17_MUSIC_COMBINED", "1") == "1") ? "_music" : ""    # the overlapped music stage logs separately
 logf = open(joinpath(wd, "driver$(LOGSUF).log"), "a"); lg(args...) = (s = string(args...); println(s); println(logf, s); flush(logf))
-T0 = time(); tm = Dict{String,Float64}(); tdone = Dict{String,Float64}(); tic(name) = (tm[name] = time()); toc(name) = (dt = time() - tm[name]; tdone[name] = get(tdone, name, 0.0) + dt; lg(@sprintf("[time] %s: %.1f s", name, dt)); dt)
-write_timing() = open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict("stages" => tdone, "fast" => FAST, "total_s" => time() - T0)); end
+T0 = time(); tm = Dict{String,Float64}(); tdone = Dict{String,Float64}()
+# IC-fast 4: memory sampler (1 s): per-stage peak host RSS (VmRSS), page-locked bytes (StreamFFT pools + the table's pinned chunks) and device bytes in use;
+# written to mem<suffix>.toml with the timings (the measurements behind the capacity planner, ZoomLPT.ic_plan)
+const MEM = Dict{String,Dict{String,Float64}}(); const MEM_STAGE = Ref("init"); const MEM_ON = Ref(true)
+_vmrss() = (for l in eachline("/proc/self/status"); startswith(l, "VmRSS:") && return parse(Float64, split(l)[2]) * 1024; end; 0.0)
+function _pinned_bytes()
+    x = Base.get_extension(StreamFFT, :StreamFFTCUDAExt); tot = 0.0
+    x === nothing || (tot += sum((r[2] - r[1] for r in x.PINNED if r[2] > r[1]); init=UInt(0)))
+    return tot + ZL.PINNED_EXTRA[]
+end
+_devused() = stage == "music" ? 0.0 : (try; Float64(CUDA.total_memory() - CUDA.available_memory()); catch; 0.0; end)     # (the CPU music stage must not create a CUDA context)
+function _mem_sample!()
+    st = MEM_STAGE[]; d = get!(() -> Dict("rss" => 0.0, "pinned" => 0.0, "device" => 0.0), MEM, st)
+    d["rss"] = max(d["rss"], _vmrss()); d["pinned"] = max(d["pinned"], _pinned_bytes()); d["device"] = max(d["device"], _devused())
+end
+const MEM_TASK = Threads.@spawn (while MEM_ON[]; try; _mem_sample!(); catch; end; sleep(1.0); end)
+tic(name) = (tm[name] = time(); _mem_sample!(); MEM_STAGE[] = name)
+toc(name) = (dt = time() - tm[name]; tdone[name] = get(tdone, name, 0.0) + dt; _mem_sample!(); m = get(MEM, name, nothing);
+             lg(@sprintf("[time] %s: %.1f s", name, dt), m === nothing ? "" : @sprintf("  [mem] peak RSS %.1f GB, pinned %.1f GB, device %.1f GB", m["rss"] / 1e9, m["pinned"] / 1e9, m["device"] / 1e9)); MEM_STAGE[] = "between"; dt)
+write_timing() = (open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict("stages" => tdone, "fast" => FAST, "total_s" => time() - T0)); end;
+                  open(joinpath(wd, "mem$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict(k => Dict(a => round(b / 1e9; digits=3) for (a, b) in v) for (k, v) in MEM)); end)
 LEV = parse(Int, get(ENV, "P16_LEVEL", "26")); L = BOX13; a0 = 1 / (1 + ZSTART13); a_end = 1 / (1 + z_end); RL = tgt["R_L_hMpc"]; qc0 = Float64.(tgt["q_hMpc"])
 Din = ZL.lcdm_growth_ratio(ZSTART13; Om=COSMO13.Omega_m)
 lg("== prepare13 ", wd, " target q = ", qc0, " nu = ", tgt["nu_sigma"], " R_L = ", RL, " z_end = ", z_end)
@@ -110,8 +129,12 @@ FAST && LCUT < lmax && lg(@sprintf("IC-fast: OUTSIDE TRUNCATED at level %d of %d
 const MUSIC_THREADS = parse(Int, get(ENV, "P17_MUSIC_THREADS", "32"))
 set_numthreads(conf, n) = (txt = read(conf, String); write(conf, occursin(r"(?m)^\s*NumThreads", txt) ? replace(txt, r"(?m)^\s*NumThreads\s*=.*$" => "NumThreads   = $n") :
                                                               replace(txt, r"(\[execution\]\n)" => SubstitutionString("\\1NumThreads   = $n\n"))); conf)
+# IC-fast 4: PANPHASIA's cell-evaluation team ([execution] panphasia_cell_threads, music2-deep-fast >= IC-fast 4; P17_MUSIC_CELL_THREADS, 0/unset = NumThreads)
+const MUSIC_CELL_THREADS = parse(Int, get(ENV, "P17_MUSIC_CELL_THREADS", "0"))
+set_cellthreads(conf, n) = (n > 0 && (txt = read(conf, String); occursin("panphasia_cell_threads", txt) ||
+                                      write(conf, replace(txt, r"(\[execution\]\n)" => SubstitutionString("\\1panphasia_cell_threads = $n\n")))); conf)
 function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=MUSIC_THREADS, out=joinpath(dirname(conf), "ic.hdf5"))
-    set_numthreads(conf, threads)
+    set_numthreads(conf, threads); set_cellthreads(conf, MUSIC_CELL_THREADS)
     wd_ = dirname(conf)
     while music_busy(); @info "MUSIC/CLASS busy, waiting"; sleep(30); end
     # (IC-fast 3: OMP_PROC_BIND / OMP_PLACES only in MUSIC's environment: exported to the Julia driver they made an OpenMP runtime loaded by Julia pin its
@@ -237,14 +260,15 @@ function warmup_gpu()
     qr_ = collect(ZL.music_level_center(m, lm)); orw = ZL.lattice_origin(m, lm)
     rinw = Dict(lm => 0.0, lm - 1 => 6dxw, lm - 2 => 14dxw, lm - 3 => 30dxw); lw = music_layouts(m)
     gw = tiered_geometry(m; q_ref=qr_, origin=orw, rin=rinw)
-    for budget in (DD.KA_FFT_BUDGET[], 0.0)                     # (0: every solve through the parity path)
-        old = DD.KA_FFT_BUDGET[]; DD.KA_FFT_BUDGET[] = budget
+    for (budget, hostn) in ((DD.KA_FFT_BUDGET[], 0), (0.0, 0), (DD.KA_FFT_BUDGET[], get(ENV, "P17_WARMUP_HOST", "1") == "1" ? 1 : -1))     # (0: every solve through the parity path; hostn: the IC-fast 4 host-resident levels)
+        hostn < 0 && continue
+        old = DD.KA_FFT_BUDGET[]; DD.KA_FFT_BUDGET[] = budget; DD.KA_HOST_N[] = hostn
         try
             ww = DD.KAWork(CUDABackend(), Float32); mk = (f, o) -> DD.deepdisp_provider_ka(lw; order=o, filter=f, backend=CUDABackend(), T=Float32, work=ww)
             tiered_sources_multi([m, m], [gw, gw]; q_ref=qr_, D=Din, law, make_provider=[mk, mk])
             DD._ka_release!(ww)
         finally
-            DD.KA_FFT_BUDGET[] = old
+            DD.KA_FFT_BUDGET[] = old; DD.KA_HOST_N[] = nothing
         end
     end
     EXT = Base.get_extension(ZoomLPT, :ZoomLPTCUDAExt)
@@ -374,8 +398,16 @@ if SINGLE
     geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry_out"] = time() - geo_t
     wsh = DD.KAWork(CUDABackend(), Float32)
     get(ENV, "P17_PREFETCH", "1") == "1" && DD.prefetch_fits(lays_in)        # IC-fast 3: the harmonic-design QRs of all levels on a host task, ahead of the sweep
-    srcs = tiered_sources_multi([in1, outm], [geo_in, geo_out]; q_ref, D=Din, law, make_provider=[mkprov_shared(lays_in, wsh, "in"), mkprov_shared(lays_in, wsh, "out")], verbose=true, tm=tmc)
+    # IC-fast 4: from the first host-resident DeepDisp level on (DeepDisp.ka_level_bytes > DEEPDISP_KA_RESIDENT_GIB: level 28 = levels 26-28) the waiting
+    # chains' carried states live on the host (P17_OFFLOAD_CELLS, default 4e8 cells: unchanged at levels 26/27, where only the finest level offloads)
+    srcs = tiered_sources_multi([in1, outm], [geo_in, geo_out]; q_ref, D=Din, law, make_provider=[mkprov_shared(lays_in, wsh, "in"), mkprov_shared(lays_in, wsh, "out")], verbose=true, tm=tmc,
+                                offload_cells=parse(Int, get(ENV, "P17_OFFLOAD_CELLS", "400000000")))
     src_in, src_out = srcs; srcs = nothing; geo_in = nothing; geo_out = nothing
+    DD.ooc_release!(); DD._ka_release!(wsh)
+    if get(ENV, "P17_FREE_FIELDS", "1") == "1"         # IC-fast 4: the MUSIC density hierarchies are not used after DeepDisp (level 28: ~90 GB of Float64)
+        for m_ in (in1, out1, outm), lev in m_.levels; empty!(lev.fields); end
+        GC.gc(true)
+    end
     toc("deepdisp"); lg("  deepdisp (single pass) timers: ", string(tmc))
     lg(@sprintf("  shared KAWork device ops: "), join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(wsh.prof); by=first)], ", "))
     lg("  providers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(PROV_T); by=first)], ", ")); empty!(PROV_T); write_ddprof("deepdisp")
@@ -521,4 +553,5 @@ cfg = Dict{String,Any}("name" => (FAST ? "zoom_P17fast" : "zoom_P17"), "table" =
                        "n_particles" => ics_res.n, "tier_d" => [t.d for t in lay.tiers], "tier_rout" => [t.r_out for t in lay.tiers], "tier_eps" => [t.eps for t in lay.tiers], "source_mode" => "all")
 open(joinpath(wd, "run.toml"), "w") do io; TOML.print(io, cfg); end
 toc("write"); write_timing()
-lg(@sprintf("PREP DONE in %.1f s wall (%.2f h)", time() - T0, (time() - T0) / 3600))
+MEM_ON[] = false
+lg(@sprintf("PREP DONE in %.1f s wall (%.2f h); peak RSS %.1f GB (Sys.maxrss)", time() - T0, (time() - T0) / 3600, Sys.maxrss() / 1e9))

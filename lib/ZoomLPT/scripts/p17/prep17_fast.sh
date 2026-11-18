@@ -6,8 +6,12 @@
 # Round-1 paths stay selectable: P17_MUSIC_COMBINED=0 (two MUSIC runs, then use prep17_fast_music.sh + prep17_fast_gpu.sh), P17_GEO=0, IC_FAST=0 (prepare16).
 #   P17_WD (default deepzoom/p17/prep_fast2)  P17_REUSE_MUSIC=1 keeps finished MUSIC output of the same layout.
 LEV=${P17_LEVEL:-27}; D=/zpool/nvme/data/tabel_scratch/deepzoom/p17; W=${P17_WD:-$D/prep_fast2}; MN=${P17_MUSIC_NODES:-$($(dirname $0)/pick_nodes.py 4 ${P17_MUSIC_EXCLUDE:-6})}; mkdir -p $W; cd $(dirname $0)
-NT=7; [ $LEV = 26 ] && NT=6
-export P16_LEVEL=$LEV P13_ZEND=15 P13_RF_KPC=32.8247 P13_NTIERS=$NT P13_RT_RL=33 P14_ZRUN=14 P14_ZLAW=8 FFTW_NUM_THREADS=1 OMP_NUM_THREADS=16 IC_FAST=1 P17_MUSIC_COMBINED=1
+NT=7; LMIN=9; [ $LEV = 26 ] && NT=6
+# IC-fast 4: level 28 has no valid layout with levelmin 9 (the MUSIC half-box rule needs >= 10 tiers, 10 tiers break the Phi_ext / coarse-tile rule at
+# the final R_T = r_tau ~ 27.7 R_L): levelmin 10 (1024^3 top grid), 9 tiers (padding 144 at the design R_T, 133 at the final one)
+[ $LEV = 28 ] && { NT=9; LMIN=10; }
+NT=${P17_NTIERS:-$NT}; LMIN=${P13_LEVELMIN:-$LMIN}
+export P13_LEVELMIN=${LMIN:-9} P16_LEVEL=$LEV P13_ZEND=15 P13_RF_KPC=32.8247 P13_NTIERS=$NT P13_RT_RL=33 P14_ZRUN=14 P14_ZLAW=8 FFTW_NUM_THREADS=1 OMP_NUM_THREADS=16 IC_FAST=1 P17_MUSIC_COMBINED=1
 TGT=${P17_TARGET:-$D/prep_target.toml}
 pgrep -u tabel -x 'MUSIC|music_capi|class' > /dev/null && { echo "a MUSIC/class job is running"; exit 1; }
 nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && { echo "GPU busy"; exit 1; }
