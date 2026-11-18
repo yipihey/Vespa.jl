@@ -174,3 +174,111 @@ function tiered_sources_law_geo(m1, geo; q_ref, D, law, make_provider, verbose=f
     push!(psi, s2.psi[2]); bulk = hcat(bulk, s2.bulk[:, 2])
     return ZLf.NestedSources(s2.L, s2.levelmin, s2.q_ref, size(bulk, 2), s2.levels, s2.level_dx, s2.level_n, s2.level_start, s2.level_offsets, s2.level_sizes, s2.li, s2.qrel, s2.V, psi, bulk, s2.delta)
 end
+
+# ------------------------------------------------------------------------------------------------------------------------------------------------------
+# IC-fast 3 (docs/zoomlpt/reports/IC_fast3.md): ONE sweep over the levels for every field (inside, outside) and every chain (the unfiltered order-2 chain,
+# the order-1 chains of the non-unity growth components).  Per level and field the MUSIC delta is converted once and handed to all of its chains; the
+# per-level results are kept as gathered 3 x ne blocks and the NestedSources are assembled at the end with threaded copies (the round-2 driver rebuilt
+# qrel / V / li and concatenated 3 x 3.7e8 Float64 matrices single-threaded per chain: ~45 s at level 27).  Chains share whatever `make_provider`
+# shares (prepare17: one KAWork, i.e. one set of FFT plans and buffers).  At the finest level the waiting chains' carried state is moved to the host
+# (`:offload` / `:reload`), so the device holds one chain's finest step at a time, as in round 2.
+# Bit-identical to `tiered_sources_law_geo` per field: the same providers see the same level inputs in the same order; only the interleaving differs.
+# ------------------------------------------------------------------------------------------------------------------------------------------------------
+"threaded hcat of 3 x n_i blocks, adding the per-row constants add[i][c] while copying (= hcat(...) followed by the per-level .+= of tiered_sources_geo)"
+function _thcat3(blocks::Vector{Matrix{Float64}}, add::Vector{Vector{Float64}})
+    cnt = [size(b, 2) for b in blocks]; offs = cumsum(vcat(0, cnt[1:end-1])); N = sum(cnt)
+    out = Matrix{Float64}(undef, 3, N)
+    jobs = [(ib, lo, min(lo + 1 << 20 - 1, cnt[ib])) for ib in eachindex(blocks) for lo in 1:(1<<20):max(cnt[ib], 1) if cnt[ib] > 0]
+    Threads.@threads for jb in jobs
+        ib, lo, hi = jb; b = blocks[ib]; o = offs[ib]; a = add[ib]
+        @inbounds for e in lo:hi, c in 1:3
+            d = a[c]
+            out[c, o+e] = d == 0 ? b[c, e] : b[c, e] + d
+        end
+    end
+    return out
+end
+function _tvcat(vs::Vector{Vector{Float64}})
+    cnt = length.(vs); offs = cumsum(vcat(0, cnt[1:end-1])); out = Vector{Float64}(undef, sum(cnt))
+    Threads.@threads for i in eachindex(vs); @inbounds copyto!(out, offs[i] + 1, vs[i], 1, cnt[i]); end
+    return out
+end
+"threaded δ / D of a level (the same per-element division as music_delta)"
+function _tdelta(lev, D)
+    A = lev.fields[:delta]; B = similar(A); nk = size(A, 3); Df = Float64(D)
+    Threads.@threads for k in 1:nk; @inbounds for j in axes(A, 2), i in axes(A, 1); B[i, j, k] = A[i, j, k] / Df; end; end
+    return B
+end
+
+"""
+    tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta, verbose, unity_tol, tm) -> Vector{NestedSources}
+`ms[f]`, `geos[f]` = the MusicFields and `tiered_geometry` of field f (same level layout); `make_provider(filter, order)` -> provider (or a vector, one per field).
+Returns, per field, what `tiered_sources_law_geo(ms[f], geos[f]; ...)` returns.  `tm["chains"]` = total sweep time, `tm["assembly"]` the assembly.
+"""
+function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta=fill(true, length(ms)), verbose=false, unity_tol=1e-12, tm=nothing, offload=true)
+    r = size(law.c, 1); nf = length(ms); nlev = length(ms[1].levels)
+    Bs = [ZLf.lin_Bfun(law, i) for i in 1:r]; unity = [is_unity(B; tol=unity_tol) for B in Bs]
+    comps = [i for i in 1:r if !unity[i]]
+    t0 = time()
+    # chains[f] = [(order, comp, provider)]: the order-2 chain first, then the order-1 chains of the non-unity components (the order of tiered_sources_law_geo)
+    mkp(f) = make_provider isa AbstractVector ? make_provider[f] : make_provider          # one make_provider per field, or one for all
+    chains = [vcat([(2, 0, mkp(f)(nothing, 2))], [(1, i, mkp(f)(Bs[i], 1)) for i in comps]) for f in 1:nf]
+    L = ms[1].boxlength; qr = Float64[q_ref[1], q_ref[2], q_ref[3]]
+    psi = [[Matrix{Float64}[] for _ in 1:(length(chains[f]) + 1)] for f in 1:nf]     # [f][slot][level]: slot 1 = o2 psi1, 2 = o2 psi2, 2+j = chain j+1 psi1
+    Vs = [[Matrix{Float64}[] for _ in chains[f]] for f in 1:nf]
+    dl = [Vector{Float64}[] for _ in 1:nf]
+    for il in 1:nlev
+        last = il == nlev
+        for f in 1:nf
+            lev = ms[f].levels[il]; g = geos[f][il]; g.level == lev.level || error("geometry/level mismatch")
+            dlt = haskey(lev.fields, :delta) ? _tdelta(lev, D) : nothing
+            ld0 = (; level=g.level, dx=g.dx, n=lev.n, start=g.start, shift=ms[f].shift, boxlength=L, delta=dlt, q_ref=Float64.(q_ref), D=Float64(D), first=il == 1, sel=g.sel)
+            ne = length(g.sel)
+            for (jc, (o, ci, p)) in enumerate(chains[f])
+                if last && offload
+                    for (ff, chs) in enumerate(chains), (jj, ch) in enumerate(chs); (ff, jj) == (f, jc) || ch[3](:offload); end
+                    p(:reload)
+                end
+                res = p(merge(ld0, (; order=o)))
+                for k in 1:o
+                    A = k == 1 ? res[1] : res[2]
+                    size(A) == (3, ne) || error("tiered_sources_multi: the provider must gather (ld.sel)")
+                    push!(psi[f][jc == 1 ? k : 1 + jc], A)
+                end
+                push!(Vs[f][jc], hcat(Float64.(res[3]), o >= 2 ? Float64.(res[4]) : zeros(3))[:, 1:o])
+            end
+            push!(dl[f], (with_delta[f] && dlt !== nothing) ? dlt[g.sel] : Float64[])
+            verbose && f == 1 && println("  tiered level ", g.level, ": patch ", lev.n, " -> ", ne, " cells")
+            dlt = nothing
+        end
+    end
+    tm === nothing || (tm["chains"] = time() - t0)
+    t1 = time(); out = ZLf.NestedSources[]
+    for f in 1:nf
+        geo = geos[f]; cnt = [length(g.sel) for g in geo]; N = sum(cnt); offs = cumsum(vcat(0, cnt[1:end-1]))
+        li = Vector{UInt8}(undef, N); for (ip, c) in enumerate(cnt); fill!(view(li, offs[ip]+1:offs[ip]+c), UInt8(ip)); end
+        qrel = _thcat3([g.qm for g in geo], [zeros(3) for _ in geo])
+        V = Vector{Float64}(undef, N); for (ip, g) in enumerate(geo); fill!(view(V, offs[ip]+1:offs[ip]+cnt[ip]), g.dx^3); end
+        # per chain: the frame shift of each level (Vs[level] - Vs[finest]) added while concatenating, as tiered_sources_geo
+        cat(slot, jc, k) = (Vfin = Vs[f][jc][end]; _thcat3(psi[f][slot], [[Vs[f][jc][ip][c, k] - Vfin[c, k] for c in 1:3] for ip in 1:nlev]))
+        p1_o2 = cat(1, 1, 1); p2_o2 = cat(2, 1, 2)
+        pc = Dict(ci => cat(1 + jc, jc, 1) for (jc, (o, ci, _)) in enumerate(chains[f]) if jc > 1)
+        Vfin2 = Vs[f][1][end]
+        psis = Matrix{Float64}[]; bulk = zeros(3, 0)
+        for i in 1:r
+            if unity[i]
+                push!(psis, p1_o2); bulk = hcat(bulk, Vfin2[:, 1]); verbose && f == 1 && println("  growth component $i: unity filter -> the order-2 chain's psi1")
+            else
+                jc = findfirst(ch -> ch[2] == i, chains[f]); push!(psis, pc[i]); bulk = hcat(bulk, Vs[f][jc][end][:, 1])
+            end
+        end
+        push!(psis, p2_o2); bulk = hcat(bulk, Vfin2[:, 2])
+        hasd = sum(length, dl[f]) == N
+        dlv = hasd ? _tvcat(dl[f]) : Float64[]
+        levels = [g.level for g in geo]; ldx = [g.dx for g in geo]; lns = [g.n for g in geo]; lst = [ntuple(a -> mod(g.start[a], 2^g.level), 3) for g in geo]
+        push!(out, ZLf.NestedSources(Float64(L), ms[f].levelmin, qr, size(bulk, 2), levels, ldx, lns, lst, collect(offs), cnt, li, qrel, V, psis, bulk, dlv))
+        psi[f] = [Matrix{Float64}[]]; dl[f] = Vector{Float64}[]
+    end
+    tm === nothing || (tm["assembly"] = time() - t1)
+    return out
+end

@@ -105,7 +105,13 @@ cfg_fp() = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s lmin=%d tf=%s", pad, lmax, 
 # long-wave content (the low-k tails of the finer PANPHASIA levels through the filtered transfer function; IC_fast.md §3), so truncating changes the outside field at ~1 %.
 LCUT = haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax
 FAST && LCUT < lmax && lg(@sprintf("IC-fast: OUTSIDE TRUNCATED at level %d of %d (P17_LCUT; approximation: changes the outside field at the %% level)", LCUT, lmax))
-function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=16, out=joinpath(dirname(conf), "ic.hdf5"))
+# IC-fast 3: MUSIC thread count (MUSIC reads [execution] NumThreads, not OMP_NUM_THREADS): 32 by default (the L27 noise-only run: 16 threads 420 s, 32 on 4 NUMA
+# nodes 207 s, 64 on 8 nodes 277 s: PANPHASIA's cells scale to 64, its FFTW plans and build loops slow down beyond 32; IC_fast3.md §1).  P17_MUSIC_THREADS overrides.
+const MUSIC_THREADS = parse(Int, get(ENV, "P17_MUSIC_THREADS", "32"))
+set_numthreads(conf, n) = (txt = read(conf, String); write(conf, occursin(r"(?m)^\s*NumThreads", txt) ? replace(txt, r"(?m)^\s*NumThreads\s*=.*$" => "NumThreads   = $n") :
+                                                              replace(txt, r"(\[execution\]\n)" => SubstitutionString("\\1NumThreads   = $n\n"))); conf)
+function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=MUSIC_THREADS, out=joinpath(dirname(conf), "ic.hdf5"))
+    set_numthreads(conf, threads)
     wd_ = dirname(conf)
     while music_busy(); @info "MUSIC/CLASS busy, waiting"; sleep(30); end
     p = run(pipeline(setenv(Cmd(`$exe $conf`; dir=wd_), merge(ENV, Dict("OMP_NUM_THREADS" => string(threads)))), stdout=joinpath(wd_, "stdout.txt"), stderr=joinpath(wd_, "stderr.txt")); wait=false)
@@ -282,19 +288,54 @@ function mkprov_ka(lays)
     return function (f, o)
         w = DD.KAWork(CUDABackend(), Float32); key = "o$(o)_" * (f === nothing ? "unfilt" : "filt"); push!(KAWS, (key, w))
         p = DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32, work=w)
-        return ld -> (t0 = time(); r = p(ld); PROV_T[key] = get(PROV_T, key, 0.0) + time() - t0; r)
+        return ld -> (t0 = time(); p0 = copy(w.prof); r = p(ld); dt = time() - t0; PROV_T[key] = get(PROV_T, key, 0.0) + dt;
+                      PROV_L[(key, ld.level)] = merge(Dict(k => v - get(p0, k, 0.0) for (k, v) in w.prof), Dict("wall" => dt)); r)
     end
+end
+const PROV_L = Dict{Any,Dict{String,Float64}}()       # IC-fast 3: per-(chain, level) provider wall + device-op deltas -> ddprof_<stage>.toml
+function write_ddprof(stage)
+    isempty(PROV_L) && return
+    d = Dict{String,Any}()
+    for ((key, l), v) in PROV_L; d["$(key)_L$(l)"] = Dict(k => round(x; digits=3) for (k, x) in v if x > 0); end
+    open(joinpath(wd, "ddprof_$(stage).toml"), "w") do io; TOML.print(io, d); end
+    empty!(PROV_L)
 end
 function log_kaprof(stage)
     for (key, w) in KAWS
         lg(@sprintf("  %s %s: provider %.1f s; device ops: ", stage, key, get(PROV_T, key, 0.0)), join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(w.prof); by=first)], ", "))
     end
-    empty!(KAWS); empty!(PROV_T)
+    empty!(KAWS); empty!(PROV_T); write_ddprof(stage)
 end
 tmc = Dict{String,Float64}()
 smax_in = R_T + 4 * h_top
 cin = joinpath(wd, "cache", "src_in.jls"); cout = joinpath(wd, "cache", "src_out.jls")
-if isfile(cin); lg("loading cached src_in"); src_in = deserialize(cin)
+# IC-fast 3: P17_SINGLE=1 (default on the fast GEO path): inside and outside DeepDisp in ONE sweep over the levels (tiered_sources_multi: every chain of both
+# fields per level, one shared KAWork = one set of FFT plans/buffers, the delta converted once per level and field, threaded assembly; bit-identical sources)
+const SINGLE = GEO && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)
+function mkprov_shared(lays, w, fld)
+    return function (f, o)
+        key = "$(fld)_o$(o)_" * (f === nothing ? "unfilt" : "filt")
+        p = DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32, work=w)
+        return ld -> (ld isa Symbol ? p(ld) : (t0 = time(); p0 = copy(w.prof); r = p(ld); dt = time() - t0; PROV_T[key] = get(PROV_T, key, 0.0) + dt;
+                      PROV_L[(key, ld.level)] = merge(Dict(k => v - get(p0, k, 0.0) for (k, v) in w.prof), Dict("wall" => dt)); r))
+    end
+end
+if SINGLE
+    tic("deepdisp")
+    geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry_in"] = time() - geo_t
+    out1 = music_job("outside", tf_out, s8_out); out1.levelmax == lmax || error("P17_SINGLE needs the full outside hierarchy (no P17_LCUT)")
+    outm = outside_fields(out1, in1)
+    geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry_out"] = time() - geo_t
+    wsh = DD.KAWork(CUDABackend(), Float32)
+    srcs = tiered_sources_multi([in1, outm], [geo_in, geo_out]; q_ref, D=Din, law, make_provider=[mkprov_shared(lays_in, wsh, "in"), mkprov_shared(lays_in, wsh, "out")], verbose=true, tm=tmc)
+    src_in, src_out = srcs; srcs = nothing; geo_in = nothing; geo_out = nothing
+    toc("deepdisp"); lg("  deepdisp (single pass) timers: ", string(tmc))
+    lg(@sprintf("  shared KAWork device ops: "), join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(wsh.prof); by=first)], ", "))
+    lg("  providers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(PROV_T); by=first)], ", ")); empty!(PROV_T); write_ddprof("deepdisp")
+    lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
+end
+if SINGLE
+elseif isfile(cin); lg("loading cached src_in"); src_in = deserialize(cin)
 else
     tic("deepdisp_in")
     src_in = GEO ? (geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry"] = time() - geo_t;
@@ -303,9 +344,10 @@ else
                     tiered_sources_law(in1, in1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, smax=smax_in, verbose=true)
     toc("deepdisp_in"); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
 end
-lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
-tic("music_outside"); out1 = music_job("outside", tf_out, s8_out); toc("music_outside")
-if FAST && out1.levelmax == lmax
+SINGLE || lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
+SINGLE || (tic("music_outside"); global out1 = music_job("outside", tf_out, s8_out); toc("music_outside"))
+if SINGLE
+elseif FAST && out1.levelmax == lmax
     outm = outside_fields(out1, in1); mkprov_out = mkprov_ka(lays_in)
 elseif FAST
     outm = outside_fields(out1, in1)                     # levels <= lcut: the outside run (layouts checked equal to the inside), finer: the inside layout, prolonged fields
@@ -314,7 +356,8 @@ elseif FAST
 else
     for (a, b) in zip(in1.levels, out1.levels); (a.start == b.start && a.n == b.n) || error("inside/outside layouts differ at level $(a.level)"); end
 end
-if isfile(cout); lg("loading cached src_out"); src_out = deserialize(cout)
+if SINGLE
+elseif isfile(cout); lg("loading cached src_out"); src_out = deserialize(cout)
 else
     tic("deepdisp_out"); empty!(tmc)
     src_out = (GEO && out1.levelmax == lmax) ? (geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry"] = time() - geo_t;
@@ -331,9 +374,15 @@ ZL.nested_check_tiling(src_out) < 1e-12 || error("outside tiling is not exact")
 let mx = 0.0, bad = String[]
     for (il, l) in enumerate(src_out.levels)
         o = src_out.level_offsets[il]; n = src_out.level_sizes[il]; n == 0 && continue
-        r = vec(sqrt.(sum(abs2, src_out.qrel[:, o+1:o+n]; dims=1))); dxl = src_out.level_dx[il]
         l == levelmin && continue
-        used = (maximum(r) + 0.866 * dxl) / Gact[il]; mx = max(mx, used); used > 0.76 && push!(bad, @sprintf("level %d used/inscribed %.3f", l, used))
+        dxl = src_out.level_dx[il]; qq = src_out.qrel                     # IC-fast 3: threaded max |qrel| (sqrt is monotone: = maximum of the sqrt'd vector)
+        pm = zeros(Threads.nthreads() * 4)
+        Threads.@threads for ch in 1:length(pm)
+            lo = o + div((ch - 1) * n, length(pm)) + 1; hi = o + div(ch * n, length(pm)); m_ = 0.0
+            @inbounds for e in lo:hi; m_ = max(m_, qq[1, e]^2 + qq[2, e]^2 + qq[3, e]^2); end
+            pm[ch] = m_
+        end
+        used = (sqrt(maximum(pm)) + 0.866 * dxl) / Gact[il]; mx = max(mx, used); used > 0.76 && push!(bad, @sprintf("level %d used/inscribed %.3f", l, used))
     end
     lg(@sprintf("max used/inscribed over levels: %.3f %s", mx, isempty(bad) ? "" : "WARN: " * join(bad, "; ")))
 end
@@ -343,7 +392,7 @@ lg("bulk psi (out - in): ", string(round.(src_out.bulk .- src_in.bulk, sigdigits
 tic("mean_psi"); mpsi = ZL.nested_mean_psi(src_out, R_T); toc("mean_psi")
 tic("nested_setup"); NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
 toc("nested_setup"); lg("nested_setup info: ", string(NS.info))
-tic("valid_range"); vr = ZL.nested_valid_range(NS; Dgrid=range(LT.D[1], LT.D[end]; length=120)); toc("valid_range")
+tic("valid_range"); vr = ZL.nested_valid_range(NS; Dgrid=range(LT.D[1], LT.D[end]; length=120), device=(FAST && get(ENV, "P17_VR_GPU", "1") == "1") ? :gpu : :cpu); toc("valid_range")   # IC-fast 3: on the device
 a_run_t = 1 / (1 + z_run); D_end = ZL.lt_D(LT, a_run_t); D_end15 = ZL.lt_D(LT, a_end)
 D_run = min(D_end * 1.002, 0.98 * vr.Dmax, LT.D[end] * 0.999)
 lg(@sprintf("law range: a = %.5f..%.5f (z = %.2f..%.2f), D = %.5f..%.5f ; nested_valid_range Dmax = %.5f (z = %.2f) [grid end %.5f] ; D(z=%g) = %.5f, D(z=%g) = %.5f -> D_run = %.5f (z = %.2f)",
@@ -358,12 +407,28 @@ tic("frames"); let mi = ZL.nested_mean_psi(src_in, R_T), mo = mpsi
                     string(round.(xi, sigdigits=4)), string(round.(xo, sigdigits=4)), norm(xi .- xo), norm(xi .- xo) / R_T, norm(xo)))
     end
 end
-toc("frames"); tic("hybrid"); ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT)
-toc("hybrid"); tier_of = lmax .- ic.level; nzone = NS.info.n_N
-length(ic.V) == nzone || error("particle count $(length(ic.V)) != table zone-N element count $nzone")
-sumV_in = sum(ic.V); sumV_N = sum(NS.src.V[NS.idxN]); abs(sumV_in / sumV_N - 1) < 1e-12 || error("particle volume differs from the table's zone N")
-lg(@sprintf("S2(a) partition: %d particles = table zone-N elements, sum V ratio - 1 = %.2e", length(ic.V), sumV_in / sumV_N - 1))
-lg("particles per tier: ", join([@sprintf("t%d:%d", j, count(==(j), tier_of)) for j in 0:J-1], " "), @sprintf(" ; total %d ; |p_f0| %.3e", length(ic.V), norm(ic.p_f0)))
+toc("frames")
+# IC-fast 3 (P17_OVERLAP=1): the particles (hybrid_particles + the ics.h5 / ics_tiers.h5 writes) are made on a host task while the GPU builds the table
+ip = joinpath(wd, "ics.h5")
+function make_ics()
+    t0 = time(); ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT); th = time() - t0
+    tier_of = lmax .- ic.level; nzone = NS.info.n_N
+    length(ic.V) == nzone || error("particle count $(length(ic.V)) != table zone-N element count $nzone")
+    sumV_in = sum(ic.V); sumV_N = sum(NS.src.V[NS.idxN]); abs(sumV_in / sumV_N - 1) < 1e-12 || error("particle volume differs from the table's zone N")
+    lg(@sprintf("S2(a) partition: %d particles = table zone-N elements, sum V ratio - 1 = %.2e", length(ic.V), sumV_in / sumV_N - 1))
+    lg("particles per tier: ", join([@sprintf("t%d:%d", j, count(==(j), tier_of)) for j in 0:J-1], " "), @sprintf(" ; total %d ; |p_f0| %.3e", length(ic.V), norm(ic.p_f0)))
+    t1 = time()
+    ZL.write_deep_zoom_ics(ip, ic; attrs=Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13), origin)
+    h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
+        h["tier"] = Int8.(tier_of); h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
+    end
+    return (; n=length(ic.V), th, tw=time() - t1)
+end
+const OVERLAP = FAST && get(ENV, "P17_OVERLAP", "1") == "1"
+ics_task = OVERLAP ? Threads.@spawn(make_ics()) : nothing
+if !OVERLAP
+    tic("hybrid"); ics_res = make_ics(); toc("hybrid")
+end
 tic("table")
 tab = ZL.generate_table_nested(NS; N_t=NTAB, Drange=(LT.D[1] * DSTART, D_run), device=:gpu, Omega_m=COSMO13.Omega_m, filter_kc=kc, filter_n=nsg, rel_frame=true,
                                cosmology=Dict("box_size" => L, "Omega_m" => COSMO13.Omega_m, "Omega_b" => COSMO13.Omega_b, "H0" => COSMO13.H0, "sigma_8" => s8_in, "n_s" => COSMO13.nspec, "z_start" => ZSTART13),
@@ -372,15 +437,17 @@ tab.criterion["q_ref_level"] = origin.level; tab.criterion["q_ref_idx2"] = join(
 toc("table"); ZL.GPU_LAST[] isa NamedTuple && haskey(ZL.GPU_LAST[], :timers) && lg("  table timers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(ZL.GPU_LAST[].timers); by=first)], ", "), " ; M = ", ZL.GPU_LAST[].M)
 tic("write_table"); tp = joinpath(wd, "table.h5"); ZL.write_table(tp, tab); toc("write_table")
 lg(@sprintf("table: D in [%.5f, %.5f], shell %d elements (order %d)", tab.domain[1], tab.domain[2], length(tab.shell.V), tab.lpt_order))
-tic("write"); ip = joinpath(wd, "ics.h5"); ZL.write_deep_zoom_ics(ip, ic; attrs=Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13), origin)
-h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
-    h["tier"] = Int8.(tier_of); h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
+if OVERLAP
+    tic("ics_wait"); ics_res = fetch(ics_task); toc("ics_wait")
+    lg(@sprintf("  particles on the host task (overlapped with the table): hybrid %.1f s, ics writes %.1f s", ics_res.th, ics_res.tw))
+    tdone["hybrid_task"] = ics_res.th; tdone["write_ics_task"] = ics_res.tw
 end
+tic("write")
 a_run = min(ZL.lt_a(LT, D_run), a_run_t)
 cfg = Dict{String,Any}("name" => (FAST ? "zoom_P17fast" : "zoom_P17"), "table" => tp, "ics" => ip, "tiers" => joinpath(wd, "ics_tiers.h5"), "Omega_m" => LT.bg.Ωc + LT.bg.Ωb, "NB" => lay.NB, "L" => lay.L_dom, "h_top" => h_top,
                        "levelmax" => lmax, "dx_fine" => dxf, "J" => J, "a_start" => a0, "a_end" => a_run, "z_end_requested" => z_run, "z_end_valid" => 1 / a_run - 1,
                        "R_f" => R_f, "R_N" => R_T, "R_T" => R_T, "R_S" => R_S, "t" => t_, "R_L" => RL, "target_centre" => qc0, "target_nu" => tgt["nu_sigma"],
-                       "n_particles" => length(ic.V), "tier_d" => [t.d for t in lay.tiers], "tier_rout" => [t.r_out for t in lay.tiers], "tier_eps" => [t.eps for t in lay.tiers], "source_mode" => "all")
+                       "n_particles" => ics_res.n, "tier_d" => [t.d for t in lay.tiers], "tier_rout" => [t.r_out for t in lay.tiers], "tier_eps" => [t.eps for t in lay.tiers], "source_mode" => "all")
 open(joinpath(wd, "run.toml"), "w") do io; TOML.print(io, cfg); end
 toc("write"); write_timing()
 lg(@sprintf("PREP DONE in %.1f s wall (%.2f h)", time() - T0, (time() - T0) / 3600))
