@@ -32,7 +32,16 @@ out = joinpath(wd, TAG); mkpath(out)
 logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
 cfg = TOML.parsefile(joinpath(wd, get(ENV, "P13C_RUNTOML", "run.toml"))); be = BA.backend(:cuda)
 CUDA.zeros(Float32, 1); CUDA.synchronize()     # P18: claim the GPU (a context visible to nvidia-smi) BEFORE the minute-long IC read: the shared-GPU check of other jobs saw an idle card
-tread_ = time(); tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"]); say(@sprintf("read table + ics: %.1f s", time() - tread_))
+tread_ = time(); tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"]; lean = get(ENV, "P17_ICS_LEAN", "1") == "1")
+say(@sprintf("read table + ics: %.1f s (%s, %s: xrel %s)", time() - tread_, ic.format, get(ENV, "P17_ICS_LEAN", "1") == "1" ? "lean" : "eager", string(typeof(ic.xrel).name.name)))
+# round 5: a lean deepzoom-ics/2 read gives exact LAZY views (xrel, q, V: AbstractArray{Float64}, no Float64 per-particle copies; prel Float32); HDF5 writes of
+# such views go through _h5vec! (chunked, no full Float64 copy)
+function _h5vec!(h, name, v::AbstractVector)
+    v isa Array && return (h[name] = v)
+    d = HDF5.create_dataset(h, name, HDF5.datatype(eltype(v)), HDF5.dataspace((length(v),)); chunk = (min(length(v), 1 << 22),))
+    for lo in 1:(1 << 24):length(v); r = lo:min(lo + (1 << 24) - 1, length(v)); d[r] = v[r]; end
+    close(d); return nothing
+end
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
 LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
@@ -345,7 +354,7 @@ function snapshot_full(hz, name)      # P17: the device->host copy is synchronou
     x = Float32.(hybrid_positions_rel(hz; to = :frame)); p = Float32.(hybrid_momenta_rel(hz)); aa = hz.a; xc = collect(hz.xc)
     SNAPTASK[] = Threads.@spawn begin
         h5open(joinpath(out, name * ".tmp"), "w") do h
-            h["xrel"] = x; h["prel"] = p; h["V"] = ic.V; h["tier"] = tier_h5.tier; h["qrel"] = QREL32; h["ids"] = IDS32
+            h["xrel"] = x; h["prel"] = p; _h5vec!(h, "V", ic.V); h["tier"] = tier_h5.tier; h["qrel"] = QREL32; h["ids"] = IDS32
             a = HDF5.attributes(h); a["a"] = aa; a["z"] = 1 / aa - 1; a["R_L"] = RL; a["R_T"] = R_T; a["x_c"] = xc; a["frame"] = "xrel = x - x_c(a) [h^-1 Mpc]; prel = p - p_f (canonical)"
         end
         mv(joinpath(out, name * ".tmp"), joinpath(out, name); force = true)
@@ -447,7 +456,7 @@ mem_report("end"); close(iomg); close(iomem)
 if MW !== nothing; zoommovie_hybrid_detach!(); flush(MW); say(@sprintf("MOVIE: %d taps, %.1f s in taps (%.2f %% of the loop wall), %d records, payload %.1f MiB compressed (%.1f raw), per level records %s", TAPS.ntap, TAPS.secs, 100 * TAPS.secs / (time() - T0), MW.nrec, MW.cbytes / 2^20, sum(MW.nbytes) / 2^20, string(MW.nwritten))); close(MW); end
 if get(ENV, "P14_DUMP", "0") == "1"       # positions (target-relative, true) and momenta of the particles after the (few) steps, for old-vs-new frame comparisons
     h5open(joinpath(out, "dump.h5"), "w") do h
-        h["xtarget"] = Float32.(hybrid_positions_rel(hz; to = :target)); h["prel"] = Float32.(hybrid_momenta_rel(hz)); h["V"] = ic.V
+        h["xtarget"] = Float32.(hybrid_positions_rel(hz; to = :target)); h["prel"] = Float32.(hybrid_momenta_rel(hz)); _h5vec!(h, "V", ic.V)
         d = BA.dynamic_frame_state(hz); a_ = HDF5.attributes(h); a_["a"] = hz.a; a_["frame"] = FRAME; a_["xcq"] = collect(hz.xcq); a_["pf"] = collect(hz.pf)
         a_["xtab"] = collect(BA._frame(spec, hz.a)[2])
     end
