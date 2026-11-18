@@ -1625,16 +1625,19 @@ function _nest_set(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Float64}, 
     src = NS.src; n = length(ids)
     q = Matrix{Float64}(undef, n, 3); A = similar(q); B = zeros(n, 3)
     bm = src.bulk .- NS.mean_psi                  # P6b: the small difference (target bulk ψ − frame mean) is formed first, never (ψ + bulk) − mean
-    @inbounds for (a, e) in enumerate(ids), c in 1:3
-        q[a, c] = src.qrel[c, e]
-        A[a, c] = src.psi[1][c, e] + bm[c, 1]
-        src.order >= 2 && (B[a, c] = src.psi[2][c, e] + bm[c, 2])
+    Threads.@threads for a in 1:n          # IC-fast 2: threaded (1.6e8 inner + 1.0e8 remainder elements at level 27)
+        e = ids[a]
+        @inbounds for c in 1:3
+            q[a, c] = src.qrel[c, e]
+            A[a, c] = src.psi[1][c, e] + bm[c, 1]
+            src.order >= 2 && (B[a, c] = src.psi[2][c, e] + bm[c, 2])
+        end
     end
     src.order <= 2 || NS.law !== nothing || error("nested GPU generator: LPT order ≤ 2 (MUSIC provides ψ₁, ψ₂); orders 3.. only with a growth law (P7a)")
     Cs = CuMatrix{Float32}[]
     for o in 3:src.order
         Co = zeros(n, 3)
-        @inbounds for (a, e) in enumerate(ids), c in 1:3; Co[a, c] = src.psi[o][c, e] + bm[c, o]; end
+        Threads.@threads for a in 1:n; e = ids[a]; @inbounds for c in 1:3; Co[a, c] = src.psi[o][c, e] + bm[c, o]; end; end
         push!(Cs, CuArray(Float32.(Co)))
     end
     Qh = Float32.(q); Ql = Float32.(q .- Float64.(Qh))
@@ -1750,6 +1753,59 @@ function k_nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     return nothing
 end
 
+# IC-fast 2: the same PCS deposit with WARP-AGGREGATED atomics.  Consecutive elements of a nested level are spatially compact, so all 32 lanes of a warp
+# usually share the base mesh cell (the finest ~12 levels of the inner set fall into a few cells of the 48^3/144^3 image mesh): the 64 weights are then
+# summed across the warp (shuffles) and one lane does the 64 atomics instead of 32 x 64 contended ones.  Otherwise per-lane atomics as `k_nest_dep!`.
+# Same per-element products; only the Float32 summation order of the mesh values changes (the atomics' order is already run-dependent).
+const NEST_DEP_WARP = Ref(get(ENV, "ZOOMLPT_NEST_DEP_WARP", "1") == "1")
+function k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    j = _tid()
+    valid = j <= n
+    jj_ = valid ? j : 1
+    @inbounds begin
+        u1 = X[jj_, 1] * ihm + f01; u2 = X[jj_, 2] * ihm + f02; u3 = X[jj_, 3] * ihm + f03
+        ww = valid ? W[jj_] * fac : 0f0
+    end
+    ia, wa = _pcs_stencil(u1); ib, wb = _pcs_stencil(u2); ic, wc = _pcs_stencil(u3)
+    a0 = CUDA.shfl_sync(0xffffffff, ia, 1); b0 = CUDA.shfl_sync(0xffffffff, ib, 1); c0 = CUDA.shfl_sync(0xffffffff, ic, 1)
+    lane = (threadIdx().x - 1) % 32
+    uniform = CUDA.vote_all_sync(0xffffffff, !valid | ((ia == a0) & (ib == b0) & (ic == c0)))
+    if uniform
+        for c in 1:4
+            k = mod(i03 + c0 + c - 1, M) + 1
+            wk = ww * wc[c]
+            for b in 1:4
+                jm = mod(i02 + b0 + b - 1, M) + 1
+                wjk = wk * wb[b]
+                for a in 1:4
+                    v = wjk * wa[a]
+                    v += CUDA.shfl_down_sync(0xffffffff, v, 16)
+                    v += CUDA.shfl_down_sync(0xffffffff, v, 8)
+                    v += CUDA.shfl_down_sync(0xffffffff, v, 4)
+                    v += CUDA.shfl_down_sync(0xffffffff, v, 2)
+                    v += CUDA.shfl_down_sync(0xffffffff, v, 1)
+                    if lane == 0
+                        ii = mod(i01 + a0 + a - 1, M) + 1
+                        @inbounds CUDA.@atomic rho[ii, jm, k] += v
+                    end
+                end
+            end
+        end
+    elseif valid
+        @inbounds _pcs3!(rho, M, i01, i02, i03, u1, u2, u3, ww)
+    end
+    return nothing
+end
+function _nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    n > 0 || return nothing
+    if NEST_DEP_WARP[]
+        @cuda threads = 256 blocks = cld(n, 256) k_nest_dep_warp!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    else
+        @cuda threads = 256 blocks = cld(n, 256) k_nest_dep!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
+    end
+    return nothing
+end
+
 _sum64(a) = Float64(mapreduce(Float64, +, a))
 
 # rho .+= c·(−profile) with c = Σρ/Σprofile  (profile normalised to the discrete weight sum) or c = 1
@@ -1805,13 +1861,13 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     t32 = Float32(NS.t); to32 = Float32(NS.t_out)
     alm_lat = lattice ? zeros(ZL.nlm(lmax), nD) : nothing
     # one node: far field of the sources currently positioned in SI/SR (X relative to the frame) with the frame at xc
-    function node_alm(xc)
+    function node_alm(xc; a_dir_given = nothing)
         rvI, _ = _nest_rmins(SI); rvR, rminR = _nest_rmins(SR)
         R_zero = min(NS.R_out - NS.t_out / 2, rminR) - 2 * sqrt(3.0) * hm
         R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero (remainder mesh M = $M too coarse)")
-        # (i) direct sum
-        a_dir = zeros(ZL.nlm(lmax))
-        if SI.n > 0
+        # (i) direct sum (IC-fast 2: the lattice reference X = qrel does not depend on D, nor does its direct sum (relative to the frame): computed once)
+        a_dir = a_dir_given === nothing ? zeros(ZL.nlm(lmax)) : copy(a_dir_given)
+        if SI.n > 0 && a_dir_given === nothing
             chunk = 2048; nblk = cld(SI.n, chunk)
             partial = CUDA.zeros(Float32, ZL.nlm(lmax), nblk)
             stride = iseven(lmax + 1) ? lmax + 2 : lmax + 1
@@ -1829,7 +1885,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
         ihm = Float32(1 / hm)
         rho = CUDA.zeros(Float32, M, M, M)
         tm(:dep_rem) do
-            SR.n > 0 && @cuda threads = 256 blocks = cld(SR.n, 256) k_nest_dep!(rho, M, SR.n, SR.X, SR.W, ihm, fc[1], fc[2], fc[3], ic[1], ic[2], ic[3], Float32(1 / hm^3))
+            _nest_dep!(rho, M, SR.n, SR.X, SR.W, ihm, fc[1], fc[2], fc[3], ic[1], ic[2], ic[3], Float32(1 / hm^3))
         end
         tm(:profile_rem) do
             _nest_profile!(rho, M, hm, ic, fc, 1, edgesM, t32, to32, NS.normalize_profile)
@@ -1849,7 +1905,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
             i3 = floor.(Int, c3 ./ hmi); f3 = Float32.(c3 ./ hmi .- i3)
             rho3 = CUDA.zeros(Float32, M3, M3, M3)
             tm(:img) do
-                @cuda threads = 256 blocks = cld(SI.n, 256) k_nest_dep!(rho3, M3, SI.n, SI.X, SI.W, ihmi, f3[1], f3[2], f3[3], i3[1], i3[2], i3[3], Float32(1 / hmi^3))
+                _nest_dep!(rho3, M3, SI.n, SI.X, SI.W, ihmi, f3[1], f3[2], f3[3], i3[1], i3[2], i3[3], Float32(1 / hmi^3))
                 _nest_profile!(rho3, M3, hmi, i3, f3, 2, _edges(hmi, NS.R_S, NS.t, NS.R_out, NS.t_out), t32, to32, NS.normalize_profile)
                 s3 = getsolver(M3, 3L); sL = getsolver(Mi, L)
                 rhoL = CUDA.zeros(Float32, Mi, Mi, Mi)
@@ -1869,6 +1925,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
         alm_k = a_dir .+ a_rem .+ a_img
         return alm_k, min(rvI, rvR), (; a_direct = a_dir, a_rem, a_img, R_zero)
     end
+    lat_dir = Ref{Any}(nothing)
     for (kD, D) in enumerate(Dn)
         xc = ZL.nested_frame(NS, D)[1]                  # absolute, Float64: only enters through its fractional mesh coordinate
         wD = ZL.order_weights(NS.law, D, max(2, NS.src.order)); _nest_positions!(SI, wD); _nest_positions!(SR, wD)
@@ -1876,7 +1933,9 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
         alm[:, kD] = a_k; Rv[kD] = rv_k; push!(infos, inf_k)
         if lattice            # P6b: the unperturbed lattice (Ψ = 0: X = qrel) at the SAME frame position, mesh and projection
             _nest_positions!(SI, zeros(max(2, NS.src.order))); _nest_positions!(SR, zeros(max(2, NS.src.order)))
-            alm_lat[:, kD] = node_alm(xc)[1]
+            a_l, _, inf_l = node_alm(xc; a_dir_given = lat_dir[])
+            lat_dir[] === nothing && (lat_dir[] = inf_l.a_direct)
+            alm_lat[:, kD] = a_l
         end
     end
     CUDA.unsafe_free!(Xs32); CUDA.unsafe_free!(vals)

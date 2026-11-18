@@ -73,13 +73,25 @@ function read_music_generic(path::AbstractString; boxlength::Real, nbnd::Integer
                 sz = size(raw)
                 all(sz .== reverse(n .+ 2nbnd)) ||
                     error("dataset $key has size $sz, expected $(reverse(n .+ 2nbnd)) (n=$n, nbnd=$nbnd)")
-                a = permutedims(raw, (3, 2, 1))                # C-order [i,j,k] -> Julia [x,y,z]
-                d[fld] = Array(a[nbnd+1:end-nbnd, nbnd+1:end-nbnd, nbnd+1:end-nbnd])
+                d[fld] = _crop_permute(raw, n, nbnd)          # C-order [i,j,k] -> Julia [x,y,z], ghosts dropped (one threaded pass, IC-fast 2)
             end
             push!(levs, MusicLevel(l, o, st, n, d))
         end
         MusicFields(lmin, lmax, Float64(boxlength), Int(nbnd), shift, levs)
     end
+end
+
+"out[x, y, z] = raw[z + nb, y + nb, x + nb] (= permutedims(raw, (3, 2, 1)) cropped by `nb` ghosts), threaded over z-planes; exact copy."
+function _crop_permute(raw::Array{T,3}, n::NTuple{3,Int}, nb::Int) where {T}
+    out = Array{T,3}(undef, n...)
+    B = 32; tx = cld(n[1], B); tz = cld(n[3], B)
+    Threads.@threads for t in 0:tx*tz-1                # 32x32 (x, z) tiles: reads contiguous in z, writes contiguous in x
+        x0 = (t % tx) * B; z0 = (t ÷ tx) * B
+        @inbounds for y in 1:n[2], z in z0+1:min(z0 + B, n[3]), x in x0+1:min(x0 + B, n[1])
+            out[x, y, z] = raw[z+nb, y+nb, x+nb]
+        end
+    end
+    return out
 end
 
 "Level `l` of `m`."

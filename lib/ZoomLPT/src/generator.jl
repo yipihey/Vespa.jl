@@ -1100,6 +1100,51 @@ function nested_positions(NS::NestedSetup, idx::AbstractVector{Int}, D::Real)
     return X
 end
 
+"""
+    nested_r2_extrema(NS, idx, Ds, op) -> Vector (length(Ds))
+
+`op` (max or min) over the elements `idx` of |x_e(D) − x_c(D)|² for every D in `Ds`: the same arithmetic as `nested_positions` (bit-identical to
+`op(sum(abs2, nested_positions(NS, idx, D); dims=1))`), fused and threaded over element chunks without the 3×n position matrices (IC-fast 2: the old
+`nested_valid_range` built two such matrices per D, 120 D at once on 16 threads: 276 s and ~150 GB of transient memory at level 26).
+"""
+function nested_r2_extrema(NS::NestedSetup, idx::AbstractVector{Int}, Ds::AbstractVector{<:Real}, op::F) where {F}
+    src = NS.src; order = src.order; nD = length(Ds)
+    init = op === max ? -Inf : Inf
+    isempty(idx) && return fill(init, nD)
+    legacy = NS.law === nothing
+    W = legacy ? zeros(order, nD) : reduce(hcat, [Float64.(order_weights(NS.law, D, order)) for D in Ds])
+    bm = [src.bulk[c, o] - NS.mean_psi[c, o] for c in 1:3, o in 1:order]
+    Dsf = Float64.(Ds)
+    nch = min(length(idx), 4 * Threads.nthreads()); parts = [fill(init, nD) for _ in 1:nch]
+    Threads.@threads for ch in 1:nch
+        lo = div((ch - 1) * length(idx), nch) + 1; hi = div(ch * length(idx), nch)
+        acc = parts[ch]; dp = zeros(3, order)
+        @inbounds for a in lo:hi
+            e = idx[a]
+            for o in 1:order, c in 1:3; dp[c, o] = src.psi[o][c, e] + bm[c, o]; end
+            q1 = src.qrel[1, e]; q2 = src.qrel[2, e]; q3 = src.qrel[3, e]
+            for k in 1:nD
+                v1 = q1; v2 = q2; v3 = q3
+                if legacy
+                    Dn = 1.0; D = Dsf[k]
+                    for o in 1:order
+                        Dn *= D
+                        v1 += Dn * dp[1, o]; v2 += Dn * dp[2, o]; v3 += Dn * dp[3, o]
+                    end
+                else
+                    for o in 1:order
+                        w = W[o, k]
+                        v1 += w * dp[1, o]; v2 += w * dp[2, o]; v3 += w * dp[3, o]
+                    end
+                end
+                r2 = v1 * v1 + v2 * v2 + v3 * v3
+                acc[k] = op(acc[k], r2)
+            end
+        end
+    end
+    return [op((p[k] for p in parts)...) for k in 1:nD]
+end
+
 # frame x_c(D), dx_c/dD, d²x_c/dD² (x_c = q_ref + Σ Dⁿ m_n)
 nested_frame(NS::NestedSetup, D::Real) = NS.law === nothing ? _frame_from_mean(NS.src.q_ref, NS.mean_psi, D) : _frame_from_mean(NS.src.q_ref, NS.mean_psi, D, NS.law)
 
@@ -1108,9 +1153,8 @@ function _nested_rmin(NS::NestedSetup, Ds)
     rmin = NS.R_out - NS.t_out / 2
     isempty(NS.rem_idx) && return rmin
     ids = NS.idxF[NS.rem_idx]
-    for D in Ds
-        X = nested_positions(NS, ids, D)
-        rmin = min(rmin, sqrt(minimum(sum(abs2, X; dims=1))))
+    for r2 in nested_r2_extrema(NS, ids, collect(Float64, Ds), min)         # = minimum(sum(abs2, nested_positions(NS, ids, D); dims=1)) per D, fused
+        rmin = min(rmin, sqrt(r2))
     end
     return rmin
 end
@@ -1194,6 +1238,7 @@ function generate_table_nested(NS::NestedSetup; N_t::Int=16, Drange=(0.02, 1.0),
             error("ZoomLPT.gpu_far_fields_nested has no method: `using CUDA` to load the ZoomLPTCUDAExt extension")
         # P6b: at every node the unperturbed element lattice (Ψ = 0: positions qrel, the same frame position x_c(D) on the same mesh/projection) is evaluated and subtracted
         alm, Rv, ginfo = gpu_far_fields_nested(NS, Dn; mesh, lattice=lattice_subtract)
+        GPU_LAST[] = ginfo                                                      # diagnostics (timers) of this generation
         mesh_used = ginfo.M; Rp_used = ginfo.R_proj
         lattice_subtract && (alm_lat = ginfo.alm_lattice)
     elseif device === :cpu
@@ -1263,12 +1308,8 @@ rho = 0.7).  `Dmax` = the largest D of the grid up to which this holds at every 
 function nested_valid_range(NS::NestedSetup; rho::Real=0.7, Dgrid=range(0.01, 1.0; length=100))
     Ds = collect(Float64, Dgrid); nD = length(Ds)
     idF = NS.idxF[NS.wF .> 1e-3]; idN = NS.idxN
-    rN = zeros(nD); Rv = zeros(nD)
-    Threads.@threads for k in 1:nD
-        XN = nested_positions(NS, idN, Ds[k]); XF = nested_positions(NS, idF, Ds[k])
-        rN[k] = sqrt(maximum(sum(abs2, XN; dims=1)))
-        Rv[k] = sqrt(minimum(sum(abs2, XF; dims=1)))
-    end
+    rN = sqrt.(nested_r2_extrema(NS, idN, Ds, max))
+    Rv = sqrt.(nested_r2_extrema(NS, idF, Ds, min))
     ok = Rv .>= rN ./ rho
     kf = findfirst(!, ok)
     Dmax = kf === nothing ? Ds[end] : (kf == 1 ? NaN : Ds[kf-1])
