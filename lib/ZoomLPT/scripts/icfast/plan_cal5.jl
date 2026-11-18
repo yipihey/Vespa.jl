@@ -10,9 +10,9 @@ r4 = (; noise_gen=:music)                 # the r4 runs: MUSIC noise dump (the G
 lays = [ZL.ic_layout_meta(joinpath(R, d, "music_noise"); level=l, n_tiers=J, counts=c) for (l, lm, J, d, c, m) in runs]
 base = ZL.IC_PLAN_CAL["h_base"]
 st(p, s) = only(filter(x -> x.stage == s, p.stages)).host
-cal = copy(ZL.IC_PLAN_CAL)
+cal = copy(ZL.IC_PLAN_CAL); unit = merge(copy(ZL.IC_PLAN_CAL), Dict(k => 1.0 for k in ("h_conv", "h_deepdisp", "h_assembly", "h_table")))
 for (k, s, f) in (("h_conv", "convolution", :conv), ("h_deepdisp", "deepdisp", :dd), ("h_table", "setup+table", :tab))
-    pr = [st(ZL.ic_plan(lay; r4...), s) - base for lay in lays]; me = [getfield(r[6], f) * 1e9 - base for r in runs]
+    pr = [st(ZL.ic_plan(lay; cal=unit, r4...), s) - base for lay in lays]; me = [getfield(r[6], f) * 1e9 - base for r in runs]
     cal[k] = sum(pr .* me) / sum(pr .^ 2)
     @printf("%-11s factor %.3f   per level measured/model: %s\n", k, cal[k], join([@sprintf("L%d %.2f", r[1], m / p) for (r, m, p) in zip(runs, me, pr)], ", "))
 end
