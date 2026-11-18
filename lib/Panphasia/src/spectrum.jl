@@ -183,7 +183,7 @@ end
 function release!(bs::BlockedSpec; keep::Bool=false)
     for (_, W) in bs.bufs; _free(W.X1); W.XG === nothing || _free(W.XG); W.st === nothing || _free(W.st); end
     empty!(bs.bufs)
-    keep || (empty!(bs.As); bs.Pny === nothing || _free(bs.Pny); bs.Pny = nothing)
+    keep || isempty(bs.As) || (empty!(bs.As); _free(bs.Pny))        # (Pny freed once: As emptied marks a released spectrum)
     return nothing
 end
 "the full half spectrum (nh, n, n) from a BlockedSpec on the host (tests): every block through spec_fill!"
