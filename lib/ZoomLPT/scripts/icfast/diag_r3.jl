@@ -6,16 +6,13 @@ const ZL = ZoomLPT; const EXT = Base.get_extension(ZoomLPT, :ZoomLPTCUDAExt)
 LinearAlgebra.BLAS.set_num_threads(4)
 cfg = TOML.parsefile(ARGS[2]); R_T = cfg["R_T"]; h_top = cfg["h_top"]; t_ = cfg["t"]
 t0 = time(); src = deserialize(ARGS[1]); println(@sprintf("load %.1f s, %d elements", time() - t0, length(src)))
+if src.order > 2      # (the deposit test needs no growth law: keep the first growth component and the second-order field as a D, D^2 pair)
+    src = ZL.NestedSources(src.L, src.levelmin, src.q_ref, 2, src.levels, src.level_dx, src.level_n, src.level_start, src.level_offsets, src.level_sizes, src.li,
+                           src.qrel, src.V, [src.psi[1], src.psi[end]], src.bulk[:, [1, size(src.bulk, 2)]], src.delta)
+end
 mp = ZL.nested_mean_psi(src, R_T)
 kw = (; R_N=R_T, w=0.64 * R_T, h_top, t=t_, l_max=24, mean_psi=mp)
-NS = ZL.nested_setup(src; kw...)                                   # compile
-t0 = time(); NS = ZL.nested_setup(src; kw...); println(@sprintf("nested_setup %.1f s", time() - t0))
-Profile.clear(); Profile.@profile ZL.nested_setup(src; kw...)
-Profile.print(IOContext(stdout, :displaysize => (200, 220)); format=:flat, sortedby=:count, mincount=200, noisefloor=2)
-Dg = collect(range(0.00634, 0.12785; length=120))
-t0 = time(); a = ZL.nested_valid_range(NS; Dgrid=Dg); t1 = time(); b = ZL.nested_valid_range(NS; Dgrid=Dg, device=:gpu); t2 = time()
-b = ZL.nested_valid_range(NS; Dgrid=Dg, device=:gpu); t3 = time()
-println(@sprintf("valid_range cpu %.1f s, gpu %.1f s (warm %.1f s), identical %s", t1 - t0, t2 - t1, t3 - t2, a.R_valid == b.R_valid && a.r_N == b.r_N && a.Dmax === b.Dmax))
+NS = ZL.nested_setup(src; kw...)
 # ---- deposits
 function k_dep64!(rho, M, n, X, W, ihm, f01, f02, f03, i01, i02, i03, fac)
     j = (blockIdx().x - 1) * blockDim().x + threadIdx().x

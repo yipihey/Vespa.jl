@@ -114,7 +114,10 @@ function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=MUSIC_TH
     set_numthreads(conf, threads)
     wd_ = dirname(conf)
     while music_busy(); @info "MUSIC/CLASS busy, waiting"; sleep(30); end
-    p = run(pipeline(setenv(Cmd(`$exe $conf`; dir=wd_), merge(ENV, Dict("OMP_NUM_THREADS" => string(threads)))), stdout=joinpath(wd_, "stdout.txt"), stderr=joinpath(wd_, "stderr.txt")); wait=false)
+    # (IC-fast 3: OMP_PROC_BIND / OMP_PLACES only in MUSIC's environment: exported to the Julia driver they made an OpenMP runtime loaded by Julia pin its
+    #  main thread to one CPU, and MUSIC, which inherits that affinity, ran all 32 threads on that CPU)
+    menv = merge(ENV, Dict("OMP_NUM_THREADS" => string(threads), "OMP_PROC_BIND" => get(ENV, "P17_MUSIC_BIND", "spread"), "OMP_PLACES" => "cores"))
+    p = run(pipeline(setenv(Cmd(`$exe $conf`; dir=wd_), menv), stdout=joinpath(wd_, "stdout.txt"), stderr=joinpath(wd_, "stderr.txt")); wait=false)
     t0 = time(); while process_running(p) && time() - t0 < timeout; sleep(2); end
     process_running(p) && (kill(p); error("MUSIC hung in $wd_"))
     isfile(out) || error("MUSIC failed; see $wd_/stderr.txt and stdout.txt")
