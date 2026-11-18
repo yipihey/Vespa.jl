@@ -211,11 +211,11 @@ function music_conv_finish(meta, d)
         new = Array{Float64,3}(undef, nx[3], nx[2], nx[1])
         part = zeros(nx[1])
         Threads.@threads for i in 1:nx[1]
-            s = 0.0
+            acc = 0.0
             @inbounds for j in 1:nx[2], k in 1:nx[3]
-                v = old[k+dx[3], j+dx[2], i+dx[1]]; new[k, j, i] = v; s += v
+                v = old[k+dx[3], j+dx[2], i+dx[1]]; new[k, j, i] = v; acc += v
             end
-            part[i] = s
+            part[i] = acc
         end
         finesum = 0.0; for i in 1:nx[1]; finesum += part[i]; end
         g[l] = new
@@ -225,21 +225,31 @@ function music_conv_finish(meta, d)
         o = off[l]; V = g[l-1]
         cpart = zeros(nx[1] ÷ 2)
         Threads.@threads for i in 0:nx[1]÷2-1
-            s = 0.0
-            @inbounds for j in 0:nx[2]÷2-1, k in 0:nx[3]÷2-1; s += V[k+o[3]+1, j+o[2]+1, i+o[1]+1]; end
-            cpart[i+1] = s
+            acc = 0.0
+            @inbounds for j in 0:nx[2]÷2-1, k in 0:nx[3]÷2-1; acc += V[k+o[3]+1, j+o[2]+1, i+o[1]+1]; end
+            cpart[i+1] = acc
         end
-        coarsesum = 0.0; for s in cpart; coarsesum += s; end
+        coarsesum = 0.0; for c in cpart; coarsesum += c; end
         coarsesum /= (nx[1] ÷ 2) * (nx[2] ÷ 2) * (nx[3] ÷ 2); finesum /= prod(nx)
         _tadd!(new, coarsesum - finesum)
         off[l] == p.p_off || error("cut_patch: level $l offset $(off[l]) != Poisson $(p.p_off)")
     end
     # normalize_levelmin_density, then normalize_density (top-grid mean, per-plane partial sums in order)
-    topmean(A) = (n = size(A); s = 0.0; part = zeros(n[3]); Threads.@threads for x in 1:n[3]; q = 0.0; @inbounds for y in 1:n[2], z in 1:n[1]; q += A[z, y, x]; end; part[x] = q; end; (for q in part; s += q; end); s / length(A))
-    _tadd!(g[lmin], -topmean(g[lmin]))
-    s = topmean(g[lmin])
-    for l in lmin:lmax; _tadd!(g[l], -s); end
+    _tadd!(g[lmin], -_topmean(g[lmin]))
+    smean = _topmean(g[lmin])
+    for l in lmin:lmax; _tadd!(g[l], -smean); end
     return g
+end
+"mean of a (z, y, x) top grid: per-x-plane partial sums added in plane order (MUSIC's deterministic reduction)"
+function _topmean(A::Array{Float64,3})
+    n = size(A); part = zeros(n[3])
+    Threads.@threads for x in 1:n[3]
+        acc = 0.0
+        @inbounds for y in 1:n[2], z in 1:n[1]; acc += A[z, y, x]; end
+        part[x] = acc
+    end
+    tot = 0.0; for q in part; tot += q; end
+    return tot / length(A)
 end
 "A .+= c, threaded over the last axis (A .-= s in MUSIC: x - s == x + (-s) exactly)"
 function _tadd!(A::Array{Float64,3}, c::Float64)
