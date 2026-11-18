@@ -15,7 +15,7 @@
 # See `Out`, `Mult`, `rfft3`, `irfft3`, `fft3`, `ifft3`.
 module StreamFFT
 using FFTW, LinearAlgebra, Printf
-export mt_rfft, mt_brfft, mt_fft, mt_bfft, release!, Blocked, fft3_blocked, ifft3_blocked, is_pinned, Engine, Mult, Out, spectral_apply!, rfft3, irfft3, fft3, ifft3, estimate_bytes, choose_path, last_path, reset_stats!, report, pinned_array, kept_pairs, gpu_available
+export spectral_apply_fill!, fill_rows, mt_rfft, mt_brfft, mt_fft, mt_bfft, release!, Blocked, fft3_blocked, ifft3_blocked, is_pinned, Engine, Mult, Out, spectral_apply!, rfft3, irfft3, fft3, ifft3, estimate_bytes, choose_path, last_path, reset_stats!, report, pinned_array, kept_pairs, gpu_available
 
 """
     Mult(kind, a=0, b=0; coef=1.0)
@@ -210,6 +210,29 @@ function spectral_apply!(e::Engine{T}, src::AbstractArray{<:Union{Real,Complex},
     kmul === nothing && return e.backend.apply!(e, path, src, outs, P, off, Float64(h), filter, est)
     return e.backend.apply_kmul!(e, src, outs, P, off, Float64(h), est, kmul)
 end
+"""
+    spectral_apply_fill!(eng, src_fill, outs; P, c, kmul, store = nothing, Ts = T)
+
+IC-fast 5 (the spectrum hand-off, docs/zoomlpt/reports/IC_fast5.md): Path B without an input array.  The forward spectrum of the real grid `P` (r2c half
+axis = dim 1) is PRODUCED block by block on the device by `src_fill(xp, i0, c, slot)` (xp: Complex{T} (c, P2, P3), rows i0+1 .. i0+c of the half axis,
+rows > P1h zero; `slot` = the stream slot 1..nslots, for per-slot work buffers), `kmul(io, y, x, i0, c)` maps it to each output's spectrum (as in
+`spectral_apply!`), and every `Out` (Q == P) is inverted.  `store`: host vectors (page-locked, length >= nb c P2 P3, any complex eltype) holding the output
+spectra in the unpruned blocked layout (c, P2, P3, nb), e.g. the producer's own storage when it is laid out the same way and `src_fill` reads only its block
+(a block is written only after its own fill on the same stream).  Default: pooled buffers of eltype Complex{Ts}.  One output group (the producer runs once).
+"""
+function spectral_apply_fill!(e::Engine{T}, src_fill, outs::AbstractVector; P, c::Int, kmul, store=nothing, Ts::Type=T) where {T}
+    P = NTuple{3,Int}(P)
+    gpu_available() && e.path != :cpu && e.path != :cpumt || error("StreamFFT.spectral_apply_fill!: needs the CUDA Path B engine")
+    all(o -> o.Q === nothing || o.Q == P, outs) || error("StreamFFT.spectral_apply_fill!: needs Q == P for every output")
+    for o in outs
+        all(o.off .>= 0) && all(o.off .+ size(o.dest) .<= P) || error("StreamFFT: output crop $(o.off)+$(size(o.dest)) outside the grid $P")
+    end
+    store === nothing || length(store) == length(outs) || error("StreamFFT.spectral_apply_fill!: one store per output")
+    e.last = :B
+    return e.backend.apply_fill!(e, src_fill, outs, P, c, kmul, store, Ts)
+end
+"rows per pencil block of Path B for a grid P with `nbuf` (c, P2, P3) Complex{T} device buffers per slot (the producer's included)"
+fill_rows(e::Engine{T}, P; nbuf::Real=6) where {T} = clamp(floor(Int, e.budget / e.nslots * 0.6 / (nbuf * P[2] * P[3] * 2 * sizeof(T) * 1.15)), 1, P[1] ÷ 2 + 1)
 maximum_grid(outs, P) = ntuple(d -> maximum(o.Q === nothing ? P[d] : o.Q[d] for o in outs), 3)
 maxsize(outs) = ntuple(d -> maximum(size(o.dest, d) for o in outs), 3)
 

@@ -86,6 +86,31 @@ relerr(a, b) = norm(a .- b) / norm(b)
         end
         @test_throws ErrorException spectral_apply!(StreamFFT.Engine(Float32; path=:A), src, mk(); P, off, h, kmul=(a...) -> nothing)
     end
+    @testset "spectral_apply_fill! (IC-fast 5: spectrum producer, aliased / Float32 output store) == kmul path" begin
+        P = (30, 24, 28); Random.seed!(7); src = randn(P...); P1h = P[1] ÷ 2 + 1
+        for T in (Float64, Float32)
+            cf = (T(0.7 / prod(P)), T(1.3 / prod(P)))
+            kmul = (io, y, x, i0, c) -> (y .= x .* cf[io])
+            mk() = [Out(zeros(P .- 4); off=(2, 2, 2)), Out(zeros(P...))]
+            ref = mk(); spectral_apply!(StreamFFT.Engine(T; budget=2^26, path=:B, chunk=5), src, ref; P, kmul)
+            Xd = CuArray{Complex{T}}(rfft(T.(src)))
+            for (c, Ts, alias) in ((4, T, false), (5, Float32, false), (3, T, true), (16, Float32, true))
+                nb = cld(P1h, c); len = nb * c * P[2] * P[3]
+                stores = [StreamFFT.pinned_array(Complex{Ts}, len) for _ in 1:2]
+                calls = Int[]
+                srcf = function (xp, i0, cc, slot)
+                    push!(calls, i0)
+                    fill!(xp, 0); r = min(cc, P1h - i0); xp[1:r, :, :] .= Xd[i0+1:i0+r, :, :]
+                end
+                o = mk(); e = StreamFFT.Engine(T; budget=2^26, path=:B)
+                spectral_apply_fill!(e, srcf, o; P, c, kmul, store=alias ? stores : nothing, Ts)
+                @test sort(calls) == collect(0:c:(nb-1)*c)
+                tol = (T == Float64 && Ts == Float64) ? 1e-13 : 5e-6
+                for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < tol; end
+            end
+        end
+        @test fill_rows(StreamFFT.Engine(Float64; budget=20 * 2^30, path=:B), (3114, 3114, 3114)) >= 1
+    end
     @testset "CUFFT handle release ordered across tasks (IC-fast warm-up race regression)" begin
         ext = Base.get_extension(StreamFFT, :StreamFFTCUDAExt)
         n = (160, 160, 160); Random.seed!(9); xh = randn(n...); x = CuArray(xh)
