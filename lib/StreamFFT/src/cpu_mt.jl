@@ -62,7 +62,9 @@ end
 "multithreaded c2r 3D (unnormalised, = brfft(X, n1, 1:3)); X is not modified"
 function mt_brfft(X::AbstractArray{Complex{T},3}, n1::Int) where {T<:Union{Float32,Float64}}
     h, n2, n3 = size(X); nt = Threads.nthreads()
-    Y = copy(X); _pass_z!(Y, false)
+    Y = similar(X)                                            # threaded copy (a serial copy was the c2r floor at 32-64 threads)
+    Threads.@threads :static for k in 1:n3; @inbounds for j in 1:n2, i in 1:h; Y[i, j, k] = X[i, j, k]; end; end
+    _pass_z!(Y, false)
     out = Array{T,3}(undef, n1, n2, n3)
     src = _mt_plans((:xyc, T, n1, n2), () -> Matrix{Complex{T}}(undef, h, n2))
     dst = _mt_plans((:xyr, T, n1, n2), () -> Matrix{T}(undef, n1, n2))
