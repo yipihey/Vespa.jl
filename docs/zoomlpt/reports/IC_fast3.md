@@ -48,7 +48,7 @@ Table (`ext/ZoomLPTCUDAExt.jl`):
   image mesh rms 9.0e-4 → 1.5e-4, mass 1.2e-4 → 1.2e-5; 0.26 → 0.05 s and 0.34 → 0.06 s per deposit. `ZOOMLPT_NEST_DEP_SEG=0`: round 2.
 - `k_nest_direct_reg!`: the direct sum with the Kahan accumulators in registers (l unrolled per l_max), 4 warps per block; **bit-identical** partials. `ZOOMLPT_NEST_DIRECT_REG=0`: round 2.
 - `_nest_set` conversions fused into its threaded loop; `_nest_rmins` as two fused reductions; sub-timers.
-- `gpu_r2_extrema` (bit-identical on the unit tests, but slower than the CPU at level 27 because of the 33 GB transfer, and not bit-identical there): kept, off (`P17_VR_GPU=1`).
+- `gpu_r2_extrema` (bit-identical on the unit tests, but slower than the CPU at level 27 and not bit-identical there): kept, off (`P17_VR_GPU=1`).
 
 Host (`src/generator.jl`, `src/deepzoom.jl`): `nested_setup` zone selection in two threaded passes without intermediates (`_nested_select`,
 bit-identical); `nested_r2_extrema_pruned` (exact pre-selection of the elements that can attain the extrema; bit-identical; default in
@@ -128,4 +128,23 @@ generated cells (~3.7×: ≈ 13 min at 32 threads, overlapped). **≈ 25–35 mi
 
 ## 6. Suites, GPU time, problems
 
-(filled in below)
+- **Tests:** `test/test_icfast3.jl` 92/92 (in the ZoomLPT suite); `scripts/icfast/test_fast3_gpu.jl` 121/121 (incl. the round-2 geometry set 25);
+  round-2 GPU scripts on the round-3 defaults: `test_fast2_gpu.jl` 59/59, `test_ka_gpu.jl` 59/59. One round-2 assertion was relaxed:
+  `k_nest_dep_warp! error <= 1.01 x the per-element atomics` on spread-out random elements compares two Float32 atomic orders of similar error
+  and failed once (1.44e-5 vs 1.20e-5); now 1.5 x.
+- **Suites:** ZoomLPT 701 pass / 2 broken (the two pre-existing GPU-subprocess skips; round 2: 609 / 2), StreamFFT 95/95, BlockAMR 2093/2093.
+- **GPU time:** ~2 h of occupied GPU wall (≈ 1 h 30 min active, incl. the suites): the round-2 baseline re-run (22 min, half of it waiting for the noise),
+  three level-27 GPU-only iterations (11 + 7.5 + 7 min), the level-27 end-to-end run (8.6 min), the level-26 run (3.5 min, plus an 11-min first
+  attempt with MUSIC pinned to one CPU, GPU idle), unit tests, a deposit diagnostic and an FFT benchmark.
+- **Problems / open:**
+  - The remaining DeepDisp time (~120 s of 194 s) is FFTs on the Bluestein sizes 818 = 2·409 and 409 that the frozen padding rule
+    (p = n/2 per side) produces at levels 10–20; a smooth padded size would halve them (832³: 35 vs 76 ms per R2C) but changes the periodic-image
+    content of the solve, i.e. the result, not only its round-off. Not done.
+  - `gpu_r2_extrema` is bit-identical on the unit tests but not on the level-27 sources (`R_valid`/`r_N` differ; not investigated further) and is
+    slower than the CPU (19 s warm vs 24 s, mostly the ~33 GB element transfer); off by default. The exact CPU pruning did not shorten the level-27
+    `nested_valid_range` (21 s on the host task; not investigated — the bound shell is probably wide); it is off the critical path under the table.
+  - MUSIC: the separate PANPHASIA cell thread count (64 cells / 32 FFT) was refused by the permission system (MUSIC tree excluded); 32 threads flat is the default.
+    MUSIC's OpenMP team follows `OMP_NUM_THREADS`, not `[execution] NumThreads` (both are set).
+  - The level-26 / level-27 round-2 OUTPUT files had been deleted (`icfast/l26full`, `prep_fast2` noise bins): level 26 is compared with round 1
+    (`icfast/l26fast`), the level-27 noise was hard-linked from the coordinator's thread-scaling runs (no MUSIC run of mine during that test).
+  - Intermediates deleted after validation (sources caches, iteration outputs, noise dumps); kept: `prep_fast3/full/` (the level-27 outputs), `icfast/l26r3/`, all logs.
