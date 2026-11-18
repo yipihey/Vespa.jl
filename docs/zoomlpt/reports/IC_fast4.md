@@ -176,3 +176,92 @@ footprint state and coarse solves out of core, and §8 + savings 1/3/5/6; with a
   swap-bound run; level 26: 7 runs ≈ 28 min incl. the warm-up bisection; level 27 8 min; tests and the conv test ≈ 45 min).
 - Open: Path B pools (378 GB pinned at level 28) are the largest single item; the warm-up race is avoided, not explained; `P17_GATHER32` and
   `DEEPDISP_KA_SMOOTHPAD` need their measurements; §8 is designed, not built.
+
+## 11. Follow-up (P18 session, 18 Nov 2026): the StreamFFT / GPU-subprocess test environments
+
+**Cause.** `Manifest.toml` is gitignored repo-wide (`.gitignore`: `Manifest.toml`, `lib/*/Manifest.toml`), and nothing instantiated
+`lib/ZoomLPT/scripts/gpufft` or `scripts/gpu_gen` in this worktree: `using FFTW` there failed with *"Package FFTW is required but does not seem
+to be installed — run Pkg.instantiate()"*. That is the "fails to load FFTW" of §10, and the reason the two ZoomLPT GPU-subprocess tests skipped
+(`!isfile(joinpath(envdir, "Manifest.toml"))` → `@test_skip`). Ruled out: an FFTW_jll vs AOCL clash (with the aocl module's
+`/opt/aocl-linux-gcc-3.1.0/3.1.0/lib` on `LD_LIBRARY_PATH`, `Libdl.dllist()` shows only the JLL artifact's `libfftw3.so`/`libfftw3f.so`: the JLL
+dlopens by absolute path), a `[sources]` key missing from `[deps]` (all present), a precompile-cache mismatch (none once instantiated).
+
+**Fix** (commit c02e6cd5):
+- `lib/StreamFFT/test/Project.toml` — the suite's own environment (CUDA, FFTW, StreamFFT via `[sources] = ".."`, Test), per the CLAUDE.md
+  rule; run `julia --project=lib/StreamFFT/test -t 8 lib/StreamFFT/test/runtests.jl` (instantiate once in a fresh worktree; the header says so).
+- `lib/ZoomLPT/test/gpuenv.jl` — `gpu_env_ready(envdir)` instantiates a missing subprocess Manifest once (offline resolve against the depot;
+  `ZOOMLPT_GPU_ENV_INSTANTIATE=0` opts out), `gpu_free_mib()` treats `CUDA_VISIBLE_DEVICES=""` as no GPU; the skip message names its reason.
+  Used by `test_deepdisp.jl` (gpufft) and `test_generator_gpu.jl` (gpu_gen).
+- The round-4 kmul test had never run: `host_budget = 1` (meant to force output groups of one) fails the up-front *"spectrum plus one output"*
+  check. It now uses the smallest budget the check admits (`estimate_bytes(...).host_one_out`) and asserts the group count through a new
+  `B_groups` stat (1 group unbounded, 3 at the minimum). Note for saving #1 of §7: Path B forms its output groups from the outputs' bytes
+  alone (the resident spectrum H is not subtracted), so `host_budget` bounds H + one group only approximately; production
+  (`DEEPDISP_*_HOST_GIB = 200`, 2 outputs per group at level 28) relies on that behaviour, so it was not changed.
+
+**Suites:** StreamFFT **112/112** (incl. the 16 kmul assertions; 114 with §12's test); ZoomLPT **704/704, 0 broken** (was 701 + 2 broken: the GPU
+DeepDisp subprocess (52 assertions inside) and the GPU table generator subprocesses now run and pass).
+
+## 12. Follow-up: the kernel warm-up race (P18 session)
+
+**Reproducer** (`lib/ZoomLPT/scripts/icfast/race_repro.jl`; data `icfast/race/`). The round-3/4 level-26 noise dumps had been deleted, so the
+dump was synthesised with the real level-26 layout (`l26old/music_noise/meta.txt`: levels 9–26, top grid 512³, patches 288–424³, the real TF
+tables; Gaussian noise, 4.7 GiB). `music_conv` (in-core at level 26, the round-3 path) runs sequentially (twice: deterministic) and with a load
+started 2 s before it on another task; every level of both TFs is compared bit for bit with the first sequential run.
+
+| concurrent load (another task) | convolutions | corrupted |
+|---|---|---|
+| none (sequential) | 6 | 0 (bit-identical, run to run) |
+| `ka`: the warm-up's KA DeepDisp chain (root + 3 levels, order 2 and 1, resident and parity routing via `KA_FFT_BUDGET`), first-call compilation included | 3 | 0 |
+| `gc`: device allocation / free / `GC.gc` storm (finalizers of the main task's objects run on the load task) | 1 | 0 |
+| `fft`: CUFFT plans of the convolution's own sizes created, executed and dropped (GC) on the load task, CUDA.jl's release | **8** | **3** — whole levels, e.g. tf1 L22 2.4e7 elements rel 1.9; tf2 L26 7.2e7 elements rel 8e12; tf1 L25 rel 8e5 |
+| `fft` with the fix below | 8 | **0** (3038 ordered releases) |
+
+**Cause.** CUDA.jl 5.11 caches cuFFT handles process-wide (`CUFFT.idle_handles`, a `HandleCache` keyed by context, types, dims and region).
+`unsafe_free!(::CuFFTPlan)` — run by the plan's finalizer, i.e. by whichever task triggers a GC — pushes the handle back **without ordering
+against the plan's stream**; `cufftGetPlan` pops it for the next plan of the same key on *any* task, does `cufftSetStream(handle, stream())` and
+the new plan executes while the previous execution may still be in flight. Both use the handle's single internal (auto-allocated) work area.
+On one task with one stream this is harmless (stream order), which is why every sequential run is bit-identical; it needs two streams
+(two tasks, or a task stream and StreamFFT's slot streams) creating plans of the same key. CuArray memory is NOT the problem: CUDA.jl frees
+on the stream that last used the memory and synchronizes on ownership changes (the `gc` load is clean).
+
+**Fix** (`lib/StreamFFT/ext/StreamFFTCUDAExt.jl`): a more specific `Base.push!` for the CUFFT handle cache (a new method, not an overwrite;
+it then `invoke`s CUDA.jl's generic one) that calls `cuCtxSynchronize()` before the handle becomes reusable — a blocking driver call, so safe
+inside finalizers (the round-4 crash *"attempt to switch to exited task"* came from a yielding call in a finalizer). Releases are per plan
+(hundreds per pipeline), so the cost is small; with the fft load the convolution even got faster (9.5 vs 11–30 s: no corrupted retries of the
+work area). `STREAMFFT_CUFFT_SAFE_RELEASE=0` restores CUDA.jl's behaviour (tests). Active in every process that loads StreamFFT with CUDA
+(ZoomLPT, the IC pipeline, run17 via ZoomLPT).
+
+**Enforced exclusion** (`src/deepdisp_ka.jl` `_ka_owner!`, `ka_release_owner!`): the DeepDisp chain steps also share process-global routing
+state — they read `KA_FFT_BUDGET`, `KA_HOST_N`, `KA_DEVTOT` and the lazily-read env switches, and `ka_level!` *writes* `KA_FIELDS` (the routing of
+the level's own resident vs parity vs host solves); `warmup_gpu` flips `KA_FFT_BUDGET` / `KA_HOST_N` from its task. Two tasks stepping chains at
+once would route each other's solves (different round-off, or an OOM). `ka_level!`, `ka_root!`, `ka_level_host!`, `ka_root_host!` now error when
+called on a task while another live task owns the sweep; the owner passes on when the old task has finished (the warm-up is fetched before
+the main sweep) or explicitly.
+
+**What is and is not established.** The CUFFT mechanism is real, reproduced and fixed. Whether it produced the historical level-26 differences
+(1e-6 … 0.9) is **not proven**: the original warm-up's plans (32³ levels, pads, the 3/2 root resize) share no key with the in-core level-26
+convolution (512³, 288–424³, coarse blocks 144–256³), and the plain KA warm-up load is clean here; the original dumps are gone, so the exact
+historical run cannot be replayed. `P17_WARMUP` therefore **stays off by default**; re-enabling it needs one level-26 GPU stage with the
+warm-up on, compared with `l26d` (≈ 5 GPU-min plus a MUSIC noise run).
+
+**Other concurrent paths checked for the same pattern:**
+- *StreamFFT Path B (3 slot streams):* every slot creates its own plans inside `CUDA.stream!(slot.stream)` and keeps them in `slot.bufs` for the
+  pass (live plans hold distinct handles); `freeslots!` synchronizes each slot stream before dropping them; host staging buffers are reused only
+  after `CUDA.synchronize(slot.stream)`. Clean; slot-plan releases are now ordered as well.
+- *ADR-0009 executor (StEngine, particle stream):* only copies run on the H2D/D2H streams (no FFTs); tile / chunk buffers are created before
+  the pass and persist (S7's fix of the zero-fill race), event-ordered `evh/evc/evf`; pointer conversions mark the task stream as owner, so a
+  free of a tile buffer would be ordered on the task stream, not the copy stream — safe only because the buffers live as long as the stream
+  store and `_ps_sync!` precedes host reads (unchanged, noted). BlockAMR's other tasks (async table builds, regrid workers, the movie encoder)
+  are host-only; the movie hand-off waits on events.
+- *Table ‖ `nested_valid_range` ‖ `make_ics` (P17_OVERLAP):* the valid range is CPU by default; with `P17_VR_GPU=1` it runs reductions (no
+  CUFFT) on its own task stream and arrays — safe under the stream-ordered allocator. Shared mutable state there is instrumentation only: the
+  memory ledger (`DD.ledger!` from `make_ics` and the main task) and prepare17's `MEM` dict (the 1 s sampler task and `tic`/`toc`) are mutated
+  from two tasks without a lock (a Dict race; can corrupt the ledger / crash the sampler, not the outputs) — not fixed here (prepare17.jl is
+  shared with the PANPHASIA work).
+- *DeepDisp's own host tasks:* `prefetch_fits` builds QR entries on a host task under `_QR_LOCK`, but `harm_basis` (`_HARM`) and the CPU
+  `harmfit_eval` (`_QR_CACHE` / `_DESIGN_CACHE`) touch shared Dicts without that lock; on the KA path both tasks only insert the same key
+  (`harm_basis(17)`), so this is benign in practice but unsynchronised (noted).
+
+**Tests:** `scripts/icfast/test_race_gpu.jl` (4: ordered release at 288³ with a same-key load task; a chain step on a second live task errors;
+explicit hand-over works; the main task resumes after the other finished), StreamFFT smoke test of the ordered release across tasks (160³;
+the unordered case did not corrupt at that size, so it is reported, not gated). GPU time for §11–12: ≈ 35 min.
