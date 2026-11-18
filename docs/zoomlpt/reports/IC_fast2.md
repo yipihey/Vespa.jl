@@ -63,6 +63,7 @@ Level 26 (P16 layout): round 1 ≈ 0.33 h (MUSIC 2 × 240 s + GPU stage 735 s); 
 - **L26 full pipeline** vs round 1: ics_tiers bit-identical; ics xrel 1.3e-8, prel 2.6e-7, p 4.9e-8; table frame ≤ 2.7e-7, shell ψ1/ψ2/ψ3 ≤ 2.8e-7, alm_lattice 8e-7, far/alm 3.0e-2.
 - **L27** (`prep_fast2` vs `prep_fast`): ics_tiers bit-identical; ics xrel 2.2e-8, prel 5.5e-7, p 9.8e-8, mean_psi 3.7e-8; table frame ≤ 2.7e-7, shell ≤ 4.5e-7; alm_lattice 2.9e-6 (the old atomics' error, see §2), far/alm 3.7e-2 (run-to-run 4.3e-2 in round 1). FRAME lines, particles per tier, S2(a) partition, law range, max used/inscribed: identical to the printed digits.
 - Unit tests: ZoomLPT `test/test_icfast2.jl` (27: r2-extrema bit-identity, parity solve = resident 1e-12, crop, binned profile); `scripts/icfast/test_geo.jl` 49/49 (geometry + gather bit-identical, CPU and CUDA); `test_fast2_gpu.jl` 35/35 (parity CUDA vs CPU 2–4e-7; warp deposit; chain through `_iso_par!` within 1.6× of the resident CUDA chain); round-1 `test_ka_gpu.jl` 59/59 (ψ ≤ 6.6e-7, ψ2 ≤ 2.1e-6 vs 6.0e-7 / 1.8e-6 with Float64 multipliers); `test_musicconv.jl` 74/74; MUSIC `tools/vespa/test_icfast2.sh` 3/3; StreamFFT 95/95.
+- Suites: ZoomLPT 609 pass / 2 broken (the two pre-existing GPU-subprocess skips), StreamFFT 95/95, BlockAMR 2093/2093.
 
 ## 5. Level-28 projection
 
