@@ -1,0 +1,83 @@
+# test_pstream_grid.jl — ADR-0009 S8: streamed particles TOGETHER with streamed grid levels ≡ device-resident.
+# Uses `_pst_setup` (test_pstream.jl) on the synthetic HybridZoom of test_overlap.jl.  The sorted store deposits in another
+# order than the reference (atomic CIC sums), so every comparison is within the reference's run-to-run spread, floored at
+# 1e-5 (as the other HybridZoom gates); the sort itself (permutation, ranges, overflow, original-order readers) is exact.
+
+function _psg_run(BE, levels; pstream = true, nsteps = 5, tile = 700, K = 2, debug = false, ovf = nothing, chunk = 4, cfg...)
+    BA.set_overlap!(:s1)
+    BA.set_memory_mode!(isempty(levels) ? :device : :stream)
+    ovf === nothing || (ENV["BAM_PSG_OVF"] = string(ovf))
+    try
+        BA.stream_debug!(debug)
+        hz = _pst_setup(BE; cfg...)
+        h = hz.hier; BA._ensure_all_tables!(h)
+        for l in 1:2; BA.compact_level!(h, l) && build_level_tables!(h, l); end
+        for l in levels; BA.stream_level!(h, l; chunk_blocks = chunk, K = 2); end
+        pstream && enable_particle_stream!(hz; tile, K)
+        BA.stream_debug!(false)
+        a = 0.02
+        for _ in 1:nsteps; a *= 1.02; BA.hybrid_step!(hz, a); end
+        x = BA.hybrid_positions(hz); p = BA.hybrid_momenta(hz)
+        ax = Float64.(BA._hz_host(hz, :ax)); ay = Float64.(BA._hz_host(hz, :ay))
+        live = [length(l.live) for l in h.levels]
+        gs = pstream ? particle_grid_stats(hz) : nothing
+        streamed = [BA.is_streamed(h, l) for l in levels]
+        for l in reverse(levels); BA.stream_unconfigure!(h, l); end
+        return (; x, p, ax, ay, live, gs, streamed, hz)
+    finally
+        BA.set_memory_mode!(:device); BA.stream_debug!(false); delete!(ENV, "BAM_PSG_OVF")
+    end
+end
+_psg_dif(a, b) = max(maximum(abs, a.x .- b.x), maximum(abs, a.p .- b.p), maximum(abs, a.ax .- b.ax), maximum(abs, a.ay .- b.ay))
+
+@testset "S8 host bucket sort: keys = the deposit kernel's owner block, permutation, ranges, original-order readers" begin
+    # the key of a particle agrees with the block-lattice cell the kernels compute at every level ≤ Lk
+    N0 = 32; B = Int32(8); Lk = 3
+    for x in Float32[0.0, 0.1234567, 0.49999997, 0.5, 0.7071068, prevfloat(1.0f0)]
+        k = BA._psg_key(x, x, x, Float32(N0 * 2^Lk), B)
+        for l in 0:Lk
+            kb = UInt64(unsafe_trunc(Int32, x * Float32(N0 * 2^l)) ÷ B)
+            @test k >> (3 * (Lk - l)) == BA._morton3(kb, kb, kb)
+        end
+    end
+    # searchsortedlast on the device helper
+    v = UInt64[3, 7, 7, 10]
+    @test [BA._psg_ssl(v, Int32(4), UInt64(x)) for x in 0:12] == [searchsortedlast(v, UInt64(x)) for x in 0:12]
+end
+
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "S8 streamed particles + streamed grid levels ≡ device (deposit, MG, gather, kick/drift, dynamic regrid) [$BE]" begin
+        r0 = _psg_run(BE, Int[]; pstream = false); r1 = _psg_run(BE, Int[]; pstream = false)
+        sp = _psg_dif(r0, r1)
+        for (levels, ovf) in (([2], nothing), ([1, 2], nothing), ([1, 2], 8))
+            rs = _psg_run(BE, levels; ovf)
+            d = _psg_dif(r0, rs)
+            d <= max(10sp, 1e-5) || @info "S8 streamed grid + particles vs device" BE levels ovf d sp rs.gs
+            @test d <= max(10sp, 1e-5)
+            @test rs.live == r0.live
+            @test all(rs.streamed)
+            @test rs.gs.sorts >= 1 && rs.gs.Lk == maximum(levels)
+            ovf === nothing || @test rs.gs.sorts > 2           # the overflow forced re-sorts after drifts
+            ovf === nothing && @test rs.gs.ovf_max > 0          # particles did cross chunk buckets (handled by the list)
+        end
+    end
+    @testset "S8 streamed particles + streamed grid: tiers, time bins, lattice hole, static tier refinement, dynamic frame [$BE]" begin
+        for cfg in ((tref = true, lathole = true), (tiers = true, bins = true, dyn = true))
+            r0 = _psg_run(BE, Int[]; pstream = false, cfg...); r1 = _psg_run(BE, Int[]; pstream = false, cfg...)
+            sp = _psg_dif(r0, r1)
+            rs = _psg_run(BE, [1, 2]; cfg...)
+            d = _psg_dif(r0, rs)
+            d <= max(10sp, 1e-5) || @info "S8 streamed grid + particles (setup calls)" BE cfg d sp
+            @test d <= max(10sp, 1e-5)
+            @test rs.live == r0.live
+        end
+    end
+    @testset "S8 residency debug: poisoned grid pools and particle arrays never touched [$BE]" begin
+        r0 = _psg_run(BE, Int[]; pstream = false)
+        rs = _psg_run(BE, [1, 2]; debug = true, tile = 555, K = 3)
+        @test all(isfinite, rs.x) && all(isfinite, rs.p) && all(isfinite, rs.ax)
+        @test _psg_dif(r0, rs) <= 1e-5 || _psg_dif(r0, rs) <= 10 * _psg_dif(r0, _psg_run(BE, Int[]; pstream = false))
+        @test all(isnan, Array(rs.hz.parts.px))
+    end
+end

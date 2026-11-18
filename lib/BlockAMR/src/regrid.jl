@@ -821,7 +821,10 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
                          want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing)
     plev = hier.levels[lc]
     lev  = ensure_level!(hier, lc)
-    pl = haskey(lev.tabs, :st_regrid)                    # ADR-0009 S7: a streamed level — metadata + scales only
+    # ADR-0009 S7: a streamed level — metadata + scales only; S8: also a level born pool-less under `defer_pools` (memory
+    # mode :stream) that is not streamed yet — its data is created by `stream_level!` (zero; HybridZoom's `init = :parent`
+    # solves and the deposits rewrite everything they read)
+    pl = haskey(lev.tabs, :st_regrid) || (haskey(lev.tabs, :deferred) && isempty(lev.phi) && !_isstreamed(lev))
     pstr = !pl && haskey(plev.tabs, :st_regrid)          # a resident level under a streamed parent: data after re-stream
     # persistence: free vanished, create missing (data via interior prolongation).
     # BATCHED: per-block sync_live! (device upload of `live`) and the remove-scan

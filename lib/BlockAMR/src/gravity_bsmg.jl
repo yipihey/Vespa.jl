@@ -565,6 +565,21 @@ function _bsmg_params(nu1::Int, nu2::Int)
     return (; ν1, ν2, ω0, ωc, nbc, kry, ca)
 end
 
+"""
+ADR-0009 S8: the MG variant of a STREAMED level (its fine work vectors are the largest resident arrays of an out-of-core
+run: nb·B³ f32 each).  `BAM_STREAM_MG` = `cg` (the resident default: CG, 5 vectors + the CA temp), `stat` (stationary
+V-cycle: 3 + CA temp), `stat1` (stationary, per-sweep smoothing: 3 vectors).  Default `cg`.
+"""
+function _bsmg_params_stream(nu1::Int, nu2::Int)
+    pr = _bsmg_params(nu1, nu2)
+    m = get(ENV, "BAM_STREAM_MG", "cg")
+    m == "cg" && return pr
+    m == "stat" && return merge(pr, (; kry = false))
+    m == "stat1" && return merge(pr, (; kry = false, ca = false))
+    error("BAM_STREAM_MG must be cg | stat | stat1")
+end
+_bsmg_nvec(pr) = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
+
 # one symmetric V-cycle on coarse level k (≥ 1): e_k = V(r_k) from e_k = 0; returns the buffer holding e_k
 function _bsmg_vc!(be, H, k::Int, pr)
     L = H.levs[k]; C = Int32(H.C); n = L.n * H.C^3

@@ -459,14 +459,17 @@ coarse (level 0 covers everything in standalone hierarchies).  φ pools must be
 solved and ghost-consistent.
 """
 function gather_accel_particles!(hier::AMRHierarchy, parts, ax, ay, az;
-                                 lmax_dm::Int = length(hier.levels) - 1, order::Int = 2)
+                                 lmax_dm::Int = length(hier.levels) - 1, order::Int = 2, done = nothing, skip_streamed::Bool = false,
+                                 lmin::Int = 0)
     order in (2, 4) || error("gather_accel_particles!: order must be 2 or 4")
     order == 4 && hier.ng < 3 && error("gather_accel_particles!(order = 4) needs ng >= 3 ghost layers (hierarchy has ng = $(hier.ng))")
     np = length(parts.px)
-    done = device_zeros(hier.be, UInt8, (np,))            # np bytes — cheap, stays resident
-    for l in min(lmax_dm, length(hier.levels) - 1, particle_lmax(hier)):-1:0
+    # ADR-0009 S8: `done` may come in pre-marked (the particles a finer streamed level already gathered)
+    done === nothing && (done = device_zeros(hier.be, UInt8, (np,)))            # np bytes — cheap, stays resident
+    for l in min(lmax_dm, length(hier.levels) - 1, particle_lmax(hier)):-1:lmin
         lev = hier.levels[l + 1]
         isempty(lev.live) && continue
+        (skip_streamed && _isstreamed(lev)) && continue       # ADR-0009 S8: gathered by the streamed-particle passes
         if _isstreamed(lev)                         # ADR-0009 S3: one pass over the chunks of a streamed level
             _stream_gather!(hier, l, parts, ax, ay, az, done; order)
             continue

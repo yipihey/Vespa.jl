@@ -154,6 +154,14 @@ function BlockAMR._st_pass_begin!(e::StEngine)
     CUDA.wait(ev, e.h2d); CUDA.wait(ev, e.d2h)
     return nothing
 end
+function BlockAMR._st_pass_begin!(e::StEngine, wait_last::Bool, wait_comp::Bool)
+    (wait_last && e.haslast) && CUDA.wait(e.last, e.h2d)
+    if wait_comp
+        ev = _ev(); CUDA.record(ev, CUDA.stream())
+        CUDA.wait(ev, e.h2d); CUDA.wait(ev, e.d2h)
+    end
+    return nothing
+end
 BlockAMR._st_pass_end!(e::StEngine) = (CUDA.record(e.last, e.d2h); e.haslast = true; nothing)
 BlockAMR._st_h2d_begin!(e::StEngine, s::Int) = (e.used[s] && CUDA.wait(e.evf[s], e.h2d); nothing)
 BlockAMR._st_h2d_end!(e::StEngine, s::Int) = (CUDA.record(e.evh[s], e.h2d); nothing)
