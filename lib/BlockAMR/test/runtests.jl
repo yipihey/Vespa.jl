@@ -39,4 +39,5 @@ const BACKENDS = (:cpu,
     include("test_stream.jl")       # ADR-0009 S3/S4: pinned staging executor (:stream) ≡ device mode, residency plan
     include("test_pstream.jl")      # ADR-0009 S7: streamed particles (HybridZoom) ≡ device-resident
     include("test_stream_parent.jl")  # ADR-0009 S7: streamed parents, regrid with streamed levels
+    include("test_pstream_grid.jl")   # ADR-0009 S8: streamed particles + streamed grid levels
 end

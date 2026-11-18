@@ -486,40 +486,23 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     chunks = StChunk[]
     hsc = (Array(lev.Dsc), Array(lev.Ssc), Array(lev.Esc), Array(lev.Gsc))
     wins = pstr ? Any[] : nothing
-    for c in 1:nch
+    # S8: the per-chunk HOST work (metadata, registries, prolongation / restriction / seed / MG face tables) runs on CPU
+    # threads, chunk by chunk (the tables are the serial ones entry for entry); the device uploads and the chunk Levels
+    # follow on the calling task (workers never touch the device).  Streamed parents (windows) keep the serial loop.
+    zI = similar(lev.live_d, 0)
+    function chunk_host(c, win)
         s0 = s0c(c); s1 = s1c(c); n = s1 - s0 + 1
         meta = [BlockMeta(m.origin, m.parent, m.offset, m.flags) for m in lev.meta[s0:s1]]
-        win = nothing
-        if pstr                                                # S7: the parent window of this chunk (window-local parents)
-            tmp = _st_sublevel(lev, collect(Int32, s0:s1))
-            win = _st_window(tmp, plev)
-            meta = [BlockMeta(m.origin, win.wmap[m.parent], m.offset, m.flags) for m in meta]
-            push!(wins, win)
-        end
-        PL = pstr ? win.wl : plev
-        spz = [similar(lev.phi, UInt16, 0) for _ in 1:nsp]
-        sc(i) = to_device(be, hsc[i][s0:s1], Float32)
-        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+        win === nothing || (meta = [BlockMeta(m.origin, win.wmap[m.parent], m.offset, m.flags) for m in meta])
+        PL = win === nothing ? plev : win.wl
+        hl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
                 Dict{Origin,Vector{Int32}}(), Dict{Origin,Int32}(),
                 zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
-                spz, [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
-                sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
-        for s in Int32(1):Int32(n); _register!(cl, s); end
-        sib = to_device_table(be, _finish(accI[c]))
-        cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
-        cl.tabs[:pro] = to_device_table(be, build_prolong_jobs(cl, PL))
-        cl.tabs[:proint] = to_device_table(be, build_prolong_jobs(cl, PL; interior = true))
-        cl.tabs[:res] = to_device_table(be, pstr ? RectJobTable() : build_restrict_jobs(cl, plev))
-        sync_block_geometry!(cl)
-        proxy.levels[l + 1] = cl
-        build_block_lookup!(proxy, l)
-        cl.tabs[:cfn] = length(cfloc[c])
-        cl.tabs[:cf] = to_device(be, isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c], Int32)
-        cl.tabs[:cfreg] = shared[:cfreg]
-        cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
-        cl.tabs[:covmask] = shared[:covmask]
-        haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
-        # MG face table: in-chunk neighbours → chunk-local block, cross-chunk → 0 (the own ghost holds the value)
+                [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp],
+                [similar(lev.phi, Float32, 0) for _ in 1:nsp], zF, zF, zF, zF, zF, zF, zF, zI, Dict{Symbol,Any}())
+        for s in Int32(1):Int32(n); _register!(hl, s); end
+        pro = build_prolong_jobs(hl, PL); proint = build_prolong_jobs(hl, PL; interior = true)
+        res = win === nothing ? build_restrict_jobs(hl, plev) : RectJobTable()
         nb6 = zeros(Int32, 6n)
         for bl in 1:n, f in 1:6
             g = hc.nbr0[6(s0 + bl - 2) + f]
@@ -534,9 +517,48 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             rlo = ntuple(a -> dlo[a] + X.jobs[b+2+a], 3)
             _emit_prolong!(accS, d, rlo, (Int(X.jobs[b+9]), Int(X.jobs[b+10]), Int(X.jobs[b+11])), dlo, PL, ovb)
         end
-        push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, nb6, Int32),
-                              to_device_table(be, X), to_device_table(be, _finish(accE[c])),
-                              to_device_table(be, _finish(accS)),
+        return (; s0, s1, n, meta, hl, pro, proint, res, nb6, X, S = _finish(accS), I = _finish(accI[c]), E = _finish(accE[c]))
+    end
+    hosts = Vector{Any}(undef, nch)
+    if pstr
+        for c in 1:nch                                         # S7: the parent window of this chunk (window-local parents)
+            s0 = s0c(c); s1 = s1c(c)
+            win = _st_window(_st_sublevel(lev, collect(Int32, s0:s1)), plev)
+            push!(wins, win)
+            hosts[c] = chunk_host(c, win)
+        end
+    else
+        Threads.@threads :dynamic for c in 1:nch
+            hosts[c] = chunk_host(c, nothing)
+        end
+    end
+    _tpr("chunk host")
+    for c in 1:nch
+        h = hosts[c]; hosts[c] = nothing
+        s0 = h.s0; s1 = h.s1; n = h.n; meta = h.meta
+        sc(i) = to_device(be, hsc[i][s0:s1], Float32)
+        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+                h.hl.tilemap, h.hl.byorigin,
+                zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
+                [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
+                sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
+        sib = to_device_table(be, h.I)
+        cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
+        cl.tabs[:pro] = to_device_table(be, h.pro)
+        cl.tabs[:proint] = to_device_table(be, h.proint)
+        cl.tabs[:res] = to_device_table(be, h.res)
+        sync_block_geometry!(cl)
+        proxy.levels[l + 1] = cl
+        build_block_lookup!(proxy, l)
+        cl.tabs[:cfn] = length(cfloc[c])
+        cl.tabs[:cf] = to_device(be, isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c], Int32)
+        cl.tabs[:cfreg] = shared[:cfreg]
+        cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
+        cl.tabs[:covmask] = shared[:covmask]
+        haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
+        push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, h.nb6, Int32),
+                              to_device_table(be, h.X), to_device_table(be, h.E),
+                              to_device_table(be, h.S),
                               to_device(be, isempty(cfloc[c]) ? Int32[1] : cfloc[c], Int32), length(cfloc[c]),
                               c <= nres, c <= nres ? mkset() : nothing))
     end
