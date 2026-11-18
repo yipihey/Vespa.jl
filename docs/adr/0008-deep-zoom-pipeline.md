@@ -931,6 +931,12 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 **Timings:** L26 GPU stage 128 + 90 + 149 s (DeepDisp in/out, table) vs 1773 + 1057 + 152 s; MUSIC 240 s vs 646 s per run. L27 complete (`p17/prep_fast/`): 36 min MUSIC + 34 min GPU, i.e. 70 min, against > 4 h projected.
 **Not adopted:** outside truncation. The filtered outside run's finer levels add 0.2–1 % rms of new long-wave content per level (PANPHASIA low-k tails), so they are not interpolation. Per-level padding changes δ at level 26 by 1.6e-3; it needs a BlockAMR check first. Both remain opt-in.
 
+### IC pipeline speedup, round 2 (2026-11-17, `docs/zoomlpt/reports/IC_fast2.md`; Vespa `blockamr-stream`, MUSIC `music2-deep-fast`)
+**Profile:** round 1's 70 min at level 27 were: MUSIC FFTs never threaded (no `plan_with_nthreads`; ~640 s of each 1086 s run), PANPHASIA computed twice (~330 s per run), `nested_valid_range` ~600 s (120 × two 3 × 3.7e8 position matrices), DeepDisp's out-of-core levels 26/27 (~270 s) and host tier selection/downloads (~150 s), contended table atomics.
+**Changes:** MUSIC threaded FFTW, one consistent FFTW by RPATH, `noise_only` noise dump; the density convolution of both transfer functions on the device (`musicconv.jl`, Float64: = MUSIC to 1e-11) while PANPHASIA runs, CPU and GPU stages overlapped (`prep17_fast.sh`); DeepDisp parity-decomposed padded solve on the device (no out-of-core), device gather, shared tier geometry, Float32 multipliers; fused `nested_valid_range`; warp-aggregated deposits (faster and more accurate), lattice direct sum once; StreamFFT `:cpumt` (no FFTW.jl threading).
+**Result:** level 27 **70 min → 19.8 min** (≈ 18 min with the finish fix); level 26 ≈ 0.33 h → ≈ 7 min. Outputs vs round 1: ics_tiers bit-identical, ics ≤ 5.5e-7, table frame/shell ≤ 4.5e-7, alm_lattice 2.9e-6, far/alm 3.7e-2 (its known run-to-run 4.3e-2). Level 28 projected 45–60 min (two finest levels need the out-of-core path again).
+**Open:** PANPHASIA is the critical path; thread scaling beyond 16 and the 32–128-thread CPU-FFT benchmark await approval; far/alm determinism.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.
