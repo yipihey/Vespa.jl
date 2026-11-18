@@ -84,7 +84,7 @@ const SQRTHALF = sqrt(0.5)
     # atanh(s)/s = sum_k t^k/(2k+1): k >= 8 in double (tail < 4e-14 relative), k <= 7 in double-double (Horner)
     q = ATH[23][1]
     @inbounds for k in 22:-1:9
-        q = _a(_m(q, th), ATH[k][1])
+        q = fma(q, th, ATH[k][1])
     end
     ph, pl = dd_mul_d(th, tl, q)                               # t * tail
     @inbounds for k in 8:-1:1
@@ -117,7 +117,7 @@ end
     # sin r = r sum_k SNC[k] z^k ; cos r = sum_k CSC[k] z^k ; k >= 9 in double (terms < 1e-15), k <= 8 in double-double
     qs = SNC[15][1]; qc = CSC[15][1]
     @inbounds for k in 14:-1:10
-        qs = _a(_m(qs, zh), SNC[k][1]); qc = _a(_m(qc, zh), CSC[k][1])
+        qs = fma(qs, zh, SNC[k][1]); qc = fma(qc, zh, CSC[k][1])
     end
     sh, sl = dd_mul_d(zh, zl, qs); ch, cl = dd_mul_d(zh, zl, qc)
     @inbounds for k in 9:-1:1
@@ -135,7 +135,7 @@ end
 # ---- fast paths with a rounding test (Ziv): a ~2^-62-accurate evaluation; if the rounding of hi + lo is decided by more than the error bound,
 # hi is the correctly rounded value, else the full double-double evaluation above is used (~1-2 % of the calls).  Same bits as dd_log / dd_sincos
 # (verified exhaustively over PANPHASIA's 2^31 inputs: dev/ziv_check.jl).
-const ZIV_REL = 2.0^-58          # error bound of the fast paths, relative to |hi| (analysis: <= 2^-60; one factor 4 of margin)
+const ZIV_REL = 2.0^-60          # error bound of the fast paths, relative to |hi| (measured max 2^-63.4 log, 2^-62.5 sincos; validity verified exhaustively: dev/ziv_check.jl)
 
 "true if hi = RN(hi + lo + d) for every |d| <= ZIV_REL |hi|"
 @inline function _ziv_ok(hi::Float64, lo::Float64)
@@ -147,7 +147,12 @@ const ZIV_REL = 2.0^-58          # error bound of the fast paths, relative to |h
     return _a(abs(lo), _m(abs(hi), ZIV_REL)) < half
 end
 
-@inline function ziv_log(x::Float64)
+@noinline _dd_log_slow(x::Float64) = dd_log(x)
+@noinline _dd_sincos_slow(x::Float64) = dd_sincos(x)
+
+# ---- fast paths only, (value, ok): for the device, where a fallback inside a warp costs the whole warp the double-double path; the failing
+# pairs are collected and redone in a dense second kernel (kernels.jl, _bm_fast_k! / _bm_redo_k!)
+@inline function _log_hl(x::Float64)
     bits = reinterpret(UInt64, x)
     e = Int((bits >> 52) & 0x7ff) - 1022
     m = reinterpret(Float64, (bits & 0x000fffffffffffff) | 0x3fe0000000000000)
@@ -158,15 +163,14 @@ end
     dh, dl = two_sum(m, 1.0)
     sh, sl = dd_div(nh, 0.0, dh, dl)
     t = _m(sh, sh)
-    # log m = 2 s + 2 s^3 / 3 + 2 s^5 (1/5 + t/7 + ...): the s^3 term in double-double, the rest in double
     q = ATH[23][1]
     @inbounds for k in 22:-1:3
-        q = _a(_m(q, t), ATH[k][1])
+        q = fma(q, t, ATH[k][1])
     end
     th, tl = dd_mul(sh, sl, sh, sl)
-    c3h, c3l = dd_mul(th, tl, sh, sl)                             # s^3
-    t3h, t3l = dd_mul(c3h, c3l, ATH[2][1], ATH[2][2])             # s^3 / 3
-    tail = _m(_m(c3h, t), q)                                       # s^5 (1/5 + ...)
+    c3h, c3l = dd_mul(th, tl, sh, sl)
+    t3h, t3l = dd_mul(c3h, c3l, ATH[2][1], ATH[2][2])
+    tail = _m(_m(c3h, t), q)
     ph, pl = dd_add(t3h, t3l, tail, 0.0)
     ph, pl = dd_add(sh, sl, ph, pl)
     lh, ll = _m(ph, 2.0), _m(pl, 2.0)
@@ -174,11 +178,12 @@ end
         eh, el = dd_mul_d(LN2H, LN2L, Float64(e))
         lh, ll = dd_add(eh, el, lh, ll)
     end
-    hi, lo = two_sum(lh, ll)
-    return _ziv_ok(hi, lo) ? hi : dd_log(x)
+    return two_sum(lh, ll)
 end
-
-@inline function ziv_sincos(x::Float64)
+@inline ziv_log_fast(x::Float64) = ((hi, lo) = _log_hl(x); (hi, _ziv_ok(hi, lo)))
+"log(x): the fast path if its rounding is decided, else the full double-double evaluation (= dd_log(x), exhaustively verified)"
+@inline ziv_log(x::Float64) = ((h, ok) = ziv_log_fast(x); ok ? h : _dd_log_slow(x))
+@inline function _sincos_hl(x::Float64)
     k = unsafe_trunc(Int, _a(_m(x, INVPIO2), 0.5))
     fk = Float64(k)
     a1, b1 = two_prod(fk, PIO2_1)
@@ -187,30 +192,37 @@ end
     a2, b2 = two_prod(fk, PIO2_2)
     rh, rl = dd_add(rh, rl, -a2, -b2)
     rh, rl = dd_add(rh, rl, -_m(fk, PIO2_3), 0.0)
-    zh, zl = dd_mul(rh, rl, rh, rl)                                # r^2 (double-double)
+    zh, zl = dd_mul(rh, rl, rh, rl)
     z = zh
-    # sin r = r - r^3/6 + r^5 S(z) ;  cos r = 1 - z/2 + z^2/24 + z^3 C(z)
     qs = SNC[15][1]; qc = CSC[15][1]
     @inbounds for kk in 14:-1:4
-        qs = _a(_m(qs, z), SNC[kk][1]); qc = _a(_m(qc, z), CSC[kk][1])
+        qs = fma(qs, z, SNC[kk][1]); qc = fma(qc, z, CSC[kk][1])
     end
-    qs = _a(_m(qs, z), SNC[3][1])                                  # S(z) = 1/120 - z/5040 + ...
-    r3h, r3l = dd_mul(zh, zl, rh, rl)                              # r^3
-    s3h, s3l = dd_mul(r3h, r3l, SNC[2][1], SNC[2][2])              # -r^3/6
-    s5 = _m(_m(r3h, z), qs)                                        # r^5 S(z)
-    sh, sl = dd_add(s3h, s3l, s5, 0.0)
+    # sin r = r - r^3/6 + r^5/120 + r^7 S(z)  (r^3, r^5 terms in double-double; S(z) = -1/5040 + ... in double)
+    r3h, r3l = dd_mul(zh, zl, rh, rl)
+    s3h, s3l = dd_mul(r3h, r3l, SNC[2][1], SNC[2][2])
+    r5h, r5l = dd_mul(r3h, r3l, zh, zl)
+    s5h, s5l = dd_mul(r5h, r5l, SNC[3][1], SNC[3][2])
+    s7 = _m(_m(r5h, z), qs)
+    sh, sl = dd_add(s5h, s5l, s7, 0.0)
+    sh, sl = dd_add(s3h, s3l, sh, sl)
     sh, sl = dd_add(rh, rl, sh, sl)
-    c2h, c2l = dd_mul(zh, zl, CSC[2][1], CSC[2][2])                # -z/2
+    c2h, c2l = dd_mul(zh, zl, CSC[2][1], CSC[2][2])
     z2h, z2l = dd_mul(zh, zl, zh, zl)
-    c4h, c4l = dd_mul(z2h, z2l, CSC[3][1], CSC[3][2])              # z^2/24
-    c6 = _m(_m(z2h, z), qc)                                        # z^3 C(z)
+    c4h, c4l = dd_mul(z2h, z2l, CSC[3][1], CSC[3][2])
+    c6 = _m(_m(z2h, z), qc)
     ch, cl = dd_add(c4h, c4l, c6, 0.0)
     ch, cl = dd_add(c2h, c2l, ch, cl)
     ch, cl = dd_add(1.0, 0.0, ch, cl)
     s, se = two_sum(sh, sl); c, ce = two_sum(ch, cl)
-    if !(_ziv_ok(s, se) && _ziv_ok(c, ce))
-        return dd_sincos(x)
-    end
-    q = k & 3
-    return q == 0 ? (s, c) : q == 1 ? (c, -s) : q == 2 ? (-s, -c) : (-c, s)
+    return s, se, c, ce, k
 end
+@inline function ziv_sincos_fast(x::Float64)
+    s, se, c, ce, k = _sincos_hl(x)
+    ok = _ziv_ok(s, se) & _ziv_ok(c, ce)
+    q = k & 3
+    r = q == 0 ? (s, c) : q == 1 ? (c, -s) : q == 2 ? (-s, -c) : (-c, s)
+    return r, ok
+end
+"sincos(x): the fast path if decided, else dd_sincos(x)"
+@inline ziv_sincos(x::Float64) = ((r, ok) = ziv_sincos_fast(x); ok ? r : _dd_sincos_slow(x))

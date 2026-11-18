@@ -62,11 +62,14 @@ end
 end
 
 """
-    Engine(backend; tr = nothing, S = 32)
+    Engine(backend; tr = nothing, S = 128)
 
 Device-side constant tables (RNG level starts, jump powers, superjump, root coefficients) and the transcendental context (`LibmTr()` on the CPU
 backend = glibc; `DDTr` exception hash on the device).
 """
+# use the split (draw / Box-Muller / evaluate) kernels (default) or the fused ones
+const SPLIT = Ref(true)
+
 struct Engine{B,M,T}
     backend::B
     levst::M
@@ -76,7 +79,7 @@ struct Engine{B,M,T}
     tr::T
     S::Int
 end
-function Engine(backend; tr=nothing, S::Int=32)
+function Engine(backend; tr=nothing, S::Int=128)
     tab = RNGTables()
     ls = zeros(UInt32, 5, length(tab.levstart)); for l in eachindex(tab.levstart); ls[:, l] .= tab.levstart[l]; end
     jp = zeros(UInt32, 5, length(tab.jump)); for b in eachindex(tab.jump); jp[:, b] .= tab.jump[b]; end
@@ -106,12 +109,19 @@ function cell_fields!(F, e::Engine, level_p::Int, flo::NTuple{3,Int64}, fm::NTup
     for i in 0:P-1
         lo, m = reg(i); lon, mn = reg(i + 1)
         Cn = KA.allocate(be, Float64, 8, mn[3], mn[2], mn[1])
-        ns = cld(m[3], e.S)
-        _level2_k!(be)(Cn, C, i, lo, m, lon, mn, e.S, e.levst, e.jump, e.sj, e.tr; ndrange=(ns, m[2], m[1]))
+        if SPLIT[]
+            _split_level!(e, i, C, lo, m, Cn; leaf=false, lon, mn)
+        else
+            _level2_k!(be)(Cn, C, i, lo, m, lon, mn, e.S, e.levst, e.jump, e.sj, e.tr; ndrange=(cld(m[3], e.S), m[2], m[1]))
+        end
         _free(C); C = Cn
     end
     lo, m = reg(P)
-    _leaf2_k!(be)(Tuple(F), C, P, lo, m, flo, fm, e.S, e.levst, e.jump, e.sj, e.tr, oo; ndrange=(cld(m[3], e.S), m[2], m[1]))
+    if SPLIT[]
+        _split_level!(e, P, C, lo, m, Tuple(F); leaf=true, flo, fm, oo)
+    else
+        _leaf2_k!(be)(Tuple(F), C, P, lo, m, flo, fm, e.S, e.levst, e.jump, e.sj, e.tr, oo; ndrange=(cld(m[3], e.S), m[2], m[1]))
+    end
     KA.synchronize(be)
     _free(C)
     return F
@@ -194,4 +204,163 @@ function cell_fields!(F, e::Engine, g::LevelGeom, x0::Int, sx::Int)
         cell_fields!(F, e, g.level_p, (X, Y, Z), (nx, ny, nz); oo=(ix - x0, iy, iz))
     end
     return F
+end
+
+# ---- split variant (default): (A) the uniforms of each cell's 64 draws (integer RNG, one work item per z-run), (B) Box-Muller over a flat pair index
+# (the double-double transcendentals in a small kernel: no register pressure from the octree code), (C) the octree evaluation per cell from the
+# Gaussians in global memory.  Same operations, same bits as gaussians! + evaluate!.
+struct _Col{A}
+    a::A
+    o::Int
+end
+@inline Base.getindex(c::_Col, k::Int) = @inbounds c.a[c.o+k]
+
+@kernel function _draw_k!(U, Zk, lev::Int, lo::NTuple{3,Int64}, m::NTuple{3,Int}, x0::Int, mx::Int, S::Int, @Const(levst), @Const(jump), sj::Poly)
+    s, iy, ixl = @index(Global, NTuple)
+    z0 = (s - 1) * S
+    if z0 < m[3]
+        X = lo[1] + (x0 + ixl - 1); Y = lo[2] + (iy - 1)
+        w = boost(_levst(levst, lev), cell_poly(jump, lev, X, Y, lo[3] + z0))
+        for iz in z0:min(z0 + S, m[3])-1
+            o = 64 * ((iz + m[3] * ((iy - 1) + m[2] * (ixl - 1))))
+            @inbounds for i in 1:64
+                w, u, zz = rand_real_z(w)
+                if u < BRANCH
+                    zz = UInt32(0)
+                    u = BRANCH
+                    sst = boost(w, sj)
+                    it = 0
+                    while true
+                        sst, t = rand_real(sst)
+                        it += 1
+                        if t < BRANCH
+                            u = _m(u, BRANCH); sst = boost(sst, sj)
+                            it > 100 && break
+                        else
+                            u = _m(u, t); break
+                        end
+                    end
+                end
+                U[o+i] = u; Zk[o+i] = zz
+            end
+        end
+    end
+end
+@kernel function _bm_k!(U, @Const(Zk), tr)
+    p = @index(Global, Linear)
+    @inbounds begin
+        i1 = 2p - 1; i2 = 2p
+        mag = sqrt(_m(-2.0, trlog(tr, U[i1], Zk[i1])))
+        ang = _m(TWOPI_F, U[i2])
+        sn, cs = trsincos(tr, ang, Zk[i2])
+        U[i1] = _m(mag, cs); U[i2] = _m(mag, sn)
+    end
+end
+@kernel function _evlev_k!(Cn, @Const(C), @Const(U), lo::NTuple{3,Int64}, m::NTuple{3,Int}, x0::Int, lon::NTuple{3,Int64}, mn::NTuple{3,Int})
+    iz, iy, ixl = @index(Global, NTuple)
+    @inbounds begin
+        ix = x0 + ixl
+        X = lo[1] + (ix - 1); Y = lo[2] + (iy - 1); Z = lo[3] + (iz - 1)
+        g = _Col(U, 64 * ((iz - 1) + m[3] * ((iy - 1) + m[2] * (ixl - 1))))
+        c = (C[1, iz, iy, ix], C[2, iz, iy, ix], C[3, iz, iy, ix], C[4, iz, iy, ix], C[5, iz, iy, ix], C[6, iz, iy, ix], C[7, iz, iy, ix], C[8, iz, iy, ix])
+        Base.Cartesian.@nexprs 8 jj -> begin
+            ch = _reflect(Val(jj - 1), _posrow(Val(jj - 1), c, g))
+            for l in 0:7
+                cx = 2X + (l >> 2) - lon[1]; cy = 2Y + ((l >> 1) & 1) - lon[2]; cz = 2Z + (l & 1) - lon[3]
+                if 0 <= cx < mn[1] && 0 <= cy < mn[2] && 0 <= cz < mn[3]
+                    Cn[jj, cz+1, cy+1, cx+1] = ch[l+1]
+                end
+            end
+        end
+    end
+end
+@kernel function _evleaf_k!(F, @Const(C), @Const(U), lo::NTuple{3,Int64}, m::NTuple{3,Int}, x0::Int, flo::NTuple{3,Int64}, fm::NTuple{3,Int}, oo::NTuple{3,Int})
+    iz, iy, ixl = @index(Global, NTuple)
+    @inbounds begin
+        ix = x0 + ixl
+        X = lo[1] + (ix - 1); Y = lo[2] + (iy - 1); Z = lo[3] + (iz - 1)
+        g = _Col(U, 64 * ((iz - 1) + m[3] * ((iy - 1) + m[2] * (ixl - 1))))
+        c = (C[1, iz, iy, ix], C[2, iz, iy, ix], C[3, iz, iy, ix], C[4, iz, iy, ix], C[5, iz, iy, ix], C[6, iz, iy, ix], C[7, iz, iy, ix], C[8, iz, iy, ix])
+        Base.Cartesian.@nexprs 8 jj -> begin
+            ch = _reflect(Val(jj - 1), _posrow(Val(jj - 1), c, g))
+            for l in 0:7
+                cx = 2X + (l >> 2) - flo[1]; cy = 2Y + ((l >> 1) & 1) - flo[2]; cz = 2Z + (l & 1) - flo[3]
+                if 0 <= cx < fm[1] && 0 <= cy < fm[2] && 0 <= cz < fm[3]
+                    F[jj][cz+1+oo[3], cy+1+oo[2], cx+1+oo[1]] = ch[l+1]
+                end
+            end
+        end
+        for l in 0:7
+            cx = 2X + (l >> 2) - flo[1]; cy = 2Y + ((l >> 1) & 1) - flo[2]; cz = 2Z + (l & 1) - flo[3]
+            if 0 <= cx < fm[1] && 0 <= cy < fm[2] && 0 <= cz < fm[3]
+                F[9][cz+1+oo[3], cy+1+oo[2], cx+1+oo[1]] = g[56+l+1]
+            end
+        end
+    end
+end
+const SPLIT_CELLS = Ref(1 << 21)     # cells per Gaussian chunk (64 x 12 bytes each)
+
+"one level step (or the leaf) of the split variant, in chunks of x-planes of the level region"
+function _split_level!(e::Engine, lev, C, lo, m, out; leaf::Bool, lon=nothing, mn=nothing, flo=nothing, fm=nothing, oo=(0, 0, 0))
+    be = e.backend
+    plane = m[2] * m[3]; cx = max(1, min(m[1], SPLIT_CELLS[] ÷ max(plane, 1)))
+    U = KA.allocate(be, Float64, 64 * plane * cx); Zk = KA.allocate(be, UInt32, 64 * plane * cx)
+    ws = (redo=KA.allocate(be, UInt32, 32 * plane * cx), cnt=KA.zeros(be, UInt32, 1), nredo=BM_STATS.nredo, npairs=BM_STATS.npairs)
+    for x0 in 0:cx:m[1]-1
+        mx = min(cx, m[1] - x0)
+        _draw_k!(be)(U, Zk, lev, lo, m, x0, mx, e.S, e.levst, e.jump, e.sj; ndrange=(cld(m[3], e.S), m[2], mx))
+        _bm!(be, U, Zk, e.tr, 32 * plane * mx, ws)
+        if leaf
+            _evleaf_k!(be)(out, C, U, lo, m, x0, flo, fm, oo; ndrange=(m[3], m[2], mx))
+        else
+            _evlev_k!(be)(out, C, U, lo, m, x0, lon, mn; ndrange=(m[3], m[2], mx))
+        end
+    end
+    KA.synchronize(be)
+    _free(U); _free(Zk); _free(ws.redo); _free(ws.cnt)
+end
+"counters of the Ziv redo pass (pairs redone in double-double / pairs)"
+const BM_STATS = (nredo=Ref(0), npairs=Ref(0))
+
+# ZivTr on the device: fast kernel + compaction of the (rare) undecided pairs + dense double-double redo
+@kernel function _bm_fast_k!(U, @Const(Zk), tr, redo, cnt)
+    p = @index(Global, Linear)
+    @inbounds begin
+        i1 = 2p - 1; i2 = 2p
+        u1 = U[i1]; u2 = U[i2]; z1 = Zk[i1]; z2 = Zk[i2]
+        s1 = _slot(tr, z1); s2 = _slot(tr, z2)
+        lg, ok1 = s1 != 0 ? (tr.vals[1, s1], true) : ziv_log_fast(u1)
+        ang = _m(TWOPI_F, u2)
+        sc, ok2 = s2 != 0 ? ((tr.vals[2, s2], tr.vals[3, s2]), true) : ziv_sincos_fast(ang)
+        if ok1 & ok2
+            mag = sqrt(_m(-2.0, lg))
+            U[i1] = _m(mag, sc[2]); U[i2] = _m(mag, sc[1])
+        else
+            slot = Atomix.@atomic cnt[1] += UInt32(1)          # (returns the new count = this pair's 1-based slot)
+            redo[slot] = UInt32(p)
+        end
+    end
+end
+@kernel function _bm_redo_k!(U, @Const(Zk), tr, @Const(redo))
+    q = @index(Global, Linear)
+    @inbounds begin
+        p = Int(redo[q])
+        i1 = 2p - 1; i2 = 2p
+        mag = sqrt(_m(-2.0, trlog(DDTr(tr.keys, tr.vals, tr.mask), U[i1], Zk[i1])))
+        ang = _m(TWOPI_F, U[i2])
+        sn, cs = trsincos(DDTr(tr.keys, tr.vals, tr.mask), ang, Zk[i2])
+        U[i1] = _m(mag, cs); U[i2] = _m(mag, sn)
+    end
+end
+"Box-Muller of `np` pairs in U (Ziv fast pass + dense redo for ZivTr; one pass otherwise)"
+function _bm!(be, U, Zk, tr, np, ws)
+    if tr isa ZivTr
+        fill!(ws.cnt, UInt32(0))
+        _bm_fast_k!(be)(U, Zk, tr, ws.redo, ws.cnt; ndrange=np)
+        nr = Int(Array(ws.cnt)[1])
+        nr > 0 && _bm_redo_k!(be)(U, Zk, tr, ws.redo; ndrange=nr)
+        ws.nredo[] += nr; ws.npairs[] += np
+    else
+        _bm_k!(be)(U, Zk, tr; ndrange=np)
+    end
 end

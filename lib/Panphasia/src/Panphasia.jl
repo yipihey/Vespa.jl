@@ -7,7 +7,7 @@ ext/panphasia/*.f + src/plugins/random_panphasia.cc), on KernelAbstractions back
 See docs/zoomlpt/reports/Panphasia_GPU.md.
 """
 module Panphasia
-using KernelAbstractions, FFTW, LinearAlgebra, Printf, StaticArrays, Adapt
+using KernelAbstractions, FFTW, LinearAlgebra, Printf, StaticArrays, Adapt, Atomix
 const KA = KernelAbstractions
 include("lecuyer.jl")
 include("transcend.jl")
