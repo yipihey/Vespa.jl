@@ -82,7 +82,8 @@ Calibration of the host terms (measured peak / modelled bytes per stage, levels 
 """
 const IC_PLAN_CAL = Dict{String,Float64}(
     # host-RSS scale per stage (fitted; 1.0 = the bare array bytes of the model)
-    "h_music" => 1.0, "h_conv" => 1.0, "h_deepdisp" => 1.0, "h_assembly" => 1.0, "h_table" => 1.0, "h_base" => 6e9,
+    # IC-fast 5 (scripts/icfast/plan_cal5.jl): least-squares fits to the round-4 GPU stages of levels 26 (l26d), 27 (l27), 28 (l28final), measured counts
+    "h_music" => 1.0, "h_conv" => 1.274, "h_deepdisp" => 1.335, "h_assembly" => 1.335, "h_table" => 1.291, "h_base" => 6e9,
     # wall rates
     "t_music_cell" => 2.6e-8,       # s x threads per PANPHASIA cell (two passes, 9 components) at <= 64 threads, linear
     "t_music_fft" => 1.1e-9,        # s per np^3 log2(np^3) at 32 threads (FFTW + build loops)
