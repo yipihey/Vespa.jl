@@ -73,7 +73,10 @@ pol = lmax == 0 ? nothing : BlockRefinementPolicy(; dthresh = NREF / 8.0^lstat, 
 PSTREAM = (ps_ = get(ENV, "P17_PSTREAM", ""); isempty(ps_) ? nothing : (v = parse.(Int, split(ps_, ",")); (tile = v[1], K = v[2])))
 const PSTR = PSTREAM !== nothing
 # P17b: positions (Float32 box units, original order) for the diagnostics; streamed particles: the pinned host store (only position-moving pending ops are flushed)
-function pos_host(hz); ps = BA._PSTREAM[hz]; BA._ps_flush!(ps; positions = true); BA._ps_sync!(ps); h = ps.main.host; return (h[:px], h[:py], h[:pz]); end
+function pos_host(hz); ps = BA._PSTREAM[hz]; BA._ps_flush!(ps; positions = true); BA._ps_sync!(ps)
+    BA._psg(ps) === nothing && (h = ps.main.host; return (h[:px], h[:py], h[:pz]))
+    return (BA._ps_host_orig(ps, :px), BA._ps_host_orig(ps, :py), BA._ps_host_orig(ps, :pz))     # S8: the store is sorted by chunk
+end
 part_host(hz, f) = PSTR ? BA._hz_host(hz, f) : BlockAMR.to_host(getfield(hz.parts, f))
 acc_host(hz, f) = PSTR ? BA._hz_host(hz, f) : BlockAMR.to_host(getfield(hz, f))
 _rss_gb() = (for l in eachline("/proc/self/status"); startswith(l, "VmRSS:") && return parse(Int, split(l)[2]) / 1e6; end; NaN)
