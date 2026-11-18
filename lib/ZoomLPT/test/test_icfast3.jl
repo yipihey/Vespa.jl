@@ -187,3 +187,18 @@ end
         end
     end
 end
+
+@testset "IC-fast 3: pruned r^2 extrema / nested_valid_range == the full sweep" begin
+    src, lay, RT = _icf3_setup(); oldp = ZL3._PRUNE_MIN[]; ZL3._PRUNE_MIN[] = 100
+    for law in (nothing, _icf3_law())
+        NS = ZL3.nested_setup(src; R_N = RT, w = RT, h_top = lay.h_top, t = lay.t, mean_psi = ZL3.nested_mean_psi(src, RT), l_max = 6, R_out = 0.3 * src.L, t_out = 0.05 * src.L, law)
+        Ds = collect(range(0.02, 0.9; length = 37))
+        idF = NS.idxF[NS.wF .> 1e-3]; idN = NS.idxN
+        @info "pruning test sizes" nN = length(idN) nF = length(idF)
+        @test ZL3.nested_r2_extrema_pruned(NS, idN, Ds, max) == ZL3.nested_r2_extrema(NS, idN, Ds, max)
+        @test ZL3.nested_r2_extrema_pruned(NS, idF, Ds, min) == ZL3.nested_r2_extrema(NS, idF, Ds, min)
+        a = ZL3.nested_valid_range(NS; Dgrid = Ds); b = ZL3.nested_valid_range(NS; Dgrid = Ds, device = :cpu_full)
+        @test a.Dmax === b.Dmax && a.r_N == b.r_N && a.R_valid == b.R_valid
+    end
+    ZL3._PRUNE_MIN[] = oldp
+end

@@ -1384,10 +1384,43 @@ rho = 0.7).  `Dmax` = the largest D of the grid up to which this holds at every 
 """
 # GPU engine (ZoomLPTCUDAExt): gpu_r2_extrema(NS, idx, Ds, op) = nested_r2_extrema on the device (Float64, same per-element arithmetic)
 function gpu_r2_extrema end
+
+"""
+    nested_r2_extrema_pruned(NS, idx, Ds, op) -> Vector (length(Ds))
+
+IC-fast 3: `nested_r2_extrema` with an EXACT pre-selection.  Every element obeys | |x_e(D)| − s_e | <= A_e = Σ_o max_k |W_o(D_k)| |ψ_o(e) + b_o − m_o|
+(s_e = |q_e| = NS.s).  For op = max, the exact r(D_k) of the 4096 elements of largest s give a lower bound L_k of the maximum at every D_k, and only
+elements with s_e + A_e >= min_k L_k can attain it; for min, symmetrically (s_e − A_e <= max_k U_k).  The survivors (a thin shell, ~1 % at level 27)
+go through `nested_r2_extrema`; the extremum is the same (the same per-element arithmetic, op is order-independent): bit-identical.
+"""
+const _PRUNE_MIN = Ref(1 << 16)     # below this many elements the full sweep is used (tests lower it)
+function nested_r2_extrema_pruned(NS::NestedSetup, idx::AbstractVector{Int}, Ds::AbstractVector{<:Real}, op::F) where {F}
+    n = length(idx); n <= _PRUNE_MIN[] && return nested_r2_extrema(NS, idx, Ds, op)
+    src = NS.src; order = src.order; nD = length(Ds)
+    W = NS.law === nothing ? reduce(hcat, [[Float64(D)^o for o in 1:order] for D in Ds]) : reduce(hcat, [Float64.(order_weights(NS.law, D, order)) for D in Ds])
+    Wm = [maximum(abs, W[o, :]) for o in 1:order]
+    bm = [src.bulk[c, o] - NS.mean_psi[c, o] for c in 1:3, o in 1:order]
+    sv = Vector{Float64}(undef, n); Av = Vector{Float64}(undef, n)
+    Threads.@threads for a in 1:n
+        e = idx[a]; A = 0.0
+        @inbounds for o in 1:order
+            d1 = src.psi[o][1, e] + bm[1, o]; d2 = src.psi[o][2, e] + bm[2, o]; d3 = src.psi[o][3, e] + bm[3, o]
+            A += Wm[o] * sqrt(d1 * d1 + d2 * d2 + d3 * d3)
+        end
+        @inbounds sv[a] = NS.s[e]; @inbounds Av[a] = A * (1 + 1e-9) + 1e-12 * (NS.s[e] + 1e-300)
+    end
+    ismax = op === max
+    np = min(4096, max(1, n ÷ 16))
+    ks = ismax ? partialsortperm(sv, 1:np; rev=true) : partialsortperm(sv, 1:np)
+    ext = nested_r2_extrema(NS, idx[ks], Ds, op)                       # exact r^2 of the probes at every D
+    thr = ismax ? sqrt(minimum(ext)) * (1 - 1e-9) : sqrt(maximum(ext)) * (1 + 1e-9)
+    keep = ismax ? _tfindall(a -> sv[a] + Av[a] >= thr, 1:n) : _tfindall(a -> sv[a] - Av[a] <= thr, 1:n)
+    return nested_r2_extrema(NS, idx[keep], Ds, op)
+end
 function nested_valid_range(NS::NestedSetup; rho::Real=0.7, Dgrid=range(0.01, 1.0; length=100), device::Symbol=:cpu)
     Ds = collect(Float64, Dgrid); nD = length(Ds)
     idF = NS.idxF[NS.wF .> 1e-3]; idN = NS.idxN
-    ext = device === :gpu ? gpu_r2_extrema : nested_r2_extrema          # IC-fast 3: device = :gpu (20 s -> a few s at level 27)
+    ext = device === :gpu ? gpu_r2_extrema : device === :cpu_full ? nested_r2_extrema : nested_r2_extrema_pruned   # IC-fast 3: exact pruning (default)
     rN = sqrt.(ext(NS, idN, Ds, max))
     Rv = sqrt.(ext(NS, idF, Ds, min))
     ok = Rv .>= rN ./ rho

@@ -219,9 +219,52 @@ function music_job(name, tf, s8)
     D_ = ZL.music_dplus_start(joinpath(d, "music.conf_log.txt")); abs(D_ / Din - 1) < 2e-4 || error("D+ mismatch $D_ vs $Din")
     return m
 end
+# IC-fast 3: compile every device kernel of the DeepDisp sweep (root, resident/pruned and parity solves, filter lookup, fine evaluation, S, gathers, state
+# offload) and the table's direct-sum / deposit kernels on a tiny synthetic hierarchy WHILE the GPU stage waits for PANPHASIA (~20 s of first-call
+# compilation that sat on the critical path of the first chain in rounds 1-2).  P17_WARMUP=0: off.
+function warmup_gpu()
+    t0 = time()
+    lmin = 5; N = 32; Lb = 64.0
+    levs = [ZL.MusicLevel(lmin, (0, 0, 0), (0, 0, 0), (N, N, N), Dict(:delta => 0.01 .* randn(N, N, N)))]
+    for k in 2:4
+        o = (8, 8, 8); st = ntuple(a -> 2 * (levs[end].start[a] + o[a]), 3)
+        push!(levs, ZL.MusicLevel(lmin + k - 1, o, st, (N, N, N), Dict(:delta => 0.005 .* randn(N, N, N))))
+    end
+    m = ZL.MusicFields(lmin, lmin + 3, Lb, 4, (0, 0, 0), levs); lm = m.levelmax; dxw = Lb / 2.0^lm
+    qr_ = collect(ZL.music_level_center(m, lm)); orw = ZL.lattice_origin(m, lm)
+    rinw = Dict(lm => 0.0, lm - 1 => 6dxw, lm - 2 => 14dxw, lm - 3 => 30dxw); lw = music_layouts(m)
+    gw = tiered_geometry(m; q_ref=qr_, origin=orw, rin=rinw)
+    for budget in (DD.KA_FFT_BUDGET[], 0.0)                     # (0: every solve through the parity path)
+        old = DD.KA_FFT_BUDGET[]; DD.KA_FFT_BUDGET[] = budget
+        try
+            ww = DD.KAWork(CUDABackend(), Float32); mk = (f, o) -> DD.deepdisp_provider_ka(lw; order=o, filter=f, backend=CUDABackend(), T=Float32, work=ww)
+            tiered_sources_multi([m, m], [gw, gw]; q_ref=qr_, D=Din, law, make_provider=[mk, mk])
+            DD._ka_release!(ww)
+        finally
+            DD.KA_FFT_BUDGET[] = old
+        end
+    end
+    EXT = Base.get_extension(ZoomLPT, :ZoomLPTCUDAExt)
+    if EXT !== nothing
+        n = 5000; X = CUDA.rand(Float32, n, 3) .+ 0.5f0; Wv = CUDA.rand(Float32, n); tab = ZL.harm_table(24)
+        ca = CuArray(Float32.(tab.ca)); cb = CuArray(Float32.(tab.cb)); fm = CuArray(Float32.(tab.fm)); km = CuArray(Float32.(tab.km))
+        part = CUDA.zeros(Float32, ZL.nlm(24), cld(n, 2048))
+        @cuda threads = 32 * EXT._NW_DIRECT blocks = cld(cld(n, 2048), EXT._NW_DIRECT) EXT.k_nest_direct_reg!(Val(24), part, n, 2048, cld(n, 2048), X, Wv, 1f0, ca, cb, fm, km)
+        rho = CUDA.zeros(Float32, 16, 16, 16)
+        @cuda threads = 256 blocks = cld(n, 256) EXT.k_nest_dep_seg!(rho, 16, n, X, Wv, 1f0, 0.1f0, 0.2f0, 0.3f0, 1, 2, 3, 1f0)
+        CUDA.synchronize()
+    end
+    return time() - t0
+end
+const WARM = Ref{Any}(nothing)
+
 if stage == "music" && CONV; tic("music_noise"); music_noise(); toc("music_noise"); write_timing(); lg("stage music done"); exit(0); end
 if stage == "music" && COMBINED; tic("music_combined"); music_combined(); toc("music_combined"); write_timing(); lg("stage music done"); exit(0); end
+GEO && stage == "all" && get(ENV, "P17_WARMUP", "1") == "1" && (WARM[] = Threads.@spawn (try; warmup_gpu(); catch err; lg("warm-up failed (ignored): ", sprint(showerror, err)); -1.0; end))
 tic("music_inside"); in1 = music_job("inside", tf_in, s8_in); toc("music_inside")
+if WARM[] !== nothing
+    tic("warmup_wait"); tw_ = fetch(WARM[]); toc("warmup_wait"); lg(@sprintf("  device kernels compiled on the warm-up task in %.1f s (overlapped with the density wait)", tw_)); tdone["warmup_task"] = tw_
+end
 if stage == "music"; tic("music_outside"); music_job("outside", tf_out, s8_out); toc("music_outside"); lg("stage music done"); exit(0); end
 tic("gact"); q_ref = collect(ZL.music_level_center(in1, in1.levelmax; near=qc0)); origin = ZL.lattice_origin(in1, in1.levelmax)
 lg(@sprintf("finest patch centre offset from the target: %s h^-1Mpc = %s finest cells; levels %d..%d", string(round.(q_ref .- qc0, sigdigits=3)), string(round.((q_ref .- qc0) ./ dxf, digits=2)), in1.levelmin, in1.levelmax))
