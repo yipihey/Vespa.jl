@@ -1,4 +1,4 @@
-# IC-fast 2: the level-27 deep-zoom IC setup from 70 min to 20 min (ADR-0008, P1d pipeline)
+# IC-fast 2: the level-27 deep-zoom IC setup from 70 min to 18 min (ADR-0008, P1d pipeline)
 
 Branches: Vespa `blockamr-stream` (commits 5d1793c2 … 7093628b), MUSIC `music2-deep-fast` (695ebec, 21f0db9, 65acb8d).
 Data: `/zpool/nvme/data/tabel_scratch/deepzoom/p17/prep_fast2/` (the level-27 outputs, logs, `round2a/` = the intermediate run), `icfast/prof2/` (profiles, logs).
@@ -50,10 +50,15 @@ Level 27 (`p17/prep_fast2/`, 1.226e8 particles):
 | checks, mean_psi, nested_setup, valid_range, frames, hybrid | ~670 s | 71 s |
 | table | 321 s | 151 s |
 | writes | 5 s | 13 s |
-| **total wall** | **70 min** (36 + 34) | **19.8 min** (1190 s; ≈ 18 min with the finish fix) |
+| **total wall** | **70 min** (36 + 34) | **19.8 min** (1190 s, run 1); **18.0 min (1080 s, re-run with the finish fix: densities ready at 366 s)** |
 
 Peak host RSS of the GPU stage 295 → 170 GB; MUSIC 44 → 25 GB.
 Level 26 (P16 layout): round 1 ≈ 0.33 h (MUSIC 2 × 240 s + GPU stage 735 s); round 2 GPU stage 378 s with the noise ready (`icfast/l26full/`), MUSIC noise only 93 s ⇒ ≈ 7 min wall overlapped.
+
+### Threads (addendum)
+- PANPHASIA IS threaded and its cell evaluation scales linearly 8 → 16 threads (L26, NUMA-bound: cells 64.3 + 64.0 s → 33.9 + 33.6 s); its FFT+build steps barely scale (11.6 + 9.2 → 9.2 + 7.3 s) and the copy (3 s) is flat. At 16 threads the L27 noise-only run is 344 s, ~230 s of it cell evaluation, so 32/64 threads would project to ~200 / ~150 s.
+- The 32/64-thread MUSIC runs (L26/L27 noise-only scaling) were again **refused by the session's permission system**, although the coordinator relayed T. Abel's lifting of the 16-thread cap: a relayed message is not accepted as his consent. Not run; `prep17_fast.sh` keeps 16 threads on nodes 2,3. To run: `OMP_NUM_THREADS=64 numactl --cpunodebind=7-14 --membind=7-14` (avoiding nodes 4,5 in use and 6 of the GPU stage) with `NumThreads = 64` in the conf, after Tom allows it directly.
+- StreamFFT `:cpumt`, 1024³ Float64 r2c / c2r (NUMA-bound, 8 cores per node): 8 threads 4.05 / 5.8 s, 16: 3.88 / 5.7, 32: 2.05 / 2.67, **64: 1.11 / 1.40 s** (c2r after threading its input copy, 683e3221); FFTW single-threaded r2c 19.3 s. Bit-identical to FFTW.
 
 ## 4. Validation
 
@@ -61,6 +66,7 @@ Level 26 (P16 layout): round 1 ≈ 0.33 h (MUSIC 2 × 240 s + GPU stage 735 s); 
 - Device convolution vs MUSIC's density (L26, both TFs, 18 levels; `scripts/icfast/test_musicconv.jl`): CPU Float64 and CUDA Float64 ≤ 1.1e-10 (inside ≤ 2e-11), 74/74; CUDA Float32 1–3e-6.
 - L26 GPU stage on P16's δ vs round 1 (geometry, gather, valid_range, lattice cache): ics.h5, ics_tiers.h5 bit-identical; table 21/23 datasets bit-identical.
 - **L26 full pipeline** vs round 1: ics_tiers bit-identical; ics xrel 1.3e-8, prel 2.6e-7, p 4.9e-8; table frame ≤ 2.7e-7, shell ψ1/ψ2/ψ3 ≤ 2.8e-7, alm_lattice 8e-7, far/alm 3.0e-2.
+- **L27 re-run** (finish fix) vs run 1: ics.h5 and ics_tiers.h5 bit-identical (the pipeline is deterministic), table 21/23 bit-identical, far/alm 5.9e-2 run to run.
 - **L27** (`prep_fast2` vs `prep_fast`): ics_tiers bit-identical; ics xrel 2.2e-8, prel 5.5e-7, p 9.8e-8, mean_psi 3.7e-8; table frame ≤ 2.7e-7, shell ≤ 4.5e-7; alm_lattice 2.9e-6 (the old atomics' error, see §2), far/alm 3.7e-2 (run-to-run 4.3e-2 in round 1). FRAME lines, particles per tier, S2(a) partition, law range, max used/inscribed: identical to the printed digits.
 - Unit tests: ZoomLPT `test/test_icfast2.jl` (27: r2-extrema bit-identity, parity solve = resident 1e-12, crop, binned profile); `scripts/icfast/test_geo.jl` 49/49 (geometry + gather bit-identical, CPU and CUDA); `test_fast2_gpu.jl` 35/35 (parity CUDA vs CPU 2–4e-7; warp deposit; chain through `_iso_par!` within 1.6× of the resident CUDA chain); round-1 `test_ka_gpu.jl` 59/59 (ψ ≤ 6.6e-7, ψ2 ≤ 2.1e-6 vs 6.0e-7 / 1.8e-6 with Float64 multipliers); `test_musicconv.jl` 74/74; MUSIC `tools/vespa/test_icfast2.sh` 3/3; StreamFFT 95/95.
 - Suites: ZoomLPT 609 pass / 2 broken (the two pre-existing GPU-subprocess skips), StreamFFT 95/95, BlockAMR 2093/2093.
