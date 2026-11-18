@@ -118,6 +118,18 @@ PANPHASIA is again the critical path (202 s before the first DeepDisp level can 
   law_geo bit for bit (CPU and CUDA providers), CUDA chain vs the CPU oracle within the round-2 tolerance, segmented deposit, register direct sum == shared
   (bit-identical, 2.0–2.1× faster), `gpu_r2_extrema` == CPU on the synthetic setups; counts in §6.
 
+### MUSIC/PANPHASIA thread scaling (level 27, noise-only)
+
+The MUSIC thread cap was raised to 64 by T. Abel on 17 Nov 2026. This test used the `prep_fast2` config and `build-music2-aocl`, bound with `numactl --cpunodebind/--membind` to NUMA nodes 7–14, with `OMP_PROC_BIND=spread`. Script: `/zpool/nvme/data/tabel_scratch/icfast/threads/run_scaling.sh`; logs: `threads/t{16,32,64}/stdout.txt`.
+
+| threads (NUMA nodes) | wall | PANPHASIA cells 1 + 2 | fft4+build2 / fft5+build1 / ifft | L26 / L27 noise |
+|---|---|---|---|---|
+| 16 (7, 8) | 420 s | 115 + 115 s | 68 / 86 / 17 s | 28 / 68 s |
+| 32 (7–10) | **207 s** | 59 + 58 s | 26 / 33 / 7 s | 39 / 46 s |
+| 64 (7–14) | 277 s | 33 + 33 s | 75 / 93 / 22 s | 65 / 70 s |
+
+The PANPHASIA cell evaluation scales linearly to 64 threads. MUSIC's FFTW plans and build loops are fastest at 32 threads, and become 2.8× slower at 64 threads spread over 8 NUMA nodes. The default is therefore 32 threads on the 4 least-loaded NUMA nodes other than node 6. Not done yet: separate thread counts in `music2-deep-fast`, 64 for cell evaluation and ≤ 32 for the FFTs; projected noise run ≈ 150 s.
+
 ## 5. Level-28 projection
 
 At level 28 the finest patch is ~1584³: its ψ alone (3 × Float32) is 47 GB, so the finest DeepDisp level of each chain cannot be resident on the 44 GiB
