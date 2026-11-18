@@ -96,6 +96,10 @@ const IC_PLAN_CAL = Dict{String,Float64}(
     "t_table_other" => 1.0e-9,      # s per (inner + remainder) element per node (positions, deposits, r_min)
     "t_table_upload" => 5.0e-11,    # s per element-byte streamed once (pinned, ~20 GB/s)
     "t_particles" => 1.2e-7,        # s per particle (hybrid + ics writes; host task, overlapped with the table)
+    # Panphasia GPU (Panphasia_GPU.md): lib/Panphasia on the device
+    "t_pan_dev" => 2.4e-8,          # s per noise cell, spectra on the device (cells + FFTs; level-28 run: 596^3 5.5 s, 840^3 13.6 s)
+    "t_pan_host" => 3.6e-8,         # s per noise cell, spectra in (pinned) host memory (level 28: 1576^3 140 s)
+    "t_meta" => 10.0,               # s: MUSIC noise_external (meta.txt + the two kernel tables)
 )
 
 _gb(x) = x / 1e9
@@ -106,14 +110,28 @@ Stage-by-stage plan (vector of NamedTuples: stage, mode, chunk, host, pinned, de
 over budget.  Host RSS is that of the GPU-stage process; MUSIC is a separate process whose RSS is added while both run (the convolution overlaps PANPHASIA).
 """
 function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget=600e9, music_threads=32, music_cell_threads=music_threads, cal=IC_PLAN_CAL,
-                 conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9)
+                 conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9,
+                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3)
     st = NamedTuple[]
     n = lay.n; np = lay.np; tfn = lay.tfn; N = Float64.(n) .^ 3; NP = Float64.(np) .^ 3; NTF = Float64.(tfn) .^ 3; nl = length(n); nT = 2
     base = cal["h_base"]
     # ---- MUSIC noise (separate process): PANPHASIA holds 5 + 1 real arrays of the largest remapped patch (Float64); dumps one level at a time
     h_mus = cal["h_music"] * 6 * 8 * maximum(NP)
     cells = sum(NP); w_mus = cal["t_music_cell"] * cells / music_cell_threads + cal["t_music_fft"] * sum(NP .* log2.(NP)) * (32 / min(music_threads, 32))
-    push!(st, (; stage="music_noise", mode="CPU, one level at a time (separate process)", chunk="-", host=h_mus, pinned=0.0, device=0.0, wall=w_mus, process=:music))
+    pan_host = 0.0; pan_dev = 0.0; w_pan = 0.0
+    if noise_gen == :gpu
+        # Panphasia GPU: MUSIC writes only meta + kernel tables; each level's noise on the device (lib/Panphasia: pan_nspec half-spectra of the patch on the
+        # device up to pan_dev_gib, else in host memory staged through the device) inside the convolution stage of the GPU process
+        S = [16.0 * (np[i] ÷ 2 + 1) * np[i] * np[i] for i in 1:nl]
+        hostlev = [pan_nspec * S[i] > pan_dev_gib * 2^30 for i in 1:nl]
+        pan_host = maximum(i -> hostlev[i] ? max(pan_nspec * S[i], S[i] + 8 * NP[i]) : 0.0, 1:nl)
+        pan_dev = maximum(i -> (hostlev[i] ? 0.0 : pan_nspec * S[i]) + min(6e9, 1.2 * 9 * 8 * NP[i] / np[i] * 64), 1:nl)
+        w_pan = sum(i -> (hostlev[i] ? cal["t_pan_host"] : cal["t_pan_dev"]) * NP[i] * (pan_nspec == 2 ? 1.6 : 1.0), 1:nl) + 25.0   # + kernel compilation
+        h_mus = 1e9; w_mus = cal["t_meta"]
+        push!(st, (; stage="music_meta", mode="CPU, MUSIC noise_external (meta + kernel tables only)", chunk="-", host=h_mus, pinned=0.0, device=0.0, wall=w_mus, process=:music))
+    else
+        push!(st, (; stage="music_noise", mode="CPU, one level at a time (separate process)", chunk="-", host=h_mus, pinned=0.0, device=0.0, wall=w_mus, process=:music))
+    end
     # ---- convolution (device per level; out of core beyond conv_budget)
     convmode = [i == 1 ? "in-core" : (DeepDisp._conv_bytes((np[i], np[i], np[i]), (np[i-1], np[i-1], np[i-1]), nT) > conv_budget ? "OOC" : "in-core") for i in 1:nl]
     iooc = findall(==("OOC"), convmode)
@@ -121,7 +139,8 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     h_conv = cal["h_conv"] * (nT * 8 * sum(NTF) + 2 * 8 * maximum(NP) + nT * 8 * (nl > 1 ? NP[end-1] : 0.0)) + base
     dev_conv = maximum(i -> convmode[i] == "OOC" ? conv_engine + nT * 16 * (np[i] ÷ 4 + 1) * (np[i] ÷ 2)^2 : DeepDisp._conv_bytes((np[i], np[i], np[i]), (i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0), nT), 1:nl)
     w_conv = sum(convmode[i] == "OOC" ? cal["t_conv_ooc"] * NP[i] * nT : cal["t_conv_dev"] * NP[i] * nT for i in 1:nl)
-    push!(st, (; stage="convolution", mode=isempty(iooc) ? "all levels in-core (Float64)" : "levels $(lay.levelmin .+ iooc .- 1) out of core (Path B Float64), rest in-core",
+    noise_gen == :gpu && (h_conv += pan_host; dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
+    push!(st, (; stage="convolution", mode=(noise_gen == :gpu ? "Panphasia GPU + " : "") * (isempty(iooc) ? "all levels in-core (Float64)" : "levels $(lay.levelmin .+ iooc .- 1) out of core (Path B Float64), rest in-core"),
                chunk=isempty(iooc) ? "-" : "pencil blocks c = $(DeepDisp_pencil(conv_engine, np[end], 8))", host=h_conv, pinned=pin_conv, device=dev_conv, wall=w_conv, process=:gpu))
     # ---- DeepDisp (4 chains: order-2 + filtered order-1, inside and outside; one level at a time)
     fields = nT * 8 * sum(N)                                        # the MUSIC density hierarchies (Float64), both fields
@@ -163,7 +182,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     gpu = [s for s in st if s.process == :gpu]
     peak_host = maximum(s.host for s in gpu); peak_pin = maximum(s.pinned for s in st); peak_dev = maximum(s.device for s in st)
     peak_both = max(peak_host, st[2].host + h_mus)                  # the convolution runs while MUSIC holds its arrays
-    wall = max(w_mus, w_conv) + sum(s.wall for s in gpu[2:end])
+    wall = (noise_gen == :gpu ? w_mus + w_conv : max(w_mus, w_conv)) + sum(s.wall for s in gpu[2:end])
     refused = String[]
     peak_both > host_budget && push!(refused, @sprintf("host RSS %.0f GB > budget %.0f GB (%s)", _gb(peak_both), _gb(host_budget),
                                                        join([s.stage for s in st if (s.process == :gpu ? s.host : s.host + st[2].host) > host_budget], ", ")))

@@ -36,6 +36,12 @@ end
     e = _a(e, _m(xl, y))
     return quick_two_sum(p, e)
 end
+"a / (dh + dl) as a double-double, two divisions (a, dh, dl doubles; ~2^-104 relative)"
+@inline function _div_d_dd(a, dh, dl)
+    q1 = a / dh
+    r = _s(fma(-q1, dh, a), _m(q1, dl))
+    return quick_two_sum(q1, r / dh)
+end
 "double-double / double-double (two Newton-like correction steps)"
 @inline function dd_div(xh, xl, yh, yl)
     q1 = xh / yh
@@ -161,7 +167,7 @@ end
     end
     nh = _s(m, 1.0)
     dh, dl = two_sum(m, 1.0)
-    sh, sl = dd_div(nh, 0.0, dh, dl)
+    sh, sl = _div_d_dd(nh, dh, dl)
     t = _m(sh, sh)
     q = ATH[23][1]
     @inbounds for k in 22:-1:3

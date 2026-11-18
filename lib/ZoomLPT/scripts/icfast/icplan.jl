@@ -13,6 +13,10 @@ for lev in (26, 27, 28, 29)
         println("level $lev: ", sprint(showerror, err)); continue
     end
     p = ZL.ic_plan(lay); ZL.print_plan(p)
+    # Panphasia GPU (Panphasia_GPU.md): the same plan with the noise generated on the device (3 and 2 host-staged spectra)
+    for ns in (3, 2)
+        q = ZL.ic_plan(lay; noise_gen=:gpu, pan_nspec=ns); println("  -- noise_gen = gpu, nspec = $ns:"); ZL.print_plan(q)
+    end
     if haskey(runs, lev) && isfile(joinpath(runs[lev], "mem.toml"))
         m = TOML.parsefile(joinpath(runs[lev], "mem.toml"))
         println("  measured per-stage peaks (GB, RSS / pinned / device): ", join([@sprintf("%s %.0f/%.0f/%.1f", k, v["rss"], v["pinned"], v["device"]) for (k, v) in sort(collect(m); by=first) if v["rss"] > 5], ", "))

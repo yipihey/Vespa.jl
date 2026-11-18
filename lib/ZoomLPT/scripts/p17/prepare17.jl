@@ -27,7 +27,31 @@ include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DI
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
 const FAST = get(ENV, "IC_FAST", "1") == "1"; const GEO = FAST && get(ENV, "P17_GEO", "1") == "1";   # IC-fast 2: shared tier geometry + device gather (P17_GEO=0: round-1 tiered_sources)
   const CACHE = get(ENV, "P17_CACHE", FAST ? "0" : "1") == "1"; const PADMODE = get(ENV, "P17_PADMODE", "global")
-const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", "/zpool/nvme/data/tabel_scratch/icfast/build-music2-aocl/MUSIC")     # music2-deep-fast, tools/vespa/build_icfast2.sh (one FFTW, RPATH); round 1: icfast/build-music
+# Panphasia GPU (docs/zoomlpt/reports/Panphasia_GPU.md): P17_NOISE_GEN = gpu: MUSIC only writes meta.txt + the kernel tables ([setup] noise_external), the
+# PANPHASIA white noise of every level is generated on the device by lib/Panphasia (cells bit-identical to MUSIC's, FFT build = MUSIC to round-off) straight into
+# the device convolution, never written to disk;  = music (default): MUSIC's noise dump as in IC-fast 2-4.  The gpu path needs the music2-deep-fast build with
+# noise_external (icfast/build-music2-pan, default for gpu).
+const NOISE_GEN = get(ENV, "P17_NOISE_GEN", "music")
+const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", NOISE_GEN == "gpu" ? "/zpool/nvme/data/tabel_scratch/icfast/build-music2-pan/MUSIC" :
+                                                  "/zpool/nvme/data/tabel_scratch/icfast/build-music2-aocl/MUSIC")     # music2-deep-fast, tools/vespa/build_icfast2.sh (one FFTW, RPATH); round 1: icfast/build-music
+NOISE_GEN == "gpu" && @eval using Panphasia
+const PAN_TIMES = Dict{String,Float64}()
+"""the Panphasia device generator for music_conv (`noise(l, np)`).  Storage per level: the three half-spectra on the device if they fit next to the
+convolution's carried coarse grids (2 TFs x the previous padded patch, Float64) and ~6 GB of slab work within P17_PAN_DEV_GIB (default 38), else two
+(the independent field in a second sweep, same bits), else host memory (pinned, staged through the device; P17_PAN_NSPEC = 3 or 2 there)"""
+function panphasia_noise(dn)
+    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "38"))
+    hostns = parse(Int, get(ENV, "P17_PAN_NSPEC", "3"))
+    return function (l, np)
+        g = Panphasia.level_geom(meta, l); g.n == Tuple(np) || error("Panphasia: level $l patch $(g.n) != music_conv's $np")
+        lp = l - 1; npp = l == meta.levelmin ? 0.0 : prod(Float64.(lp == meta.levelmin ? meta.lev[lp].tf_n : meta.lev[lp].tf_n .+ 2 * meta.margin))
+        room = devgib * 2^30 - 2 * 8 * npp - 6e9
+        st, ns = Panphasia._hostbytes(g.n[1], 3) <= room ? (:device, 3) : Panphasia._hostbytes(g.n[1], 2) <= room ? (:device, 2) : (:host, hostns)
+        t0 = time(); R = Panphasia.level_noise(eng, g; storage=st, nspec=ns, timer=PAN_TIMES)
+        lg(@sprintf("  Panphasia L%02d %d^3 (%s, %d spectra): %.1f s", l, g.n[1], st, ns, time() - t0))
+        return R
+    end
+end
 # IC-fast 2: ONE MUSIC run writes both density hierarchies (same PANPHASIA noise, the outside transfer function as density_tf2_file; bit-identical to two runs).
 # P17_MUSIC_COMBINED=0: two runs as round 1.  With the combined run, stage `all` started while stage `music` is still running WAITS for `<dir>/ic.hdf5.done`
 # (prep17_fast.sh starts both: the GPU stage reads the inside hierarchy as soon as it is written, while MUSIC convolves the outside one).
@@ -155,7 +179,7 @@ function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=MUSIC_TH
     isfile(out) || error("MUSIC failed; see $wd_/stderr.txt and stdout.txt")
     out
 end
-music_fpstr(name) = cfg_fp() * (FAST ? " fast=density_only" * (name == "outside" ? " lcut=$LCUT" : "") : "") * (name == "noise" ? " noise_only tf2=$(repr(s8_out))" : "")
+music_fpstr(name) = cfg_fp() * (FAST ? " fast=density_only" * (name == "outside" ? " lcut=$LCUT" : "") : "") * (name == "noise" ? " noise_only tf2=$(repr(s8_out))" * (NOISE_GEN == "gpu" ? " external" : "") : "")
 "the combined MUSIC run (stage music): both hierarchies from one PANPHASIA evaluation; writes the layout fingerprints and the outside log copy at the end"
 function music_noise()
     d = joinpath(wd, "music_inside"); dn = joinpath(wd, "music_noise"); mkpath(dn)
@@ -168,6 +192,7 @@ function music_noise()
         txt = read(conf, String)
         LCUT < lmax && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
         add = "density_only = yes\nnoise_only = yes\nnoise_dump = $(dn)\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" *
+              (NOISE_GEN == "gpu" ? "noise_external = yes\n" : "") *
               (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
         write(conf, replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add)))
         run_music_fast(conf; out=joinpath(dn, "noise.done"))
@@ -221,7 +246,8 @@ function music_job(name, tf, s8)
             end
             lg(@sprintf("  noise dump started after %.1f s; device convolution as the levels arrive", time() - tw))
             sh = ZL.music_domain_shift(joinpath(d, "music.conf_log.txt"))
-            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh)
+            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh, noise=NOISE_GEN == "gpu" ? panphasia_noise(dn) : nothing)
+            NOISE_GEN == "gpu" && lg("  Panphasia: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(PAN_TIMES); by=first)], ", "))
             lg("  music_conv: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", "))
             OUT_CONV[] = r.fields[2]; m = r.fields[1]
         else
@@ -300,6 +326,7 @@ if stage == "music" && COMBINED; tic("music_combined"); music_combined(); toc("m
 # (1e-6 .. 0.9 relative, run-dependent; a cross-task reuse of freed device memory is the likely cause); without it the outputs are bit-identical.
 GEO && stage == "all" && get(ENV, "P17_WARMUP", "0") == "1" && (WARM[] = Threads.@spawn (try; warmup_gpu(); catch err; lg("warm-up failed (ignored): ", sprint(showerror, err)); -1.0; end))
 tic("music_inside"); in1 = music_job("inside", tf_in, s8_in); toc("music_inside")
+get(ENV, "P17_STOP", "") == "densities" && (write_timing(); lg("stage densities done (P17_STOP)"); exit(0))      # Panphasia GPU: noise + convolution only
 if WARM[] !== nothing
     tic("warmup_wait"); tw_ = fetch(WARM[]); toc("warmup_wait"); lg(@sprintf("  device kernels compiled on the warm-up task in %.1f s (overlapped with the density wait)", tw_)); tdone["warmup_task"] = tw_
     # IC-fast 4: nothing the warm-up task created (StreamFFT streams, pinned pools) is reused by the main task: a finalizer of a stream-ordered object whose

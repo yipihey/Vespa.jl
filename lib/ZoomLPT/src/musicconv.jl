@@ -173,9 +173,9 @@ end
 
 The density hierarchies (one per transfer function) from MUSIC's noise dump: `data[t][l]` = the level-l density on the MUSIC TF grid (host Float64,
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
-`.done` file (MUSIC still running).
+`.done` file (MUSIC still running).  `noise = (l, np) -> Array{Float64,3}`: generate each level's noise instead of reading noise_LXX.bin (Panphasia GPU).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_force::Bool=false)
+function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
     tfiles = tfs === nothing ? filter(f -> isfile(joinpath(dir, f)), ["tf1.bin", "tf2.bin"]) : tfs
@@ -190,8 +190,13 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_f
     for l in lmin:meta.levelmax
         lv = meta.lev[l]
         np = l == lmin ? lv.tf_n : lv.tf_n .+ 2m                       # padded patch (MUSIC x, y, z)
-        t0 = time(); wait && _wait_file(joinpath(dir, @sprintf("noise_L%02d.bin.done", l))); tadd("wait_noise", t0)
-        t0 = time(); h = _read_noise(dir, l, np, T); tadd("read_noise", t0)
+        if noise === nothing
+            t0 = time(); wait && _wait_file(joinpath(dir, @sprintf("noise_L%02d.bin.done", l))); tadd("wait_noise", t0)
+            t0 = time(); h = _read_noise(dir, l, np, T); tadd("read_noise", t0)
+        else
+            # Panphasia GPU (Panphasia_GPU.md): the level's white noise from a generator `noise(l, np)` -> Julia (z, y, x) Float64 (lib/Panphasia, on the device)
+            t0 = time(); h = noise(l, np); eltype(h) == T || (h = T.(h)); tadd("gen_noise", t0)
+        end
         t0 = time()
         jn = (np[3], np[2], np[1])                                        # Julia axes (z, y, x)
         np_prev = l == lmin ? (0, 0, 0) : (l == lmin + 1 ? meta.lev[lmin].tf_n : meta.lev[l-1].tf_n .+ 2m)

@@ -11,6 +11,8 @@ NT=7; LMIN=9; [ $LEV = 26 ] && NT=6
 # the final R_T = r_tau ~ 27.7 R_L): levelmin 10 (1024^3 top grid), 9 tiers (padding 144 at the design R_T, 133 at the final one)
 [ $LEV = 28 ] && { NT=9; LMIN=10; }
 NT=${P17_NTIERS:-$NT}; LMIN=${P13_LEVELMIN:-$LMIN}
+# Panphasia GPU (docs/zoomlpt/reports/Panphasia_GPU.md): the white noise on the device (lib/Panphasia) by default for fresh runs; P17_NOISE_GEN=music = MUSIC's dump
+export P17_NOISE_GEN=${P17_NOISE_GEN:-gpu}
 export P13_LEVELMIN=${LMIN:-9} P16_LEVEL=$LEV P13_ZEND=15 P13_RF_KPC=32.8247 P13_NTIERS=$NT P13_RT_RL=33 P14_ZRUN=14 P14_ZLAW=8 FFTW_NUM_THREADS=1 OMP_NUM_THREADS=16 IC_FAST=1 P17_MUSIC_COMBINED=1
 TGT=${P17_TARGET:-$D/prep_target.toml}
 pgrep -u tabel -x 'MUSIC|music_capi|class' > /dev/null && { echo "a MUSIC/class job is running"; exit 1; }
