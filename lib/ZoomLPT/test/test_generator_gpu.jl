@@ -4,16 +4,12 @@ using Test
 @testset "generator GPU (skipped without a GPU)" begin
     envdir = joinpath(@__DIR__, "..", "scripts", "gpu_gen")
     script = joinpath(envdir, "test_gpu_small.jl")
-    smi = Sys.which("nvidia-smi")
-    free_mib = 0
-    if smi !== nothing
-        try
-            free_mib = parse(Int, strip(read(`$smi --query-gpu=memory.free --format=csv,noheader,nounits`, String) |> x -> split(x, '\n')[1]))
-        catch
-        end
-    end
-    if free_mib < 4096 || !isfile(joinpath(envdir, "Manifest.toml")) || !isdir(joinpath(envdir, "..", "..", "ext"))
-        @info "skipping GPU generator test" free_mib
+    isdefined(@__MODULE__, :gpu_env_ready) || include(joinpath(@__DIR__, "gpuenv.jl"))
+    free_mib = gpu_free_mib()
+    ready, why = free_mib < 4096 ? (false, "< 4 GiB free device memory or no GPU") :
+                 !isdir(joinpath(envdir, "..", "..", "ext")) ? (false, "no ZoomLPT ext/") : gpu_env_ready(envdir)
+    if !ready
+        @info "skipping GPU generator test" free_mib why
         @test_skip false
     else
         cmd = `$(Base.julia_cmd()) -t 4 --project=$envdir $script`

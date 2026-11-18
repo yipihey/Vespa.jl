@@ -1,5 +1,7 @@
 # StreamFFT tests.  CPU-reference semantics always; GPU paths A and B when CUDA is functional.
-#   julia --project=lib/ZoomLPT/scripts/gpufft -t 8 lib/StreamFFT/test/runtests.jl      (that environment has CUDA + StreamFFT)
+#   julia --project=lib/StreamFFT/test -t 8 lib/StreamFFT/test/runtests.jl   (own env: CUDA + FFTW + StreamFFT via [sources]; Manifests are
+#   gitignored, so a fresh worktree needs `julia --project=lib/StreamFFT/test -e 'using Pkg; Pkg.instantiate()'` once.  The old header env
+#   lib/ZoomLPT/scripts/gpufft works too once instantiated.)
 using Test, Random, LinearAlgebra, FFTW
 using StreamFFT
 const HAVE_GPU = try; @eval using CUDA; CUDA.functional(); catch; false; end
@@ -66,7 +68,9 @@ relerr(a, b) = norm(a .- b) / norm(b)
         n = (20, 24, 18); P = (40, 48, 36); off = (10, 12, 9); h = 0.37; Random.seed!(5); src = randn(n...)
         mk() = [Out(zeros(n...); mult=Mult(:grad, 1; coef=0.7), off), Out(zeros(n...); mult=Mult(:tide, 2, 3), off), Out(zeros(n...); mult=Mult(:grad, 3), off)]
         ref = mk(); spectral_apply!(StreamFFT.Engine(Float64; path=:cpu), src, ref; P, off, h)
-        for T in (Float64, Float32), hb in (2^40, 1)
+        # host budget: unbounded (one group of 3) and the smallest the up-front check admits (spectrum + one output): the groups are formed
+        # from the outputs' bytes alone (chunk-rounded, > the estimate), so that budget gives groups of ONE (asserted via the B_groups stat)
+        for T in (Float64, Float32), hbsel in (:big, :min)
             ms = [(1, 1, 0, T(0.7 * h / (2π) / prod(P))), (2, 2, 3, T(1 / prod(P))), (1, 3, 0, T(h / (2π) / prod(P)))]
             q2 = CuArray(T.(StreamFFT.qtab(P[2], false))); q3 = CuArray(T.(StreamFFT.qtab(P[3], false))); P1h = P[1] ÷ 2 + 1
             kmul = function (io, y, x, i0, c)
@@ -74,9 +78,11 @@ relerr(a, b) = norm(a .- b) / norm(b)
                 q1 = CuArray(T.([i0 + i <= P1h ? (i0 + i - 1) / P[1] : 0.0 for i in 1:c]))
                 y .= x .* StreamFFT.mulfac.(T, code, a, b, cf, reshape(q1, :, 1, 1), reshape(q2, 1, :, 1), reshape(q3, 1, 1, :), true)
             end
+            hb = hbsel == :big ? 2^40 : estimate_bytes(T, P, n, 3).host_one_out
             o = mk(); e = StreamFFT.Engine(T; budget=2^26, path=:B, chunk=5, host_budget=hb)
             spectral_apply!(e, src, o; P, off, h, kmul)
             for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < (T == Float64 ? 1e-13 : 5e-6); end
+            @test e.stats["B_groups"] == (hbsel == :big ? 1 : 3)
         end
         @test_throws ErrorException spectral_apply!(StreamFFT.Engine(Float32; path=:A), src, mk(); P, off, h, kmul=(a...) -> nothing)
     end

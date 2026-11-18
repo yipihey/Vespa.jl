@@ -58,12 +58,10 @@ end
     T6 = randn(N, N, N, 6)
     @test maximum(abs.(DD.S_dealiased(T6) .- DD.with_engine(() -> DD.S_dealiased(T6), StreamFFT.Engine(Float64; path=:cpu)))) < 1e-10
     envdir = joinpath(@__DIR__, "..", "scripts", "gpufft"); script = joinpath(envdir, "test_gpu_deepdisp.jl")
-    smi = Sys.which("nvidia-smi"); free_mib = 0
-    if smi !== nothing
-        try; free_mib = parse(Int, strip(split(read(`$smi --query-gpu=memory.free --format=csv,noheader,nounits`, String), '\n')[1])); catch; end
-    end
-    if free_mib < 4096 || !isfile(joinpath(envdir, "Manifest.toml"))
-        @info "skipping GPU DeepDisp test" free_mib
+    isdefined(@__MODULE__, :gpu_env_ready) || include(joinpath(@__DIR__, "gpuenv.jl"))
+    free_mib = gpu_free_mib(); ready, why = free_mib < 4096 ? (false, "< 4 GiB free device memory or no GPU") : gpu_env_ready(envdir)
+    if !ready
+        @info "skipping GPU DeepDisp test" free_mib why
         @test_skip false
     else
         withenv("JULIA_CUDA_HARD_MEMORY_LIMIT" => "4GiB") do

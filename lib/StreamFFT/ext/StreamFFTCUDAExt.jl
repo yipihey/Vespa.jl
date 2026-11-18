@@ -413,6 +413,7 @@ function apply_B!(e::Engine{T}, src, outs, P, off, h, filter, est) where {T}
         grp = Int[]; tot = 0
         while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= avail); push!(grp, ig); tot += hostO[ig]; ig += 1; end
         Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
+        addstat!(e, "B_groups", 1)
         ta = time_ns()
         pass2!(e, H, Houts, ods[grp], P, c, nb, P1h, n3e, off3e, true, true, real_in, filter, h, slots); freeslots!(slots)
         tb = time_ns()
@@ -446,6 +447,7 @@ function apply_kmul!(e::Engine{T}, src, outs, P, off, h, est, kmul) where {T}
         grp = Int[]; tot = 0
         while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= e.host_budget); push!(grp, ig); tot += hostO[ig]; ig += 1; end
         Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
+        addstat!(e, "B_groups", 1)
         ta = time_ns()
         pass2!(e, H, Houts, ods[grp], P, c, nb, P1h, n3e, off3e, true, true, real_in, nothing, h, slots; kmul, ios=grp); freeslots!(slots; gc=false)
         tb = time_ns()
