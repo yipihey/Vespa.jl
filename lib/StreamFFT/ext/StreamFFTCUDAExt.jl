@@ -444,7 +444,7 @@ function apply_B!(e::Engine{T}, src, outs, P, off, h, filter, est) where {T}
     ig = 1
     while ig <= length(ods)
         grp = Int[]; tot = 0
-        while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= avail); push!(grp, ig); tot += hostO[ig]; ig += 1; end
+        while ig <= length(ods) && (isempty(grp) || (tot + hostO[ig] <= avail && (e.group == 0 || length(grp) < e.group))); push!(grp, ig); tot += hostO[ig]; ig += 1; end
         Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
         addstat!(e, "B_groups", 1)
         ta = time_ns()
@@ -478,7 +478,7 @@ function apply_kmul!(e::Engine{T}, src, outs, P, off, h, est, kmul) where {T}
     ig = 1
     while ig <= length(ods)
         grp = Int[]; tot = 0
-        while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= e.host_budget); push!(grp, ig); tot += hostO[ig]; ig += 1; end
+        while ig <= length(ods) && (isempty(grp) || (tot + hostO[ig] <= e.host_budget && (e.group == 0 || length(grp) < e.group))); push!(grp, ig); tot += hostO[ig]; ig += 1; end
         Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
         addstat!(e, "B_groups", 1)
         ta = time_ns()
@@ -547,7 +547,7 @@ function transform!(e::Engine{T}, path, dir, A, X, n, real_in) where {T}
     return nothing
 end
 
-noprune(e::Engine{T}) where {T} = Engine{T}(e.budget, e.host_budget, :B, e.nslots, e.chunk, false, e.threads, e.verbose, e.stats, :B, e.backend, e.pool)
+noprune(e::Engine{T}) where {T} = Engine{T}(e.budget, e.host_budget, :B, e.nslots, e.chunk, false, e.threads, e.verbose, e.stats, :B, e.backend, e.pool, e.group)
 function full_od(P, c, nb, P1h, coef, ::Type{T}) where {T}
     OD(P, 0, 0, 0, coef, [1:P[2]], [1:P[2]], [1:P[3]], [1:P[3]], P1h, nb, 0, P[3], coef == 1.0, false)
 end

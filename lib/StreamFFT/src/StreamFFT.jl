@@ -57,18 +57,19 @@ Out(dest; mult::Mult=Mult(), Q=nothing, off=(0, 0, 0)) = Out{typeof(dest)}(dest,
 mutable struct Engine{T<:AbstractFloat}
     budget::Int; host_budget::Int; path::Symbol; nslots::Int; chunk::Int; prune::Bool; threads::Int; verbose::Bool
     stats::Dict{String,Float64}; last::Symbol; backend::Any; pool::Dict{Any,Any}
+    group::Int                    # IC-fast 5: at most this many outputs per Path B output group (0: as many as the host budget admits)
 end
 const GPU_BACKEND = Ref{Any}(nothing)      # set by StreamFFTCUDAExt.__init__
 gpu_available() = GPU_BACKEND[] !== nothing && GPU_BACKEND[].functional()
 
 function Engine(::Type{T}=Float32; budget=nothing, host_budget=nothing, path::Symbol=:auto, nslots::Int=3, chunk::Int=0, prune::Bool=true,
-                threads::Int=Threads.nthreads(), verbose::Bool=false) where {T<:AbstractFloat}
+                threads::Int=Threads.nthreads(), verbose::Bool=false, group::Int=0) where {T<:AbstractFloat}
     gpu = gpu_available()
     b = budget === nothing ? (gpu ? GPU_BACKEND[].default_budget() : 0) : Int(budget)
     hb = host_budget === nothing ? floor(Int, 0.6 * Sys.free_memory()) : Int(host_budget)
     path in (:auto, :A, :B, :cpu, :cpumt) || error("path must be :auto, :A, :B, :cpu or :cpumt")
     (!gpu && !(path in (:cpu, :cpumt))) && (path = :cpu)
-    return Engine{T}(b, hb, path, nslots, chunk, prune, threads, verbose, Dict{String,Float64}(), :none, gpu ? GPU_BACKEND[] : nothing, Dict{Any,Any}())
+    return Engine{T}(b, hb, path, nslots, chunk, prune, threads, verbose, Dict{String,Float64}(), :none, gpu ? GPU_BACKEND[] : nothing, Dict{Any,Any}(), group)
 end
 Engine(T::Type, budget; kw...) = Engine(T; budget, kw...)
 last_path(e::Engine) = e.last

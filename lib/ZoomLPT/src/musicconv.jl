@@ -100,7 +100,7 @@ end
 # y' = IFFT_unnorm[(1 - b) X T fftnorm + b 8 e^{i ph} C / N] -- no second transform pair of the np^3 grid; the same per-mode Float64 arithmetic otherwise
 # (_conv_k! factor, _splice_k! weights / phases).  Round-off differs from the in-core path (different FFT factorisation, one transform pair less).
 @kernel function _conv_ooc_k!(Y, @Const(X), i0::Int, P1h::Int, n2::Int, n3::Int, kfac::Float64, fftnorm::Float64, @Const(lt), u0::Float64, du::Float64, nt::Int,
-                              splice::Bool, @Const(C), nc1::Int, nc2::Int, nc3::Int, invN::Float64)
+                              splice::Bool, @Const(C), nc1::Int, nc2::Int, nc3::Int, invN::Float64, K2::Int, K3::Int)
     il, j, k = @index(Global, NTuple)
     i = i0 + il
     TT = typeof(real(X[1]))
@@ -117,7 +117,7 @@ end
             if inz & iny & inx
                 b = _meyer(Float64(fx), Float64(nc3 ÷ 4)) * _meyer(Float64(fy), Float64(nc2 ÷ 4)) * _meyer(Float64(fz), Float64(nc1 ÷ 4))
                 if b > 0
-                    ci = fz + 1; cj = fy >= 0 ? fy + 1 : fy + nc2 + 1; ck = fx >= 0 ? fx + 1 : fx + nc3 + 1
+                    ci = fz + 1; cj = fy >= 0 ? fy + 1 : fy + 2K2 + 2; ck = fx >= 0 ? fx + 1 : fx + 2K3 + 2      # IC-fast 5: C cropped to |f| <= K (_conv_crop)
                     ph = -0.5π * (fx / nc3 + fy / nc2 + fz / nc1)
                     @inbounds c = C[ci, cj, ck]
                     cr = (Float64(real(c)) * cos(ph) - Float64(imag(c)) * sin(ph)) * 8; cim = (Float64(real(c)) * sin(ph) + Float64(imag(c)) * cos(ph)) * 8
@@ -149,6 +149,40 @@ function _conv_cblock(w, cg, o, jc)
     return cb
 end
 
+# IC-fast 5: the splice reads the coarse spectrum C only where the Meyer weight b > 0, i.e. |f_a| < (2/3) (nc_a / 4) on every axis, so the out-of-core
+# path keeps only that corner of C ((K1+1) x (2K2+1) x (2K3+1), ~1/27 of the spectrum; the same values, bit-identical results): level 29's 1557^3 coarse
+# block would need 2 x 30 GB of complex Float64 C on the device otherwise.  The block's FFT runs on the device when block + spectrum fit
+# (DEEPDISP_CONV_CDEV_GIB, default 12), else out of core (StreamFFT Path B, host spectrum).
+"crop half-widths (Julia axes z, y, x) of the splice's coarse spectrum for a coarse block jc"
+_conv_K(jc) = ntuple(a -> min(jc[a] ÷ 2, floor(Int, 2 * (jc[a] ÷ 4) / 3) + 1), 3)
+@kernel function _ccrop_k!(Cc, @Const(C), K2::Int, K3::Int, n2::Int, n3::Int)
+    i, j, k = @index(Global, NTuple)
+    fy = j - 1 <= K2 ? j - 1 : j - 2 - 2K2; fx = k - 1 <= K3 ? k - 1 : k - 2 - 2K3
+    @inbounds Cc[i, j, k] = C[i, fy >= 0 ? fy + 1 : fy + n2 + 1, fx >= 0 ? fx + 1 : fx + n3 + 1]
+end
+function _conv_cspec(w, cg, o, jc, K, eng)
+    T = w.T; be = w.backend; dims = (K[1] + 1, 2K[2] + 1, 2K[3] + 1)
+    Cc = KA.allocate(be, Complex{T}, dims...)
+    devb = (8.0 + 8.0) * prod(Float64.(jc)) * sizeof(T) / 8
+    if !(cg isa Array) || devb <= parse(Float64, get(ENV, "DEEPDISP_CONV_CDEV_GIB", "12")) * 2^30
+        cb = _conv_cblock(w, cg, o, jc)
+        C = KA.allocate(be, Complex{T}, jc[1] ÷ 2 + 1, jc[2], jc[3]); mul!(C, plan_rfft(cb), cb); _free!(cb)
+        _launch!(_ccrop_k!, be, dims, Cc, C, K[2], K[3], jc[2], jc[3]); _free!(C)
+    else
+        Ch = StreamFFT.rfft3(eng, cg[o[3]+1:o[3]+jc[1], o[2]+1:o[2]+jc[2], o[1]+1:o[1]+jc[3]])
+        h = Array{Complex{T},3}(undef, dims...)
+        Threads.@threads for k in 1:dims[3]
+            fx = k - 1 <= K[3] ? k - 1 : k - 2 - 2K[3]; ks = fx >= 0 ? fx + 1 : fx + jc[3] + 1
+            @inbounds for j in 1:dims[2], i in 1:dims[1]
+                fy = j - 1 <= K[2] ? j - 1 : j - 2 - 2K[2]
+                h[i, j, k] = Ch[i, fy >= 0 ? fy + 1 : fy + jc[2] + 1, ks]
+            end
+        end
+        Ch = nothing; copyto!(Cc, h)
+    end
+    return Cc
+end
+
 "read a noise dump level (C order [x][y][z_p], Float64) as a Julia (nz, ny, nx) Array{T} (the r2c padding dropped)"
 function _read_noise(dir, l, n::NTuple{3,Int}, ::Type{T}) where {T}
     nzp = 2 * (n[3] ÷ 2 + 1)
@@ -175,7 +209,7 @@ The density hierarchies (one per transfer function) from MUSIC's noise dump: `da
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
 `.done` file (MUSIC still running).  `noise = (l, np) -> Array{Float64,3}`: generate each level's noise instead of reading noise_LXX.bin (Panphasia GPU).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing)
+function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
     tfiles = tfs === nothing ? filter(f -> isfile(joinpath(dir, f)), ["tf1.bin", "tf2.bin"]) : tfs
@@ -190,7 +224,23 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_f
     for l in lmin:meta.levelmax
         lv = meta.lev[l]
         np = l == lmin ? lv.tf_n : lv.tf_n .+ 2m                       # padded patch (MUSIC x, y, z)
-        if noise === nothing
+        jn0 = (np[3], np[2], np[1]); np_prev0 = l == lmin ? (0, 0, 0) : (l == lmin + 1 ? meta.lev[lmin].tf_n : meta.lev[l-1].tf_n .+ 2m)
+        ooc = !(backend isa KA.CPU) && (ooc_force || _conv_bytes(np, np_prev0, nT) > _conv_budget())
+        h = nothing; Xs = nothing; spb = nothing
+        if noise_spec !== nothing
+            # IC-fast 5 (the spectrum hand-off): PANPHASIA's spectrum N(k) goes straight into the convolution (no noise array, no forward FFT):
+            # in-core levels get the device half spectrum (or, if it does not fit, the noise array as before), out-of-core levels the blocked
+            # host spectra with a device fill callback (StreamFFT.spectral_apply_fill!, the output spectra alias the noise spectra)
+            t0 = time()
+            if ooc
+                cfill = StreamFFT.fill_rows(_conv_engine(), jn0; nbuf=6)
+                spb = noise_spec.blocked(l, np, cfill)
+            else
+                r = noise_spec.incore(l, np)
+                r isa Array ? (h = eltype(r) == T ? r : T.(r)) : (Xs = r)
+            end
+            tadd("gen_noise", t0)
+        elseif noise === nothing
             t0 = time(); wait && _wait_file(joinpath(dir, @sprintf("noise_L%02d.bin.done", l))); tadd("wait_noise", t0)
             t0 = time(); h = _read_noise(dir, l, np, T); tadd("read_noise", t0)
         else
@@ -200,23 +250,28 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_f
         t0 = time()
         jn = (np[3], np[2], np[1])                                        # Julia axes (z, y, x)
         np_prev = l == lmin ? (0, 0, 0) : (l == lmin + 1 ? meta.lev[lmin].tf_n : meta.lev[l-1].tf_n .+ 2m)
-        if !(backend isa KA.CPU) && (ooc_force || _conv_bytes(np, np_prev, nT) > _conv_budget())     # (the top grid too: levelmin 10 = 1024^3)
+        if ooc     # (the top grid too: levelmin 10 = 1024^3)
             # IC-fast 4: out of core (StreamFFT Path B, Float64), see _conv_ooc_k!
             eng = _conv_engine(); lx = ntuple(d -> np[d] / 2.0^l * L, 3); kfac = 2π / lx[1]; Nf = Float64(np[1]) * np[2] * np[3]
             fftnorm = (2π)^1.5 / sqrt(lx[1] * lx[2] * lx[3]) / sqrt(Nf)
             o = l == lmin + 1 ? lv.tf_off .- m ÷ 2 : lv.tf_off .+ m ÷ 2; nc = np .÷ 2; jc = (nc[3], nc[2], nc[1])
             top = l == lmin
+            KC = _conv_K(jc)
             Cs = top ? [KA.zeros(backend, Complex{T}, 1, 1, 1) for _ in 1:nT] : map(1:nT) do t
-                cb = _conv_cblock(w, coarse[t], o, jc)
-                C = KA.allocate(backend, Complex{T}, jc[1] ÷ 2 + 1, jc[2], jc[3]); mul!(C, plan_rfft(cb), cb); _free!(cb); C
+                _conv_cspec(w, coarse[t], o, jc, KC, eng)
             end
             fin = l == meta.levelmax
             dests = [(fin && !top) ? Array{Float64,3}(undef, lv.tf_n[3], lv.tf_n[2], lv.tf_n[1]) : Array{Float64,3}(undef, jn...) for _ in 1:nT]
             outs = [StreamFFT.Out(dests[t]; off=(fin && !top) ? (m, m, m) : (0, 0, 0)) for t in 1:nT]
             P1h = jn[1] ÷ 2 + 1
             kmul = (io, y, x, i0, c) -> (tb = tabs[io]; _launch!(_conv_ooc_k!, backend, size(y), y, x, i0, P1h, jn[2], jn[3], kfac, fftnorm, dlt[io], tb.u0, tb.du, tb.n,
-                                                                  !top, Cs[io], jc..., 1.0 / Nf))
-            StreamFFT.spectral_apply!(eng, h, outs; P=jn, kmul); h = nothing
+                                                                  !top, Cs[io], jc..., 1.0 / Nf, KC[2], KC[3]))
+            if spb === nothing
+                StreamFFT.spectral_apply!(eng, h, outs; P=jn, kmul); h = nothing
+            else
+                StreamFFT.spectral_apply_fill!(eng, spb.fill, outs; P=jn, c=spb.c, kmul, store=spb.store[1:nT]); spb.free(); spb = nothing
+                times["fused_levels"] = get(times, "fused_levels", 0.0) + 1
+            end
             foreach(_free!, Cs)
             for t in 1:nT
                 if fin || top
@@ -229,8 +284,12 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_f
             tadd("device_ooc", t0); times["ooc_levels"] = get(times, "ooc_levels", 0.0) + 1
             continue
         end
-        x = _dev(w, h); h = nothing
-        X = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); pf = plan_rfft(x); mul!(X, pf, x)
+        if Xs === nothing
+            x = _dev(w, h); h = nothing
+            X = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); pf = plan_rfft(x); mul!(X, pf, x)
+        else
+            X = Xs; Xs = nothing; x = KA.allocate(backend, T, jn...); pf = plan_rfft(x)        # (x: the real template of the plans and the y's)
+        end
         Y = similar(X); pb = plan_brfft(Y, jn[1])
         lx = ntuple(d -> np[d] / 2.0^l * L, 3)
         kfac = 2π / lx[1]

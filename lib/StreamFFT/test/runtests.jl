@@ -83,6 +83,12 @@ relerr(a, b) = norm(a .- b) / norm(b)
             spectral_apply!(e, src, o; P, off, h, kmul)
             for (a, b) in zip(o, ref); @test relerr(a.dest, b.dest) < (T == Float64 ? 1e-13 : 5e-6); end
             @test e.stats["B_groups"] == (hbsel == :big ? 1 : 3)
+            if hbsel == :big                                   # IC-fast 5: Engine(group = 1): one output per group at any host budget, same result
+                o1 = mk(); e1 = StreamFFT.Engine(T; budget=2^26, path=:B, chunk=5, host_budget=hb, group=1)
+                spectral_apply!(e1, src, o1; P, off, h, kmul)
+                @test e1.stats["B_groups"] == 3
+                @test all(a.dest == b.dest for (a, b) in zip(o1, o))
+            end
         end
         @test_throws ErrorException spectral_apply!(StreamFFT.Engine(Float32; path=:A), src, mk(); P, off, h, kmul=(a...) -> nothing)
     end

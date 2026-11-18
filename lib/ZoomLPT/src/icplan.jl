@@ -111,7 +111,10 @@ over budget.  Host RSS is that of the GPU-stage process; MUSIC is a separate pro
 """
 function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget=600e9, music_threads=32, music_cell_threads=music_threads, cal=IC_PLAN_CAL,
                  conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9,
-                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3)
+                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false)
+    # IC-fast 5: pan_ts = bytes per real of the stored PANPHASIA spectra (8: round 4, 4: Float32, the round-5 default); pan_fused = the spectrum hand-off
+    # (in-core levels: device spectrum, no noise array; out-of-core levels: pan_nspec_fused blocked host spectra, pinned, that also hold the convolution's
+    # output spectra: no noise array, no Path B input spectrum / output pool); geo_qm = false: the tier geometry stores sel only (round-5 saving #5)
     st = NamedTuple[]
     n = lay.n; np = lay.np; tfn = lay.tfn; N = Float64.(n) .^ 3; NP = Float64.(np) .^ 3; NTF = Float64.(tfn) .^ 3; nl = length(n); nT = 2
     base = cal["h_base"]
@@ -124,7 +127,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
         # device up to pan_dev_gib, else in host memory staged through the device) inside the convolution stage of the GPU process
         S = [16.0 * (np[i] ÷ 2 + 1) * np[i] * np[i] for i in 1:nl]
         hostlev = [pan_nspec * S[i] > pan_dev_gib * 2^30 for i in 1:nl]
-        pan_host = maximum(i -> hostlev[i] ? max(pan_nspec * S[i], S[i] + 8 * NP[i]) : 0.0, 1:nl)
+        pan_host = maximum(i -> hostlev[i] ? max(pan_nspec * S[i] * pan_ts / 8, S[i] * pan_ts / 8 + 8 * NP[i]) : 0.0, 1:nl)
         pan_dev = maximum(i -> (hostlev[i] ? 0.0 : pan_nspec * S[i]) + min(6e9, 1.2 * 9 * 8 * NP[i] / np[i] * 64), 1:nl)
         w_pan = sum(i -> (hostlev[i] ? cal["t_pan_host"] : cal["t_pan_dev"]) * NP[i] * (pan_nspec == 2 ? 1.6 : 1.0), 1:nl) + 25.0   # + kernel compilation
         h_mus = 1e9; w_mus = cal["t_meta"]
@@ -136,15 +139,22 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     convmode = [i == 1 ? "in-core" : (DeepDisp._conv_bytes((np[i], np[i], np[i]), (np[i-1], np[i-1], np[i-1]), nT) > conv_budget ? "OOC" : "in-core") for i in 1:nl]
     iooc = findall(==("OOC"), convmode)
     pin_conv = isempty(iooc) ? 0.0 : maximum(16.0 * (np[i] ÷ 2 + 1) * np[i] * np[i] * (1 + nT) for i in iooc)
-    h_conv = cal["h_conv"] * (nT * 8 * sum(NTF) + 2 * 8 * maximum(NP) + nT * 8 * (nl > 1 ? NP[end-1] : 0.0)) + base
-    dev_conv = maximum(i -> convmode[i] == "OOC" ? conv_engine + nT * 16 * (np[i] ÷ 4 + 1) * (np[i] ÷ 2)^2 : DeepDisp._conv_bytes((np[i], np[i], np[i]), (i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0), nT), 1:nl)
+    fused = noise_gen == :gpu && pan_fused
+    # the noise array (8 np^3) and its conversion copy exist only without the hand-off; fused OOC levels: the blocked spectra are the only pinned term
+    noisearr = fused ? 0.0 : 2 * 8 * maximum(NP)
+    fused && (pin_conv = isempty(iooc) ? 0.0 : maximum(pan_nspec_fused * 2.0 * pan_ts * (np[i] ÷ 2 + 1) * np[i] * np[i] for i in iooc))
+    h_conv = cal["h_conv"] * (nT * 8 * sum(NTF) + noisearr + nT * 8 * (nl > 1 ? NP[end-1] : 0.0) + (fused ? pin_conv : 0.0)) + base
+    ccrop(i) = (K = DeepDisp._conv_K((np[i] ÷ 2, np[i] ÷ 2, np[i] ÷ 2)); 16.0 * (K[1] + 1) * (2K[2] + 1) * (2K[3] + 1))      # IC-fast 5: cropped splice spectra
+    cdev(i) = (b = 16.0 * (np[i] ÷ 2)^3; b <= 12 * 2^30 ? b : 0.0)                                                          # the coarse block's FFT, if on the device
+    dev_conv = maximum(i -> convmode[i] == "OOC" ? conv_engine + (cropC ? nT * ccrop(i) + cdev(i) : nT * 16 * (np[i] ÷ 4 + 1) * (np[i] ÷ 2)^2) : DeepDisp._conv_bytes((np[i], np[i], np[i]), (i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0), nT), 1:nl)
     w_conv = sum(convmode[i] == "OOC" ? cal["t_conv_ooc"] * NP[i] * nT : cal["t_conv_dev"] * NP[i] * nT for i in 1:nl)
-    noise_gen == :gpu && (h_conv += pan_host; dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
+    noise_gen == :gpu && !fused && (h_conv += pan_host; dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
+    fused && (dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
     push!(st, (; stage="convolution", mode=(noise_gen == :gpu ? "Panphasia GPU + " : "") * (isempty(iooc) ? "all levels in-core (Float64)" : "levels $(lay.levelmin .+ iooc .- 1) out of core (Path B Float64), rest in-core"),
                chunk=isempty(iooc) ? "-" : "pencil blocks c = $(DeepDisp_pencil(conv_engine, np[end], 8))", host=h_conv, pinned=pin_conv, device=dev_conv, wall=w_conv, process=:gpu))
     # ---- DeepDisp (4 chains: order-2 + filtered order-1, inside and outside; one level at a time)
     fields = nT * 8 * sum(N)                                        # the MUSIC density hierarchies (Float64), both fields
-    geo = 2 * 32.0 * (lay.N_out + lay.N_in)                         # tier geometry: sel (Int64) + qm (3 Float64) per element and field
+    geo = 2 * (geo_qm ? 32.0 : 8.0) * (lay.N_out + lay.N_in)       # tier geometry: sel (Int64) [+ qm (3 Float64), dropped in round 5] per element and field
     blocks = (72.0 + 8) * (lay.N_out + lay.N_in)                    # gathered psi blocks (3 chains x 3 Float64) + the delta selection
     ddmode = [i == 1 ? "root" : (ka_level_bytes_plan(n[i], i < nl) > resident_budget ? "host" : "in-core") for i in 1:nl]
     ih = findall(==("host"), ddmode)
