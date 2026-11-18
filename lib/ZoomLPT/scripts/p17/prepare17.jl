@@ -327,6 +327,7 @@ if SINGLE
     outm = outside_fields(out1, in1)
     geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry_out"] = time() - geo_t
     wsh = DD.KAWork(CUDABackend(), Float32)
+    get(ENV, "P17_PREFETCH", "1") == "1" && DD.prefetch_fits(lays_in)        # IC-fast 3: the harmonic-design QRs of all levels on a host task, ahead of the sweep
     srcs = tiered_sources_multi([in1, outm], [geo_in, geo_out]; q_ref, D=Din, law, make_provider=[mkprov_shared(lays_in, wsh, "in"), mkprov_shared(lays_in, wsh, "out")], verbose=true, tm=tmc)
     src_in, src_out = srcs; srcs = nothing; geo_in = nothing; geo_out = nothing
     toc("deepdisp"); lg("  deepdisp (single pass) timers: ", string(tmc))
@@ -392,13 +393,27 @@ lg("bulk psi (out - in): ", string(round.(src_out.bulk .- src_in.bulk, sigdigits
 tic("mean_psi"); mpsi = ZL.nested_mean_psi(src_out, R_T); toc("mean_psi")
 tic("nested_setup"); NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
 toc("nested_setup"); lg("nested_setup info: ", string(NS.info))
-tic("valid_range"); vr = ZL.nested_valid_range(NS; Dgrid=range(LT.D[1], LT.D[end]; length=120), device=(FAST && get(ENV, "P17_VR_GPU", "1") == "1") ? :gpu : :cpu); toc("valid_range")   # IC-fast 3: on the device
 a_run_t = 1 / (1 + z_run); D_end = ZL.lt_D(LT, a_run_t); D_end15 = ZL.lt_D(LT, a_end)
-D_run = min(D_end * 1.002, 0.98 * vr.Dmax, LT.D[end] * 0.999)
-lg(@sprintf("law range: a = %.5f..%.5f (z = %.2f..%.2f), D = %.5f..%.5f ; nested_valid_range Dmax = %.5f (z = %.2f) [grid end %.5f] ; D(z=%g) = %.5f, D(z=%g) = %.5f -> D_run = %.5f (z = %.2f)",
+# IC-fast 3 (P17_OVERLAP): nested_valid_range (CPU, ~20 s at level 27) runs on a host task while the GPU builds the table SPECULATIVELY with
+# D_run = min(1.002 D(z_run), 0.999 D_law_end), i.e. assuming 0.98 Dmax does not cut the run (it never has: Dmax = the grid end at levels 26/27);
+# if the finished valid range does cut it, the table is rebuilt with the true D_run (the result is the round-2 table either way).
+vr_grid = range(LT.D[1], LT.D[end]; length=120)
+vr_dev = (FAST && get(ENV, "P17_VR_GPU", "0") == "1") ? :gpu : :cpu
+const OVERLAP = FAST && get(ENV, "P17_OVERLAP", "1") == "1"
+function finish_valid_range(vr)
+    global D_run = min(D_end * 1.002, 0.98 * vr.Dmax, LT.D[end] * 0.999)
+    lg(@sprintf("law range: a = %.5f..%.5f (z = %.2f..%.2f), D = %.5f..%.5f ; nested_valid_range Dmax = %.5f (z = %.2f) [grid end %.5f] ; D(z=%g) = %.5f, D(z=%g) = %.5f -> D_run = %.5f (z = %.2f)",
             LT.a[1], LT.a[end], 1 / LT.a[1] - 1, 1 / LT.a[end] - 1, LT.D[1], LT.D[end], vr.Dmax, 1 / ZL.lt_a(LT, min(vr.Dmax, LT.D[end])) - 1, vr.D[end], z_end, D_end15, z_run, D_end, D_run, 1 / ZL.lt_a(LT, D_run) - 1))
-D_run >= D_end || lg(@sprintf("WARNING: the run is cut at z = %.2f (D_run %.5f < D(z_run) %.5f)", 1 / ZL.lt_a(LT, D_run) - 1, D_run, D_end))
-D_run < 1.1 * LT.D[1] && error("table valid only to D_max < 1.1 D_start")
+    D_run >= D_end || lg(@sprintf("WARNING: the run is cut at z = %.2f (D_run %.5f < D(z_run) %.5f)", 1 / ZL.lt_a(LT, D_run) - 1, D_run, D_end))
+    D_run < 1.1 * LT.D[1] && error("table valid only to D_max < 1.1 D_start")
+    return D_run
+end
+if OVERLAP
+    vr_t0 = time(); vr_task = Threads.@spawn (v = ZL.nested_valid_range(NS; Dgrid=vr_grid, device=vr_dev); (v, time() - vr_t0))
+    D_run = min(D_end * 1.002, LT.D[end] * 0.999)                  # the speculative D_run
+else
+    tic("valid_range"); vr = ZL.nested_valid_range(NS; Dgrid=vr_grid, device=vr_dev); toc("valid_range"); finish_valid_range(vr)
+end
 # (c) the frame question: zone-N mean displacement of the inside (unfiltered) and outside (filtered) fields, per order, in units of R_T at D(a_start) and D(z_end)
 tic("frames"); let mi = ZL.nested_mean_psi(src_in, R_T), mo = mpsi
     for (lab, D) in (("a_start", LT.D[1]), ("z=15", D_end15))
@@ -424,17 +439,27 @@ function make_ics()
     end
     return (; n=length(ic.V), th, tw=time() - t1)
 end
-const OVERLAP = FAST && get(ENV, "P17_OVERLAP", "1") == "1"
 ics_task = OVERLAP ? Threads.@spawn(make_ics()) : nothing
 if !OVERLAP
     tic("hybrid"); ics_res = make_ics(); toc("hybrid")
 end
-tic("table")
-tab = ZL.generate_table_nested(NS; N_t=NTAB, Drange=(LT.D[1] * DSTART, D_run), device=:gpu, Omega_m=COSMO13.Omega_m, filter_kc=kc, filter_n=nsg, rel_frame=true,
+function build_table(D_run)
+    ZL.generate_table_nested(NS; N_t=NTAB, Drange=(LT.D[1] * DSTART, D_run), device=:gpu, Omega_m=COSMO13.Omega_m, filter_kc=kc, filter_n=nsg, rel_frame=true,
                                cosmology=Dict("box_size" => L, "Omega_m" => COSMO13.Omega_m, "Omega_b" => COSMO13.Omega_b, "H0" => COSMO13.H0, "sigma_8" => s8_in, "n_s" => COSMO13.nspec, "z_start" => ZSTART13),
                                provenance=Dict("panphasia_descriptor" => DESC13, "p16" => "level-$(LEV), R_f = 2.6 R_L, P13c layout, table D domain from D(a_start), law to z=8; selected 3-sigma 1e6 Msun target; all-matter ODE growth law rank 2, CLASS delta_m z=200, spherical tiers, level-$(LEV) particles", "target_nu" => tgt["nu_sigma"]), growth=ZL.law_dict(LT, law))
+end
+tic("table"); tab = build_table(D_run); toc("table")
+if OVERLAP
+    tic("valid_range_wait"); vr, tvr = fetch(vr_task); toc("valid_range_wait"); tdone["valid_range_task"] = tvr
+    lg(@sprintf("  nested_valid_range on the host task (overlapped with the table): %.1f s", tvr))
+    Dspec = D_run; finish_valid_range(vr)
+    if D_run != Dspec
+        lg(@sprintf("  the valid range cuts the run (D_run %.5f != speculative %.5f): table rebuilt", D_run, Dspec))
+        tic("table_rebuild"); tab = build_table(D_run); toc("table_rebuild")
+    end
+end
 tab.criterion["q_ref_level"] = origin.level; tab.criterion["q_ref_idx2"] = join(string.(origin.idx2), ",")
-toc("table"); ZL.GPU_LAST[] isa NamedTuple && haskey(ZL.GPU_LAST[], :timers) && lg("  table timers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(ZL.GPU_LAST[].timers); by=first)], ", "), " ; M = ", ZL.GPU_LAST[].M)
+ZL.GPU_LAST[] isa NamedTuple && haskey(ZL.GPU_LAST[], :timers) && lg("  table timers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(ZL.GPU_LAST[].timers); by=first)], ", "), " ; M = ", ZL.GPU_LAST[].M)
 tic("write_table"); tp = joinpath(wd, "table.h5"); ZL.write_table(tp, tab); toc("write_table")
 lg(@sprintf("table: D in [%.5f, %.5f], shell %d elements (order %d)", tab.domain[1], tab.domain[2], length(tab.shell.V), tab.lpt_order))
 if OVERLAP

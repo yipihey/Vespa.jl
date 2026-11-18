@@ -165,3 +165,25 @@ using KernelAbstractions
         end
     end
 end
+
+@testset "IC-fast 3: zero-padding-pruned resident solve == full 3-D transforms (CPU Float64)" begin
+    DD3 = ZL3.DeepDisp
+    Random.seed!(13)
+    filt = k -> 1 + 0.3 * tanh(log(k + 1e-3))
+    for (n, pad) in (((12, 10, 14), 7), ((16, 16, 16), 8), ((10, 12, 8), 4))
+        src = randn(n...); win = ntuple(d -> 0.5 .+ rand(n[d]), 3)
+        for filter in (nothing, filt)
+            res = Dict{Bool,Any}()
+            for pr in (false, true)
+                DD3.PRUNE_CPU[] = pr
+                w = DD3.KAWork(KernelAbstractions.CPU(), Float64); ftab = DD3._filter_table(w, filter, 0.05, 50.0)
+                Random.seed!(1); X = (A = randn(n..., 3), B = randn(n..., 6))
+                DD3._iso_ka!(w, vcat(DD3._psi_outs(X.A, 0.7, -1.3, true), DD3._T_outs(X.B, 1.0, false)), src, pad, 0.37; win, ftab)
+                res[pr] = X
+            end
+            DD3.PRUNE_CPU[] = false
+            @test maximum(abs.(res[true].A .- res[false].A)) <= 1e-12 * maximum(abs.(res[false].A))
+            @test maximum(abs.(res[true].B .- res[false].B)) <= 1e-12 * maximum(abs.(res[false].B))
+        end
+    end
+end

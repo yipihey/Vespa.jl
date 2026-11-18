@@ -1662,9 +1662,11 @@ end
 # (r_min over wF > 1e-3, r_min over all) for a positioned set
 function _nest_rmins(s::NestSet)
     s.n == 0 && return Inf, Inf
-    r = sqrt.(s.X[:, 1] .^ 2 .+ s.X[:, 2] .^ 2 .+ s.X[:, 3] .^ 2)
-    rv = minimum(ifelse.(s.wF .> 1f-3, r, Inf32))
-    return Float64(rv), Float64(minimum(r))
+    # IC-fast 3: fused reductions (the same Float32 r per element; min is order-independent) instead of five n-element temporaries per call (2 x 33 calls)
+    x = view(s.X, :, 1); y = view(s.X, :, 2); z = view(s.X, :, 3)
+    rv = mapreduce((a, b, c, w) -> w > 1f-3 ? sqrt(a ^ 2 + b ^ 2 + c ^ 2) : Inf32, min, x, y, z, s.wF)
+    rm = mapreduce((a, b, c) -> sqrt(a ^ 2 + b ^ 2 + c ^ 2), min, x, y, z)
+    return Float64(rv), Float64(rm)
 end
 
 # direct interior sum over an explicit element list (X: n×3 relative to x_c, W: volume-folded weights)
@@ -1977,8 +1979,11 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     timers = Dict{Symbol,Float64}(:upload => time() - tm0)
     tm(f, key) = (t0 = time(); r = f(); CUDA.synchronize(); timers[key] = get(timers, key, 0.0) + time() - t0; r)
     # ---- mesh and projection radius (Float64 host statistics of the remainder over the D range)
-    rmin = ZL._nested_rmin(NS, (minimum(Dn), Dn[cld(length(Dn), 2)], maximum(Dn)))
-    lattice && (rmin = min(rmin, ZL._nested_rmin(NS, (0.0,))))
+    rmin, _ = tm(:rmin_host) do
+        r_ = ZL._nested_rmin(NS, (minimum(Dn), Dn[cld(length(Dn), 2)], maximum(Dn)))
+        lattice && (r_ = min(r_, ZL._nested_rmin(NS, (0.0,))))
+        (r_, nothing)
+    end
     Np0 = 2^src.levelmin
     Rpfun = NS.R_proj > 0 ? NS.R_proj : (Rz -> ZL._default_rproj_nested(Rz, NS.R_S, NS.R_N))
     M = mesh === :auto ? mesh_rule(rmin, Rpfun, L; R_out = NS.R_out, t_out = NS.t_out, Np = Np0, offset = 1.0) : Int(mesh)
@@ -2001,7 +2006,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     alm_lat = lattice ? zeros(ZL.nlm(lmax), nD) : nothing
     # one node: far field of the sources currently positioned in SI/SR (X relative to the frame) with the frame at xc
     function node_alm(xc; a_dir_given = nothing)
-        rvI, _ = _nest_rmins(SI); rvR, rminR = _nest_rmins(SR)
+        rvI, rvR, rminR = tm(:rmins) do; rvI, _ = _nest_rmins(SI); rvR, rminR = _nest_rmins(SR); (rvI, rvR, rminR); end
         R_zero = min(NS.R_out - NS.t_out / 2, rminR) - 2 * sqrt(3.0) * hm
         R_proj < R_zero || error("R_proj = $R_proj must be < R_zero = $R_zero (remainder mesh M = $M too coarse)")
         # (i) direct sum (IC-fast 2: the lattice reference X = qrel does not depend on D, nor does its direct sum (relative to the frame): computed once)
@@ -2038,7 +2043,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
         tm(:sample_rem) do
             @cuda threads = 128 blocks = cld(ns, 128) k_sphere1!(vals, rho, Xs32, ns, ic[1], ic[2], ic[3], fc[1], fc[2], fc[3], ihm, M)
         end
-        a_rem = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), R_proj; lmax)
+        a_rem = tm(:project) do; ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), R_proj; lmax); end
         CUDA.unsafe_free!(rho)
         # (iii) image correction of the inner part
         a_img = zeros(ZL.nlm(lmax))
@@ -2059,9 +2064,9 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
                 @cuda threads = 128 blocks = cld(ns, 128) k_sphere!(vals, rho3, rhoL, Xs32, ns, icc[1], icc[2], icc[3], fcc[1], fcc[2], fcc[3], ihmi, Mi)
                 CUDA.unsafe_free!(rho3); CUDA.unsafe_free!(rhoL)
             end
-            a_img = ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), R_proj; lmax)
+            a_img = tm(:project) do; ZL.project_sphere(reshape(Float64.(Array(vals)), nθ, nφ), R_proj; lmax); end
             if ZL.IMAGE_DIPOLE_FIX[]
-                pdip = [Float64(mapreduce((w, x) -> Float64(w) * Float64(x), +, SI.W, @view(SI.X[:, c]))) for c in 1:3]
+                pdip = tm(:dipole) do; [Float64(mapreduce((w, x) -> Float64(w) * Float64(x), +, SI.W, @view(SI.X[:, c]))) for c in 1:3]; end
                 ZL._add_image_dipole!(a_img, pdip, L)
             end
         end
@@ -2071,7 +2076,7 @@ function ZL.gpu_far_fields_nested(NS::ZL.NestedSetup, Dn::Vector{Float64}; mesh 
     lat_dir = Ref{Any}(nothing)
     for (kD, D) in enumerate(Dn)
         xc = ZL.nested_frame(NS, D)[1]                  # absolute, Float64: only enters through its fractional mesh coordinate
-        wD = ZL.order_weights(NS.law, D, max(2, NS.src.order)); _nest_positions!(SI, wD); _nest_positions!(SR, wD)
+        wD = ZL.order_weights(NS.law, D, max(2, NS.src.order)); tm(:positions) do; _nest_positions!(SI, wD); _nest_positions!(SR, wD); end
         a_k, rv_k, inf_k = node_alm(xc)
         alm[:, kD] = a_k; Rv[kD] = rv_k; push!(infos, inf_k)
         if lattice            # P6b: the unperturbed lattice (Ψ = 0: X = qrel) at the SAME frame position, mesh and projection

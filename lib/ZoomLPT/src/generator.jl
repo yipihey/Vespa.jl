@@ -1054,6 +1054,59 @@ function _level_counts(li::AbstractVector, idx::AbstractVector{Int}, nlev::Int)
     return reduce(+, parts)
 end
 
+# IC-fast 3: the zone selections and weights of nested_setup in two threaded passes over s (count, then fill at the chunk offsets) without the
+# intermediate index/weight vectors (idxF0, wF0, keep, Tout, win, wrm, idxF[ii], ...: ~25 GB of fresh pages at level 27, the real cost of round 2's
+# serial version and of the first threaded one).  Same per-element expressions and index order: bit-identical.
+function _nested_select(s::Vector{Float64}, li::AbstractVector, nlev::Int; R_N, RS, tt, Ro, to)
+    n = length(s); nch = max(1, min(n ÷ _TCHUNK[], 8 * Threads.nthreads()))
+    lo(c) = div((c - 1) * n, nch) + 1; hi(c) = div(c * n, nch)
+    sS = RS + tt / 2; sF = RS - tt / 2
+    @inline wFof(x) = 1 - taper_weight(x; R=RS, t=tt)
+    cN = zeros(Int, nch); cS = zeros(Int, nch); cF = zeros(Int, nch); cI = zeros(Int, nch); cR = zeros(Int, nch)
+    Threads.@threads for c in 1:nch
+        a = 0; b = 0; f = 0; i_ = 0; r = 0
+        @inbounds for e in lo(c):hi(c)
+            x = s[e]
+            x < R_N && (a += 1)
+            (x >= R_N && x < sS) && (b += 1)
+            if x > sF
+                wf = wFof(x)
+                if wf > 0
+                    f += 1; T = taper_weight(x; R=Ro, t=to)
+                    (wf * T > 0) && (i_ += 1); (wf * (1 - T) > 0) && (r += 1)
+                end
+            end
+        end
+        cN[c] = a; cS[c] = b; cF[c] = f; cI[c] = i_; cR[c] = r
+    end
+    off(v) = cumsum(vcat(0, v[1:end-1]))
+    oN, oS, oF, oI, oR = off(cN), off(cS), off(cF), off(cI), off(cR)
+    idxN = Vector{Int}(undef, sum(cN)); idxS = Vector{Int}(undef, sum(cS)); wS = Vector{Float64}(undef, sum(cS))
+    idxF = Vector{Int}(undef, sum(cF)); wF = Vector{Float64}(undef, sum(cF))
+    ii = Vector{Int}(undef, sum(cI)); win = Vector{Float64}(undef, sum(cI)); ir = Vector{Int}(undef, sum(cR)); wrm = Vector{Float64}(undef, sum(cR))
+    hS = [zeros(Int, nlev) for _ in 1:nch]; hI = [zeros(Int, nlev) for _ in 1:nch]; hR = [zeros(Int, nlev) for _ in 1:nch]; nrr = zeros(Int, nch)
+    Threads.@threads for c in 1:nch
+        a = oN[c]; b = oS[c]; f = oF[c]; i_ = oI[c]; r = oR[c]
+        @inbounds for e in lo(c):hi(c)
+            x = s[e]; l = Int(li[e])
+            x < R_N && (a += 1; idxN[a] = e)
+            if x >= R_N && x < sS
+                b += 1; idxS[b] = e; wS[b] = taper_weight(x; R=RS, t=tt); 1 <= l <= nlev && (hS[c][l] += 1)
+            end
+            if x > sF
+                wf = wFof(x)
+                if wf > 0
+                    f += 1; idxF[f] = e; wF[f] = wf; T = taper_weight(x; R=Ro, t=to)
+                    vi = wf * T; vr = wf * (1 - T)
+                    vi > 0 && (i_ += 1; ii[i_] = f; win[i_] = vi; 1 <= l <= nlev && (hI[c][l] += 1))
+                    vr > 0 && (r += 1; ir[r] = f; wrm[r] = vr; 1 <= l <= nlev && (hR[c][l] += 1); l != 1 && (nrr[c] += 1))
+                end
+            end
+        end
+    end
+    return (; idxN, idxS, wS, idxF, wF, ii, win, ir, wrm, cS=reduce(+, hS), cI=reduce(+, hI), cR=reduce(+, hR), nrem_nonroot=sum(nrr))
+end
+
 function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_top::Real, t=nothing, R_out=nothing, t_out=nothing,
                       l_max::Int=24, R_proj::Real=0.0, image_mesh::Int=48, mean_psi=nothing, normalize_profile::Bool=true, law=nothing)
     L = src.L
@@ -1086,26 +1139,17 @@ function nested_setup(src::NestedSources; R_N::Real, w=nothing, R_S=nothing, h_t
                               "(extend the MUSIC refinement region or lower the zone-S radius)")
         end
     end
-    idxN = _tfindall(<(R_N), s)
+    nlev = length(src.levels)
+    sel = _nested_select(s, src.li, nlev; R_N, RS, tt, Ro, to)
+    idxN = sel.idxN; idxS = sel.idxS; wS = sel.wS; idxF = sel.idxF; wF = sel.wF; ii = sel.ii; ir = sel.ir
     isempty(idxN) && error("nested_setup: no element inside R_N = $R_N (the finest level does not resolve zone N)")
-    idxS = _tfindall(x -> x >= R_N && x < RS + tt / 2, s)
-    wS = _tmap(e -> taper_weight(s[e]; R=RS, t=tt), idxS)
-    idxF0 = _tfindall(>(RS - tt / 2), s)
-    wF0 = _tmap(e -> 1 - taper_weight(s[e]; R=RS, t=tt), idxF0)
-    keep = _tfindall(>(0), wF0)
-    idxF = idxF0[keep]; wF = wF0[keep]; idxF0 = nothing; wF0 = nothing
-    Tout = _tmap(e -> taper_weight(s[e]; R=Ro, t=to), idxF)
-    win = _tmap(i -> wF[i] * Tout[i], 1:length(wF)); wrm = _tmap(i -> wF[i] * (1 - Tout[i]), 1:length(wF)); Tout = nothing
-    ii = _tfindall(>(0), win); ir = _tfindall(>(0), wrm)
     mp = mean_psi === nothing ? nested_mean_psi(src, R_N) : Matrix{Float64}(mean_psi)
     size(mp) == (3, src.order) || throw(ArgumentError("mean_psi must be 3×$(src.order)"))
-    nlev = length(src.levels)
-    cnt(idx) = _level_counts(src.li, idx, nlev)
     info = (; n_total=N, n_N=length(idxN), n_S=length(idxS), n_inner=length(ii), n_rem=length(ir),
-            per_level_own=copy(src.level_sizes), per_level_S=cnt(idxS), per_level_inner=cnt(idxF[ii]), per_level_rem=cnt(idxF[ir]),
-            n_rem_nonroot=count(e -> src.li[e] != 1, idxF[ir]), tiling_err=nested_check_tiling(src))
+            per_level_own=copy(src.level_sizes), per_level_S=sel.cS, per_level_inner=sel.cI, per_level_rem=sel.cR,
+            n_rem_nonroot=sel.nrem_nonroot, tiling_err=nested_check_tiling(src))
     return NestedSetup(src, L, Float64(h_top), Float64(R_N), RS, tt, Ro, to, l_max, Float64(R_proj), image_mesh, normalize_profile, mp, s,
-                       idxN, idxS, wS, idxF, wF, ii, win[ii], ir, wrm[ir], info, law)
+                       idxN, idxS, wS, idxF, wF, ii, sel.win, ir, sel.wrm, info, law)
 end
 
 "Positions x_e(D) − x_c(D) (3×m, Float64) of the elements `idx`: qrel + Σ Dⁿ(ψ_n − m_n)."

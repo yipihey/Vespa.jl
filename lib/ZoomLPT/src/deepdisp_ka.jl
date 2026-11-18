@@ -240,11 +240,14 @@ _dev(w::KAWork, A::AbstractArray) = (B = KA.allocate(w.backend, eltype(A), size(
 function _devT(w::KAWork, A::AbstractArray)
     eltype(A) === w.T && return _dev(w, A)
     (ndims(A) == 3 && !(w.backend isa KA.CPU) && length(A) >= 1 << 20) || return _dev(w, w.T.(A))
-    B = Array{w.T}(undef, size(A)); nk = size(A, 3)
+    return _dev(w, _tconvert(w.T, A))
+end
+function _tconvert(::Type{T}, A) where {T}           # (function barrier: w.T is a runtime DataType field)
+    B = Array{T}(undef, size(A)); nk = size(A, 3)
     Threads.@threads for k in 1:nk
-        @inbounds for j in axes(A, 2), i in axes(A, 1); B[i, j, k] = w.T(A[i, j, k]); end
+        @inbounds for j in axes(A, 2), i in axes(A, 1); B[i, j, k] = T(A[i, j, k]); end
     end
-    return _dev(w, B)
+    return B
 end
 function _work(w::KAWork, P::NTuple{3,Int})
     haskey(w.cache, P) && return w.cache[P]
@@ -258,7 +261,7 @@ end
 _free!(a) = (a === nothing || finalize(a); nothing)          # CuArray: frees now (its finalizer is unsafe_free!); Array: no-op
 function _ka_release!(w::KAWork)
     for (_, e) in w.cache
-        for a in (e.xp, e.X, e.Y); _free!(a); end
+        for a in values(e); a isa AbstractArray && _free!(a); end
     end
     empty!(w.cache); GC.gc(false)
     return w
@@ -293,6 +296,7 @@ function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
         _parity() && all(iseven, P) && return @kprof w "iso_par" _iso_par!(w, outs, src, pad, h; win, ftab)
         return @kprof w "iso_host" _iso_host!(w, outs, src, pad, h; win, filter=ftab[6])
     end
+    pad > 0 && _prune() && (!(be isa KA.CPU) || PRUNE_CPU[]) && return _iso_pruned!(w, outs, src, pad, h; win, ftab)
     ws = _work(w, P)
     @kprof w "ka_embed" begin
         fill!(ws.xp, zero(w.T))
@@ -308,6 +312,53 @@ function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     end
     return nothing
 end
+# ------------------------------------------------------------------------------------------------- IC-fast 3: zero-padding-pruned resident solve
+# The padded source is zero outside n per axis and only the n^3 data region of each output is kept, so the 3-D R2C/C2R transforms of the P^3 grid are
+# split: forward = 2-D R2C over (x, y) of the n3 data planes only, then the 1-D C2C along z of the full half spectrum; inverse = 1-D C2C along z, then the
+# 2-D C2R of the n3 kept planes only.  Same multiplier and spectrum (the same DFT; round-off of a different factorisation).  L27 benchmarks (A6000, Float32):
+# P = 818: R2C 75.6 -> 55.5 ms, C2R 83.7 -> 59.4 ms; P = 409: 10.0 -> 5.9, 11.0 -> 6.4 ms; P = 832: 35 -> 23, 43 -> 27 ms.
+const KA_PRUNE = Ref{Union{Nothing,Bool}}(nothing)     # DEEPDISP_KA_PRUNE=0: the round-2 full 3-D transforms
+_prune() = (KA_PRUNE[] === nothing && (KA_PRUNE[] = get(ENV, "DEEPDISP_KA_PRUNE", "1") == "1"); KA_PRUNE[]::Bool)
+const PRUNE_CPU = Ref(false)                           # (the CPU oracle keeps the full transforms unless set: tests)
+function _work_pruned(w::KAWork, P::NTuple{3,Int}, n3::Int)
+    key = (:pruned, P, n3)
+    haskey(w.cache, key) && return w.cache[key]
+    length(w.cache) >= 2 && _ka_release!(w)
+    T = w.T; be = w.backend; hP = P[1] ÷ 2 + 1
+    xs = KA.zeros(be, T, P[1], P[2], n3); Xs = KA.allocate(be, Complex{T}, hP, P[2], n3)
+    X = KA.allocate(be, Complex{T}, hP, P[2], P[3]); Y = similar(X)
+    p2f = plan_rfft(xs, (1, 2)); p2b = plan_brfft(Xs, P[1], (1, 2)); pz = plan_fft!(X, 3); pzb = plan_bfft!(Y, 3)
+    ent = (; xp=xs, X, Y, Xs, p2f, p2b, pz, pzb); w.cache[key] = ent       # (xp, X, Y: freed by _ka_release!)
+    return ent
+end
+function _iso_pruned!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
+    be = w.backend; n = size(src); P = n .+ 2pad; n3 = n[3]
+    ws = _work_pruned(w, P, n3)
+    zr = pad+1:pad+n3
+    @kprof w "ka_embed" begin
+        fill!(ws.xp, zero(w.T))
+        wx, wy, wz = win === nothing ? (_ones(w, n[1]), _ones(w, n[2]), _ones(w, n[3])) : win
+        _launch!(_embed_k!, be, n, ws.xp, src, pad, pad, 0, wx, wy, wz)
+    end
+    @kprof w "ka_fft" begin
+        mul!(ws.Xs, ws.p2f, ws.xp)
+        fill!(view(ws.X, :, :, 1:pad), zero(eltype(ws.X))); fill!(view(ws.X, :, :, pad+n3+1:P[3]), zero(eltype(ws.X)))
+        copyto!(view(ws.X, :, :, zr), ws.Xs)
+        ws.pz * ws.X
+    end
+    usef, ft, u0, du, nt = ftab[1:5]
+    for (dest, kind, a, b, coef, alpha, acc) in outs
+        @kprof w "ka_kmul" _launch!(_kmul_k!, be, size(ws.X), ws.Y, ws.X, P[1], P[2], P[3], kind, a, b, Float64(coef), h, usef, ft, u0, du, nt, _f32mult(), _fk(ftab), _f32filt())
+        @kprof w "ka_fft" begin
+            ws.pzb * ws.Y
+            copyto!(ws.Xs, view(ws.Y, :, :, zr))
+            mul!(ws.xp, ws.p2b, ws.Xs)
+        end
+        @kprof w "ka_crop" _launch!(_crop_k!, be, n, dest, ws.xp, pad, pad, 0, Float64(alpha), acc)
+    end
+    return nothing
+end
+
 # ------------------------------------------------------------------------------------------------- IC-fast 2: parity-decomposed padded solve on the device
 # For P = 2Q per axis the P-point DFT splits into the 2^3 parity classes k = 2m + p (p in {0,1}^3): X(2m+p) = DFT_Q[ fold_p(x) ](m), fold_p(x)_r = w_P^(r.p) sum_s (-1)^(p.s) x_(r+sQ),
 # and the inverse y_j = sum_p w_P^(-j.p) IDFT_Q[Y_p](j mod Q).  So the zero-padded solve on P^3 needs only Q^3 complex buffers (C2C): per class one forward FFT and
@@ -424,6 +475,74 @@ _psi_outs(dest, coef, alpha, acc) = [(view(dest, :, :, :, d), 1, d, 0, coef, alp
 _T_outs(dest, alpha, acc) = [(view(dest, :, :, :, q), 2, _TPAIRS[q][1], _TPAIRS[q][2], 1.0, alpha, acc) for q in 1:6]
 
 # ------------------------------------------------------------------------------------------------- harmonic fit, host part (mirrors the FASTFIT branch of `harmfit_eval`)
+# IC-fast 3: the QR factorizations of the harmonic designs (1.3-1.6 s for every new footprint layout, ~18 s per level-27 sweep) can be built AHEAD on a host
+# task (`prefetch_fits`) while the device runs the earlier levels; `_qr_entry` takes a finished entry, waits for a pending one, or builds it inline.
+# Same arithmetic as the round-2 inline build (a private design cache per build instead of the shared _DESIGN_CACHE).
+const _QR_LOCK = ReentrantLock()
+const _QR_PENDING = Dict{Any,Task}()
+function _qr_build(D, fpn, st, rfit, noT)
+    hb = harm_basis(D + 1)
+    cen = ntuple(d -> fpn[d] / 2, 3); s = minimum(fpn) / 2
+    cells = ntuple(d -> collect(1:st[d]:fpn[d]), 3)
+    ug = ntuple(d -> [((j - 0.5) - cen[d]) / s for j in cells[d]], 3)
+    Fg = ntuple(d -> phimat(ug[d], D + 1), 3)
+    mask = [sqrt(ug[1][i]^2 + ug[2][j]^2 + ug[3][k]^2) < rfit for i in eachindex(ug[1]), j in eachindex(ug[2]), k in eachindex(ug[3])]
+    Z = hb.Z; ops(i) = i == 1 ? hb.Dx : i == 2 ? hb.Dy : hb.Dz
+    midx = findall(vec(mask))
+    blk(kind, q) = (Dm0 = kind == :psi ? ops(q) * Z : -(ops(_TPAIRS[q][1]) * ops(_TPAIRS[q][2]) * Z); _design_grid(hb, Dm0, Fg)[midx, :])
+    F1 = qr!(vcat([blk(:psi, q) for q in 1:3]...))
+    F2 = noT ? nothing : qr!(vcat([blk(:T, q) for q in 1:6]...))
+    return (; F1, R1=F1.R, F2, R2=F2 === nothing ? nothing : F2.R)
+end
+function _qr_entry(D, fpn, st, rfit, noT)
+    key = ((D, fpn, st), rfit, noT)
+    t = lock(_QR_LOCK) do
+        haskey(_QR_CACHE, key) && return _QR_CACHE[key]
+        get(_QR_PENDING, key, nothing)
+    end
+    t isa Task && (fetch(t); t = lock(() -> _QR_CACHE[key], _QR_LOCK))
+    t === nothing || return t
+    ent = _qr_build(D, fpn, st, rfit, noT)
+    lock(_QR_LOCK) do
+        length(_QR_CACHE) > 80 && isempty(_QR_PENDING) && empty!(_QR_CACHE)
+        _QR_CACHE[key] = ent
+    end
+    return ent
+end
+"""
+    prefetch_fits(levels_layout; hdeg = 16, rfit = 0.9, nfit = 28, sring_max = 12, order2 = true) -> Task
+Build, on ONE host task and in level order, the QR entries `ka_level!` will ask for (the ψ/T fit of every non-root level and, for order 2, the ψ2 fit).
+"""
+function prefetch_fits(levels_layout; hdeg=16, rfit=0.9, nfit=28, sring_max=12, order2=true)
+    keys = Any[]
+    for (k, (l, st_, n)) in enumerate(levels_layout)
+        k == 1 && continue
+        fpn = ntuple(d -> n[d] ÷ 2, 3); st = ntuple(d -> max(1, round(Int, fpn[d] / nfit)), 3)
+        push!(keys, (hdeg, fpn, st, rfit, false))
+        if order2
+            sring = clamp(round(Int, minimum(n) / 8), 2, sring_max); smin = minimum(fpn) / 2; rfit2 = min(rfit, 1 - sring / (2 * smin) - 0.05)
+            push!(keys, (hdeg, fpn, st, rfit2, true))
+        end
+    end
+    unique!(keys)
+    prev = Ref{Any}(nothing); tasks = Task[]
+    lock(_QR_LOCK) do
+        for kk in keys
+            key = ((kk[1], kk[2], kk[3]), kk[4], kk[5])
+            (haskey(_QR_CACHE, key) || haskey(_QR_PENDING, key)) && continue
+            p = prev[]
+            t = Threads.@spawn begin
+                p === nothing || wait(p)
+                ent = _qr_build(kk...)
+                lock(_QR_LOCK) do; _QR_CACHE[key] = ent; delete!(_QR_PENDING, key); end
+                nothing
+            end
+            _QR_PENDING[key] = t; prev[] = t; push!(tasks, t)
+        end
+    end
+    return isempty(tasks) ? nothing : tasks[end]
+end
+
 """
     _harm_coefs(Bs, BTs, fpn, hc; D, rfit, nfit, ac) -> (; q, hb, sigma, cen, s)
 `Bs` (3) / `BTs` (6 or nothing) = the footprint data SUBSAMPLED on the fit grid `cells = 1:st:fpn` (Float64 host arrays); same least squares as `harmfit_eval`.
@@ -444,21 +563,7 @@ function _harm_coefs(Bs, BTs, fpn, hc; D=16, rfit=0.9, nfit=28, ac=0.0)
     npt = count(mask); 3 * npt >= nz || error("_harm_coefs: fit grid too small")
     wpsi = 1 / (sqrt(mean(sum(abs2, B[mask]) for B in Bs)) + 1e-300)
     wT = BTs === nothing ? 0.0 : 1 / (sqrt(mean(sum(abs2, B[mask]) for B in BTs)) + 1e-300)
-    ckey = (D, fpn, st); midx = findall(vec(mask))
-    ent = get!(_QR_CACHE, (ckey, rfit, BTs === nothing)) do
-        blk(kind, q) = begin
-            Gf = get!(_DESIGN_CACHE, (ckey, kind, q)) do
-                Dm0 = kind == :psi ? ops(q) * Z : -(ops(_TPAIRS[q][1]) * ops(_TPAIRS[q][2]) * Z)
-                _design_grid(hb, Dm0, Fg)
-            end
-            Gf[midx, :]
-        end
-        F1 = qr!(vcat([blk(:psi, q) for q in 1:3]...))
-        F2 = BTs === nothing ? nothing : qr!(vcat([blk(:T, q) for q in 1:6]...))
-        empty!(_DESIGN_CACHE)
-        (; F1, R1=F1.R, F2, R2=F2 === nothing ? nothing : F2.R)
-    end
-    length(_QR_CACHE) > 40 && empty!(_QR_CACHE)
+    ent = _qr_entry(D, fpn, st, rfit, BTs === nothing)
     y1 = vcat([vec(Bs[q][mask]) for q in 1:3]...); z1 = (lmul!(ent.F1.Q', y1); y1[1:nz]); w1 = wpsi / sigma
     c = if BTs === nothing
         qr(w1 .* ent.R1, ColumnNorm()) \ (wpsi .* z1)
