@@ -25,22 +25,29 @@ using ZoomLPT, CUDA, StreamFFT, FFTW, HDF5, TOML, Printf, Statistics, LinearAlge
 const ZL = ZoomLPT; const DD = ZL.DeepDisp
 include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); include(joinpath(@__DIR__, "..", "p12", "tiered.jl"))
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
-const FAST = get(ENV, "IC_FAST", "1") == "1"; const CACHE = get(ENV, "P17_CACHE", FAST ? "0" : "1") == "1"; const PADMODE = get(ENV, "P17_PADMODE", "global")
-const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", "/zpool/nvme/data/tabel_scratch/icfast/build-music/MUSIC")
+const FAST = get(ENV, "IC_FAST", "1") == "1"; const GEO = FAST && get(ENV, "P17_GEO", "1") == "1";   # IC-fast 2: shared tier geometry + device gather (P17_GEO=0: round-1 tiered_sources)
+  const CACHE = get(ENV, "P17_CACHE", FAST ? "0" : "1") == "1"; const PADMODE = get(ENV, "P17_PADMODE", "global")
+const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", "/zpool/nvme/data/tabel_scratch/icfast/build-music2/MUSIC")     # music2-deep-fast 695ebec (round 1: icfast/build-music)
+# IC-fast 2: ONE MUSIC run writes both density hierarchies (same PANPHASIA noise, the outside transfer function as density_tf2_file; bit-identical to two runs).
+# P17_MUSIC_COMBINED=0: two runs as round 1.  With the combined run, stage `all` started while stage `music` is still running WAITS for `<dir>/ic.hdf5.done`
+# (prep17_fast.sh starts both: the GPU stage reads the inside hierarchy as soon as it is written, while MUSIC convolves the outside one).
+const COMBINED = FAST && get(ENV, "P17_MUSIC_COMBINED", "1") == "1"
 # BLAS threads: 16 BLAS threads on the 8 cores of the --cpunodebind=6 binding made every new harmonic design matrix take 80-120 s instead of 1.6 s (IC_fast.md §2): 4 on the fast path
 FFTW.set_num_threads(1); LinearAlgebra.BLAS.set_num_threads(parse(Int, get(ENV, "P17_BLAS_THREADS", get(ENV, "IC_FAST", "1") == "1" ? "4" : "16")))
 wd = ARGS[1]; mkpath(wd); mkpath(joinpath(wd, "cache")); tgt = TOML.parsefile(ARGS[2])
 levelmin = parse(Int, get(ENV, "P13_LEVELMIN", "9")); RF_RL = parse(Float64, get(ENV, "P13_RF_RL", "3")); z_end = parse(Float64, get(ENV, "P13_ZEND", "17.5")); RTF = parse(Float64, get(ENV, "P13_RT_FACTOR", "1.25"))
 stage = get(ENV, "P13_STAGE", "all"); z_run = parse(Float64, get(ENV, "P14_ZRUN", "10")); DSTART = parse(Float64, get(ENV, "P14_DSTART", "1.0")); NTAB = parse(Int, get(ENV, "P14_NT", "32")); tau = 0.4; w_factor = 0.64; USED = 0.7; NT = get(ENV, "P13_NTIERS", "")
-logf = open(joinpath(wd, "driver.log"), "a"); lg(args...) = (s = string(args...); println(s); println(logf, s); flush(logf))
+const LOGSUF = (stage == "music" && get(ENV, "IC_FAST", "1") == "1" && get(ENV, "P17_MUSIC_COMBINED", "1") == "1") ? "_music" : ""    # the overlapped music stage logs separately
+logf = open(joinpath(wd, "driver$(LOGSUF).log"), "a"); lg(args...) = (s = string(args...); println(s); println(logf, s); flush(logf))
 T0 = time(); tm = Dict{String,Float64}(); tdone = Dict{String,Float64}(); tic(name) = (tm[name] = time()); toc(name) = (dt = time() - tm[name]; tdone[name] = get(tdone, name, 0.0) + dt; lg(@sprintf("[time] %s: %.1f s", name, dt)); dt)
-write_timing() = open(joinpath(wd, "timing.toml"), "w") do io; TOML.print(io, Dict("stages" => tdone, "fast" => FAST, "total_s" => time() - T0)); end
+write_timing() = open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict("stages" => tdone, "fast" => FAST, "total_s" => time() - T0)); end
 LEV = parse(Int, get(ENV, "P16_LEVEL", "26")); L = BOX13; a0 = 1 / (1 + ZSTART13); a_end = 1 / (1 + z_end); RL = tgt["R_L_hMpc"]; qc0 = Float64.(tgt["q_hMpc"])
 Din = ZL.lcdm_growth_ratio(ZSTART13; Om=COSMO13.Omega_m)
 lg("== prepare13 ", wd, " target q = ", qc0, " nu = ", tgt["nu_sigma"], " R_L = ", RL, " z_end = ", z_end)
 # ---- transfer: CLASS delta_m(z=200) as a camb_file, outside = inside x supergaussian (as P12)
-bg, lt = load_lin13(); kt = exp.(lt.lnk[:m]); nsg = 6.0
-tfs = write_tfs13(wd, lt; levelmin); tf_in = tfs.tf_in; tf_out = tfs.tf_out; s8_in = tfs.s8_in; s8_out = tfs.s8_out; kc = tfs.kc; sigA = tfs.sigA
+tic("setup_law"); bg, lt = load_lin13(); kt = exp.(lt.lnk[:m]); nsg = 6.0
+tfs = write_tfs13(LOGSUF == "" && get(ENV, "P17_MUSIC_COMBINED", "1") == "1" && FAST ? joinpath(wd, "tf_gpu") : wd, lt; levelmin);   # (the GPU stage must not rewrite the files the overlapped MUSIC reads)
+ tf_in = tfs.tf_in; tf_out = tfs.tf_out; s8_in = tfs.s8_in; s8_out = tfs.s8_out; kc = tfs.kc; sigA = tfs.sigA
 abs(tfs.Din / Din - 1) < 1e-12 || error("Din mismatch")
 lg(@sprintf("transfer: sigma_8conf(z=200 amplitude) %.6e -> sigma_8 key inside %.6f (Din %.8f); outside k_c %.4e h/Mpc sigma_8 key %.6f ; CLASS kmax %.3e", sigA, s8_in, Din, kc, s8_out, kt[end]))
 # ---- ALL-MATTER growth law (DM-only, all matter clusters; CLASS radiation-aware E(a), theta_m-based initial growth rate)
@@ -48,7 +55,7 @@ kmaxc = kt[end]
 law = ode_law_all(lt; kband=(kt[1] * 1.0001, kmaxc), arange=(exp(lt.lna[1]), min(1 / (1 + parse(Float64, get(ENV, "P14_ZLAW", "8"))), exp(lt.lna[end]))), nodes=600, scale=Din)
 LT = ZL.LawTime(law, bg; order2=true, kref=π / (L / 2.0^LEV))
 Dend_k(k) = sum(ZL.lin_c(law, a_end) .* ZL.lin_B(law, k)); Dtau = Dend_k(π / (L / 2.0^LEV))
-lg("particle level LEV = ", LEV, " (dx_f = ", L / 2.0^LEV, " h^-1Mpc)")
+toc("setup_law"); lg("particle level LEV = ", LEV, " (dx_f = ", L / 2.0^LEV, " h^-1Mpc)")
 lg(@sprintf("law (all-matter ODE, rank 2): D_eff(kref=%.0f): a0 %.5e -> z=%g %.5e (x%.2f); err vs CLASS delta_m %.2e (physics: baryon pressure, two-fluid)", LT.kref, ZL.lt_D(LT, a0), z_end, ZL.lt_D(LT, a_end), ZL.lt_D(LT, a_end) / ZL.lt_D(LT, a0), law.err))
 # ---- layout (design R_T = RTF x analytic r_tau estimate given in the placeholder file, or the P13_RT_RL override)
 R_f = haskey(ENV, "P13_RF_KPC") ? parse(Float64, ENV["P13_RF_KPC"]) * 1e-3 : RF_RL * RL
@@ -102,12 +109,48 @@ function run_music_fast(conf; exe=MUSIC_FAST_EXE, timeout=7200, threads=16)
     isfile(out) || error("MUSIC failed; see $wd_/stderr.txt and stdout.txt")
     out
 end
+music_fpstr(name) = cfg_fp() * (FAST ? " fast=density_only" * (name == "outside" ? " lcut=$LCUT" : "") : "")
+"the combined MUSIC run (stage music): both hierarchies from one PANPHASIA evaluation; writes the layout fingerprints and the outside log copy at the end"
+function music_combined()
+    d_in = joinpath(wd, "music_inside"); d_out = joinpath(wd, "music_outside"); mkpath(d_out)
+    fresh = all(nm -> (fp = joinpath(wd, "music_" * nm, "layout.txt"); isfile(fp) && read(fp, String) == music_fpstr(nm) && isfile(joinpath(wd, "music_" * nm, "ic.hdf5.done"))), ("inside", "outside"))
+    t0 = time()
+    if !fresh
+        for d in (d_in, d_out), f in ("ic.hdf5", "ic.hdf5.done", "layout.txt"); rm(joinpath(d, f); force=true); end
+        conf = music_conf13(d_in; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf=tf_in, sigma8=s8_in)
+        txt = read(conf, String)
+        add = "density_only = yes\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" * (LCUT < lmax ? error("P17_LCUT needs P17_MUSIC_COMBINED=0") : "") *
+              (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
+        txt = replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add))
+        txt = replace(txt, r"(filename\s*=.*\n)" => SubstitutionString("\\g<1>filename2    = $(joinpath(d_out, "ic.hdf5"))\n"))
+        write(conf, txt)
+        run_music_fast(conf)
+        isfile(joinpath(d_out, "ic.hdf5.done")) || error("combined MUSIC: no outside hierarchy (see $d_in/stdout.txt)")
+    end
+    cp(joinpath(d_in, "music.conf_log.txt"), joinpath(d_out, "music.conf_log.txt"); force=true)       # the outside reader parses the domain shift / D+ from it
+    write(joinpath(d_in, "layout.txt"), music_fpstr("inside")); write(joinpath(d_out, "layout.txt"), music_fpstr("outside"))
+    lg(@sprintf("MUSIC combined (inside + outside, one PANPHASIA) %.1f s%s", time() - t0, fresh ? " (cached)" : ""))
+end
+"stage all with the combined run: wait for `<d>/ic.hdf5.done` (MUSIC may still be running in the music stage)"
+function wait_done(d; timeout=4 * 3600)
+    f = joinpath(d, "ic.hdf5.done"); t0 = time(); said = false
+    while !isfile(f)
+        time() - t0 > timeout && error("timeout waiting for $f")
+        (time() - t0 > 600 && !music_busy()) && error("no $f and no MUSIC running (run the music stage first)")
+        said || (lg("waiting for ", f); said = true); sleep(2)
+    end
+    lg(@sprintf("  %s ready after %.1f s", f, time() - t0))
+end
 function music_job(name, tf, s8)
     ext = get(ENV, name == "inside" ? "P17_INSIDE_MUSIC" : "P17_OUTSIDE_MUSIC", "")
     d = isempty(ext) ? joinpath(wd, "music_" * name) : ext
-    fpstr = cfg_fp() * (FAST ? " fast=density_only" * (name == "outside" ? " lcut=$LCUT" : "") : "")
+    fpstr = music_fpstr(name)
     fp = joinpath(d, "layout.txt"); stale = isempty(ext) && !(isfile(fp) && read(fp, String) == fpstr); t0 = time()
-    if FAST && isempty(ext)
+    if COMBINED && isempty(ext)
+        wait_done(d); stale = false
+        out = joinpath(d, "ic.hdf5")
+        name == "outside" && !isfile(joinpath(d, "music.conf_log.txt")) && (cp(joinpath(wd, "music_inside", "music.conf_log.txt"), joinpath(d, "music.conf_log.txt"); force=true))
+    elseif FAST && isempty(ext)
         conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf, sigma8=s8)
         txt = read(conf, String); add = "density_only = yes\n" * (name == "outside" && LCUT < lmax ? "levelmax_density = $LCUT\n" : "") * (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
         write(conf, replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add)))
@@ -117,7 +160,7 @@ function music_job(name, tf, s8)
     else
         out = joinpath(d, "ic.hdf5"); isfile(out) || error("no $out")
     end
-    isempty(ext) && write(fp, fpstr); lg(@sprintf("MUSIC %-8s %.1f s%s", name, time() - t0, stale ? "" : " (cached/external $d)"))
+    isempty(ext) && !COMBINED && write(fp, fpstr); lg(@sprintf("MUSIC %-8s %.1f s%s", name, time() - t0, stale ? "" : " (cached/external/combined $d)"))
     t1 = time()
     m = ZL.read_music_generic(out; boxlength=L, shift=ZL.music_domain_shift(joinpath(d, "music.conf_log.txt")), fields=(:delta,))
     if FAST && name == "outside" && m.levelmax > LCUT          # an external full outside run: use only its levels <= lcut (identical to a truncated run, MUSIC levelmax_density)
@@ -127,9 +170,10 @@ function music_job(name, tf, s8)
     D_ = ZL.music_dplus_start(joinpath(d, "music.conf_log.txt")); abs(D_ / Din - 1) < 2e-4 || error("D+ mismatch $D_ vs $Din")
     return m
 end
+if stage == "music" && COMBINED; tic("music_combined"); music_combined(); toc("music_combined"); write_timing(); lg("stage music done"); exit(0); end
 tic("music_inside"); in1 = music_job("inside", tf_in, s8_in); toc("music_inside")
 if stage == "music"; tic("music_outside"); music_job("outside", tf_out, s8_out); toc("music_outside"); lg("stage music done"); exit(0); end
-q_ref = collect(ZL.music_level_center(in1, in1.levelmax; near=qc0)); origin = ZL.lattice_origin(in1, in1.levelmax)
+tic("gact"); q_ref = collect(ZL.music_level_center(in1, in1.levelmax; near=qc0)); origin = ZL.lattice_origin(in1, in1.levelmax)
 lg(@sprintf("finest patch centre offset from the target: %s h^-1Mpc = %s finest cells; levels %d..%d", string(round.(q_ref .- qc0, sigdigits=3)), string(round.((q_ref .- qc0) ./ dxf, digits=2)), in1.levelmin, in1.levelmax))
 Gact = fill(Inf, length(in1.levels))
 for (il, lev) in enumerate(in1.levels)
@@ -138,10 +182,18 @@ for (il, lev) in enumerate(in1.levels)
     cl = [Float64(origin.idx2[a]) / 2.0^(origin.level - lev.level + 1) for a in 1:3]
     Gact[il] = minimum(min(cl[a] - st[a], st[a] + lev.n[a] - cl[a]) for a in 1:3) * dxl
 end
-rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED)
+toc("gact"); rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED)
 dummy = ld -> (zeros(ld.n..., 3), nothing, zeros(3), zeros(3))
-tic("rtau"); src0 = tiered_sources(in1, nothing; q_ref, D=Din, provider=dummy, origin, rin=rin0, smax=40 * R_T0); toc("rtau")
-radii = exp.(range(log(2 * dxf), log(30 * R_T0), length=300))
+tic("rtau")
+if GEO        # the rtau profile needs only qrel, delta, V of the selection: no provider, no zero psi arrays
+    geo0 = tiered_geometry(in1; q_ref, origin, rin=rin0, smax=40 * R_T0)
+    src0 = (; qrel=reduce(hcat, [g.qm for g in geo0]), delta=reduce(vcat, [ZL.music_delta(lev, Din)[g.sel] for (lev, g) in zip(in1.levels, geo0)]),
+            V=reduce(vcat, [fill(g.dx^3, length(g.sel)) for g in geo0])); geo0 = nothing
+else
+    src0 = tiered_sources(in1, nothing; q_ref, D=Din, provider=dummy, origin, rin=rin0, smax=40 * R_T0)
+end
+toc("rtau")
+tic("rtau_profile"); radii = exp.(range(log(2 * dxf), log(30 * R_T0), length=300))
 dbar = ZL.tophat_profile(src0.qrel, src0.delta, src0.V, radii)
 Dr = [Dend_k(2.5 / r) for r in radii]                       # D_eff(k = 2.5/r, z_end) in the same normalisation as Dtau
 y = Dr .* dbar; yN = Dtau .* dbar                           # scale-matched (used) and fine-Nyquist (the P12/P13b convention; logged only)
@@ -158,7 +210,7 @@ lg(@sprintf("r_tau variants [R_L]: scale-matched D: first crossing %.1f, LAST cr
             rt_first / RL, rt / RL, rtN_first / RL, rtN / RL, maximum(y[(radii .> rt) .& (radii .<= 8 * R_T0)])))
 lg(@sprintf("r_tau(%.2f, z_end=%g) on the embedded field (last crossing, scale-matched D) = %.4e h^-1Mpc = %.1f R_L (design R_T = %.1f R_L); D_eff(Nyquist)(z_end)/D_eff(z_start) = %.3f", tau, z_end, rt, rt / RL, RT_RL, Dtau / Din))
 open(joinpath(wd, "rtau_profile.csv"), "w") do io; println(io, "r_RL,y_scalematched,y_nyquistD,dbar"); for i in eachindex(radii); @printf(io, "%.8e,%.8e,%.8e,%.8e\n", radii[i] / RL, y[i], yN[i], dbar[i]); end; end
-stage == "rtau" && (lg("stage rtau done"); exit(0))
+toc("rtau_profile"); stage == "rtau" && (lg("stage rtau done"); exit(0))
 isnan(rt) && error("r_tau not found")
 rt <= R_T0 * 1.0001 || error(@sprintf("r_tau %.1f R_L exceeds the layout design R_T %.1f R_L: rerun with P13_RT_RL >= %.0f", rt / RL, RT_RL, rt / RL))
 R_T = floor(rt / (0.1RL)) * 0.1RL
@@ -181,16 +233,31 @@ eng = StreamFFT.Engine(Float32; budget=Int((FAST ? 8 : 20) * 2^30)); DD.use_engi
 mkprov(f, o) = DD.deepdisp_provider(; order=o, filter=f)
 const KAW = Ref{Any}(nothing)
 lays_in = music_layouts(in1)
-mkprov_ka(lays) = (f, o) -> DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32)
+const KAWS = Any[]; const PROV_T = Dict{String,Float64}()          # per-chain device profiles (KAWork.prof) and provider wall time (the rest of a chain is host source assembly)
+function mkprov_ka(lays)
+    return function (f, o)
+        w = DD.KAWork(CUDABackend(), Float32); key = "o$(o)_" * (f === nothing ? "unfilt" : "filt"); push!(KAWS, (key, w))
+        p = DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32, work=w)
+        return ld -> (t0 = time(); r = p(ld); PROV_T[key] = get(PROV_T, key, 0.0) + time() - t0; r)
+    end
+end
+function log_kaprof(stage)
+    for (key, w) in KAWS
+        lg(@sprintf("  %s %s: provider %.1f s; device ops: ", stage, key, get(PROV_T, key, 0.0)), join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(w.prof); by=first)], ", "))
+    end
+    empty!(KAWS); empty!(PROV_T)
+end
 tmc = Dict{String,Float64}()
 smax_in = R_T + 4 * h_top
 cin = joinpath(wd, "cache", "src_in.jls"); cout = joinpath(wd, "cache", "src_out.jls")
 if isfile(cin); lg("loading cached src_in"); src_in = deserialize(cin)
 else
     tic("deepdisp_in")
-    src_in = FAST ? tiered_sources_law_fast(in1; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), origin, rin, smax=smax_in, verbose=true, tm=tmc) :
+    src_in = GEO ? (geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry"] = time() - geo_t;
+                    tiered_sources_law_geo(in1, geo_in; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), verbose=true, tm=tmc)) :
+             FAST ? tiered_sources_law_fast(in1; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), origin, rin, smax=smax_in, verbose=true, tm=tmc) :
                     tiered_sources_law(in1, in1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, smax=smax_in, verbose=true)
-    toc("deepdisp_in"); FAST && lg("  deepdisp_in chains: ", string(tmc)); CACHE && serialize(cin, src_in)
+    toc("deepdisp_in"); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
 end
 lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
 tic("music_outside"); out1 = music_job("outside", tf_out, s8_out); toc("music_outside")
@@ -206,11 +273,15 @@ end
 if isfile(cout); lg("loading cached src_out"); src_out = deserialize(cout)
 else
     tic("deepdisp_out"); empty!(tmc)
-    src_out = FAST ? tiered_sources_law_fast(outm; q_ref, D=Din, law, make_provider=mkprov_out, origin, rin, verbose=false, tm=tmc) :
+    src_out = (GEO && out1.levelmax == lmax) ? (geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry"] = time() - geo_t;
+                    tiered_sources_law_geo(outm, geo_out; q_ref, D=Din, law, make_provider=mkprov_out, verbose=false, tm=tmc)) :
+              FAST ? tiered_sources_law_fast(outm; q_ref, D=Din, law, make_provider=mkprov_out, origin, rin, verbose=false, tm=tmc) :
                      tiered_sources_law(out1, out1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, verbose=false)
-    toc("deepdisp_out"); FAST && lg("  deepdisp_out chains: ", string(tmc)); CACHE && serialize(cout, src_out)
+    toc("deepdisp_out"); FAST && (lg("  deepdisp_out chains: ", string(tmc)); log_kaprof("deepdisp_out")); CACHE && serialize(cout, src_out)
 end
 DD.use_engine!(nothing); StreamFFT.report(eng)
+get(ENV, "P17_STOP", "") == "deepdisp" && (write_timing(); lg("stage deepdisp done (P17_STOP)"); exit(0))
+tic("checks")
 lg(@sprintf("outside sources: %d elements, tiling err %.2e (sum V / L^3 - 1); per level own cells: %s", length(src_out), ZL.nested_check_tiling(src_out), string(src_out.level_sizes)))
 ZL.nested_check_tiling(src_out) < 1e-12 || error("outside tiling is not exact")
 let mx = 0.0, bad = String[]
@@ -222,12 +293,13 @@ let mx = 0.0, bad = String[]
     end
     lg(@sprintf("max used/inscribed over levels: %.3f %s", mx, isempty(bad) ? "" : "WARN: " * join(bad, "; ")))
 end
+toc("checks")
 # ---- frame from the OUTSIDE (filtered) field; table; hybrid particles (as P12)
 lg("bulk psi (out - in): ", string(round.(src_out.bulk .- src_in.bulk, sigdigits=3)))
-mpsi = ZL.nested_mean_psi(src_out, R_T)
-NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
-lg("nested_setup info: ", string(NS.info))
-vr = ZL.nested_valid_range(NS; Dgrid=range(LT.D[1], LT.D[end]; length=120))
+tic("mean_psi"); mpsi = ZL.nested_mean_psi(src_out, R_T); toc("mean_psi")
+tic("nested_setup"); NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
+toc("nested_setup"); lg("nested_setup info: ", string(NS.info))
+tic("valid_range"); vr = ZL.nested_valid_range(NS; Dgrid=range(LT.D[1], LT.D[end]; length=120)); toc("valid_range")
 a_run_t = 1 / (1 + z_run); D_end = ZL.lt_D(LT, a_run_t); D_end15 = ZL.lt_D(LT, a_end)
 D_run = min(D_end * 1.002, 0.98 * vr.Dmax, LT.D[end] * 0.999)
 lg(@sprintf("law range: a = %.5f..%.5f (z = %.2f..%.2f), D = %.5f..%.5f ; nested_valid_range Dmax = %.5f (z = %.2f) [grid end %.5f] ; D(z=%g) = %.5f, D(z=%g) = %.5f -> D_run = %.5f (z = %.2f)",
@@ -235,15 +307,15 @@ lg(@sprintf("law range: a = %.5f..%.5f (z = %.2f..%.2f), D = %.5f..%.5f ; nested
 D_run >= D_end || lg(@sprintf("WARNING: the run is cut at z = %.2f (D_run %.5f < D(z_run) %.5f)", 1 / ZL.lt_a(LT, D_run) - 1, D_run, D_end))
 D_run < 1.1 * LT.D[1] && error("table valid only to D_max < 1.1 D_start")
 # (c) the frame question: zone-N mean displacement of the inside (unfiltered) and outside (filtered) fields, per order, in units of R_T at D(a_start) and D(z_end)
-let mi = ZL.nested_mean_psi(src_in, R_T), mo = mpsi
+tic("frames"); let mi = ZL.nested_mean_psi(src_in, R_T), mo = mpsi
     for (lab, D) in (("a_start", LT.D[1]), ("z=15", D_end15))
         w = ZL.lt_weights(LT, D)[1:size(mi, 2)]; xi = [sum(w[o] * mi[c, o] for o in eachindex(w)) for c in 1:3]; xo = [sum(w[o] * mo[c, o] for o in eachindex(w)) for c in 1:3]
         lg(@sprintf("FRAME (i) %s: zone-N mean displacement  inside(unfiltered) %s  outside(filtered, the table frame) %s  difference %.3e = %.3e R_T (|outside| %.3e)", lab,
                     string(round.(xi, sigdigits=4)), string(round.(xo, sigdigits=4)), norm(xi .- xo), norm(xi .- xo) / R_T, norm(xo)))
     end
 end
-ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT)
-tier_of = lmax .- ic.level; nzone = NS.info.n_N
+toc("frames"); tic("hybrid"); ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT)
+toc("hybrid"); tier_of = lmax .- ic.level; nzone = NS.info.n_N
 length(ic.V) == nzone || error("particle count $(length(ic.V)) != table zone-N element count $nzone")
 sumV_in = sum(ic.V); sumV_N = sum(NS.src.V[NS.idxN]); abs(sumV_in / sumV_N - 1) < 1e-12 || error("particle volume differs from the table's zone N")
 lg(@sprintf("S2(a) partition: %d particles = table zone-N elements, sum V ratio - 1 = %.2e", length(ic.V), sumV_in / sumV_N - 1))
@@ -253,8 +325,8 @@ tab = ZL.generate_table_nested(NS; N_t=NTAB, Drange=(LT.D[1] * DSTART, D_run), d
                                cosmology=Dict("box_size" => L, "Omega_m" => COSMO13.Omega_m, "Omega_b" => COSMO13.Omega_b, "H0" => COSMO13.H0, "sigma_8" => s8_in, "n_s" => COSMO13.nspec, "z_start" => ZSTART13),
                                provenance=Dict("panphasia_descriptor" => DESC13, "p16" => "level-$(LEV), R_f = 2.6 R_L, P13c layout, table D domain from D(a_start), law to z=8; selected 3-sigma 1e6 Msun target; all-matter ODE growth law rank 2, CLASS delta_m z=200, spherical tiers, level-$(LEV) particles", "target_nu" => tgt["nu_sigma"]), growth=ZL.law_dict(LT, law))
 tab.criterion["q_ref_level"] = origin.level; tab.criterion["q_ref_idx2"] = join(string.(origin.idx2), ",")
-toc("table")
-tp = joinpath(wd, "table.h5"); ZL.write_table(tp, tab)
+toc("table"); ZL.GPU_LAST[] isa NamedTuple && haskey(ZL.GPU_LAST[], :timers) && lg("  table timers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(ZL.GPU_LAST[].timers); by=first)], ", "), " ; M = ", ZL.GPU_LAST[].M)
+tic("write_table"); tp = joinpath(wd, "table.h5"); ZL.write_table(tp, tab); toc("write_table")
 lg(@sprintf("table: D in [%.5f, %.5f], shell %d elements (order %d)", tab.domain[1], tab.domain[2], length(tab.shell.V), tab.lpt_order))
 tic("write"); ip = joinpath(wd, "ics.h5"); ZL.write_deep_zoom_ics(ip, ic; attrs=Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13), origin)
 h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
