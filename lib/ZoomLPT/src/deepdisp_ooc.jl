@@ -202,6 +202,7 @@ _tohost(A) = A === nothing ? nothing : (h = Array(A); _free!(A); h)
 `ka_level!` with the level's fields host-resident (see the file header).  Same arguments and results.
 """
 function ka_level_host!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true, sel=nothing)
+    _ka_owner!()
     be = w.backend; T = w.T
     h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = _pad2(lv.n, 2 * (p ÷ 2)); hc = 2h
     fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
@@ -295,6 +296,7 @@ end
 (n -> 3n/2 per tide component, the product on the host, 3n/2 -> n; the `_resize_k!` conventions: Nyquist planes of n dropped, 1/N^3 and 1/M^3 scales).
 """
 function ka_root_host!(w::KAWork, r::DLevel, child, L, c; order=2, ftab, sel=nothing)
+    _ka_owner!()
     T = w.T; n = r.n; h = L / n[1]; eng = _ooc_engine(T)
     _ka_release!(w)
     ψ = [Array{T,3}(undef, n...) for _ in 1:3]; Tt = [Array{T,3}(undef, n...) for _ in 1:6]

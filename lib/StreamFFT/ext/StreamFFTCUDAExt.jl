@@ -13,6 +13,26 @@ using CUDA.CUFFT
 import StreamFFT: tophat, Blocked, Engine, Mult, Out, kept_pairs, qtab, mulfac, multcode, multcoef, copyconv!, addstat!, pinned_array
 const SF = StreamFFT
 
+# ---------------------------------------------------------------------------------------- CUFFT handle release ordering (the IC-fast "warm-up race")
+# CUDA.jl caches cuFFT handles process-wide (CUFFT.idle_handles, keyed by (context, types, dims, region)); a plan's finalizer / unsafe_free! pushes
+# its handle back WITHOUT ordering against the plan's stream, and the next plan of the same key — on ANY task / stream — pops it and executes while
+# the previous execution may still be running: both use the handle's one internal (auto-allocated) work area.  Reproduced with concurrent tasks
+# (scripts/icfast/race_repro.jl, mode fft: the level-26 convolution corrupted at up to 1.9 relative on 2e8 elements; bit-identical with this fix).
+# Fix: the release synchronizes the context before the handle becomes reusable.  cuCtxSynchronize is a blocking driver call (no task switch: safe
+# inside finalizers).  This is a NEW method (more specific than CUDA.jl's generic HandleCache push!, which it then invokes), not an overwrite.
+# STREAMFFT_CUFFT_SAFE_RELEASE=0 restores CUDA.jl's behaviour (tests only).
+const CUFFT_SAFE_RELEASE = Ref(true)
+const CUFFT_RELEASES = Threads.Atomic{Int}(0)
+const _HC = CUDA.APIUtils.HandleCache
+_init_safe_release() = (CUFFT_SAFE_RELEASE[] = get(ENV, "STREAMFFT_CUFFT_SAFE_RELEASE", "1") != "0")
+function Base.push!(cache::_HC{CUFFT.cufftHandleCacheKey,CUFFT.cufftHandle}, handle::CUFFT.cufftHandle)
+    if CUFFT_SAFE_RELEASE[]
+        CUDA.cuCtxSynchronize()                       # every stream that may still run an execution of this handle is drained
+        Threads.atomic_add!(CUFFT_RELEASES, 1)
+    end
+    return invoke(push!, Tuple{_HC{K,V},V} where {K,V}, cache, handle)
+end
+
 # ---------------------------------------------------------------------------------------- memory helpers
 function parse_bytes(s::AbstractString, total)
     m = match(r"^\s*([0-9.]+)\s*(%|[KMGT]i?B?)?\s*$"i, s); m === nothing && return nothing
@@ -526,6 +546,7 @@ function ifft_blocked(e::Engine{T}, B::Blocked, out) where {T}
 end
 
 function __init__()
+    _init_safe_release()
     SF.GPU_BACKEND[] = (; functional = () -> CUDA.functional(), default_budget, pin, apply! = (e, path, src, outs, P, off, h, filter, est) ->
         path == :A ? apply_A!(e, src, outs, P, off, h, filter) : apply_B!(e, src, outs, P, off, h, filter, est), apply_kmul! = apply_kmul!, transform!, fft_blocked = (e, A, tag) -> fft_blocked(e, A, tag), ifft_blocked = (e, B, out) -> ifft_blocked(e, B, out), is_pinned)
 end

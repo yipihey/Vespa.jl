@@ -296,6 +296,23 @@ const KA_FFT_BUDGET = Ref{Float64}(parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB"
 # otherwise the parity path (3 Q^3 complex).  Level 28's 578^3 coarse levels: 13 GB of fields + 25 GB of pruned buffers (an OOM at levelmin 10); levels
 # 26/27 route exactly as in round 3 (their largest resident case, 504^3 at level 27: 9 + 16 GB).
 const KA_FIELDS = Ref(0.0)
+# P18 (the IC-fast "warm-up race"): the chain steps read process-global routing state (KA_FFT_BUDGET, KA_HOST_N, KA_DEVTOT, the lazily-read env switches)
+# and ka_level! WRITES KA_FIELDS (the routing of the level's own solves); the P17 warm-up also flips KA_FFT_BUDGET / KA_HOST_N from its task.  Two tasks
+# stepping DeepDisp chains at the same time would therefore route each other's solves (resident vs parity vs host path: different round-off, or an OOM).
+# Enforced: a chain step on a task while ANOTHER live task owns the sweep is an error.  The owner passes to a new task once the old one has finished
+# (the warm-up task is fetched before the main sweep); `ka_release_owner!()` hands it over explicitly.
+const KA_TASK = Ref{Union{Nothing,Task}}(nothing)
+const KA_TASK_LOCK = ReentrantLock()
+function _ka_owner!()
+    t = current_task()
+    lock(KA_TASK_LOCK) do
+        o = KA_TASK[]
+        (o === nothing || o === t || istaskdone(o)) && (KA_TASK[] = t; return nothing)
+        error("DeepDisp KA: a chain step on task $(objectid(t)) while task $(objectid(o)) (not finished) owns the sweep: concurrent DeepDisp sweeps share " *
+              "process-global routing state (KA_FIELDS, KA_FFT_BUDGET, KA_HOST_N) and are not supported; finish (fetch) the other task or call DeepDisp.ka_release_owner!()")
+    end
+end
+ka_release_owner!() = lock(() -> (KA_TASK[] = nothing; nothing), KA_TASK_LOCK)
 const KA_DEVTOT = Ref{Union{Nothing,Float64}}(nothing)
 _devtot() = (KA_DEVTOT[] === nothing && (KA_DEVTOT[] = parse(Float64, get(ENV, "DEEPDISP_KA_DEV_GIB", "28")) * 2^30); KA_DEVTOT[]::Float64)
 function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
@@ -711,6 +728,7 @@ end
 One `_deep_step` on the device.  `pr` = the parent's KAState (footprint blocks), `lv` = DLevel (host Float64 delta, stored frame), `child` = the next DLevel (layout only) or nothing.
 """
 function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true, sel=nothing)
+    w.backend isa KA.CPU || _ka_owner!()
     be = w.backend; T = w.T
     h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = _pad2(lv.n, 2 * (p ÷ 2)); hc = 2h
     fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
@@ -814,6 +832,7 @@ end
 
 "root (periodic full box): psi, T (filtered), and for order 2 the 3/2-rule S and psi2, all on the device; then the child footprint blocks.  `host = true`: the original `deep_root` through StreamFFT."
 function ka_root!(w::KAWork, r::DLevel, child, L, c; order=2, filter=nothing, ftab=nothing, host=false, sel=nothing)
+    w.backend isa KA.CPU || _ka_owner!()
     if host || ftab === nothing
         sel === nothing || error("ka_root!: the host root path has no cell selection")
         return _ka_root_host!(w, r, child, L, c; order, filter)

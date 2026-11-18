@@ -86,6 +86,34 @@ relerr(a, b) = norm(a .- b) / norm(b)
         end
         @test_throws ErrorException spectral_apply!(StreamFFT.Engine(Float32; path=:A), src, mk(); P, off, h, kmul=(a...) -> nothing)
     end
+    @testset "CUFFT handle release ordered across tasks (IC-fast warm-up race regression)" begin
+        ext = Base.get_extension(StreamFFT, :StreamFFTCUDAExt)
+        n = (160, 160, 160); Random.seed!(9); xh = randn(n...); x = CuArray(xh)
+        ref = Array(plan_rfft(x) * x); CUDA.synchronize()
+        function trial(safe; iters=40)
+            ext.CUFFT_SAFE_RELEASE[] = safe
+            stop = Threads.Atomic{Bool}(false)
+            load = Threads.@spawn begin          # another task: same-key plans executed and dropped while in flight (GC releases the handle)
+                xb = CUDA.rand(Float64, n...); k = 0
+                while !stop[]
+                    p = plan_rfft(xb); Xb = p * xb; p = nothing; Xb = nothing; GC.gc(false); k += 1
+                end
+                CUDA.synchronize(); k
+            end
+            bad = 0
+            for _ in 1:iters
+                X = plan_rfft(x) * x                        # a plan per call: pops whatever handle the cache holds
+                bad += Array(X) != ref; X = nothing; GC.gc(false)
+            end
+            stop[] = true; fetch(load); ext.CUFFT_SAFE_RELEASE[] = true
+            return bad
+        end
+        nbad_unsafe = trial(false)
+        @info "CUFFT handle reuse across tasks: corrupted round trips without the ordered release (CUDA.jl default)" nbad_unsafe
+        r0 = ext.CUFFT_RELEASES[]
+        @test trial(true) == 0
+        @test ext.CUFFT_RELEASES[] > r0                   # the ordered release actually ran
+    end
     @testset "host-memory error" begin
         e = StreamFFT.Engine(Float32; path=:B, host_budget=1000)
         @test_throws ErrorException spectral_apply!(e, randn(Float32, 16, 16, 16), [Out(zeros(Float32, 16, 16, 16))])
