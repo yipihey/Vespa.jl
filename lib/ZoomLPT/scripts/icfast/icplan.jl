@@ -1,0 +1,20 @@
+# IC-fast 4: capacity plans for particle levels 26-29 (ZoomLPT.ic_layout / ic_plan) with the prepare17 layout rules of each level
+# (26: levelmin 9, 6 tiers; 27: 9, 7; 28: 10, 9; 29: the smallest valid tier count at levelmin 10), and the measured per-stage peaks of runs (mem.toml).
+#   julia --project=lib/ZoomLPT/scripts/p10 icplan.jl [level=wd ...]       e.g. 28=/zpool/.../l28m10
+using ZoomLPT, TOML, Printf
+const ZL = ZoomLPT
+runs = Dict(parse(Int, split(a, "=")[1]) => split(a, "=")[2] for a in ARGS)
+rules = Dict(26 => (9, 6), 27 => (9, 7), 28 => (10, 9), 29 => (10, nothing))
+for lev in (26, 27, 28, 29)
+    lmin, J = rules[lev]
+    lay = try
+        haskey(runs, lev) ? ZL.ic_layout_meta(joinpath(runs[lev], "music_noise"); level=lev, n_tiers=J) : ZL.ic_layout(lev; n_tiers=J, levelmin=lmin)
+    catch err
+        println("level $lev: ", sprint(showerror, err)); continue
+    end
+    p = ZL.ic_plan(lay); ZL.print_plan(p)
+    if haskey(runs, lev) && isfile(joinpath(runs[lev], "mem.toml"))
+        m = TOML.parsefile(joinpath(runs[lev], "mem.toml"))
+        println("  measured per-stage peaks (GB, RSS / pinned / device): ", join([@sprintf("%s %.0f/%.0f/%.1f", k, v["rss"], v["pinned"], v["device"]) for (k, v) in sort(collect(m); by=first) if v["rss"] > 5], ", "))
+    end
+end

@@ -2132,6 +2132,7 @@ function _nest_host_chunks(NS::ZL.NestedSetup, ids::Vector{Int}, wvec::Vector{Fl
         @inbounds ch.W[i] = Float32(src.V[e] * wvec[a]); @inbounds ch.wF[i] = Float32(wF[a])
     end
     for ch in chunks, a in (ch.Qh, ch.Ql, ch.A, ch.B, ch.W, ch.wF, ch.C...); CUDA.pin(a); ZL.PINNED_EXTRA[] += sizeof(a); end
+    ZL.DeepDisp.ledger!("table set chunks (Qh, Ql, A, B, C, W, wF Float32)", Float64(sum(sum(sizeof, (ch.Qh, ch.Ql, ch.A, ch.B, ch.W, ch.wF, ch.C...)) for ch in chunks; init=0)); where="pinned")
     return chunks
 end
 _nest_dev(ch) = NestSet(ch.n, CuArray(ch.Qh), CuArray(ch.Ql), CuArray(ch.A), CuArray(ch.B), [CuArray(c) for c in ch.C], CuArray(ch.W), CuArray(ch.wF), CuArray{Float32}(undef, ch.n, 3))

@@ -170,10 +170,10 @@ end
 
 "host gather of the selected cells with the frame subtraction: out[d, e] = Float64(A[d][sel[e]] - T(V[d])) (= the in-core ψ .-= T(V) then `_gather_host`)"
 function _gather_host_ooc(A::Vector{<:Array{T,3}}, sel::AbstractVector{<:Integer}, V) where {T}
-    ne = length(sel); out = Matrix{Float64}(undef, 3, ne); Vt = ntuple(d -> T(V[d]), 3)
+    ne = length(sel); out = Matrix{GATHER32[] ? T : Float64}(undef, 3, ne); Vt = ntuple(d -> T(V[d]), 3)
     Threads.@threads for ch in 1:max(1, cld(ne, 1 << 20))
         lo = (ch - 1) * (1 << 20) + 1; hi = min(ne, ch << 20)
-        @inbounds for e in lo:hi, d in 1:3; out[d, e] = Float64(A[d][sel[e]] - Vt[d]); end
+        @inbounds for e in lo:hi, d in 1:3; out[d, e] = A[d][sel[e]] - Vt[d]; end
     end
     return out
 end
@@ -234,6 +234,8 @@ function ka_level_host!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2
     outs = Any[(ψ[d], 1, d, 0, 1.0) for d in 1:3]
     needT && append!(outs, [(Tf[q], 2, _TPAIRS[q][1], _TPAIRS[q][2], 1.0) for q in 1:6])
     _iso_ooc!(w, outs, lv.δ, p2, h; ftab)
+    ledger_many!("host level psi", ψ); needT && ledger_many!("host level T", Tf)
+    ledger!("OOC engine pinned pool", sum((sizeof(a) for a in values(_ooc_engine(T).pool)); init=0); where="pinned", ev="live")
     B = _dev(w, Bh); BT = _dev(w, BTh); Bh = nothing; BTh = nothing
     _fit_eval_host!(w, ψ, Tf, B, BT, fpn, cs, lv.start, n, hc; D=hdeg, rfit, r1, r2, ac, af)
     _free!(B); _free!(BT)
@@ -243,6 +245,7 @@ function ka_level_host!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2
         S, Sw, sumSw = _S_host(w, Tf, w1, n; wantS=child !== nothing)
         child === nothing && (Tf = nothing; GC.gc(false))          # finest level: T is not needed beyond S
         ψ2 = [Array{T,3}(undef, n...) for _ in 1:3]
+        ledger!("host level Sw", Sw); S === nothing || ledger!("host level S", S); ledger_many!("host level psi2", ψ2)
         _iso_ooc!(w, [(ψ2[d], 1, d, 0, 3 / 14) for d in 1:3], Sw, p2, h; ftab=_NOFILT(w))
         Sw = nothing
         smin = minimum(fpn) / 2; rfit2 = min(rfit, 1 - sring / (2 * smin) - 0.05)
@@ -261,6 +264,7 @@ function ka_level_host!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2
         (out_psi1 ? g(ψ, Vn) : nothing, ψ2 === nothing ? nothing : g(ψ2, V2n))
     end
     ψ = nothing; ψ2 = nothing; GC.gc(true)
+    ledger!("host level fields (psi, T, S, Sw, psi2)", 0.0; ev="free")
     st = KAState(lv.l, lv.start, n, blk[1:5]..., blk[6], pr.V .+ Vn, pr.V2 .+ V2n)
     return st, ψh, ψ2h
 end
@@ -295,6 +299,7 @@ function ka_root_host!(w::KAWork, r::DLevel, child, L, c; order=2, ftab, sel=not
     _ka_release!(w)
     ψ = [Array{T,3}(undef, n...) for _ in 1:3]; Tt = [Array{T,3}(undef, n...) for _ in 1:6]
     _iso_ooc!(w, vcat(Any[(ψ[d], 1, d, 0, 1.0) for d in 1:3], Any[(Tt[q], 2, _TPAIRS[q][1], _TPAIRS[q][2], 1.0) for q in 1:6]), r.δ, 0, h; ftab)
+    ledger_many!("root psi", ψ); ledger_many!("root T", Tt)
     ψ2 = nothing; S = nothing; V2 = zeros(3)
     if order >= 2
         all(==(n[1]), n) || error("ka_root_host!: cubic root grid expected")
@@ -305,6 +310,7 @@ function ka_root_host!(w::KAWork, r::DLevel, child, L, c; order=2, ftab, sel=not
                 U[q] = Array{T,3}(undef, Mg...)
                 StreamFFT.spectral_apply!(eng, Tt[q], [StreamFFT.Out(U[q]; Q=Mg)]; P=n)
             end
+            ledger_many!("root 3/2-rule U", U)
             SM = _S6_host!(Array{T,3}(undef, Mg...), U); U = nothing; GC.gc(false)
             S = Array{T,3}(undef, n...)
             StreamFFT.spectral_apply!(eng, SM, [StreamFFT.Out(S; Q=n)]; P=Mg); SM = nothing
@@ -322,3 +328,18 @@ function ka_root_host!(w::KAWork, r::DLevel, child, L, c; order=2, ftab, sel=not
     ψ = nothing; ψ2 = nothing; GC.gc(true)
     return KAState(r.l, r.start, r.n, blk[1:5]..., blk[6], V, Float64.(V2)), ψh, ψ2h
 end
+
+# ------------------------------------------------------------------------------------------------- IC-fast 4: allocation ledger (measured bytes of the large arrays)
+"ledger of large allocations: (t, tag, name, type, shape, bytes, where = host | pinned | device, ev = alloc | free | live); LEDGER_TAG = the current stage/level/chain"
+const LEDGER = Any[]
+const LEDGER_TAG = Ref("init")
+const LEDGER_ON = Ref(false)
+function ledger!(name, x; where="host", ev="alloc", tag=LEDGER_TAG[])
+    LEDGER_ON[] || return nothing
+    b = x isa Real ? Float64(x) : x isa AbstractArray && isbitstype(eltype(x)) ? Float64(sizeof(x)) : Float64(Base.summarysize(x))
+    ty = x isa AbstractArray ? string(eltype(x)) : x isa Real ? "-" : first(string(nameof(typeof(x))), 30)
+    sh = x isa AbstractArray ? join(size(x), "x") : ""
+    push!(LEDGER, (; t=time(), tag, name, type=ty, shape=sh, bytes=b, where, ev))
+    return nothing
+end
+ledger_many!(name, xs; kw...) = (for (i, x) in enumerate(xs); ledger!("$name[$i]", x; kw...); end)

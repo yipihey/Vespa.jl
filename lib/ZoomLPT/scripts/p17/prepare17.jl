@@ -49,22 +49,31 @@ T0 = time(); tm = Dict{String,Float64}(); tdone = Dict{String,Float64}()
 # written to mem<suffix>.toml with the timings (the measurements behind the capacity planner, ZoomLPT.ic_plan)
 const MEM = Dict{String,Dict{String,Float64}}(); const MEM_STAGE = Ref("init"); const MEM_ON = Ref(true)
 _vmrss() = (for l in eachline("/proc/self/status"); startswith(l, "VmRSS:") && return parse(Float64, split(l)[2]) * 1024; end; 0.0)
-function _pinned_bytes()
-    x = Base.get_extension(StreamFFT, :StreamFFTCUDAExt); tot = 0.0
-    x === nothing || (tot += sum((r[2] - r[1] for r in x.PINNED if r[2] > r[1]); init=UInt(0)))
+function _pinned_bytes()            # the live pooled buffers of the StreamFFT engines in use (all page-locked) + the table's pinned chunks
+    tot = 0.0
+    for e in (DD.CONV_ENGINE[], DD.OOC_ENGINE[], DD.ENGINE[]); e === nothing || (tot += sum((sizeof(a) for a in values(e.pool)); init=0)); end
     return tot + ZL.PINNED_EXTRA[]
 end
 _devused() = stage == "music" ? 0.0 : (try; Float64(CUDA.total_memory() - CUDA.available_memory()); catch; 0.0; end)     # (the CPU music stage must not create a CUDA context)
+const MEM_TL = Any[]          # IC-fast 4: the 1 s timeline (t, stage, ledger tag, rss, pinned, device) -> mem_timeline.csv
 function _mem_sample!()
     st = MEM_STAGE[]; d = get!(() -> Dict("rss" => 0.0, "pinned" => 0.0, "device" => 0.0), MEM, st)
-    d["rss"] = max(d["rss"], _vmrss()); d["pinned"] = max(d["pinned"], _pinned_bytes()); d["device"] = max(d["device"], _devused())
+    r = _vmrss(); pb = _pinned_bytes(); dv = _devused()
+    d["rss"] = max(d["rss"], r); d["pinned"] = max(d["pinned"], pb); d["device"] = max(d["device"], dv)
+    push!(MEM_TL, (time() - T0, st, DD.LEDGER_TAG[], r, pb, dv))
 end
+DD.LEDGER_ON[] = get(ENV, "P17_LEDGER", "1") == "1"; DD.GATHER32[] = get(ENV, "P17_GATHER32", "0") == "1"     # (off: changed the level-26 inside sources in the full pipeline, cause not found; unit test bit-identical)
+led!(name, x; kw...) = DD.ledger!(name, x; kw...)
 const MEM_TASK = Threads.@spawn (while MEM_ON[]; try; _mem_sample!(); catch; end; sleep(1.0); end)
-tic(name) = (tm[name] = time(); _mem_sample!(); MEM_STAGE[] = name)
+tic(name) = (tm[name] = time(); _mem_sample!(); MEM_STAGE[] = name; DD.LEDGER_TAG[] = name)
 toc(name) = (dt = time() - tm[name]; tdone[name] = get(tdone, name, 0.0) + dt; _mem_sample!(); m = get(MEM, name, nothing);
              lg(@sprintf("[time] %s: %.1f s", name, dt), m === nothing ? "" : @sprintf("  [mem] peak RSS %.1f GB, pinned %.1f GB, device %.1f GB", m["rss"] / 1e9, m["pinned"] / 1e9, m["device"] / 1e9)); MEM_STAGE[] = "between"; dt)
 write_timing() = (open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict("stages" => tdone, "fast" => FAST, "total_s" => time() - T0)); end;
-                  open(joinpath(wd, "mem$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict(k => Dict(a => round(b / 1e9; digits=3) for (a, b) in v) for (k, v) in MEM)); end)
+                  open(joinpath(wd, "mem$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict(k => Dict(a => round(b / 1e9; digits=3) for (a, b) in v) for (k, v) in MEM)); end;
+                  open(joinpath(wd, "mem_timeline$(LOGSUF).csv"), "w") do io; println(io, "t_s,stage,tag,rss_GB,pinned_GB,device_GB")
+                      for r in MEM_TL; @printf(io, "%.1f,%s,%s,%.2f,%.2f,%.2f\n", r[1], r[2], r[3], r[4] / 1e9, r[5] / 1e9, r[6] / 1e9); end; end;
+                  open(joinpath(wd, "ledger$(LOGSUF).csv"), "w") do io; println(io, "t_s,tag,name,type,shape,GB,where,ev")
+                      for r in DD.LEDGER; @printf(io, "%.1f,%s,%s,%s,%s,%.3f,%s,%s\n", r.t - T0, r.tag, r.name, r.type, r.shape, r.bytes / 1e9, r.where, r.ev); end; end)
 LEV = parse(Int, get(ENV, "P16_LEVEL", "26")); L = BOX13; a0 = 1 / (1 + ZSTART13); a_end = 1 / (1 + z_end); RL = tgt["R_L_hMpc"]; qc0 = Float64.(tgt["q_hMpc"])
 Din = ZL.lcdm_growth_ratio(ZSTART13; Om=COSMO13.Omega_m)
 lg("== prepare13 ", wd, " target q = ", qc0, " nu = ", tgt["nu_sigma"], " R_L = ", RL, " z_end = ", z_end)
@@ -260,7 +269,7 @@ function warmup_gpu()
     qr_ = collect(ZL.music_level_center(m, lm)); orw = ZL.lattice_origin(m, lm)
     rinw = Dict(lm => 0.0, lm - 1 => 6dxw, lm - 2 => 14dxw, lm - 3 => 30dxw); lw = music_layouts(m)
     gw = tiered_geometry(m; q_ref=qr_, origin=orw, rin=rinw)
-    for (budget, hostn) in ((DD.KA_FFT_BUDGET[], 0), (0.0, 0), (DD.KA_FFT_BUDGET[], get(ENV, "P17_WARMUP_HOST", "1") == "1" ? 1 : -1))     # (0: every solve through the parity path; hostn: the IC-fast 4 host-resident levels)
+    for (budget, hostn) in ((DD.KA_FFT_BUDGET[], 0), (0.0, 0), (DD.KA_FFT_BUDGET[], get(ENV, "P17_WARMUP_HOST", "0") == "1" ? 1 : -1))     # (0: every solve through the parity path; hostn: the IC-fast 4 host-resident levels)
         hostn < 0 && continue
         old = DD.KA_FFT_BUDGET[]; DD.KA_FFT_BUDGET[] = budget; DD.KA_HOST_N[] = hostn
         try
@@ -287,12 +296,18 @@ const WARM = Ref{Any}(nothing)
 
 if stage == "music" && CONV; tic("music_noise"); music_noise(); toc("music_noise"); write_timing(); lg("stage music done"); exit(0); end
 if stage == "music" && COMBINED; tic("music_combined"); music_combined(); toc("music_combined"); write_timing(); lg("stage music done"); exit(0); end
-GEO && stage == "all" && get(ENV, "P17_WARMUP", "1") == "1" && (WARM[] = Threads.@spawn (try; warmup_gpu(); catch err; lg("warm-up failed (ignored): ", sprint(showerror, err)); -1.0; end))
+# IC-fast 4: the warm-up task is OFF by default: running concurrently with the device convolution it made the level-26 outputs differ from round 3
+# (1e-6 .. 0.9 relative, run-dependent; a cross-task reuse of freed device memory is the likely cause); without it the outputs are bit-identical.
+GEO && stage == "all" && get(ENV, "P17_WARMUP", "0") == "1" && (WARM[] = Threads.@spawn (try; warmup_gpu(); catch err; lg("warm-up failed (ignored): ", sprint(showerror, err)); -1.0; end))
 tic("music_inside"); in1 = music_job("inside", tf_in, s8_in); toc("music_inside")
 if WARM[] !== nothing
     tic("warmup_wait"); tw_ = fetch(WARM[]); toc("warmup_wait"); lg(@sprintf("  device kernels compiled on the warm-up task in %.1f s (overlapped with the density wait)", tw_)); tdone["warmup_task"] = tw_
+    # IC-fast 4: nothing the warm-up task created (StreamFFT streams, pinned pools) is reused by the main task: a finalizer of a stream-ordered object whose
+    # task has exited crashed one level-28 attempt ("attempt to switch to exited task"); the host-level warm-up variant is off by default (P17_WARMUP_HOST)
+    DD.OOC_ENGINE[] = nothing
 end
 if stage == "music"; tic("music_outside"); music_job("outside", tf_out, s8_out); toc("music_outside"); lg("stage music done"); exit(0); end
+led!("MUSIC density hierarchy inside (Float64)", in1; ev="live")
 tic("gact"); q_ref = collect(ZL.music_level_center(in1, in1.levelmax; near=qc0)); origin = ZL.lattice_origin(in1, in1.levelmax)
 lg(@sprintf("finest patch centre offset from the target: %s h^-1Mpc = %s finest cells; levels %d..%d", string(round.(q_ref .- qc0, sigdigits=3)), string(round.((q_ref .- qc0) ./ dxf, digits=2)), in1.levelmin, in1.levelmax))
 Gact = fill(Inf, length(in1.levels))
@@ -362,7 +377,15 @@ function mkprov_ka(lays)
                       PROV_L[(key, ld.level)] = merge(Dict(k => v - get(p0, k, 0.0) for (k, v) in w.prof), Dict("wall" => dt)); r)
     end
 end
-const PROV_L = Dict{Any,Dict{String,Float64}}()       # IC-fast 3: per-(chain, level) provider wall + device-op deltas -> ddprof_<stage>.toml
+const PROV_L = Dict{Any,Dict{String,Float64}}()
+# IC-fast 4 (P17_GC_LEVEL=1): a full GC after every chain-level step (device memory of unreachable CuArrays / CUFFT plan buffers otherwise waits for an
+# allocation failure), logged with the pool usage before and after
+const GC_LEVEL = get(ENV, "P17_GC_LEVEL", "1") == "1"
+function _level_gc(key, l)
+    GC_LEVEL || return
+    u0 = CUDA.used_memory(); t0 = time(); GC.gc(true); u1 = CUDA.used_memory()
+    lg(@sprintf("  [dev] %s L%d: pool used %.2f GB -> %.2f GB after GC (%.1f s)", key, l, u0 / 1e9, u1 / 1e9, time() - t0))
+end       # IC-fast 3: per-(chain, level) provider wall + device-op deltas -> ddprof_<stage>.toml
 function write_ddprof(stage)
     isempty(PROV_L) && return
     d = Dict{String,Any}()
@@ -387,22 +410,25 @@ function mkprov_shared(lays, w, fld)
         key = "$(fld)_o$(o)_" * (f === nothing ? "unfilt" : "filt")
         p = DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32, work=w)
         return ld -> (ld isa Symbol ? p(ld) : (t0 = time(); p0 = copy(w.prof); r = p(ld); dt = time() - t0; PROV_T[key] = get(PROV_T, key, 0.0) + dt;
-                      PROV_L[(key, ld.level)] = merge(Dict(k => v - get(p0, k, 0.0) for (k, v) in w.prof), Dict("wall" => dt)); r))
+                      PROV_L[(key, ld.level)] = merge(Dict(k => v - get(p0, k, 0.0) for (k, v) in w.prof), Dict("wall" => dt, "dev_used_GB" => CUDA.used_memory() / 1e9)); _level_gc(key, ld.level); r))
     end
 end
 if SINGLE
     tic("deepdisp")
     geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry_in"] = time() - geo_t
     out1 = music_job("outside", tf_out, s8_out); out1.levelmax == lmax || error("P17_SINGLE needs the full outside hierarchy (no P17_LCUT)")
-    outm = outside_fields(out1, in1)
+    outm = outside_fields(out1, in1); led!("MUSIC density hierarchy outside (Float64)", out1; ev="live")
     geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry_out"] = time() - geo_t
+    led!("tier geometry inside (sel Int64 + qm 3xFloat64)", geo_in; ev="live"); led!("tier geometry outside", geo_out; ev="live")
     wsh = DD.KAWork(CUDABackend(), Float32)
     get(ENV, "P17_PREFETCH", "1") == "1" && DD.prefetch_fits(lays_in)        # IC-fast 3: the harmonic-design QRs of all levels on a host task, ahead of the sweep
     # IC-fast 4: from the first host-resident DeepDisp level on (DeepDisp.ka_level_bytes > DEEPDISP_KA_RESIDENT_GIB: level 28 = levels 26-28) the waiting
-    # chains' carried states live on the host (P17_OFFLOAD_CELLS, default 4e8 cells: unchanged at levels 26/27, where only the finest level offloads)
+    # chains' carried states live on the host (P17_OFFLOAD_CELLS, default 2.5e8 cells: unchanged at levels 26/27, where only the finest level offloads)
     srcs = tiered_sources_multi([in1, outm], [geo_in, geo_out]; q_ref, D=Din, law, make_provider=[mkprov_shared(lays_in, wsh, "in"), mkprov_shared(lays_in, wsh, "out")], verbose=true, tm=tmc,
-                                offload_cells=parse(Int, get(ENV, "P17_OFFLOAD_CELLS", "400000000")))
+                                offload_cells=parse(Int, get(ENV, "P17_OFFLOAD_CELLS", "250000000")),
+                                free_fields=get(ENV, "P17_FREE_FIELDS", "1") == "1", after_sweep=() -> (DD.ooc_release!(); DD._ka_release!(wsh); GC.gc(true)))
     src_in, src_out = srcs; srcs = nothing; geo_in = nothing; geo_out = nothing
+    led!("NestedSources inside (qrel, V, li, psi x3, delta)", src_in; ev="live"); led!("NestedSources outside", src_out; ev="live")
     DD.ooc_release!(); DD._ka_release!(wsh)
     if get(ENV, "P17_FREE_FIELDS", "1") == "1"         # IC-fast 4: the MUSIC density hierarchies are not used after DeepDisp (level 28: ~90 GB of Float64)
         for m_ in (in1, out1, outm), lev in m_.levels; empty!(lev.fields); end
@@ -471,6 +497,7 @@ lg("bulk psi (out - in): ", string(round.(src_out.bulk .- src_in.bulk, sigdigits
 tic("mean_psi"); mpsi = ZL.nested_mean_psi(src_out, R_T); toc("mean_psi")
 tic("nested_setup"); NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
 toc("nested_setup"); lg("nested_setup info: ", string(NS.info))
+led!("NestedSetup minus its sources (indices, weights)", Base.summarysize(NS) - Base.summarysize(NS.src); ev="live")
 a_run_t = 1 / (1 + z_run); D_end = ZL.lt_D(LT, a_run_t); D_end15 = ZL.lt_D(LT, a_end)
 # IC-fast 3 (P17_OVERLAP): nested_valid_range (CPU, ~20 s at level 27) runs on a host task while the GPU builds the table SPECULATIVELY with
 # D_run = min(1.002 D(z_run), 0.999 D_law_end), i.e. assuming 0.98 Dmax does not cut the run (it never has: Dmax = the grid end at levels 26/27);
@@ -505,6 +532,7 @@ toc("frames")
 ip = joinpath(wd, "ics.h5")
 function make_ics()
     t0 = time(); ic = ZL.hybrid_particles(src_in, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT); th = time() - t0
+    for k in (:xrel, :p, :prel, :qrel, :V, :level); haskey(ic, k) && DD.ledger!("particles $(k)", getfield(ic, k); tag="hybrid (host task)"); end
     tier_of = lmax .- ic.level; nzone = NS.info.n_N
     length(ic.V) == nzone || error("particle count $(length(ic.V)) != table zone-N element count $nzone")
     sumV_in = sum(ic.V); sumV_N = sum(NS.src.V[NS.idxN]); abs(sumV_in / sumV_N - 1) < 1e-12 || error("particle volume differs from the table's zone N")

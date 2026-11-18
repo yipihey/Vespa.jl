@@ -14,8 +14,11 @@ N=${P17_NOISE:?set P17_NOISE}; S=${P17_MUSIC_SMALL:-$D/prep_fast2/music_inside}
 [ -e $W/music_noise ] || ln -s $N $W/music_noise
 for f in music.conf music.conf_log.txt input_powerspec.txt; do cp $S/$f $W/music_inside/; done
 nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && { echo "GPU busy"; exit 1; }
+# IC-fast 4: memory policy of the GPU stage.  --preferred=6 at level 28 (~0.8 TB) fills node 6 and its neighbours and the kernel's per-node reclaim then
+# SWAPPED 474 GB of the process out while 1.2 TB was free (swap-in at 0.19 GB/s): interleave over all nodes from level 28 on (CPU binding unchanged).
+GPUMEM=${P17_GPU_MEMPOLICY:---preferred=6}; [ $LEV -ge 28 ] && GPUMEM=${P17_GPU_MEMPOLICY:---interleave=all}
 T0=$(date +%s.%N)
-JULIA_CUDA_HARD_MEMORY_LIMIT=${P17_PREP_GIB:-44}GiB P13_STAGE=all numactl --cpunodebind=6 --preferred=6 /usr/bin/time -v $HOME/.juliaup/bin/julia -t 16 --project=../p10 prepare17.jl $W $TGT > $W/stage_gpu.out 2>&1
+JULIA_CUDA_HARD_MEMORY_LIMIT=${P17_PREP_GIB:-44}GiB P13_STAGE=all numactl --cpunodebind=6 $GPUMEM /usr/bin/time -v $HOME/.juliaup/bin/julia -t 16 --project=../p10 prepare17.jl $W $TGT > $W/stage_gpu.out 2>&1
 echo "===== EXIT $? =====" >> $W/stage_gpu.out
 T1=$(date +%s.%N); echo "wall $(echo "$T1 - $T0" | bc) s" > $W/wall.txt
 grep -q "PREP DONE" $W/driver.log && echo PREP_DONE > $W/prep.done

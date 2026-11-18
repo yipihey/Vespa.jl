@@ -212,6 +212,8 @@ end
 end
 
 _launch!(kern, be, ndr, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
+# IC-fast 4: GATHER32 = gathered blocks in the field precision (Float32 on the device; the Float64 conversion happens in the assembly, values identical); prepare17 sets it
+const GATHER32 = Ref(false)
 # IC-fast 2: gather the selected cells (linear indices `sel` into the n^3 grid) of a (n..., 3) field into a 3 x ne block, so only the tier cells leave the device
 @kernel function _gather3_k!(out, @Const(A), @Const(sel), N::Int)
     e = @index(Global, Linear)
@@ -224,7 +226,7 @@ end
 function _gather_host(w, A, sel)
     ne = length(sel); out = KA.allocate(w.backend, eltype(A), 3, ne)
     ne > 0 && _launch!(_gather3_k!, w.backend, ne, out, A, sel, prod(size(A)[1:3]))
-    h = Array{Float64}(Array(out)); _free!(out); return h
+    h = GATHER32[] ? Array(out) : Array{Float64}(Array(out)); _free!(out); return h     # (IC-fast 4: GATHER32 keeps the field precision: the same values, half the bytes)
 end
 _download(w, A, sel) = sel === nothing ? Array{Float64}(Array(A)) : _gather_host(w, A, sel)
 
@@ -290,9 +292,15 @@ _fk(ftab) = length(ftab) >= 7 ? ftab[7] : nothing
 _iso_bytes(T, P) = (sizeof(T) * prod(P) + 3 * 2 * sizeof(T) * (P[1] ÷ 2 + 1) * P[2] * P[3])
 "device byte budget for one resident padded solve (env DEEPDISP_KA_FFT_GIB, default 24); larger grids go through the StreamFFT engine (out-of-core Path B)"
 const KA_FFT_BUDGET = Ref{Float64}(parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB", "24")) * 2^30)
+# IC-fast 4: the resident (pruned) solve also has to fit NEXT TO the level's fields: KA_FIELDS[] (set by ka_level!) + its buffers <= DEEPDISP_KA_DEV_GIB (28; room for the waiting chains' states and CUFFT work areas);
+# otherwise the parity path (3 Q^3 complex).  Level 28's 578^3 coarse levels: 13 GB of fields + 25 GB of pruned buffers (an OOM at levelmin 10); levels
+# 26/27 route exactly as in round 3 (their largest resident case, 504^3 at level 27: 9 + 16 GB).
+const KA_FIELDS = Ref(0.0)
+const KA_DEVTOT = Ref{Union{Nothing,Float64}}(nothing)
+_devtot() = (KA_DEVTOT[] === nothing && (KA_DEVTOT[] = parse(Float64, get(ENV, "DEEPDISP_KA_DEV_GIB", "28")) * 2^30); KA_DEVTOT[]::Float64)
 function _iso_ka!(w::KAWork, outs, src, pad::Int, h::Float64; win=nothing, ftab)
     be = w.backend; n = size(src); P = n .+ 2pad
-    if !(be isa KA.CPU) && _iso_bytes(w.T, P) > KA_FFT_BUDGET[]
+    if !(be isa KA.CPU) && (_iso_bytes(w.T, P) > KA_FFT_BUDGET[] || _iso_bytes(w.T, P) + KA_FIELDS[] > _devtot())
         _parity() && all(iseven, P) && return @kprof w "iso_par" _iso_par!(w, outs, src, pad, h; win, ftab)
         return @kprof w "iso_host" _iso_host!(w, outs, src, pad, h; win, filter=ftab[6])
     end
@@ -708,6 +716,7 @@ function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, fta
     fpn = ntuple(d -> lv.n[d] ÷ 2, 3); cs = ntuple(d -> lv.start[d] ÷ 2, 3)
     needT = order >= 2 || child !== nothing
     n = lv.n
+    KA_FIELDS[] = ka_level_bytes(n, order, child !== nothing; T) - 6 * sizeof(T) * prod(Float64.(n))      # (the estimate without its solve buffers)
     δ = @kprof w "upload" _devT(w, lv.δ)
     sumδ = sum(lv.δ)
     # iso solves: coarse (footprint data -> B = parent - iso_c) and fine (written straight into the level fields)
@@ -755,6 +764,7 @@ function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, fta
     ψh, ψ2h = @kprof w "download" (out_psi1 ? _download(w, ψ, sel) : nothing, ψ2 === nothing ? nothing : _download(w, ψ2, sel))
     for a in (ψ, Tf, ψ2, S); _free!(a); end
     st = KAState(lv.l, lv.start, n, blk[1:5]..., blk[6], pr.V .+ Vn, pr.V2 .+ V2n)
+    KA_FIELDS[] = 0.0
     return st, ψh, ψ2h
 end
 const _NOFILT_C = Dict{Any,Any}()

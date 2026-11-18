@@ -133,7 +133,11 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     lvl_fields = isempty(ih) ? 0.0 : 4.0 * 11 * Nh + 8 * Nh          # the host level's Float32 fields (psi 3, T 6, S, Sw) + the delta / D copy
     pin_dd = isempty(ih) ? 0.0 : maximum(i -> (P = 2n[i]; 8.0 * (P ÷ 2 + 1) * P * n[i] * (1 + min(3, floor(Int, ooc_host_group / (8.0 * (P ÷ 2 + 1) * P * n[i]))))), ih)
     h_dd = cal["h_deepdisp"] * (fields + geo + blocks + lvl_fields) + base
-    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) : 0.0, 2:nl), isempty(ih) ? 0.0 : ooc_engine + 4.0 * 12 / 8 * Nh)
+    # host levels: the engine budget during the fine solves (the footprint blocks wait on the host), the coarse-footprint solves before them
+    # (parent state 14 (n/2)^3 Float32 + the parity buffers 3 Q^3 complex, Q = n/2)
+    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))
+    ddmode[1] = DeepDisp.ka_root_bytes((n[1], n[1], n[1]), 2) > resident_budget ? "host" : "in-core"
+    ddmode[1] == "host" && pushfirst!(ih, 1)
     w_dd = sum(i -> (ddmode[i] == "host" ? cal["t_dd_host"] : cal["t_dd_core"]) * N[i] * (12 + 3 + 3), 2:nl)      # outputs per level: order-2 9 + 3, order-1 3 (x2 fields / 2)
     push!(st, (; stage="deepdisp", mode=isempty(ih) ? "all levels in-core" : "levels $(lay.levelmin .+ ih .- 1) host-resident (Path B + z-slabs), rest in-core",
                chunk=isempty(ih) ? "-" : "pencil c = $(DeepDisp_pencil(ooc_engine, 2n[end], 4)), z-slab $(max(1, floor(Int, 4 * 2^30 / (28 * n[end]^2))))",
