@@ -22,6 +22,9 @@ module ZoomLPT
 using LinearAlgebra, Printf, Random, Statistics
 using FFTW, HDF5, SHA
 
+"IC-fast 4: bytes page-locked outside StreamFFT's pools (the streamed table's host chunks); read by the prepare17 memory sampler"
+const PINNED_EXTRA = Ref(0.0)
+
 # WP-A
 include("multipoles.jl")
 include("timetable.jl")
@@ -43,6 +46,7 @@ include("peakpatch.jl")
 include("twofluid.jl")
 # P5 (ADR-0008): end-to-end deep-zoom driver core
 include("deepzoom.jl")
+include("icplan.jl")
 # WP-E (zoom driver, oracle control, T1)
 include("zoom.jl")
 # P10 (ADR-0008): GPU periodic parent PM, in-core or chunked from pinned host memory
