@@ -643,6 +643,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     pss = wins === nothing ? nothing : ss.shared[:pss]
     pss === nothing || _st_wait_other!(eng, pss.eng)
     plev0 = ss.proxy.levels[ss.l]
+    h0_ = ss.stats[:h2d]; d0_ = ss.stats[:d2h]
     _st_pass_begin!(eng)
     k = 0
     for ch in ss.chunks
@@ -727,6 +728,10 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     end
     _st_pass_end!(eng)
     ss.stats[:passes] += 1
+    # S8: bytes per pass tag (the cost model's per-pass inventory is checked against these)
+    th = Symbol(tag, :_h2d); td = Symbol(tag, :_d2h)
+    ss.stats[th] = get(ss.stats, th, 0.0) + ss.stats[:h2d] - h0_; ss.stats[td] = get(ss.stats, td, 0.0) + ss.stats[:d2h] - d0_
+    ss.stats[Symbol(tag, :_n)] = get(ss.stats, Symbol(tag, :_n), 0.0) + 1
     (isempty(stores) && xd2h === nothing) || (ss.shared[:version] = ss.shared[:version]::Int + 1)
     _toc(lev_be, tag, ss.l, _t)
     ss.poison && _st_check_poison(ss)

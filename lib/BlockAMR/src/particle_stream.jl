@@ -79,7 +79,7 @@ must fill completely (poisoned in the residency-debug mode).
 function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_pass, rng::UnitRange{Int} = 1:st.n,
                    nested::Bool = false, wait_last::Bool = true)
     eng = ps.eng; K = ps.K; be = ps.be
-    _t = _tic(be)
+    _t = nested ? 0.0 : _tic(be)                 # (a nested pass is timed by its grid pass: no synchronisation inside)
     keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores)))
     # tile buffers are created BEFORE the pass begins: their zero fill runs on the compute stream, which the copy
     # streams only wait for at `_st_pass_begin!` (a buffer born inside the pass raced its own first H2D)
@@ -128,7 +128,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     end
     _st_pass_end!(eng)
     ps.stats[:passes] += 1
-    _toc(be, tag, 0, _t)
+    nested || _toc(be, tag, 0, _t)
     (ps.poison && !nested) && _ps_check_poison(ps)
     return nothing
 end
