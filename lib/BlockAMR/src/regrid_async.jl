@@ -71,18 +71,19 @@ function _host_tables(hier, lev, plev, l::Int, cache::Bool, lmaxp::Int)
             r
         end
     end
-    sib = sp(() -> build_sibling_jobs(lev), :sib)
-    sibf = sp(() -> build_sibling_face_jobs(lev), :sibf)
+    pl = _poolless(lev)                                   # ADR-0009 S8: chunk tables only (stream_level! builds them)
+    sib = pl ? _nothing_task() : sp(() -> build_sibling_jobs(lev), :sib)
+    sibf = pl ? _nothing_task() : sp(() -> build_sibling_face_jobs(lev), :sibf)
     geom = sp(() -> _block_geometry_host(lev), :geom)
-    hasp = plev !== nothing
+    hasp = plev !== nothing && !pl
     pro = hasp ? sp(() -> build_prolong_jobs(lev, plev), :pro) : _nothing_task()
     res = hasp ? sp(() -> build_restrict_jobs(lev, plev), :res) : _nothing_task()
     proint = (hasp && cache) ? sp(() -> build_prolong_jobs(lev, plev; interior = true), :proint) : _nothing_task()
     dminj = (hasp && cache) ? sp(() -> _dminj_host(lev), :dminj) : _nothing_task()
-    pk = (l <= lmaxp && !isempty(lev.live)) ? sp(() -> _block_lookup_host(hier, l), :pk) : _nothing_task()
+    pk = (l <= lmaxp && !isempty(lev.live) && !pl) ? sp(() -> _block_lookup_host(hier, l), :pk) : _nothing_task()
     sparse = mgsolver() === :sparse
     mgd = (l >= 1 && !isempty(lev.live) && !sparse) ? sp(() -> _mgd_clusters_host(lev), :mgd) : _nothing_task()
-    bsmg = (l >= 1 && !isempty(lev.live) && sparse) ? sp(() -> _bsmg_host(lev), :bsmg) : _nothing_task()
+    bsmg = (l >= 1 && !isempty(lev.live) && sparse && !pl) ? sp(() -> _bsmg_host(lev), :bsmg) : _nothing_task()
     return (; sib, sibf, geom, pro, res, proint, dminj, pk, mgd, bsmg)
 end
 
@@ -115,8 +116,8 @@ function _ensure_tables!(hier::AMRHierarchy, l::Int)
     r = map(fetch, t)                    # CPU-thread waits, not device waits
     delete!(lev.tabs, :_pending)
     be = lev.be
-    lev.tabs[:sib]  = to_device_table(be, r.sib)
-    lev.tabs[:sibf] = to_device_table(be, r.sibf)
+    r.sib === nothing || (lev.tabs[:sib]  = to_device_table(be, r.sib))
+    r.sibf === nothing || (lev.tabs[:sibf] = to_device_table(be, r.sibf))
     lev.tabs[:gi0] = to_device(be, r.geom[1], Int32)
     lev.tabs[:gfr] = to_device(be, r.geom[2], Float32)
     if r.pro !== nothing

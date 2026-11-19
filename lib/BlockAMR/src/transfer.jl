@@ -402,6 +402,10 @@ end
     end
 end
 
+# ADR-0009 S8: a level whose data lives in pinned host memory (born pool-less and not yet streamed, streamed, or streamed
+# in the middle of a regrid): its level-wide device job tables are never used (the chunk Levels carry their own).
+_poolless(lev) = (haskey(lev.tabs, :deferred) && isempty(lev.phi)) || haskey(lev.tabs, :stream) || haskey(lev.tabs, :st_regrid)
+
 "Interleave the low 21 bits of the block-lattice coords (locality sort key)."
 function _morton(m::BlockMeta, B::Int)
     k = ntuple(d -> UInt64(m.origin[d] ÷ UInt128(B)) & 0x1fffff, 3)
@@ -445,8 +449,10 @@ function build_level_tables!(hier::AMRHierarchy, l::Int)
     # slots don't move, so spatially-adjacent launch order scatters pool
     # accesses that allocation order kept contiguous.  _morton stays for the
     # future slot-COMPACTION pass (physically reordering block data at regrid).
-    lev.tabs[:sib]  = to_device_table(lev.be, build_sibling_jobs(lev))
-    lev.tabs[:sibf] = to_device_table(lev.be, build_sibling_face_jobs(lev))
+    pl = _poolless(lev)          # ADR-0009 S8: a pool-less level (deferred / streamed) runs on its chunk tables only
+    pl || (lev.tabs[:sib]  = to_device_table(lev.be, build_sibling_jobs(lev)))
+    pl || (lev.tabs[:sibf] = to_device_table(lev.be, build_sibling_face_jobs(lev)))
+    pl && (delete!(lev.tabs, :sib); delete!(lev.tabs, :sibf); delete!(lev.tabs, :pro); delete!(lev.tabs, :res))
     sync_block_geometry!(lev)
     delete!(lev.tabs, :pkey); delete!(lev.tabs, :pslot)   # particle lookup: lazy rebuild
     delete!(lev.tabs, :proint)                            # MG interior-prolong: lazy rebuild
@@ -459,7 +465,7 @@ function build_level_tables!(hier::AMRHierarchy, l::Int)
     delete!(lev.tabs, :bsmg_host)
     delete!(lev.tabs, :covmask)                           # leaf-chem coverage mask: topology-keyed
     l >= 1 && delete!(hier.levels[l].tabs, :covmask)      # parent's mask depends on THIS level
-    if l >= 1
+    if l >= 1 && !pl
         plev = hier.levels[l]
         lev.tabs[:pro] = to_device_table(lev.be, build_prolong_jobs(lev, plev))
         lev.tabs[:res] = to_device_table(lev.be, build_restrict_jobs(lev, plev))
