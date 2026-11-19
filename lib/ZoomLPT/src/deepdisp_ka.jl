@@ -292,6 +292,10 @@ _fk(ftab) = length(ftab) >= 7 ? ftab[7] : nothing
 _iso_bytes(T, P) = (sizeof(T) * prod(P) + 3 * 2 * sizeof(T) * (P[1] ÷ 2 + 1) * P[2] * P[3])
 "device byte budget for one resident padded solve (env DEEPDISP_KA_FFT_GIB, default 24); larger grids go through the StreamFFT engine (out-of-core Path B)"
 const KA_FFT_BUDGET = Ref{Float64}(parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB", "24")) * 2^30)
+# P18 fix: the initializer above runs at PRECOMPILE time, so `DEEPDISP_KA_FFT_GIB` set for a run was silently ignored (the budget baked into the cache);
+# re-read it when the module is loaded.  (Found when the 8-tier level-28 layout's level-27 coarse-footprint solve, 20.96 GiB at P = 1120, stayed on the
+# resident pruned path and its cuFFT plans' work areas — outside the pool — no longer fit the card: CUFFT_INTERNAL_ERROR at plan creation.)
+__init__() = (KA_FFT_BUDGET[] = parse(Float64, get(ENV, "DEEPDISP_KA_FFT_GIB", "24")) * 2^30; nothing)
 # IC-fast 4: the resident (pruned) solve also has to fit NEXT TO the level's fields: KA_FIELDS[] (set by ka_level!) + its buffers <= DEEPDISP_KA_DEV_GIB (28; room for the waiting chains' states and CUFFT work areas);
 # otherwise the parity path (3 Q^3 complex).  Level 28's 578^3 coarse levels: 13 GB of fields + 25 GB of pruned buffers (an OOM at levelmin 10); levels
 # 26/27 route exactly as in round 3 (their largest resident case, 504^3 at level 27: 9 + 16 GB).
