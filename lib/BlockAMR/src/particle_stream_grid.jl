@@ -45,6 +45,8 @@ mutable struct PSGrid
     bounds :: Vector{UInt64}
     bounds_d :: Any
     lay    :: Dict{Tuple{Int,Int},Tuple{Int,Int}}    # (l, chunk) -> bucket bound indices (ilo, ihi): buckets ilo … ihi − 1
+    cid_d  :: Any                          # device Int32 (m + 1) × nlev: the chunk of every bucket on every streamed level (0 = none)
+    nlev   :: Int
     sorts  :: IdDict{Any,PSGSort}
     cum_d  :: Any                          # device copy of the main store's cum (Int64)
     ids    :: Union{Nothing,Vector{Int32}} # main store: slot -> original index
@@ -106,9 +108,13 @@ function _psg_layout!(g::PSGrid, hier::AMRHierarchy)
     g.Lk = Lk; g.B = B; g.N = Float32(hier.nbase[1] * exp2(Lk))
     g.bounds = bnd; g.bounds_d = to_device(hier.be, bnd, UInt64)
     empty!(g.lay)
+    m = length(bnd); cid = zeros(Int32, m + 1, length(sl))
     for (l, c, klo, khi) in ent
-        g.lay[(l, c)] = (searchsortedfirst(bnd, klo), searchsortedfirst(bnd, khi))
+        ilo, ihi = searchsortedfirst(bnd, klo), searchsortedfirst(bnd, khi)
+        g.lay[(l, c)] = (ilo, ihi)
+        cid[(ilo:ihi-1) .+ 1, findfirst(==(l), sl)] .= Int32(c)          # bucket b ↦ row b + 1
     end
+    g.cid_d = to_device(hier.be, vec(cid), Int32); g.nlev = length(sl)
     return true
 end
 
@@ -129,7 +135,7 @@ function _psg_get!(ps::PStream, hier::AMRHierarchy)
                            :done => device_zeros(be, UInt8, (cap,)), :gst => device_zeros(be, UInt32, (cap,)))
     for k in (:px, :py, :pz, :mass, :mtmp, :ax, :ay, :az); ovf[k] = device_zeros(be, Float32, (cap,)); end
     haskey(ps.main.host, :gst) || (ps.main.host[:gst] = _st_host_alloc(be, UInt32, n))
-    g = PSGrid(-1, hier.B, 0.0f0, UInt64[], nothing, Dict{Tuple{Int,Int},Tuple{Int,Int}}(), IdDict{Any,PSGSort}(), nothing,
+    g = PSGrid(-1, hier.B, 0.0f0, UInt64[], nothing, Dict{Tuple{Int,Int},Tuple{Int,Int}}(), nothing, 0, IdDict{Any,PSGSort}(), nothing,
                nothing, nothing, ovf, cap, 0, false, Dict{Symbol,Any}(), UInt32(0), device_zeros(be, UInt8, (ps.tile,)), false,
                Dict{Symbol,Float64}(:sorts => 0, :sort_s => 0, :sorted => 0, :ovf_max => 0, :refresh => 0))
     _PSGRID[ps] = g
@@ -180,14 +186,30 @@ function _psg_dest!(dest::Vector{Int32}, bk::Vector{Int32}, start::Matrix{Int}, 
     return nothing
 end
 
-"Permute every class of store `st` by `dest` (slot i → slot dest[i]), in place (pinned arrays kept)."
-function _psg_permute!(st::PStore, dest::Vector{Int32})
+"""
+Permute every class of store `st` by `dest` (slot i → slot dest[i]).  With a pinned SPARE per class (`BAM_PSG_DBUF=1`,
+default: one extra pinned copy of the store, allocated at the first sort) the scatter writes the spare and the two swap
+(one pass over memory); otherwise through a temporary and a copy back into the same pinned array.
+"""
+const _PSG_SPARE = IdDict{Any,Dict{Symbol,Any}}()
+function _psg_permute!(st::PStore, dest::Vector{Int32}; be = nothing)
     n = st.n; tmps = Dict{DataType,Any}()
-    for (k, h) in st.host
+    dbuf = be !== nothing && get(ENV, "BAM_PSG_DBUF", "1") == "1"
+    sp = dbuf ? get!(() -> Dict{Symbol,Any}(), _PSG_SPARE, st) : nothing
+    for k in collect(keys(st.host))
+        h = st.host[k]
         length(h) >= n || continue
-        T = eltype(h); tmp = get!(() -> Vector{T}(undef, n), tmps, T)
-        _psg_scatter!(tmp, h, dest, n)
-        _psg_tcopy!(view(h, 1:n), tmp)
+        T = eltype(h)
+        if dbuf
+            o = get(sp, k, nothing)
+            (o === nothing || length(o) != length(h)) && (o = _st_host_alloc(be, T, length(h)))
+            _psg_scatter!(o, h, dest, n)
+            st.host[k] = o; sp[k] = h                     # swap: the old array is the next spare
+        else
+            tmp = get!(() -> Vector{T}(undef, n), tmps, T)
+            _psg_scatter!(tmp, h, dest, n)
+            _psg_tcopy!(view(h, 1:n), tmp)
+        end
     end
     return nothing
 end
@@ -218,7 +240,7 @@ function _psg_sort!(ps::PStream, st::PStore, g::PSGrid)
     bk = nothing
     ident = true
     @inbounds for i in 1:n; dest[i] == i || (ident = false; break); end
-    ident || _psg_permute!(st, dest)
+    ident || _psg_permute!(st, dest; be = ps.be)
     if st === ps.main
         if !ident
             old = g.ids === nothing ? Int32.(1:n) : g.ids
@@ -241,7 +263,7 @@ function _psg_unsort!(ps::PStream)
     g = _psg(ps)
     (g === nothing || g.ids === nothing) && return nothing
     _ps_flush!(ps); _ps_sync!(ps)
-    _psg_permute!(ps.main, g.ids)
+    _psg_permute!(ps.main, g.ids; be = ps.be)
     g.ids = nothing; g.inv = nothing
     delete!(g.sorts, ps.main); g.novf = 0; g.ovf_ok = false; empty!(g.ovfm)
     _psg_regroup!(ps, g)
@@ -303,14 +325,25 @@ function _psg_ensure!(ps::PStream, st::PStore, hier::AMRHierarchy)
 end
 
 # ── overflow: the misplaced particles (device) ───────────────────────────────────────────────────────────────────────
+# a particle is MISPLACED when, on some streamed level, its key lies in a chunk other than the chunk whose range holds
+# its slot (moves inside a chunk, or into the gaps between a level's chunks — no block there — are harmless)
 @kernel function _psg_misplace_k!(cnt, oidx, opx, opy, opz, om, @Const(px), @Const(py), @Const(pz), @Const(m), @Const(bnd),
-                                  nbd::Int32, @Const(cum), ncum::Int32, s0::Int64, N::Float32, B::Int32, cap::Int32)
+                                  nbd::Int32, @Const(cum), ncum::Int32, @Const(cid), nlev::Int32, s0::Int64, N::Float32,
+                                  B::Int32, cap::Int32)
     p = @index(Global)
     @inbounds begin
         b = _psg_ssl(bnd, nbd, _psg_key(px[p], py[p], pz[p], N, B))
         s = s0 + Int64(p) - Int64(2)                      # 0-based global slot (s0 = the tile's first 1-based slot)
         h = _psg_ssl(cum, ncum, s) - Int32(1)             # the slot's home bucket
+        bad = false
         if b != h
+            nr = nbd + Int32(1)
+            for lv in Int32(0):nlev-Int32(1)
+                cb = cid[lv * nr + b + Int32(1)]; chm = cid[lv * nr + h + Int32(1)]
+                (cb != Int32(0) && cb != chm) && (bad = true)
+            end
+        end
+        if bad
             i = KA.@atomic cnt[1] += Int32(1)
             if i <= cap
                 oidx[i] = Int32(s + 1); opx[i] = px[p]; opy[i] = py[p]; opz[i] = pz[p]; om[i] = m[p]
@@ -322,7 +355,7 @@ end
 function _psg_misplace!(ps::PStream, g::PSGrid, t, r)
     o = g.ovf
     _psg_misplace_k!(ps.be)(o[:cnt], o[:idx], o[:px], o[:py], o[:pz], o[:mass], t[:px], t[:py], t[:pz], t[:mass], g.bounds_d,
-                            Int32(length(g.bounds)), g.cum_d, Int32(length(g.cum_d)), Int64(first(r)), g.N, Int32(g.B),
+                            Int32(length(g.bounds)), g.cum_d, Int32(length(g.cum_d)), g.cid_d, Int32(g.nlev), Int64(first(r)), g.N, Int32(g.B),
                             Int32(g.cap); ndrange = length(r))
     return nothing
 end
