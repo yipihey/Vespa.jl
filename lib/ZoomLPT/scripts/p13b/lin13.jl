@@ -47,14 +47,17 @@ function write_tfs13(wd, lt; levelmin, L=16384.0, Om=0.3099, As=2.1064e-9, ns=0.
     Din = ZoomLPT.lcdm_growth_ratio(200.0; Om)
     ΔR(k) = As * (k * h / 0.05)^(ns - 1); Wt(x) = x < 1e-3 ? 1.0 : 3 * (sin(x) - x * cos(x)) / x^3
     sig_of(T) = sqrt(sum(0.5 * (ΔR(kt[i]) * T[i]^2 * Wt(8kt[i])^2 + ΔR(kt[i+1]) * T[i+1]^2 * Wt(8kt[i+1])^2) * log(kt[i+1] / kt[i]) for i in 1:length(kt)-1))
-    kc = 0.5 * π * 2^levelmin / L; Tout = max.(Tt .* exp.(-(kt ./ kc) .^ 6), 1e-30 .* Tt)
+    kc = 0.5 * π * 2^levelmin / L
+    kcenv = get(ENV, "P13_KC", ""); kctag = ""     # kc convergence test: P13_KC = k_c in h/Mpc, or "none" (no filter)
+    if kcenv != ""; kc = lowercase(kcenv) == "none" ? Inf : parse(Float64, kcenv); kctag = "_kc" * (isinf(kc) ? "none" : string(kc)); end
+    Tout = isinf(kc) ? copy(Tt) : max.(Tt .* exp.(-(kt ./ kc) .^ 6), 1e-30 .* Tt)
     function wtf(path, T, label)
         open(path, "w") do io
             println(io, "# P13b $label: CLASS delta_m(k, z=200), camb_file columns (T/k^2 in cols 2,3,7)")
             for i in eachindex(kt); @printf(io, "%.12e %.12e %.12e 1 1 1 %.12e 1 1 1 1 1 1\n", kt[i], T[i] / kt[i]^2, T[i] / kt[i]^2, T[i] / kt[i]^2); end
         end
     end
-    tf_in = joinpath(wd, "tf_inside.txt"); tf_out = joinpath(wd, "tf_outside_L$(levelmin).txt"); wtf(tf_in, Tt, "inside"); wtf(tf_out, Tout, "outside x exp(-(k/kc)^6), kc=$kc")
+    tf_in = joinpath(wd, "tf_inside.txt"); tf_out = joinpath(wd, "tf_outside_L$(levelmin)$(kctag).txt"); wtf(tf_in, Tt, "inside"); wtf(tf_out, Tout, "outside x exp(-(k/kc)^6), kc=$kc")
     sigA = sig_of(Tt)
     return (; tf_in, s8_in=sigA / Din, tf_out, s8_out=sig_of(Tout) / Din, kc, Din, sigA)
 end
