@@ -216,7 +216,7 @@ function _lattice_hole!(hz, lat::LatticeHole, tiers, D, off)
         h2 = (parts = lat.qparts, N = hz.N, rho = lat.tmp, rhoext = lat.tmp2, bad = hz.bad)
         _tier_deposit!(h2, tiers)
     else
-        deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, hz.bad; top64 = false)
+        deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, hz.bad)      # same (TOPDEP64) accumulation as the particles' own deposit, else the drift does not cancel
     end
     lat.buf .-= lat.tmp
     if lat.shell0 !== nothing

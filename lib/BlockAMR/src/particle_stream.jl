@@ -397,14 +397,22 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
     bad0 = device_zeros(be, Int32, (1,))
     qdep = device_zeros(be, Float32, (N^3,))
     rg = [device_zeros(be, Float32, (N^3,)) for _ in ps.rhog]
+    # the ψ = 0 image must be accumulated EXACTLY like the particles' own deposit (P18 TOPDEP64): a plain Float32-atomic sum of ~1e6-1e7 equal-mass
+    # tier-0 particles per top cell drifts (diag28 §5: unmatched drift = a uniform source offset in the core, grows 8x per level)
+    top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(qdep) : nothing
     _ps_pass!(ps, ps.main, [:qx, :qy, :qz, ps.massk], Symbol[]; tag = :ps_lathole) do t, r, k
-        _cic_top_k!(be)(qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], Float32(N)^3, Int32(N), bad0; ndrange = length(r))
+        if top64
+            _top64_add!(acc64, qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], N, bad0; i0 = first(r))
+        else
+            _cic_top_k!(be)(qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], Float32(N)^3, Int32(N), bad0; ndrange = length(r))
+        end
         for g in ps.groups[k]
             tq = Dict{Symbol,Any}(:px => t[:qx], :py => t[:qy], :pz => t[:qz])
             spt, msub = _ps_group_points(tq, g)
             _cic_top_k!(be)(rg[g.gi], spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), bad0; ndrange = length(msub))
         end
     end
+    top64 && _top64_finish!(qdep, acc64)
     for g in rg; qdep .+= g; end
     Int(Array(bad0)[1]) > 0 && error("HybridZoom: lattice-hole positions within 2 cells of the box edge")
     ps.qdep = qdep
