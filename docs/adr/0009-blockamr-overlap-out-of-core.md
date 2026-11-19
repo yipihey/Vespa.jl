@@ -643,3 +643,34 @@ level finer: finest cell 0.061 kpc/h, ~69 GB of grid next to 8.27e8 particles).
   stream_model.jl): per-PASS byte inventory (particle passes A/B; per streamed level deposit, fold, MG entry/exit incl.
   parent windows, gather) checked byte-exact against the executors' new per-tag counters on the test fixture, time per pass
   = max(H/bw_h2d, D/bw_d2h, kernel) + pipeline ramp, plus a resident remainder.
+
+**Benchmarks** (`bench/overlap/bench_s8_l28.jl`, `BASELINE.md` S8; data `/zpool/.../overlap/s8/l28/`):
+
+(a) Level-28 ICs, static level 8 (0.061 kpc/h, P18 + 1 level), L7 (326 k blocks, 20 chunks) and L8 (1.12 M blocks, 69 chunks)
+streamed, 8.27e8 particles streamed, 44 GiB hard limit, 7 steps from z = 200:
+- device **39.7 GiB**; pinned host ≈ 159 GB particle stores + one spare copy for the sort + 25 GB of L7/L8 pools; RSS
+  HWM 324 GB; configure L7 13 s, L8 41 s; setup to the first step 10 min.
+- **32–33 s per normal step, 44 s per regrid step** (run 1, before the two sort fixes: 36.5 / 50); PCIe per step 128 + 75 GB
+  particles, 39 + 31 GB grid; host re-sort every step (7–8 M chunk crossings per step against a 4.2 M overflow
+  list) 9.4 s; pass A 10.3 s (kernel-bound: topgrid CIC atomics); L8 MG 5 s.
+- Projection to z = 15.5: ≈ 400 steps × 35.4 s ≈ **4.1 GPU-h** (0.122 kpc/h production: 1.9 h).
+- Cost model: the S6-style copy-bound estimate −44 %; per-pass calibration +11 % (in-sample: no second configuration fits
+  the GPU budget).
+
+(b) Synthetic W-cycle at 4× / 8×: not rerun — the MG work vectors are not streamed (below), so 5× and 8× still do not fit
+and 4× is the S7 configuration.
+
+**Remaining restrictions:**
+1. MG fine work vectors stay resident (6 / 4 / 3 × nb·B³ f32 with `BAM_STREAM_MG`); a level 9 at 0.03 kpc/h (≈ 9e6 blocks,
+   18 GB per vector) needs a chunked V-cycle with face halos and streamed coarse levels — the blocker for 0.03 kpc/h.
+2. Re-sort cost: the overflow list is processed by every chunk and re-sorted when it overflows (every step here); an
+   overflow bucketed by chunk and an incremental re-sort are the next levers.
+3. Traffic fusions (parents packed, stage B into C) not done; gravity-only parents store φ and dm unpacked.
+4. Movie tap on streamed grid levels; softened-tier sub-points inside a streamed level take grid passes per tile.
+5. The cost model is validated in-sample only.
+
+**Suite and GPU time (S8).**  Full BlockAMR suite, CPU + CUDA (one thread): **2198/2198** (2129 at the start; 69 new:
+`test_pstream_grid.jl` — keys vs the kernels' owner blocks, streamed particles + L2 / L1+L2 streamed ≡ device within the
+spread incl. a forced-overflow run with re-sorts every step, tiers / time bins / lattice hole / static refinement / dynamic
+frame, residency debug).  GPU ≈ 1.8 h: suites ≈ 0.75 h, benchmark (a) ≈ 1 h incl. three failed setups (two OOMs from the
+L7/L8 creation order, one Int32 job-table overflow at 1.1 M blocks).

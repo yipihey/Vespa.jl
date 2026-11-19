@@ -363,3 +363,43 @@ Final positions vs device: max 1.76e-6, rms 6.54e-9 (device run-to-run: 1.92e-6,
 
 Host pinned: 28.8 / 49.5 / 81.9 GiB.  Configure 24 / 35 / 56 s.  MG: 6 solves per root step, all at the 6-cycle cap
 (BAM_MGMAXCYC = 6, as in S3).
+
+## S8 — streamed particles + streamed grid levels (18 Nov 2026, branch `stream-combo`)
+
+```
+# (a) level-28 ICs (P18 prep, 8.27e8 particles) with the uncapped static level 8 (finest cell 0.061 kpc/h), L7 + L8 streamed,
+#     particles streamed (tile 2^22, K 3), chunks of 16384 blocks, K 3; 5 clean steps from z = 200 at dln a = 0.02 + 2 timed steps
+S8_STREAM=7,8 /zpool/nvme/data/tabel_scratch/overlap/s8/l28/run_a.sh <tag> 5      # (flock gpu.lock, numactl --cpunodebind=6 --interleave=all, -t 16)
+```
+
+### (a) run 1 (`s8/l28/s78`, misplacement = any bucket change, single-buffered sort)
+
+| | value |
+|---|---|
+| live blocks L0…L8 | 2744, 888, 1368, 2570, 6997, 24073, 90957, **326407 (streamed, 20 chunks)**, **1116255 (streamed, 69 chunks)** |
+| configure | L7 13.1 s, L8 39.3 s (chunk host build 27.6 s) |
+| setup to the first step (IC read 56 s) | 10.0 min |
+| device | **42.54 GiB** of 44 (pool incl. reserve), flat over the steps |
+| pinned particle stores | 158.9 GB (192 B/particle incl. the stamps and the static selections) |
+| host RSS / HWM | 221–251 GB / 270 GB |
+| s/step: normal / regrid / step 1 | **36.3–39.0 / 50.3 / 54.8** |
+| PCIe per normal step | particles H2D 127.6 / D2H 75.3 GB; grid H2D 38.5 / D2H 30.6 GB |
+| host re-sort | every step (overflow 7.0–8.0 M > cap 4.2 M), 13.9 s per sort |
+| per step (timed): pass A 10.3 s (incl. topgrid + resident deposits), sort 13.9, L8 solve 5.0, L7 solve 1.35, streamed gathers 2.7 (L8 1.29, L7 1.38), streamed deposits 1.6, pass B + resident gather 3.9 | |
+| cost model (uncalibrated, copy-bound constants) | 12.6 s/step without the sort vs 22.5 measured (−44 %): the particle passes run at 7 GB/s (kernel-bound: topgrid CIC atomics), not at the copy rate |
+
+### (a) run 2 (`s8/l28/s78b`: misplacement = a change of chunk on some level, double-buffered pinned sort)
+
+| | value |
+|---|---|
+| s/step: normal / regrid / step 1 | **31.8–33.3 / 44.2 / 48.8** |
+| device | **39.73 GiB** of 44 (the CG MG vectors of L8: 6 × 2.3 GB; L0–L6 resident 6.9 GB) |
+| host RSS / HWM; pinned | 291–311 / 324 GB; particle stores 159 GB + one spare copy for the sort (~159 GB) + L7/L8 pools |
+| host re-sort | still every step (overflow 7.0–8.0 M: real chunk crossings, not gap moves), **9.4 s per sort** (was 13.9) |
+| PCIe per normal step | unchanged: particles 127.6 + 75.3 GB, grid 38.5 + 30.6 GB |
+| per step (timed) | pass A 10.3, sort 9.4, L8 solve 5.0, L7 1.5, streamed gathers 2.6, streamed deposits 1.1, pass B + resident gather 3.9 s |
+| cost model | per-pass, calibrated on this run (kp = 2.8e-9 s/particle-visit, kb = 4.4e-7 s/block-visit): 25.1 s vs 22.6 measured without the sort (+11 %, in-sample); S6-style copy-bound constants: −44 % |
+
+Projection to z = 15.5 (≈ 400 steps, 3 normal : 1 regrid): 35.4 s/step → **≈ 3.9 h of steps + 10 min setup ≈ 4.1 GPU-h** at 0.061 kpc/h
+(the P18 0.122 kpc/h projection: 1.9 h).  Levers measured here: the per-step re-sort (9.4 s; a larger overflow capacity or an
+overflow list bucketed by chunk), pass A (10.3 s for 73 GB: kernel-bound, the topgrid CIC atomics of 6.6e8 tier-0 particles).
