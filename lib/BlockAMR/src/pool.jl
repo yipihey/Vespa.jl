@@ -631,3 +631,27 @@ function evict_grav!(lev::Level)
     for a in (lev.phi, lev.rhs, lev.dm, lev.D); prefetch_host!(a); end
     return lev
 end
+
+"""
+    defer_level!(hier, l) -> Bool
+
+ADR-0009 S8: make an EXISTING but still EMPTY level pool-less (memory mode `:stream`), as if it had been born under
+`defer_pools`: its pools become zero-length (and stay so through growth), its blocks get metadata only until
+`stream_level!` creates its data in pinned host memory.  Returns false (no-op) if the level has blocks or is streamed.
+"""
+function defer_level!(hier::AMRHierarchy, l::Int)
+    memory_mode() === :stream || error("defer_level!: memory mode :stream required")
+    l + 1 <= length(hier.levels) || return false
+    lev = hier.levels[l + 1]
+    (isempty(lev.live) && !haskey(lev.tabs, :stream)) || return false
+    haskey(lev.tabs, :deferred) && isempty(lev.phi) && return true
+    go = isempty(lev.Do)
+    z(a) = (b = similar(a, 0); finalize(a); b)
+    for f in (:D, :S1, :S2, :S3, :Tau, :Ge, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo, :phi, :rhs, :dm)
+        setfield!(lev, f, z(getfield(lev, f)))
+    end
+    lev.sp = [z(a) for a in lev.sp]; lev.spo = [z(a) for a in lev.spo]; lev.spr = [z(a) for a in lev.spr]
+    lev.tabs[:deferred] = go
+    return true
+end
+

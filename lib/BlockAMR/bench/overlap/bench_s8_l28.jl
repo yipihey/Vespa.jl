@@ -47,11 +47,11 @@ BA.set_lattice_hole!(hz, ic.q); tsay("set_lattice_hole!")
 ic = nothing; GC.gc()
 TCONF = Dict{Int,Float64}()
 for k in 1:lmax+1
-    newl = length(hier.levels)                      # the level this regrid may create
     # S8: the deepest streamed level is born pool-less; every requested level is streamed right after the regrid that creates it
     # (parents first: a level streamed before its children exist stores unpacked pools, so it serves their windows)
-    dfr = !isempty(SLEV) && newl == maximum(SLEV) && newl <= lmax
-    dfr ? BA.defer_pools(() -> BA.tier_regrid!(hz)) : BA.tier_regrid!(hz)
+    # (the regrid creates the level objects up to lmax at once, empty: the deepest streamed one is made pool-less while empty)
+    (!isempty(SLEV) && maximum(SLEV) < length(hier.levels)) && BA.defer_level!(hier, maximum(SLEV))
+    BA.tier_regrid!(hz)
     BA._ensure_all_tables!(hier)
     for l in sort(SLEV)
         (l < length(hier.levels) && !isempty(hier.levels[l+1].live) && !BA.is_streamed(hier, l)) || continue
