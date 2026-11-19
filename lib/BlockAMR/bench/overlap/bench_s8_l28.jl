@@ -90,6 +90,26 @@ end
 BA.enable_timers!(false)
 io = IOBuffer(); BA.timer_report(; io); say("timers ($NTIMED timed steps):\n", String(take!(io)))
 open(joinpath(out, "timers.toml"), "w") do f; TOML.print(f, Dict(string(k[1], "_", k[2]) => v / NTIMED for (k, v) in BA._TIMERS)); end
+# cost model: a prediction from the constants of an EARLIER run (S8_CAL = its cal.toml), then the calibration on this one
+if haskey(ENV, "S8_CAL")
+    c_ = TOML.parsefile(ENV["S8_CAL"]); BA.STREAM_CAL_HZ[] = merge(BA.STREAM_CAL_HZ[], (; (Symbol(k) => Float64(v) for (k, v) in c_)...))
+    prc = BA.stream_predict_hz(hz)
+    say(@sprintf("cost model with the constants of %s: predicted %.2f s/step (without the sort / regrid)", ENV["S8_CAL"], prc.T))
+end
+let T_ = BA._TIMERS, tm = Dict{Symbol,Float64}()
+    g_(k, l) = get(T_, (k, l), 0.0) / NTIMED
+    tm[:passA] = g_(:ps_passA, 0); tm[:passB] = g_(:ps_passB, 0)
+    for l in 0:length(hier.levels)-1
+        BA.is_streamed(hier, l) || continue
+        tm[Symbol(:deposit, l)] = g_(:st_deposit_ps, l); tm[Symbol(:gather, l)] = g_(:st_gather_ps, l); tm[Symbol(:fold, l)] = g_(:st_fold, l)
+        tm[Symbol(:mgA, l)] = g_(:st_gravA, l); tm[Symbol(:mgB, l)] = g_(:st_gravB, l)
+    end
+    wall_ns = median([r.dt for r in rows[2:min(end, nsteps)] if !r.regrid])
+    pgs = BA.particle_grid_stats(hz); tsort = pgs.sort_s / max(pgs.sorts, 1) * (pgs.sorts - 1) / max(nsteps + NTIMED, 1)
+    cal = BA.calibrate_stream_hz!(hz, tm; wall = wall_ns - tsort)
+    open(joinpath(out, "cal.toml"), "w") do f; TOML.print(f, Dict(string(k) => v for (k, v) in pairs(cal))); end
+    say(@sprintf("cost model calibrated on this run: %s ; measured passes %s ; sort %.2f s/step amortised", string(cal), string(tm), tsort))
+end
 pr = BA.stream_predict_hz(hz); say(@sprintf("cost model (uncalibrated): %.2f s/step ; passes %s", pr.T, join([@sprintf("%s %.2f s (%.1f/%.1f GB)", p.name, p.t, p.H / 1e9, p.D / 1e9) for p in pr.passes], ", ")))
 rows = rows[1:nsteps]
 nr = [r.dt for r in rows if !r.regrid && r.step > 1]; rg = [r.dt for r in rows if r.regrid && r.step > 1]
