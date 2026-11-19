@@ -20,7 +20,7 @@ BlockAMR as P16 run A (NDYN 1, NREF 64, thin tracker, `BAM_TOPDEP64`, finest cel
 | none | – | – | table valid only to z = 90: invalid | – | z = 88 |
 
 (l = 1, 2 amplitudes are the rms over m of the `far/alm` multipoles; their D dependence is the same for all k_c, only the level changes. The l = 1 / l = 2 ratios saturate at 2.1 / 3.0
-by k_c = 0.2-0.4, i.e. k_c = 0.049 undersamples the tide by 2-3x. Initial frame acceleration |a_frame|: 0.0437 (0.049), 0.0527 (0.098); the dynamic frame then follows the halo; its centre
+by k_c = 0.2-0.4, i.e. k_c = 0.049 undersamples the tide by 2-3x. Initial frame acceleration |a_frame|: 0.0437 (0.049), 0.065 (0.098); the dynamic frame then follows the halo; its centre
 at z = 16 differs by <= 0.08 kpc/h between runs, i.e. < 1 finest cell.)
 The z = 25 entry for 0.196 in `analysis.txt` (0.36) is a tracker artefact at M_200m ~ 1e3 Msun (halo just forming); the same ratio is 1.00 at z = 22-30.
 
