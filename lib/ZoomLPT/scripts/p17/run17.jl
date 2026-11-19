@@ -323,6 +323,9 @@ function halo_track(hz, st, step)
     step % 10 == 0 && flush(iot)
     return (; R200, M200, i200, nc1)
 end
+# P18: the bracket fired at step 96 of the level-28 run (M_200m 1.4e4 Msun, dlnM/dlna 45 while the halo first forms) and tracked every step from there
+# (7.4 s per call at 1.3e8 selected particles, and its sortperm buffers OOMed the device at step 249): bracket only once M_200m >= P17_BRACKET_MIN (3e5 Msun)
+const BRACKET_MIN = parse(Float64, get(ENV, "P17_BRACKET_MIN", "3e5"))
 const TRK_EVERY = parse(Int, get(ENV, "P17_TRACK_EVERY", "8")); const TRK_MARGIN = parse(Float64, get(ENV, "P17_TRACK_MARGIN", "0.03"))
 TRKH = Tuple{Float64,Float64}[]; BRACKET = false      # (ln a, ln M200) of the valid tracker calls; BRACKET = track every step until the crossing
 msum(h) = sum(Float64, h.rho) / NB^3
@@ -401,7 +404,7 @@ try
             if hrec !== nothing && !isnan(hrec.M200)
                 global LASTM = hrec.M200 * RHOM15 / HH
                 push!(TRKH, (log(a), log(LASTM)))
-                if !CROSSED && length(TRKH) >= 2 && !BRACKET        # predict ln M at the next scheduled call from the last two calls
+                if !CROSSED && length(TRKH) >= 2 && !BRACKET && LASTM >= BRACKET_MIN        # predict ln M at the next scheduled call from the last two calls (P18: only once M_200m >= P17_BRACKET_MIN)
                     (l1, m1), (l2, m2) = TRKH[end-1], TRKH[end]; sl = (m2 - m1) / max(l2 - l1, 1e-12)
                     nxt_lna = log(a) + (TRK_EVERY - step % TRK_EVERY) * dlna_of(a, st)
                     if m2 + max(sl, 0.0) * (nxt_lna - l2) >= log(1.0e6) - TRK_MARGIN
