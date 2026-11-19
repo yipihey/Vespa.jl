@@ -213,6 +213,8 @@ include("stream_parent.jl")    # ADR-0009 S7: streamed parent levels (parent win
 include("stream_regrid.jl")    # ADR-0009 S7: regrid with streamed levels (chunk-wise flags, re-stream with migrated pools)
 include("particle_stream.jl")  # ADR-0009 S7: particles as a streamed class (pinned host SoA, O(tile) device residency)
 
-__init__() = (_overlap_from_env!(); _mgsolver_from_env!())
+# (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)
+__init__() = (_overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "0") == "1";
+              TOPDEP64_CHUNK[] = parse(Int, get(ENV, "BAM_TOPDEP64_CHUNK", string(1 << 20))); nothing)
 
 end # module BlockAMR
