@@ -47,3 +47,29 @@ Not found by the one-change tests. The cause is specific to the level-28 IC/run 
    the actual force at step 1, not by `layout18.jl` alone.
 3. If the force split is clean, test the Phi_ext table windowing (R_valid 0.5405 vs R_union 0.472 at level 28).
 Until then level 28 results at fixed z are not comparable with levels 25-27 (crossing z 16.97 vs 15.75).
+
+## 5. Step-0 force decomposition, L27 (P17b ICs, 7 tiers) vs L28 (P18 8 tiers)
+
+Scripts `lib/ZoomLPT/scripts/diag28/` (`force_decomp.jl` + `run_fd.sh`: production build with pstream, ONE `hybrid_compute_accel!` at a_start, tier-0 particles within 3 R_L, mean inward
+radial a about the core centre in 20 log bins 0.05-2.5 R_L, frame force subtracted, A = g0 + a r-hat regression per bin to remove the sampling dipole; configs by the existing
+toggles: self (grid + softened tiers + always-on lattice-hole buffer) / +shell / +Phi_ext / +analytic hole / total; `tiercheck.py`, `ic_pr.py`, `cmp_fd.py`). Data `deepzoom/diag28/f/` (`fd_L27.csv`, `fd_L28.csv`, `tier_*.out`, `pr_*.out`). ~0.75 GPU-h (2 wasted builds: host-side bin loop bug, then dipole bias).
+Per-tier masses could NOT be switched off in-process (pstream keeps the masses in 4 host copies), so the "tier 0 only / +1-3" split was not done.
+
+* **Tiers/mass are fine.** Total lattice volume identical (0.1771641, both). Per-tier sum V = N d^3 exactly; V^(1/3)/d = 1 to 4e-16. Tier CoM (q) 0 to <1.4e-4 (box). Tier volume vs nominal shell:
+  tier 0 1.008 (L28) / 1.017 (L27), tiers 1-5 1.014-1.059 / 1.025-1.085, last tier 0.959 / 0.966 (lattice rasterisation of the radii, same in both). No tier-mass or tier-assignment bug.
+* **ICs identical in the force frame.** Mean tier-0 p_r(r) (0.05-2.3 R_L, dipole removed): L28/L27 = 1 + 0.0005 (r > 0.1 R_L).
+* **But the step-0 force is NOT.** Total inward radial a, L28 vs L27: -6 to -7 % at 0.2-0.5 R_L, -4 to -5 % at 0.6-1 R_L, -3.7 % at 1.26, -3.0 % at 1.9, -2.6 % at 2.3 R_L (0.05-0.12 R_L: +8..+70 %, tiny
+  absolute values, noise-limited). Same IC momenta, so the force evaluation differs by 3-7 %, smooth in r. (Sign convention of the stored A: both levels share it; the L28 magnitude is the smaller one here, which is the opposite sign
+  to the faster contraction, so the step-0 gravity residual alone does not explain the +0.8 % at step 4; the difference is a residual of cancelling pieces, see below.)
+* **Which contribution.** The analytic hole (-3.7e-3 at 1 R_L) dominates the total and agrees between levels to <2.5 %; shell and Phi_ext differ by <= 7e-5 (<= 2 % of the total), partly cancelling. The difference sits in `self`
+  (grid + tier deposit + lattice-hole buffer): L28 self is larger than L27 by +0.0001 at 0.3 R_L, +1.6e-4 at 1 R_L, +2.3e-4 at 1.9 R_L (+9 % ... +33 % of self, growing roughly linearly in r, i.e. like a uniform-density
+  offset in the core), and dself alone accounts for the whole total difference at r >= 0.7 R_L (1.6e-4 vs 1.5e-4 at 1 R_L). Not Phi_ext, not the table shell, not the frame (frame cancels in the radial mean).
+* **Caveat (noise).** The five configs do not add exactly (total vs self + increments: 1e-5-1.6e-4, up to 4 % of the total at 1 R_L for L28, 1 % for L27), so the 3-7 % is only ~1x larger than the solver non-additivity;
+  a repeat of one config (reproducibility of MG with `mgeps` 1e-5, 12 cycles on a source that is a 1e-3 residual of large cancelling terms) is the missing control. L28 non-additivity being larger than L27's is itself a hint (different MG state / 8-tier hierarchy).
+
+## Diagnosis (updated) and next steps
+The force-level difference lives in the particle/tier/lattice-hole grid part ("self"), not in Phi_ext/shell/frame, and not in tier masses or assignment. Candidate: the lattice-hole buffer (always on, built from the tier masses and cube-softened sub-points)
+does not cancel the 8-tier deposit as exactly as the 7-tier one (tier boundary rasterisation 0.8 % of tier-0 volume differs; a mean-density mismatch delta_rho in the core gives a ~ r). Not confirmed.
+1. Control: repeat `self` twice and `total` once more on L28 (noise floor of the 3-7 %), 10 GPU-min.
+2. Split `self` into deposit-only variants without rebuilding: toggle the lattice-hole buffer (`_LATHOLE`, ps.qdep) off for both levels, and compare the topgrid-only (lmax 0) force, which isolates the tier softening from the level solves.
+3. Only then the K6-violating level-26 layout (step 2 of the task, not run: budget).
