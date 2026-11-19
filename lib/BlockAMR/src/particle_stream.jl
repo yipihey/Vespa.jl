@@ -603,7 +603,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
             _devreduce!(view(ps.tmax, k:k), identity, max, (px_ .- c1) .^ 2 .+ (py_ .- c2) .^ 2 .+ (pz_ .- c3) .^ 2)
         end
         if top64
-            _top64_add!(acc64, hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], N, hz.bad)
+            _top64_add!(acc64, hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], N, hz.bad; i0 = first(r))
         else
             _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad; ndrange = n)
         end

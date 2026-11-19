@@ -106,7 +106,7 @@ function _tier_deposit!(hz, tr::ParticleTiers)
     deposit_topgrid!(hz.rho, hz.parts, tr.mass_main, N, hz.bad)
     for g in tr.groups
         sp, msub = _group_points(hz, g)
-        deposit_topgrid!(hz.rhoext, sp, msub, N, hz.bad)          # rhoext is free here (assigned from rho + rhos afterwards)
+        deposit_topgrid!(hz.rhoext, sp, msub, N, hz.bad; top64 = false)          # rhoext is free here (assigned from rho + rhos afterwards)
         hz.rho .+= hz.rhoext
     end
     return nothing
@@ -216,7 +216,7 @@ function _lattice_hole!(hz, lat::LatticeHole, tiers, D, off)
         h2 = (parts = lat.qparts, N = hz.N, rho = lat.tmp, rhoext = lat.tmp2, bad = hz.bad)
         _tier_deposit!(h2, tiers)
     else
-        deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, hz.bad)
+        deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, hz.bad; top64 = false)
     end
     lat.buf .-= lat.tmp
     if lat.shell0 !== nothing
