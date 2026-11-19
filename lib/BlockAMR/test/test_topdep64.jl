@@ -1,0 +1,35 @@
+# P18 (ADR-0008): the Float64-accumulated top-grid deposit (TOPDEP64) vs the plain Float32-atomic deposit, against a Float64 reference
+# that sums the same Float32 CIC weights.  A dense clump (~1e6 particles in a few cells, as the level-28 tier-0 region on the top grid).
+using Test, BlockAMR, KernelAbstractions, Random
+const BA = BlockAMR
+@testset "TOPDEP64: Float64-accumulated top-grid deposit" begin
+    rng = MersenneTwister(18); N = 16; n = 1_500_000
+    px = Float32.(0.5 .+ 0.04 .* (rand(rng, n) .- 0.5)); py = Float32.(0.5 .+ 0.04 .* (rand(rng, n) .- 0.5)); pz = Float32.(0.5 .+ 0.04 .* (rand(rng, n) .- 0.5))
+    m = Float32.((1 .+ 0.3 .* rand(rng, n)) ./ n ./ N^3)
+    parts = (px = px, py = py, pz = pz)
+    # reference: the kernel's Float32 weights summed in Float64 (serial)
+    ref = zeros(Float64, N^3); badr = zeros(Int32, 1)
+    for p in 1:n; BA._cic_add!(ref, px[p], py[p], pz[p], m[p] * Float32(N)^3, Int32(N), badr); end
+    M = sum(ref)
+    old = BA.TOPDEP64[]; oldc = BA.TOPDEP64_CHUNK[]
+    try
+        BA.TOPDEP64[] = false; rho32 = zeros(Float32, N^3); bad = zeros(Int32, 1)
+        BA.deposit_topgrid!(rho32, parts, m, N, bad)
+        e32 = abs(sum(Float64, rho32) / M - 1); c32 = maximum(abs.(rho32 .- ref)) / maximum(ref)
+        BA.TOPDEP64[] = true; BA.TOPDEP64_CHUNK[] = 1 << 14; rho64 = zeros(Float32, N^3)
+        BA.deposit_topgrid!(rho64, parts, m, N, bad)
+        e64 = abs(sum(Float64, rho64) / M - 1); c64 = maximum(abs.(rho64 .- ref)) / maximum(ref)
+        @info "TOPDEP64 test" e32 e64 c32 c64
+        @test bad[1] == 0 && badr[1] == 0
+        @test e64 < 1e-7                      # total mass at the Float32 rounding of the cells
+        @test c64 < 3e-6                      # per cell: the rounding of one chunk's Float32 partial sum (~1e4 terms per cell here)
+        @test c64 < c32 / 10                  # the plain deposit's per-cell accumulated rounding is far larger
+        # chunk size independence (all chunks give the reference to Float32 rounding)
+        BA.TOPDEP64_CHUNK[] = n; rho64b = zeros(Float32, N^3); BA.deposit_topgrid!(rho64b, parts, m, N, bad)
+        @test maximum(abs.(rho64b .- ref)) / maximum(ref) < 1e-4
+        BA.TOPDEP64_CHUNK[] = 1 << 10; rho64c = zeros(Float32, N^3); BA.deposit_topgrid!(rho64c, parts, m, N, bad)
+        @test maximum(abs.(rho64c .- ref)) / maximum(ref) < 1e-6
+    finally
+        BA.TOPDEP64[] = old; BA.TOPDEP64_CHUNK[] = oldc
+    end
+end

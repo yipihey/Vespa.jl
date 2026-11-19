@@ -378,6 +378,9 @@ MW === nothing || (zoommovie_hybrid_tap!(MW, hz; a0 = astart); flush(MW))
 say("step rule: ", STEPRULE)
 @diag :warm halo_track(hz, st, step0)      # P17: compile the device tracker before the loop (one-time, reported separately)
 LASTCK = step0
+# P18 (mass-drift test): the top-grid mass M/M0 - 1 after every step -> mass.csv; the deposit mode (BlockAMR.TOPDEP64, env BAM_TOPDEP64) is logged
+MASSIO = open(joinpath(out, "mass.csv"), "a"); isempty(restart) && println(MASSIO, "step,a,dM")
+say(@sprintf("top-grid deposit: %s (BAM_TOPDEP64, chunk %d)", BA.TOPDEP64[] ? "Float32 partial grids + Float64 accumulation" : "Float32 atomics", BA.TOPDEP64_CHUNK[]))
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
 PSTR && BA.particle_stream_reset_stats!(hz)      # P18: count the loop's particle traffic only
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
@@ -391,6 +394,7 @@ try
         ts = time(); BA.hybrid_step!(hz, an); CUDA.synchronize(); dt = time() - ts; push!(tws, dt)
         global a = hz.a; global step += 1
         push!(mass, msum(hz) / m0)
+        MASSIO === nothing || (println(MASSIO, step, ",", a, ",", mass[end] - 1); flush(MASSIO))      # P18: grid mass per step
         (step % 4 == 0 || step == 1 || LASTM >= 0.7e6) && (global st = @diag :core core_state(hz))     # the P16 step-rule cadence (unchanged)
         if step == 1 || step % TRK_EVERY == 0 || (BRACKET && !CROSSED)
             global hrec = @diag :track halo_track(hz, st, step)

@@ -582,6 +582,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         _dm_prepare!(hier, l)
     end
     fill!(hz.rho, 0.0f0)
+    top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(hz.rho) : nothing      # P18: Float64-accumulated top-grid deposit (zoom_external.jl)
     for i in eachindex(ps.rhog)
         length(ps.rhog[i]) == N^3 || (ps.rhog[i] = device_zeros(be, Float32, (N^3,)))
         fill!(ps.rhog[i], 0.0f0)
@@ -601,7 +602,11 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
             px_, py_, pz_ = t[:px], t[:py], t[:pz]
             _devreduce!(view(ps.tmax, k:k), identity, max, (px_ .- c1) .^ 2 .+ (py_ .- c2) .^ 2 .+ (pz_ .- c3) .^ 2)
         end
-        _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad; ndrange = n)
+        if top64
+            _top64_add!(acc64, hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], N, hz.bad)
+        else
+            _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad; ndrange = n)
+        end
         for g in ps.groups[k]
             spt, msub = _ps_group_points(t, g)
             _cic_top_k!(be)(ps.rhog[g.gi], spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), hz.bad; ndrange = length(msub))
@@ -620,6 +625,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         end
     end
     isfinite(Rbterm) && !nw && (Rev = max(Rev, Rbterm))
+    top64 && _top64_finish!(hz.rho, acc64)
     for g in ps.rhog; hz.rho .+= g; end
     for l in dlev; _dm_fold!(hier, l); end
     _toc(be, :hz_deposit_top, 0, _t); _t = _tic(be)

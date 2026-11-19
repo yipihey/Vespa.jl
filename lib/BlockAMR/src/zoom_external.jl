@@ -44,6 +44,13 @@ Non-periodic CIC deposit of the SoA `parts` (box-normalised positions) with per-
 `bad[1]` counts particles within 2 cells of the box edge (an isolated run must keep all mass inside).
 """
 function deposit_topgrid!(rho, parts, mass_code, N::Int, bad)
+    if TOPDEP64[]                                    # P18: Float32 partial grids per chunk, Float64 accumulation (see TOPDEP64)
+        acc = _top64_begin!(rho)
+        for r in ptile_ranges(length(parts.px))
+            _top64_add!(acc, rho, view(parts.px, r), view(parts.py, r), view(parts.pz, r), view(mass_code, r), N, bad)
+        end
+        return _top64_finish!(rho, acc)
+    end
     fill!(rho, 0.0f0)
     for r in ptile_ranges(length(parts.px))
         _cic_top_k!(get_backend(rho))(rho, view(parts.px, r), view(parts.py, r), view(parts.pz, r),
@@ -51,6 +58,45 @@ function deposit_topgrid!(rho, parts, mass_code, N::Int, bad)
     end
     return rho
 end
+
+"""
+    TOPDEP64[], TOPDEP64_CHUNK[]
+
+P18 (ADR-0008): the top-grid CIC deposit with Float64 accumulation.  The plain deposit adds every particle's weights to the
+Float32 grid with atomics; at level 28 ~1e7 tier-0 particles land in each of the ~70 top-grid cells of the fine region, so each of
+those cells sums ~1e7 Float32 terms whose rounding (~eps·sqrt(n) of the cell, a different value every step because the atomics'
+order changes) shows up as a "grid mass drift".  With `TOPDEP64[] = true` (env `BAM_TOPDEP64`) the particles are
+deposited in chunks of `TOPDEP64_CHUNK[]` (env `BAM_TOPDEP64_CHUNK`, 2^20) into a zeroed Float32 partial grid, each partial grid is
+added into a Float64 accumulator, and the accumulator is rounded once to the Float32 grid: per cell ≤ ~1e5 Float32 terms per chunk,
+no Float64 atomics (slow on consumer GPUs).  Cost: one N³ zero + add per chunk.
+"""
+const TOPDEP64 = Ref(get(ENV, "BAM_TOPDEP64", "0") == "1")
+const TOPDEP64_CHUNK = Ref(parse(Int, get(ENV, "BAM_TOPDEP64_CHUNK", string(1 << 20))))
+const _TOP64BUF = IdDict{Any,Any}()
+function _top64_bufs(rho)
+    b = get(_TOP64BUF, rho, nothing)
+    if b === nothing || length(b.acc) != length(rho)
+        be = get_backend(rho)
+        b = (acc = KA.zeros(be, Float64, length(rho)), part = KA.zeros(be, Float32, length(rho)))
+        _TOP64BUF[rho] = b
+    end
+    return b
+end
+"Start a Float64-accumulated deposit into `rho` (returns the accumulator, zeroed)."
+_top64_begin!(rho) = (b = _top64_bufs(rho); fill!(b.acc, 0.0); b.acc)
+"Deposit the particles (box units, code masses) in chunks into the Float32 partial grid, each chunk added to `acc` in Float64."
+function _top64_add!(acc, rho, px, py, pz, m, N::Int, bad)
+    part = _top64_bufs(rho).part; be = get_backend(rho); n = length(px); ch = max(1, TOPDEP64_CHUNK[])
+    for lo in 1:ch:n
+        hi = min(n, lo + ch - 1)
+        fill!(part, 0.0f0)
+        _cic_top_k!(be)(part, view(px, lo:hi), view(py, lo:hi), view(pz, lo:hi), view(m, lo:hi), Float32(N)^3, Int32(N), bad; ndrange = hi - lo + 1)
+        acc .+= part
+    end
+    return acc
+end
+"Round the accumulator once into `rho`."
+_top64_finish!(rho, acc) = (rho .= acc; rho)
 
 # ── zone-S shell: positions x_rel = qrel + dq + Σ_n D^n ψ_n (physical, rel. to x_c), u = (x_rel + cb·L)/L ──
 @kernel function _shell_dep_k!(rho, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32,
