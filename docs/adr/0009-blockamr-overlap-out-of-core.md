@@ -589,3 +589,48 @@ K = 3)` in `HybridZoom(...)`, the setup calls unchanged, `numactl --cpunodebind=
 `test_pstream.jl`, `test_stream_parent.jl`; the existing S5 sparse-vs-dense HybridZoom gate passes again after the
 dense-cluster unwrap fix), 29.5 min.  GPU time ≈ 1.5 h of the 5 h budget: tests ≈ 45 min, P16 runs ≈ 15 min, W-cycle
 benchmarks ≈ 35 min (three OOM attempts while sizing the 4× and 5× cases).
+
+### S9 — hierarchical (block) particle time steps (20 Nov 2026, branch `blockamr-stream`)
+
+**Why.**  The level-28 run (P18b) takes ONE global KDK step set by the halo core (Δln a 0.014 → 7·10⁻⁴), and every one of the 8.78·10⁸ streamed
+particles is deposited, gathered and kicked at every step, although only ≈10⁸ particles in and near the halo need the finest step.  S4 already had
+per-tier power-of-two bins (`set_time_bins!`); S9 makes them self-adjusting from a local criterion and lets the streamed store skip inactive work.
+
+**Design** (`particle_bins.jl`, opt-in `set_particle_bins!(hz; bmax, fac, qref, dlna_cap)`; `bmax = 0` is a no-op ⇒ bit-identical global KDK;
+needs the dynamic frame).
+
+* *Bins and the criterion.*  τᵢ = sqrt(εᵢ/|aᵢ|), εᵢ = cell size of the finest block covering the particle, aᵢ the peculiar acceleration (frame subtracted).
+  binᵢ = clamp(⌊log₂(fac·τᵢ/τ_ref)⌋, 0, B); τ_ref = the `qref`-quantile of τ (default 0.3 %: the core particles that the ρ₁₀ rule of the global
+  step is built on).  B = min(bmax, ⌊log₂(dlna_cap/Δln a_global)⌋): a bin-b step never exceeds `dlna_cap`, and B = 0 while the global step is large
+  (early times) ⇒ the global code path runs untouched.
+* *Synchronisation.*  A period is 2^B base steps; bins are (re)assigned ONLY at its start (all long steps end together), so a particle never
+  changes bin in between (test).  Inside the period the S4 machinery applies: K1 at the start of a bin's long step with the factor to a predicted midpoint
+  (the long step's end extrapolated from the current Δln a), K2 at its end with the true remaining factor (the total kick factor is exact), constant momentum in between.
+  Time-centring error: O((2^b Δt)²) as for any KDK with a smooth force; the change of Δln a during a long step only moves the midpoint split.
+* *Drift and the deposit.*  Drift stays global in effect: positions of inactive particles are PREDICTED, x + v·Σdf, from their last write-back (drift on demand;
+  one compensated drift over the accumulated Σdf — identical to the per-step drifts for constant v).  The deposit therefore always sees current positions; there is
+  no deposit-time error.  Streamed: a per-tile epoch `dfacc[k]`; an inactive tile is loaded (x, c, v, m), drifted in the tile scratch, deposited and NOT written back.
+* *Force time-centring, energy and momentum.*  The force a particle is kicked with is evaluated at its synchronisation (K2 of the old long step = K1 of
+  the next: the same gather).  Energy/momentum: the integrator is symplectic per particle (KDK with a fixed long step inside a period; steps change only at syncs), so the
+  energy error is that of a KDK with the long step (Plummer test below); the total momentum is conserved only to O((2^bΔt)²) because pair forces are evaluated at different times (inherent to block steps).
+* *Dynamic frame.*  The frame force g = ⟨a⟩_m needs a over all particles; inactive ones are not gathered.  g uses per-bin sums S_b = Σ_{i∈b} mᵢaᵢ refreshed when bin b
+  synchronises (stale, ≤ 2^b steps old, for the others); at a rebin the sums are re-initialised from the fresh accelerations.  Cost: the frame position/momentum
+  differ from the global run (|x_dyn − x_c| 1.7·10⁻³ R_T global; 2–4·10⁻³ fac 1, up to 2·10⁻² fac 3 at L26); the halo relative to its own centre is unaffected (below).
+  *Considered and rejected:* a "frame-relative drift correction" for inactive particles, df(p_d,s − p_d,j)/L per step: the KDK mid-long-step velocity already
+  contains the frame's half kick over the whole long step, so the correction double-counts (it made the L26 halo 3 % too fast; reverted).
+* *The table's D(a).*  Unchanged: the frame/table are evaluated at every global step; the kick factors use the same `kick_factor(a₁, a₂)` between the actual scale factors.
+* *Tiers.*  Bins are per particle; the softened coarse tiers' sub-point gather/average runs inside a gathered tile (their kick uses the particle's own bin).  A tier's S4
+  tier-bin is just a special case (`set_time_bins!` keeps working and S9 reuses its storage and kick kernel).
+* *Streamed store.*  Per tile: minimum bin `tmin[k]`; a tile is kicked/gathered only at multiples of 2^tmin[k]; otherwise pass A loads (x, c, v, m) only, writes
+  nothing back, and pass B skips the tile (no gather, no A write-back).  The rebin criterion rides on pass B of the last step of a period (all tiles are gathered then):
+  τ is stored per particle next to the accelerations, the quantile is a threaded histogram on the host, the new bins go to `bin2`, and pass A of the first step applies
+  K2 with the old and K1 with the new bins and swaps them — no extra pass over the particles at a rebin.  Regrid deposits and diagnostics read predicted positions
+  (`fresh`) or materialise the epochs (`_ps_flush!`).  Tile purity is improved by ordering the particles by Lagrangian radius (`P19_SORT=1` in run17.jl; any order is correct).
+
+**Tests** (`test_pbins.jl`, 15 checks CPU): `bmax = 0` ≡ global (`==`); bins never change between syncs; streamed-binned ≡ in-core-binned (1.7·10⁻¹⁸); Plummer test of the real
+`_binned_factors!` (energy 7.6·10⁻¹³ vs 7.3·10⁻¹³ global, 18 % fewer kicks with 4 octaves of bins).
+
+**Level 26 (P16 run A setup, 18.9 M particles, in-core unless noted; reference crossing a = 0.059624, z = 15.772; global rerun in this harness 0.059622).**
+See `docs/zoomlpt/reports/tbins.md` for the tables.
+
+**Level 28 (restart from the P18b checkpoint, z = 15.5, 48 steps, streamed 4 M tiles, 44 GiB).**  See the report.

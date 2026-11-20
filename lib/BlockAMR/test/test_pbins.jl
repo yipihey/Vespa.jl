@@ -22,7 +22,12 @@ for BE in BACKENDS
 @testset "S9 particle bins: bmax = 0 is bit-identical; bins change only at synchronisations; streamed ≡ in-core [$BE]" begin
     r0 = _pb_run(BE, :global)
     rz = _pb_run(BE, :incore; bmax = 0)
-    @test rz.x == r0.x && rz.p == r0.p                                   # no-op
+    if _deterministic(BE)
+        @test rz.x == r0.x && rz.p == r0.p                               # no-op: bit-identical
+    else                                                                 # GPU atomics: within the run-to-run spread of the global run
+        r1 = _pb_run(BE, :global)
+        @test _pbd(rz, r0) <= max(10 * _pbd(r1, r0), 1e-5)
+    end
     rc = _pb_run(BE, :incore)
     rep = particle_bins_report(rc.hz)
     @test rep.nrebin >= 2 && any(l -> any(>(0), l.counts[2:end]), rep.log)   # bins >= 1 were populated
@@ -39,7 +44,7 @@ for BE in BACKENDS
     @test rs.binlog == rc.binlog
     ds = _pbd(rs, rc)
     @info "S9 streamed vs in-core binned" BE ds
-    @test ds < max(1e-5, 20 * _pbd(rc, _pb_run(BE, :incore)) + 1e-6)
+    @test ds < max(1e-5, 20 * _pbd(rc, _pb_run(BE, :incore)) + 1e-6)             # (CPU: identical; GPU: atomics spread)
     st = particle_bins_report(rs.hz)
     @test st.mean_gathered_tiles <= 1.0
 end
@@ -78,7 +83,7 @@ end
     dt0 = 0.004; nb = 512                                                # 2.05 time units
     tmin_ = minimum(tau)
     xg, vg, _, kg = integrate(zeros(Int, n), dt0, nb)
-    bins = clamp.(floor.(Int, log2.(tau ./ quantile(tau, 0.3))), 0, 3)
+    bins = clamp.(floor.(Int, log2.(tau ./ sort(tau)[ceil(Int, 0.3 * length(tau))])), 0, 3)
     xb, vb, _, kb = integrate(bins, dt0, nb)
     E0 = E(Float64.(x0), Float64.(v0)); Eg = E(xg, vg); Eb = E(xb, vb)
     Pg = vec(sum(vg; dims = 2)); Pb = vec(sum(vb; dims = 2))
