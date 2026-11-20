@@ -430,6 +430,8 @@ function _dyn_kick_drift!(d::DynFrame, kf::Real, df::Real)
 end
 
 function _dyn_external_accel!(hz, d::DynFrame, D)
+    pbq = get(_PBINS, hz, nothing)
+    (pbq !== nothing && pbq.active && d.source !== :l1) && return _pb_dyn_g_incore(hz, pbq)     # ADR-0009 S9: per-bin sums
     if d.source === :l1
         al = hz.spec.alm_at(D)
         return [-al[4], -al[2], -al[3]]                         # g = −∇(a₁,₋₁ y + a₁₀ z + a₁₁ x)
@@ -597,12 +599,15 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
         _do_regrid!(hz, get(_TIERREF, hz, nothing))
         _toc(be, :hz_regrid, 0, _t)
     end
+    pb = get(_PBINS, hz, nothing)
+    pb === nothing || _pb_rebin_maybe!(hz, pb, a, a_next)         # ADR-0009 S9: bins change only at a global synchronisation
+    pb === nothing || pb.active && _pb_account!(hz, pb, hz.nstep - pb.n0)
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
     dyn = get(_DYNFRAME, hz, nothing)
     kf1 = k * sp.kick_factor(a, am); df = sp.drift_factor(a, a_next)
     _t = _tic(be)
-    tb = get(_TIMEBINS, hz, nothing)
+    tb = (pb !== nothing && !pb.active) ? nothing : get(_TIMEBINS, hz, nothing)
     if tb === nothing
         particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
     else

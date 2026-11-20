@@ -52,6 +52,7 @@ mutable struct PStream
     poison :: Bool
     poisoned :: Vector{Any}
     stats  :: Dict{Symbol,Float64}
+    pb     :: Any                        # ADR-0009 S9: the particle-bin state (particle_bins.jl) or nothing
 end
 
 "A streamed particle selection: positions `pos` and mass class `mass` of the store `st` (deposit source)."
@@ -76,9 +77,11 @@ One pipelined pass over the particle tiles of store `st`: H2D the `loads` classe
 D2H the `stores` classes back.  A class in `stores` but not in `loads` gets an (uninitialised) tile buffer that `f`
 must fill completely (poisoned in the residency-debug mode).
 """
-function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_pass)
+function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_pass, plan = nothing, fresh::Bool = false)
     eng = ps.eng; K = ps.K; be = ps.be
     _t = _tic(be)
+    pbf = (fresh && st === ps.main && ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing    # ADR-0009 S9: positions of inactive tiles are PREDICTED
+    pbf === nothing || (loads = unique(vcat(collect(Symbol, loads), collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[])))
     keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores)))
     # tile buffers are created BEFORE the pass begins: their zero fill runs on the compute stream, which the copy
     # streams only wait for at `_st_pass_begin!` (a buffer born inside the pass raced its own first H2D)
@@ -88,32 +91,43 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     end
     _st_pass_begin!(eng)
     for (k, r) in enumerate(_ps_ranges(st.n, ps.tile))
+        ld = loads; sto = stores; pred = 0.0
+        if plan !== nothing                                     # S9: per-tile loads / stores (nothing = the tile is skipped)
+            pl = plan(k)
+            pl === nothing && continue
+            ld, sto = pl
+        elseif pbf !== nothing && pbf.dfacc[k] != 0.0
+            pred = pbf.dfacc[k]
+        else
+            ld = pbf === nothing ? loads : setdiff(loads, _PS_V, _PS_C)
+        end
         s = mod1(k, K); set = ps.bufs[s]; n = length(r)
         t = Dict{Symbol,Any}()
         for (i, key) in enumerate(keys_)
             t[key] = view(set[(eltype(st.host[key]), i)], 1:n)
         end
-        if !isempty(loads)
+        if !isempty(ld)
             _st_h2d_begin!(eng, s)
-            for key in loads
-                h = st.host[key]
+            for key in ld
+                haskey(st.host, key) || error("missing host class $key in pass $tag"); h = st.host[key]
                 _st_h2d!(eng, t[key], 1, h, first(r), n)
                 ps.stats[:h2d] += n * sizeof(eltype(h)); ps.stats[:h2d_n] += 1
                 _h2d!(t[key], n * sizeof(eltype(h)))
             end
             _st_h2d_end!(eng, s)
         end
-        _st_comp_begin!(eng, s, !isempty(loads))
+        _st_comp_begin!(eng, s, !isempty(ld))
         if ps.poison
             for key in keys_
-                key in loads || _st_poison!(t[key])
+                key in ld || _st_poison!(t[key])
             end
         end
+        pred != 0.0 && _pb_predict!(ps, t, n, pred)
         f(t, r, k)
-        _st_comp_end!(eng, s, !isempty(stores))
-        if !isempty(stores)
+        _st_comp_end!(eng, s, !isempty(sto))
+        if !isempty(sto)
             _st_d2h_begin!(eng, s)
-            for key in stores
+            for key in sto
                 h = st.host[key]
                 _st_d2h!(eng, h, first(r), t[key], 1, n)
                 ps.stats[:d2h] += n * sizeof(eltype(h)); ps.stats[:d2h_n] += 1
@@ -196,6 +210,7 @@ end
 
 "Apply the deferred ops now (one pass); `positions = true`: only if they move the particles."
 function _ps_flush!(ps::PStream; positions::Bool = false)
+    (ps.pb !== nothing && ps.pb.active) && return _pb_flush!(ps, ps.pb; positions)
     isempty(ps.pend) && return nothing
     (positions && !_ps_moves(ps)) && return nothing
     L, S = _ps_pend_classes(ps)
@@ -292,7 +307,7 @@ function _ps_new!(hz::HybridZoom, host::Dict{Symbol,Any}, n::Int; tile::Int = 1 
     ps = PStream(be, tile, K, _st_engine(be, K), [Dict{Any,Any}() for _ in 1:K], PStore(n, host), Dict{Int,PStore}(),
                  Any[], [Any[] for _ in 1:nt], Any[], device_zeros(be, Float32, (max(nt, 1),)),
                  device_zeros(be, Float64, (3 * max(nt, 1),)), ws, nothing, haskey(host, :cx), :mass, haskey(host, :mfine),
-                 _ST_DEBUG[], Any[], Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0))
+                 _ST_DEBUG[], Any[], Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0), nothing)
     delete!(_MASSSUM, hz)
     _PSTREAM[hz] = ps
     return ps
@@ -541,10 +556,11 @@ function _ps_deposit_level!(hier::AMRHierarchy, l::Int, sel::PSel)
     lev = hier.levels[l + 1]
     _isstreamed(lev) && return _stream_deposit_ps!(hier, l, sel)
     isempty(lev.live) && return nothing
-    sel.st === sel.ps.main && _ps_flush!(sel.ps; positions = true)
+    binned = sel.ps.pb !== nothing && sel.ps.pb.active
+    (sel.st === sel.ps.main && !binned) && _ps_flush!(sel.ps; positions = true)
     _dm_prepare!(hier, l)
     p1, p2, p3 = sel.pos
-    _ps_pass!(sel.ps, sel.st, [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_deposit) do t, r, k
+    _ps_pass!(sel.ps, sel.st, [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_deposit, fresh = binned) do t, r, k
         _dm_deposit_views!(hier, l, t[p1], t[p2], t[p3], t[sel.mass])
     end
     _dm_fold!(hier, l)
@@ -616,9 +632,17 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     c1 = Float32(cb[1]); c2 = Float32(cb[2]); c3 = Float32(cb[3])
     useR = hz.use_ext || !nw
     ntile = cld(ps.main.n, ps.tile)
-    _ps_pass!(ps, ps.main, loads, S_; tag = :ps_passA) do t, r, k
+    pbA = (ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing
+    planA = nothing
+    if pbA !== nothing
+        baseA = unique(vcat(collect(_PS_X), [ps.massk], isempty(dlev) ? Symbol[] : [:mass]))
+        loads = unique(vcat(baseA, collect(_PS_V), collect(_PS_A), [:bin], ps.comp ? collect(_PS_C) : Symbol[]))
+        S_ = unique(vcat(collect(_PS_V), collect(_PS_X), ps.comp ? collect(_PS_C) : Symbol[], collect(_PS_A)))
+        planA = k -> _pb_plan(ps, pbA, k, baseA, false)
+    end
+    _ps_pass!(ps, ps.main, loads, S_; tag = :ps_passA, plan = planA) do t, r, k
         n = length(r)
-        _ps_apply_pending!(ps, t, n)
+        pbA === nothing ? _ps_apply_pending!(ps, t, n) : _pb_tile_apply!(ps, pbA, t, n, k; materialize = false)
         if useR
             px_, py_, pz_ = t[:px], t[:py], t[:pz]
             _devreduce!(view(ps.tmax, k:k), identity, max, (px_ .- c1) .^ 2 .+ (py_ .- c2) .^ 2 .+ (pz_ .- c3) .^ 2)
@@ -732,8 +756,26 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     zm = get(_MEANACC, hz, false)
     sums = dyn !== nothing && dyn.source !== :l1 ? :dyn : zm ? :zm : :none
     loadsB = sums === :none ? collect(_PS_X) : vcat(collect(_PS_X), [:mass])
-    _ps_pass!(ps, ps.main, loadsB, collect(_PS_A); tag = :ps_passB) do t, r, k
+    pbB = (ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing
+    planB = nothing; abins = Int[]
+    if pbB !== nothing
+        sums === :zm && error("particle bins: zero-mean acceleration unsupported")
+        n_end = hz.nstep - pbB.n0
+        abins = [b for b in 0:pbB.B if n_end % (1 << b) == 0]
+        sb = sums === :dyn
+        loadsB = unique(vcat(collect(Symbol, loadsB), sb ? [:mass, :bin] : Symbol[], collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[]))
+        sb && for b in abins; view(reshape(pbB.gpartb, 3, 8, :), :, b + 1, :) .= 0.0; end
+        planB = k -> begin
+            g = n_end % (1 << Int(pbB.tmin[k])) == 0
+            pbB.gat[k] = g
+            g || return nothing
+            pr = pbB.dfacc[k] != 0.0
+            return (unique(vcat(collect(_PS_X), pr ? collect(_PS_V) : Symbol[], (pr && ps.comp) ? collect(_PS_C) : Symbol[], sb ? [:mass, :bin] : Symbol[])), collect(_PS_A))
+        end
+    end
+    _ps_pass!(ps, ps.main, loadsB, collect(_PS_A); tag = :ps_passB, plan = planB) do t, r, k
         n = length(r)
+        pbB === nothing || pbB.dfacc[k] == 0.0 || _pb_predict!(ps, t, n, pbB.dfacc[k])
         tp = (px = t[:px], py = t[:py], pz = t[:pz])
         if fd4
             _cic_gather_k!(be)(t[:ax], t[:ay], t[:az], hz.g1, hz.g2, hz.g3, t[:px], t[:py], t[:pz], Int32(N); ndrange = n)
@@ -758,7 +800,9 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         if gdp !== nothing
             t[:ax] .+= gdp[1]; t[:ay] .+= gdp[2]; t[:az] .+= gdp[3]
         end
-        if sums === :dyn
+        if sums === :dyn && pbB !== nothing
+            _pb_pass_b_sums!(t, pbB, k, abins)
+        elseif sums === :dyn
             for (c, key) in enumerate(_PS_A)
                 j = 3 * (k - 1) + c
                 _devreduce!(view(ps.gpart, j:j), (u, v) -> Float64(u) * Float64(v), +, t[key], t[:mass])
@@ -771,12 +815,17 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         end
     end
     _toc(be, :hz_gather, 0, _t); _t = _tic(be)
+    pbB !== nothing && (pbB.tilesum += count(pbB.gat) / max(length(pbB.gat), 1))
     if sums !== :none
-        for c in 1:3
-            _devreduce!(view(nb_.g3.dev, c:c), identity, +, view(ps.gpart, c:3:3 * ntile))
+        if pbB !== nothing
+            G = _pb_pass_b_finish!(pbB, abins, ntile)
+        else
+            for c in 1:3
+                _devreduce!(view(nb_.g3.dev, c:c), identity, +, view(ps.gpart, c:3:3 * ntile))
+            end
+            issue!(nb_.g3)
+            G, _ = fetch!(nb_.g3; site = sums === :dyn ? :hz_dyn_g : :hz_zm)
         end
-        issue!(nb_.g3)
-        G, _ = fetch!(nb_.g3; site = sums === :dyn ? :hz_dyn_g : :hz_zm)
         if sums === :dyn
             g = [hz.L * G[c] / ps.wsum for c in 1:3]
             dyn.g .= g
@@ -804,11 +853,14 @@ function _hz_step_streamed!(hz::HybridZoom, a_next::Real, ps::PStream)
         _do_regrid!(hz, get(_TIERREF, hz, nothing))
         _toc(be, :hz_regrid, 0, _t)
     end
+    pb = ps.pb
+    pb === nothing || _pb_rebin_maybe!(hz, pb, a, a_next)
+    pb === nothing || pb.active && _pb_account!(hz, pb, hz.nstep - pb.n0)
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
     dyn = get(_DYNFRAME, hz, nothing)
     kf1 = k * sp.kick_factor(a, am); df = sp.drift_factor(a, a_next)
-    tb = get(_TIMEBINS, hz, nothing)
+    tb = (pb !== nothing && !pb.active) ? nothing : get(_TIMEBINS, hz, nothing)
     if tb === nothing
         push!(ps.pend, (:kick, Float32(kf1)))
     else
