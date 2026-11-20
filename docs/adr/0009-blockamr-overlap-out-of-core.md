@@ -590,6 +590,91 @@ K = 3)` in `HybridZoom(...)`, the setup calls unchanged, `numactl --cpunodebind=
 dense-cluster unwrap fix), 29.5 min.  GPU time ≈ 1.5 h of the 5 h budget: tests ≈ 45 min, P16 runs ≈ 15 min, W-cycle
 benchmarks ≈ 35 min (three OOM attempts while sizing the 4× and 5× cases).
 
+### Results S8 — streamed particles together with streamed grid levels (18 Nov 2026, branch `stream-combo`)
+
+Goal: S7 restriction 1 — a deep zoom whose finest level(s) AND particles are larger than the device (the level-28 zoom one
+level finer: finest cell 0.061 kpc/h, ~69 GB of grid next to 8.27e8 particles).
+
+**1. Particles sorted by grid chunk on the host** (`src/particle_stream_grid.jl`).
+- Key of a particle = the Morton code of its block-lattice coordinate at the deepest streamed level Lk, computed with the
+  deposit kernel's own Float32 arithmetic (`trunc(x·N_Lk) ÷ B`; fl(x·N_l) = fl(x·N_Lk)/2^(Lk−l) exactly, so key and owner
+  block agree at every level ≤ Lk).  A level-l block is one key interval; a chunk (Morton-compacted slot range, `_morton` =
+  the same interleave) is one interval [klo, khi).
+- The union of all chunk bounds of all streamed levels cuts key space into buckets; `_psg_sort!` COUNTING-sorts the pinned
+  store by bucket on CPU threads (static slices: each thread histograms and scatters its own contiguous slice, so the
+  first-touched pages stay with their thread) and permutes every class in place (the pinned arrays stay the same objects).
+  `cum` gives every (level, chunk) its slot range (`_psg_range`).  `ids`/`inv` keep slot ↔ original index: every host reader
+  (`hybrid_positions*`, `hybrid_momenta*`, `_hz_host`, the new `_ps_host_orig`) returns the original order; `set_tiers!`,
+  `set_lattice_hole!`, `set_time_bins!`, `set_tier_refinement!` un-sort first (`_psg_unsort!`); the static selections are
+  gathered through `inv`; the softened tier groups are re-split per tile after every sort.  Static-selection stores are
+  sorted separately (once per layout).
+- **Migration.**  Pass A (after the drift) computes every particle's bucket on the device and appends the particles that
+  left their slot's home bucket (slot, position, mass) to a device-resident OVERFLOW list (`_psg_misplace_k!`, one host
+  read of the count per step).  Every chunk of every streamed level processes its range AND the list (the chunk's own
+  lookup rejects everything else); a list particle whose home slot lies in the chunk's own range — possible on a coarser
+  level, whose chunks span several buckets — deposits zero mass through the list (`_psg_mask_k!`), so nothing is counted
+  twice.  The store is re-sorted when the list overflows (`BAM_PSG_OVF`, default clamp(N/64, 4096, 4M)) or when the chunk
+  layout changes (regrid / re-stream: `_psg_ensure!` compares the bounds).
+- **Deposit** (`_stream_deposit_ps!`): one grid pass (dm stored), each chunk runs a NESTED particle pass over its range
+  (`_ps_pass!(…; rng, nested = true)`: no compute wait unless it created buffers, the previous pass's D2H waited for only on
+  the first chunk) + the overflow, then the reference fold passes.  **Gather** (`_stream_gather_ps!`): streamed levels fine →
+  coarse, each chunk gathers its range (positions in; accelerations + a UInt32 STAMP = the evaluation counter out) and the
+  overflow; inside its tiles a streamed level first gathers the resident levels finer than itself (the finest covering
+  level wins, any interleaving of streamed and resident levels); pass B scatters the overflow's claims into its tiles and
+  gathers the resident levels for the unclaimed particles only (`gather_accel_particles!(…; done, skip_streamed, lmin)`).
+  Kick and drift stay in pass A (streamed).  Regrid flags of streamed levels deposit through the same path (main store with
+  the driving mass, static selections).
+- Softened tier particles inside a streamed level (tests only; production keeps them far outside) gather their sub-points
+  through `_stream_gather!` grid passes per tile (correct, slow; warned once).
+
+**2. Other blockers of deep central refinement.**
+- Pool-less levels born in the regrid that fills them: `defer_level!(hier, l)` makes an existing empty level pool-less;
+  `_rebuild_level!` treats a deferred, not-yet-streamed level as metadata-only; pool-less levels skip the level-wide device
+  job tables (`_poolless`, `build_level_tables!`, `_host_tables`) — at 1.4e6 blocks the ghost-shell tables exceed the
+  Int32 job index (3e9 cells; `to_device_table` now checks the bound, host prefixes wrap).
+- Pack rule: gravity-only streamed levels pack dm only at l = Lcap, so a level streamed before its children exist serves
+  their windows without a re-stream.
+- MG work vectors: `BAM_STREAM_MG = cg | stat | stat1` picks the MG variant of streamed levels (6 / 4 / 3 compact vectors
+  at B = 8 with CA); the shared scratch is sized per vector index by the largest level that uses it.  Streaming the
+  vectors themselves (chunked V-cycle with face halos) is NOT done (see the restrictions).
+- `stream_level!` host build threaded per chunk (`chunk_host`, uploads on the calling task): 262 k blocks 5.6 → 3.9 s
+  (CPU, `-t 16`); per-stage timers with `BAM_STPROF=1`.
+- Cost model for a streamed HybridZoom step (`stream_passes_hz`, `stream_predict_hz`, `calibrate_stream_hz!`,
+  stream_model.jl): per-PASS byte inventory (particle passes A/B; per streamed level deposit, fold, MG entry/exit incl.
+  parent windows, gather) checked byte-exact against the executors' new per-tag counters on the test fixture, time per pass
+  = max(H/bw_h2d, D/bw_d2h, kernel) + pipeline ramp, plus a resident remainder.
+
+**Benchmarks** (`bench/overlap/bench_s8_l28.jl`, `BASELINE.md` S8; data `/zpool/.../overlap/s8/l28/`):
+
+(a) Level-28 ICs, static level 8 (0.061 kpc/h, P18 + 1 level), L7 (326 k blocks, 20 chunks) and L8 (1.12 M blocks, 69 chunks)
+streamed, 8.27e8 particles streamed, 44 GiB hard limit, 7 steps from z = 200:
+- device **39.7 GiB**; pinned host ≈ 159 GB particle stores + one spare copy for the sort + 25 GB of L7/L8 pools; RSS
+  HWM 324 GB; configure L7 13 s, L8 41 s; setup to the first step 10 min.
+- **32–33 s per normal step, 44 s per regrid step** (run 1, before the two sort fixes: 36.5 / 50); PCIe per step 128 + 75 GB
+  particles, 39 + 31 GB grid; host re-sort every step (7–8 M chunk crossings per step against a 4.2 M overflow
+  list) 9.4 s; pass A 10.3 s (kernel-bound: topgrid CIC atomics); L8 MG 5 s.
+- Projection to z = 15.5: ≈ 400 steps × 35.4 s ≈ **4.1 GPU-h** (0.122 kpc/h production: 1.9 h).
+- Cost model: the S6-style copy-bound estimate −44 %; per-pass calibration +11 % (in-sample: no second configuration fits
+  the GPU budget).
+
+(b) Synthetic W-cycle at 4× / 8×: not rerun — the MG work vectors are not streamed (below), so 5× and 8× still do not fit
+and 4× is the S7 configuration.
+
+**Remaining restrictions:**
+1. MG fine work vectors stay resident (6 / 4 / 3 × nb·B³ f32 with `BAM_STREAM_MG`); a level 9 at 0.03 kpc/h (≈ 9e6 blocks,
+   18 GB per vector) needs a chunked V-cycle with face halos and streamed coarse levels — the blocker for 0.03 kpc/h.
+2. Re-sort cost: the overflow list is processed by every chunk and re-sorted when it overflows (every step here); an
+   overflow bucketed by chunk and an incremental re-sort are the next levers.
+3. Traffic fusions (parents packed, stage B into C) not done; gravity-only parents store φ and dm unpacked.
+4. Movie tap on streamed grid levels; softened-tier sub-points inside a streamed level take grid passes per tile.
+5. The cost model is validated in-sample only.
+
+**Suite and GPU time (S8).**  Full BlockAMR suite, CPU + CUDA (one thread): **2198/2198** (2129 at the start; 69 new:
+`test_pstream_grid.jl` — keys vs the kernels' owner blocks, streamed particles + L2 / L1+L2 streamed ≡ device within the
+spread incl. a forced-overflow run with re-sorts every step, tiers / time bins / lattice hole / static refinement / dynamic
+frame, residency debug).  GPU ≈ 1.8 h: suites ≈ 0.75 h, benchmark (a) ≈ 1 h incl. three failed setups (two OOMs from the
+L7/L8 creation order, one Int32 job-table overflow at 1.1 M blocks).
+
 ### S9 — hierarchical (block) particle time steps (20 Nov 2026, branch `blockamr-stream`)
 
 **Why.**  The level-28 run (P18b) takes ONE global KDK step set by the halo core (Δln a 0.014 → 7·10⁻⁴), and every one of the 8.78·10⁸ streamed

@@ -89,9 +89,9 @@ export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, 
 export memory_mode, set_memory_mode!, memory_report
 export stream_predict, stream_predict_counts, stream_set_measured!, stream_autotune, calibrate_stream!, STREAM_CAL
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
-       stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, set_time_bins!, clear_time_bins!
+       stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, defer_level!, set_time_bins!, clear_time_bins!
 export set_particle_bins!, clear_particle_bins!, particle_bins, particle_bins_report
-export enable_particle_stream!, is_particle_streamed, particle_stream_stats, particle_stream_reset_stats!, hz_nparticles
+export enable_particle_stream!, is_particle_streamed, particle_grid_stats, particle_stream_stats, particle_stream_reset_stats!, hz_nparticles
 export set_overlap!, set_overlap_managed!, overlap_mode, hybrid_check!, invalidate_mass_cache!
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
@@ -214,6 +214,7 @@ include("stream_parent.jl")    # ADR-0009 S7: streamed parent levels (parent win
 include("stream_regrid.jl")    # ADR-0009 S7: regrid with streamed levels (chunk-wise flags, re-stream with migrated pools)
 include("particle_stream.jl")  # ADR-0009 S7: particles as a streamed class (pinned host SoA, O(tile) device residency)
 include("particle_bins.jl")    # ADR-0009 S9: hierarchical (block) particle time steps
+include("particle_stream_grid.jl") # ADR-0009 S8: streamed particles + streamed grid levels (host bucket sort, chunk ranges, overflow)
 
 # (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)
 __init__() = (_overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1";

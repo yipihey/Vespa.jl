@@ -47,6 +47,9 @@ _st_engine(be, K::Int) = nothing
 _st_h2d!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
 _st_d2h!(eng, h, hoff::Int, d, doff::Int, n::Int) = (n > 0 && copyto!(h, hoff, d, doff, n); nothing)
 _st_pass_begin!(eng) = nothing
+"ADR-0009 S8: the begin of a nested pass: wait for the previous pass's last D2H only if `wait_last`, for the earlier
+compute only if `wait_comp` (new buffers were zero-filled on the compute stream)."
+_st_pass_begin!(eng, wait_last::Bool, wait_comp::Bool) = nothing
 _st_pass_end!(eng) = nothing
 _st_h2d_begin!(eng, s::Int) = nothing
 _st_h2d_end!(eng, s::Int) = nothing
@@ -63,9 +66,10 @@ _st_compute_wait_d2h!(eng) = nothing
 _st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
 
 "S7: pack the streamed classes (B³ actives only) unless the level is (or can become) a parent: children read their
-parent's ghost frames.  Gravity-only levels pack dm (regenerated every evaluation) unless they have children."
+parent's ghost frames.  S8: gravity-only levels too pack only when they can never have children (l = Lcap): a level
+streamed before its children exist (born, deep zooms) must serve their windows without a re-stream."
 _st_pack_rule(hier::AMRHierarchy, l::Int, go::Bool, haskids::Bool) =
-    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && !haskids && (go || l >= hier.Lcap)
+    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && !haskids && l >= hier.Lcap
 
 # ── data structures ──────────────────────────────────────────────────────────────────────────────────────────────
 mutable struct StChunk
@@ -339,6 +343,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     _ensure_all_tables!(hier)
     be = lev.be
     go_ = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
+    _tp0 = time(); _stp = get(ENV, "BAM_STPROF", "0") == "1"
+    _tpr(tag) = _stp && (println("  stream_level! L$l ", rpad(tag, 14), round(time() - _tp0; digits = 2), " s"); flush(stdout))
     if compact_level!(hier, l)
         build_level_tables!(hier, l); go_ || build_cf_register!(hier, l)
         (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)) &&         # S7: the children's parent slots moved
@@ -388,6 +394,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         end
         host[k] = h
     end
+    _tpr("compact+host")
     # ── slot sets ──
     setkeys = Symbol[]
     if go
@@ -427,6 +434,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
                             device_zeros(be, UInt16, (nbc,)), device_zeros(be, UInt16, (nbc,)))
         shared[:chembuf32] = (device_zeros(be, Float32, (nbc,)), device_zeros(be, Float32, (nbc,)))
     end
+    _tpr("slot sets")
     # ── global host tables → per-chunk partitions ──
     gsib = build_sibling_jobs(lev)
     accI = [_JobAcc(0) for _ in 1:nch]; accX = [_JobAcc(0) for _ in 1:nch]; accE = [_JobAcc(0) for _ in 1:nch]
@@ -455,54 +463,47 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     shared[:cfreg] = device_zeros(be, Float32, (max(maximum(length, cfloc) * W, 1),))
     # block-sparse MG hierarchy of the whole level (resident) + its host face table
+    _tpr("partition")
     hc = _bsmg_host(lev)
     hc === nothing && error("stream_level!: level $l is not B-aligned (block-sparse MG required under :stream)")
     lev.tabs[:bsmg] = _bsmg_device(lev, hc)
     # the shared fine MG work vectors, sized for this (largest) level NOW: growing them later from a smaller level's size
     # leaves the freed pieces fragmenting a nearly full device
-    _BSMG_BE[] = be; let pr = _bsmg_params(2, 2); _bs_scratch(be, maximum(length(lv.live) for lv in hier.levels) * B^3, (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)); end   # S7: the largest level (parents are configured first)
+    # S8: per vector index the largest level that uses it (streamed levels may run a leaner MG variant, BAM_STREAM_MG)
+    _BSMG_BE[] = be
+    let prr = _bsmg_params(2, 2), prs = _bsmg_params_stream(2, 2)
+        local nbres = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if !(_isstreamed(lv) || il == l + 1)); init = 0)
+        local nbstr = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if _isstreamed(lv) || il == l + 1); init = 0)
+        for (nn, nv_) in sort([(nbres, _bsmg_nvec(prr)), (nbstr, _bsmg_nvec(prs))]; rev = true)   # largest first: no regrowth
+            nn > 0 && _bs_scratch(be, nn * B^3, nv_)
+        end
+    end
     # proxy hierarchy: levels 0..l−1 are the real (resident) levels, level l is the chunk Level of the moment
     LT = typeof(lev)
+    _tpr("bsmg")
     proxy = AMRHierarchy{LT}(vcat(hier.levels[1:l], [lev]), hier.B, hier.ng, hier.nbase, hier.box, hier.Lcap, hier.be,
                              hier.besym, hier.gamma, hier.cfl, hier.λ, copy(hier.nstep[1:l+1]), hier.scheme)
     zT = similar(lev.D, 0); zF = similar(lev.phi, 0)
     chunks = StChunk[]
     hsc = (Array(lev.Dsc), Array(lev.Ssc), Array(lev.Esc), Array(lev.Gsc))
     wins = pstr ? Any[] : nothing
-    for c in 1:nch
+    # S8: the per-chunk HOST work (metadata, registries, prolongation / restriction / seed / MG face tables) runs on CPU
+    # threads, chunk by chunk (the tables are the serial ones entry for entry); the device uploads and the chunk Levels
+    # follow on the calling task (workers never touch the device).  Streamed parents (windows) keep the serial loop.
+    zI = similar(lev.live_d, 0)
+    function chunk_host(c, win)
         s0 = s0c(c); s1 = s1c(c); n = s1 - s0 + 1
         meta = [BlockMeta(m.origin, m.parent, m.offset, m.flags) for m in lev.meta[s0:s1]]
-        win = nothing
-        if pstr                                                # S7: the parent window of this chunk (window-local parents)
-            tmp = _st_sublevel(lev, collect(Int32, s0:s1))
-            win = _st_window(tmp, plev)
-            meta = [BlockMeta(m.origin, win.wmap[m.parent], m.offset, m.flags) for m in meta]
-            push!(wins, win)
-        end
-        PL = pstr ? win.wl : plev
-        spz = [similar(lev.phi, UInt16, 0) for _ in 1:nsp]
-        sc(i) = to_device(be, hsc[i][s0:s1], Float32)
-        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+        win === nothing || (meta = [BlockMeta(m.origin, win.wmap[m.parent], m.offset, m.flags) for m in meta])
+        PL = win === nothing ? plev : win.wl
+        hl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
                 Dict{Origin,Vector{Int32}}(), Dict{Origin,Int32}(),
                 zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
-                spz, [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
-                sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
-        for s in Int32(1):Int32(n); _register!(cl, s); end
-        sib = to_device_table(be, _finish(accI[c]))
-        cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
-        cl.tabs[:pro] = to_device_table(be, build_prolong_jobs(cl, PL))
-        cl.tabs[:proint] = to_device_table(be, build_prolong_jobs(cl, PL; interior = true))
-        cl.tabs[:res] = to_device_table(be, pstr ? RectJobTable() : build_restrict_jobs(cl, plev))
-        sync_block_geometry!(cl)
-        proxy.levels[l + 1] = cl
-        build_block_lookup!(proxy, l)
-        cl.tabs[:cfn] = length(cfloc[c])
-        cl.tabs[:cf] = to_device(be, isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c], Int32)
-        cl.tabs[:cfreg] = shared[:cfreg]
-        cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
-        cl.tabs[:covmask] = shared[:covmask]
-        haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
-        # MG face table: in-chunk neighbours → chunk-local block, cross-chunk → 0 (the own ghost holds the value)
+                [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp],
+                [similar(lev.phi, Float32, 0) for _ in 1:nsp], zF, zF, zF, zF, zF, zF, zF, zI, Dict{Symbol,Any}())
+        for s in Int32(1):Int32(n); _register!(hl, s); end
+        pro = build_prolong_jobs(hl, PL); proint = build_prolong_jobs(hl, PL; interior = true)
+        res = win === nothing ? build_restrict_jobs(hl, plev) : RectJobTable()
         nb6 = zeros(Int32, 6n)
         for bl in 1:n, f in 1:6
             g = hc.nbr0[6(s0 + bl - 2) + f]
@@ -517,12 +518,52 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             rlo = ntuple(a -> dlo[a] + X.jobs[b+2+a], 3)
             _emit_prolong!(accS, d, rlo, (Int(X.jobs[b+9]), Int(X.jobs[b+10]), Int(X.jobs[b+11])), dlo, PL, ovb)
         end
-        push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, nb6, Int32),
-                              to_device_table(be, X), to_device_table(be, _finish(accE[c])),
-                              to_device_table(be, _finish(accS)),
+        return (; s0, s1, n, meta, hl, pro, proint, res, nb6, X, S = _finish(accS), I = _finish(accI[c]), E = _finish(accE[c]))
+    end
+    hosts = Vector{Any}(undef, nch)
+    if pstr
+        for c in 1:nch                                         # S7: the parent window of this chunk (window-local parents)
+            s0 = s0c(c); s1 = s1c(c)
+            win = _st_window(_st_sublevel(lev, collect(Int32, s0:s1)), plev)
+            push!(wins, win)
+            hosts[c] = chunk_host(c, win)
+        end
+    else
+        Threads.@threads :dynamic for c in 1:nch
+            hosts[c] = chunk_host(c, nothing)
+        end
+    end
+    _tpr("chunk host")
+    for c in 1:nch
+        h = hosts[c]; hosts[c] = nothing
+        s0 = h.s0; s1 = h.s1; n = h.n; meta = h.meta
+        sc(i) = to_device(be, hsc[i][s0:s1], Float32)
+        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+                h.hl.tilemap, h.hl.byorigin,
+                zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
+                [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
+                sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
+        sib = to_device_table(be, h.I)
+        cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
+        cl.tabs[:pro] = to_device_table(be, h.pro)
+        cl.tabs[:proint] = to_device_table(be, h.proint)
+        cl.tabs[:res] = to_device_table(be, h.res)
+        sync_block_geometry!(cl)
+        proxy.levels[l + 1] = cl
+        build_block_lookup!(proxy, l)
+        cl.tabs[:cfn] = length(cfloc[c])
+        cl.tabs[:cf] = to_device(be, isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c], Int32)
+        cl.tabs[:cfreg] = shared[:cfreg]
+        cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
+        cl.tabs[:covmask] = shared[:covmask]
+        haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
+        push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, h.nb6, Int32),
+                              to_device_table(be, h.X), to_device_table(be, h.E),
+                              to_device_table(be, h.S),
                               to_device(be, isempty(cfloc[c]) ? Int32[1] : cfloc[c], Int32), length(cfloc[c]),
                               c <= nres, c <= nres ? mkset() : nothing))
     end
+    _tpr("chunk levels")
     proxy.levels[l + 1] = lev
     shared[:version] = 0; shared[:pss] = pss; shared[:pwin] = wins; shared[:haskids] = haskids
     if pstr                                                    # window buffers: one set per slot set + one for resident chunks
@@ -577,6 +618,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     # face buffers from the host state (the "previous phase" of the first pass)
     _st_export_all!(ss, hier)
     _st_sync!(ss.eng); KA.synchronize(be)
+    _tpr("done")
     return ss
 end
 
@@ -602,6 +644,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     pss = wins === nothing ? nothing : ss.shared[:pss]
     pss === nothing || _st_wait_other!(eng, pss.eng)
     plev0 = ss.proxy.levels[ss.l]
+    h0_ = ss.stats[:h2d]; d0_ = ss.stats[:d2h]
     _st_pass_begin!(eng)
     k = 0
     for ch in ss.chunks
@@ -686,6 +729,10 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     end
     _st_pass_end!(eng)
     ss.stats[:passes] += 1
+    # S8: bytes per pass tag (the cost model's per-pass inventory is checked against these)
+    th = Symbol(tag, :_h2d); td = Symbol(tag, :_d2h)
+    ss.stats[th] = get(ss.stats, th, 0.0) + ss.stats[:h2d] - h0_; ss.stats[td] = get(ss.stats, td, 0.0) + ss.stats[:d2h] - d0_
+    ss.stats[Symbol(tag, :_n)] = get(ss.stats, Symbol(tag, :_n), 0.0) + 1
     (isempty(stores) && xd2h === nothing) || (ss.shared[:version] = ss.shared[:version]::Int + 1)
     _toc(lev_be, tag, ss.l, _t)
     ss.poison && _st_check_poison(ss)
@@ -757,13 +804,13 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     init in (:warm, :parent) || error("streamed MG: init = :warm | :parent")
     H = lev.tabs[:bsmg]
     _BSMG_BE[] = be
-    pr = _bsmg_params(nu1, nu2)
+    pr = _bsmg_params_stream(nu1, nu2)          # S8: BAM_STREAM_MG (default: the resident CG)
     eps2 = Float32(parse(Float64, get(ENV, "BAM_MGEPS2", "0")))
     εrel = Float32(parse(Float64, get(ENV, "BAM_MGEPSREL", "0")))
     tolmode = mgeps > 0 || eps2 > 0.0f0 || εrel > 0.0f0
     maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
     B = Int32(H.B); n = H.n0; ng = lev.ng; nd = lev.nd; st = lev.stride
-    nv = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
+    nv = _bsmg_nvec(pr)
     sc = _bs_scratch(be, n, nv)
     x, r, zz = sc[1], sc[2], sc[3]
     p, q = pr.kry ? (sc[4], sc[5]) : (zz, zz)

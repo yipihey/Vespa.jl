@@ -26,9 +26,10 @@ end
 RectJobTable() = RectJobTable(0, 0, Int32[], Int32[0])
 
 "Upload a host-built table to backend `be` (no-op payloads for empty tables)."
-to_device_table(be, t::RectJobTable) =
-    RectJobTable(t.njobs, t.total, to_device(be, t.jobs, Int32),
-                 to_device(be, t.cellstart, Int32))
+function to_device_table(be, t::RectJobTable)
+    t.total <= typemax(Int32) || error("to_device_table: $(t.total) cells exceed the Int32 job index (a level this large must be streamed: its chunk tables are uploaded instead)")
+    return RectJobTable(t.njobs, t.total, to_device(be, t.jobs, Int32), to_device(be, t.cellstart, Int32))
+end
 
 # host-side accumulation.  `n` counts pushed jobs; `jobs`/`cs` are grown
 # geometrically and trimmed at `_finish`.  Pre-sizing the buffers (pass an
@@ -66,7 +67,7 @@ end
     end
     a.tot += Int(ext[1]) * Int(ext[2]) * Int(ext[3])
     a.n = n + 1
-    @inbounds a.cs[n + 2] = Int32(a.tot)
+    @inbounds a.cs[n + 2] = a.tot % Int32          # S8: wraps past 2^31 cells (host-only tables of huge levels; uploads check)
     return nothing
 end
 
@@ -91,7 +92,7 @@ function _concat_acc(accs::Vector{_JobAcc})
     jo = 0; co = 1; off = 0
     for a in accs
         copyto!(jobs, jo + 1, a.jobs, 1, a.n * _JOB); jo += a.n * _JOB
-        for k in 1:a.n; cs[co + k] = Int32(off + a.cs[k + 1]); end
+        for k in 1:a.n; cs[co + k] = (off + Int(reinterpret(UInt32, a.cs[k + 1]))) % Int32; end     # (see _push_job!)
         co += a.n; off += a.tot
     end
     return RectJobTable(n, tot, jobs, cs)

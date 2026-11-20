@@ -41,4 +41,5 @@ const BACKENDS = (:cpu,
     include("test_pbins.jl")        # ADR-0009 S9: hierarchical particle time steps
     include("test_stream_parent.jl")  # ADR-0009 S7: streamed parents, regrid with streamed levels
     include("test_topdep64.jl")     # P18: Float64-accumulated top-grid deposit (TOPDEP64)
+    include("test_pstream_grid.jl")   # ADR-0009 S8: streamed particles + streamed grid levels
 end

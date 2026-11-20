@@ -77,20 +77,26 @@ One pipelined pass over the particle tiles of store `st`: H2D the `loads` classe
 D2H the `stores` classes back.  A class in `stores` but not in `loads` gets an (uninitialised) tile buffer that `f`
 must fill completely (poisoned in the residency-debug mode).
 """
-function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_pass, plan = nothing, fresh::Bool = false)
+function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_pass, plan = nothing, fresh::Bool = false,
+                   rng::UnitRange{Int} = 1:st.n, nested::Bool = false, wait_last::Bool = true)
     eng = ps.eng; K = ps.K; be = ps.be
-    _t = _tic(be)
+    _t = nested ? 0.0 : _tic(be)                 # (a nested pass is timed by its grid pass: no synchronisation inside)
     pbf = (fresh && st === ps.main && ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing    # ADR-0009 S9: positions of inactive tiles are PREDICTED
+    (nested && (plan !== nothing || pbf !== nothing)) && error("particle bins (S9) are unsupported with streamed grid levels (S8)")
     pbf === nothing || (loads = unique(vcat(collect(Symbol, loads), collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[])))
     keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores)))
     # tile buffers are created BEFORE the pass begins: their zero fill runs on the compute stream, which the copy
     # streams only wait for at `_st_pass_begin!` (a buffer born inside the pass raced its own first H2D)
+    newbuf = false
     for set in ps.bufs, (i, key) in enumerate(keys_)
         T = eltype(st.host[key])
-        haskey(set, (T, i)) || (set[(T, i)] = device_zeros(be, T, (ps.tile,)))
+        haskey(set, (T, i)) || (set[(T, i)] = device_zeros(be, T, (ps.tile,)); newbuf = true)
     end
-    _st_pass_begin!(eng)
-    for (k, r) in enumerate(_ps_ranges(st.n, ps.tile))
+    # ADR-0009 S8: a NESTED pass (the particle range of one grid chunk, inside a grid pass) waits for the earlier compute
+    # only when it created buffers, and for the previous pass's D2H only when asked (the first chunk): the ranges of
+    # the chunks of one grid pass are disjoint, the slot sets are guarded by their own events
+    nested ? _st_pass_begin!(eng, wait_last, newbuf) : _st_pass_begin!(eng)
+    for (k, r) in enumerate(_ps_ranges_in(rng, ps.tile))
         ld = loads; sto = stores; pred = 0.0
         if plan !== nothing                                     # S9: per-tile loads / stores (nothing = the tile is skipped)
             pl = plan(k)
@@ -137,10 +143,11 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     end
     _st_pass_end!(eng)
     ps.stats[:passes] += 1
-    _toc(be, tag, 0, _t)
-    ps.poison && _ps_check_poison(ps)
+    nested || _toc(be, tag, 0, _t)
+    (ps.poison && !nested) && _ps_check_poison(ps)
     return nothing
 end
+_ps_ranges_in(rng::UnitRange{Int}, tile::Int) = [i:min(i + tile - 1, last(rng)) for i in first(rng):tile:last(rng)]
 
 function _ps_check_poison(ps::PStream)
     _st_sync!(ps.eng); KA.synchronize(ps.be)
@@ -214,10 +221,12 @@ function _ps_flush!(ps::PStream; positions::Bool = false)
     isempty(ps.pend) && return nothing
     (positions && !_ps_moves(ps)) && return nothing
     L, S = _ps_pend_classes(ps)
+    mv = _ps_moves(ps)
     _ps_pass!(ps, ps.main, L, S; tag = :ps_flush) do t, r, k
         _ps_apply_pending!(ps, t, length(r))
     end
     empty!(ps.pend)
+    g = _psg(ps); (mv && g !== nothing) && (g.ovf_ok = false)       # ADR-0009 S8: the overflow list is for the old positions
     return nothing
 end
 
@@ -316,9 +325,11 @@ end
 # the softened tier groups split per tile (tile-local indices; the order inside each group is kept)
 function _ps_groups!(ps::PStream, tiers, ghost)
     be = ps.be; tile = ps.tile
+    _PSGHOST[ps] = (; tiers, ghost)                          # ADR-0009 S8: original indices, re-split after every sort
     for v in ps.groups; empty!(v); end
     empty!(ps.rhog)
-    for (gi, (idx, sc, ms)) in enumerate(ghost)
+    for (gi, (idx0, sc, ms)) in enumerate(ghost)
+        idx = _psg_slots(ps, idx0)
         g = tiers.groups[gi]
         tk = (idx .- 1) .÷ tile .+ 1
         for k in sort(unique(tk))
@@ -345,7 +356,7 @@ function _ps_set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block =
                         nsmax::Int = 4, ns_min_ratio::Real = 1.5)
     ps = _PSTREAM[hz]; be = hz.hier.be; L = hz.L; N = hz.N; n = length(tier)
     n == ps.main.n || error("set_tiers!: $n tiers for $(ps.main.n) particles")
-    _ps_flush!(ps); _ps_sync!(ps)
+    _ps_flush!(ps); _ps_sync!(ps); _psg_unsort!(ps)
     mass_o = Float64.(ps.main.host[:mass])
     Vh = mass_o .* L^3
     tr = collect(Int8.(tier))
@@ -393,6 +404,7 @@ end
 function _ps_set_lattice_hole!(hz::HybridZoom, qrel::AbstractMatrix; keep_analytic::Bool = false)
     ps = _PSTREAM[hz]; be = hz.hier.be; L = hz.L; n = size(qrel, 2)
     n == ps.main.n || error("set_lattice_hole!: $n positions for $(ps.main.n) particles")
+    _psg_unsort!(ps)
     hq(c) = (h = _st_host_alloc(be, Float32, n); @inbounds for j in 1:n; h[j] = Float32(qrel[c, j] / L + 0.5); end; h)
     ps.main.host[:qx] = hq(1); ps.main.host[:qy] = hq(2); ps.main.host[:qz] = hq(3)
     sh = hz.spec.shell
@@ -481,7 +493,7 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
         ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]; bad = findall(<(req * (1 - 1e-12)), ws)
         isempty(bad) || error("set_tier_refinement!: tier shell(s) $bad are $(round.(ws[bad] ./ hfin, digits = 1)) finest cells wide; the rule needs >= 2B+1 = $(2 * hz.hier.B + 1) (B = $(hz.hier.B)): refined tiles would reach into coarser tiers (ADR-0008 P10c)")
     end
-    _ps_flush!(ps; positions = true); _ps_sync!(ps)
+    _ps_flush!(ps; positions = true); _ps_sync!(ps); _psg_unsort!(ps)
     H = ps.main.host
     pxh = copy(H[:px]); pyh = copy(H[:py]); pzh = copy(H[:pz])
     function sel(l)
@@ -497,7 +509,8 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
         end
         _ps_flush!(ps; positions = true); _ps_sync!(ps)        # frozen at the first use: the CURRENT positions (as the reference)
         ns = length(ids)
-        g(k) = (h = _st_host_alloc(be, Float32, ns); src = H[k]; _ps_tgather!(h, src, ids); h)
+        sl = _psg_slots(ps, ids)                                # ADR-0009 S8: the main store may be sorted by now
+        g(k) = (h = _st_host_alloc(be, Float32, ns); src = H[k]; _ps_tgather!(h, src, sl); h)
         ps.subs[l] = PStore(ns, Dict{Symbol,Any}(:px => g(:px), :py => g(:py), :pz => g(:pz), :mass => g(:mass)))
         return PSel(ps, ps.subs[l], _PS_X, :mass)
     end
@@ -508,6 +521,7 @@ end
 function _ps_set_time_bins!(hz::HybridZoom, bins::AbstractVector{<:Integer})
     ps = _PSTREAM[hz]
     length(bins) == ps.main.n || error("set_time_bins!: one bin per particle")
+    _psg_unsort!(ps)
     all(b -> 0 <= b <= 7, bins) || error("set_time_bins!: bins are 0 … 7")
     bmax = maximum(bins; init = 0)
     h = _st_host_alloc(ps.be, UInt8, ps.main.n); h .= UInt8.(bins)
@@ -534,15 +548,15 @@ function _ps_ready!(hz)
     return ps
 end
 function _ps_upos(hz)
-    h = _ps_ready!(hz).main.host
-    u = (Float64.(h[:px]), Float64.(h[:py]), Float64.(h[:pz]))
-    haskey(h, :cx) && (u = (u[1] .+ Float64.(h[:cx]), u[2] .+ Float64.(h[:cy]), u[3] .+ Float64.(h[:cz])))
+    ps = _ps_ready!(hz); h = ps.main.host; o(k) = Float64.(_ps_host_orig(ps, k))
+    u = (o(:px), o(:py), o(:pz))
+    haskey(h, :cx) && (u = (u[1] .+ o(:cx), u[2] .+ o(:cy), u[3] .+ o(:cz)))
     return u
 end
-_ps_vel_host(hz) = (h = _ps_ready!(hz).main.host; (Float64.(h[:vx]), Float64.(h[:vy]), Float64.(h[:vz])))
+_ps_vel_host(hz) = (ps = _ps_ready!(hz); (Float64.(_ps_host_orig(ps, :vx)), Float64.(_ps_host_orig(ps, :vy)), Float64.(_ps_host_orig(ps, :vz))))
 "Host copy (original order) of per-particle class `k` (:px … :vz, :cx …, :ax …, :mass) — streamed or not."
 function _hz_host(hz, k::Symbol)
-    haskey(_PSTREAM, hz) && return copy(_ps_ready!(hz).main.host[k])
+    haskey(_PSTREAM, hz) && return _ps_host_orig(_ps_ready!(hz), k)
     a = k === :mass ? hz.mass : k in _PS_A ? getfield(hz, k) : getfield(hz.parts, k)
     return _orig_host(hz, a)
 end
@@ -610,12 +624,16 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     soft = tiers !== nothing && tiers.nsoft > 0
     amr = hz.amr_levels > 0 && length(hier.levels) > 1
     lmx = amr ? min(hz.amr_levels, length(hier.levels) - 1) : 0
-    dlev = [l for l in 1:min(lmx, hz.ldm) if !isempty(hier.levels[l + 1].live)]
-    for l in dlev
-        _ensure_tables!(hier, l)
-        _isstreamed(hier.levels[l + 1]) && error("streamed particles + a streamed grid level: use the streamed-grid HybridZoom path")
-        _dm_prepare!(hier, l)
-    end
+    dlev_all = [l for l in 1:min(lmx, hz.ldm) if !isempty(hier.levels[l + 1].live)]
+    for l in dlev_all; _ensure_tables!(hier, l); end
+    # ADR-0009 S8: streamed grid levels — the store sorted by chunk (particle_stream_grid.jl); their deposits are grid passes
+    sgl = amr ? [l for l in _psg_streamed_levels(hier) if l <= lmx] : Int[]
+    gmode = !isempty(sgl)
+    (gmode && ps.pb !== nothing) && error("particle bins (set_particle_bins!, S9) are unsupported together with streamed grid levels (S8): call clear_particle_bins!")
+    gst = gmode ? _psg_ensure!(ps, ps.main, hier) : nothing
+    dlev = [l for l in dlev_all if !_isstreamed(hier.levels[l + 1])]
+    dlev_s = [l for l in dlev_all if _isstreamed(hier.levels[l + 1])]
+    for l in dlev; _dm_prepare!(hier, l); end
     fill!(hz.rho, 0.0f0)
     top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(hz.rho) : nothing
      # P18: Float64-accumulated top-grid deposit (zoom_external.jl)
@@ -628,7 +646,8 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     (latc !== nothing && ps.qdep === nothing) && _ps_qdep!(hz, ps, latc)
     # ── pass A: deferred ops (K2 of the previous step, K1, drift, shift) + Rmax + topgrid / tier / level deposits ──
     L_, S_ = _ps_pend_classes(ps)
-    loads = unique(vcat(L_, collect(_PS_X), [ps.massk], isempty(dlev) ? Symbol[] : [:mass]))
+    loads = unique(vcat(L_, collect(_PS_X), [ps.massk], (isempty(dlev) && !gmode) ? Symbol[] : [:mass]))
+    gmode && fill!(gst.ovf[:cnt], Int32(0))
     c1 = Float32(cb[1]); c2 = Float32(cb[2]); c3 = Float32(cb[3])
     useR = hz.use_ext || !nw
     ntile = cld(ps.main.n, ps.tile)
@@ -659,12 +678,19 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         for l in dlev
             _dm_deposit_views!(hier, l, t[:px], t[:py], t[:pz], t[:mass])
         end
+        gmode && _psg_misplace!(ps, gst, t, r)              # S8: the particles the drift moved out of their chunk bucket
     end
     empty!(ps.pend)
     if pbA !== nothing && pbA.pending_new
         pbA.init_sums && (R_ = Array(sum(reshape(view(pbA.gpartb, 1:3 * 8 * ntile), 3, 8, ntile); dims = 3)); pbA.S .= reshape(R_, 3, 8); pbA.init_sums = false)
         ps.main.host[:bin], ps.main.host[:bin2] = ps.main.host[:bin2], ps.main.host[:bin]
         copyto!(pbA.tmin, pbA.tmin_new); pbA.pending_new = false
+    end
+    if gmode
+        _psg_misplace_done!(ps, gst, hier)
+        for l in dlev_s
+            _ts = _tic(be); _stream_deposit_ps!(hier, l, PSel(ps, ps.main, _PS_X, :mass)); _toc(be, :hz_sdeposit, l, _ts)
+        end
     end
     Rev = NaN
     if useR
@@ -761,6 +787,20 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     zm = get(_MEANACC, hz, false)
     sums = dyn !== nothing && dyn.source !== :l1 ? :dyn : zm ? :zm : :none
     loadsB = sums === :none ? collect(_PS_X) : vcat(collect(_PS_X), [:mass])
+    # S8: the streamed levels gather first (fine → coarse, stamps), pass B the resident ones for the unclaimed particles
+    lgs = Int[]; lres = lmax_dm
+    if gmode && !fd4
+        lgl = [l for l in min(lmax_dm, length(hier.levels) - 1, particle_lmax(hier)):-1:1 if !isempty(hier.levels[l + 1].live)]
+        lgs = [l for l in lgl if _isstreamed(hier.levels[l + 1])]
+        if !isempty(lgs)
+            lres = minimum(lgs) - 1
+            gst.stamp += UInt32(1)
+            for (i, l) in enumerate(lgs)                # fine → coarse; each first gathers the resident levels finer than itself
+                _ts = _tic(be); _stream_gather_ps!(hier, l, ps, gst; first = i == 1, order, lmax_dm); _toc(be, :hz_sgather, l, _ts)
+            end
+            loadsB = vcat(loadsB, [:ax, :ay, :az, :gst])
+        end
+    end
     pbB = (ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing
     planB = nothing; abins = Int[]
     if pbB !== nothing
@@ -793,8 +833,10 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         tp = (px = t[:px], py = t[:py], pz = t[:pz])
         if fd4
             _cic_gather_k!(be)(t[:ax], t[:ay], t[:az], hz.g1, hz.g2, hz.g3, t[:px], t[:py], t[:pz], Int32(N); ndrange = n)
-        else
+        elseif isempty(lgs)
             gather_accel_particles!(hier, tp, t[:ax], t[:ay], t[:az]; lmax_dm, order)
+        else
+            gather_accel_particles!(hier, tp, t[:ax], t[:ay], t[:az]; lmax_dm, order, done = _psg_tile_done!(ps, gst, t, r), skip_streamed = true)
         end
         for g in ps.groups[k]
             spt, _ = _ps_group_points(t, g)
@@ -803,7 +845,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
             if fd4
                 gather_topgrid_fd4!(asx, asy, asz, spt, hz.φ, hz.N, hz.g1, hz.g2, hz.g3)
             else
-                gather_accel_particles!(hier, spt, asx, asy, asz; lmax_dm = amr ? hz.amr_levels : 0)
+                gather_accel_particles!(hier, spt, asx, asy, asz; lmax_dm = amr ? (gmode && gst.soft_in ? hz.amr_levels : min(hz.amr_levels, lres)) : 0)
             end
             avg(a_) = vec(sum(reshape(a_, ns3, ng_); dims = 1)) ./ Float32(ns3)
             parent(t[:ax])[g.idl] .= avg(asx); parent(t[:ay])[g.idl] .= avg(asy); parent(t[:az])[g.idl] .= avg(asz)
@@ -960,6 +1002,3 @@ function zoommovie_dm!(mv::ZoomMovie, hier::AMRHierarchy, p::PSel; mass_code = n
     return mv
 end
 
-# streamed particles into a streamed grid level: needs the particles sorted by owner block (chunk ranges) — see
-# `_stream_deposit!`; not covered by S7 yet
-_stream_deposit_ps!(hier, l, sel) = error("streamed particles deposited into a streamed grid level (level $l) are not supported yet (ADR-0009 S7)")

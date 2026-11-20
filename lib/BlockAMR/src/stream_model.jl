@@ -126,3 +126,99 @@ end
 
 "Record the measured root-step wall time so `memory_report` can print it next to the prediction."
 stream_set_measured!(hier::AMRHierarchy, wall::Real) = (for lev in hier.levels; _isstreamed(lev) && (_stream(lev).stats[:measured] = Float64(wall)); end; nothing)
+
+# ── ADR-0009 S8: the cost model of a streamed HybridZoom step (several streamed grid levels + streamed particles) ──────
+#
+# One global KDK step is a sequence of PASSES; each pass is a pipeline whose time is bounded by its slowest engine:
+#   t_pass = max(H/bw_h2d, D/bw_d2h, k_pass) + ramp,     ramp = (H/bw_h2d + D/bw_d2h) / nunits   (first load, last store)
+# with k_pass = kp · particle-visits + kb · block-visits (the kernel time of the pass).  The S6 W-cycle model summed all
+# bytes of a root step into ONE copy time with a global overlap factor; the S7 streamed parents (several levels, passes of
+# very different byte mixes) broke it (−45…−54 %).  Here every pass is counted from the configuration:
+#   particle pass A   loads the pending-op classes + positions + mass(es), stores velocities + positions (+ low parts)
+#   particle pass B   loads positions (+ mass, + accelerations and stamps with streamed grid levels), stores accelerations
+#   per streamed level l (N_l = particles in its chunk ranges, nb_l blocks):
+#     deposit         grid: dm stored (packed B³ or the full frame);  particles: N_l × (positions + mass) loaded
+#     fold            grid: dm loaded + stored
+#     MG entry (A)    grid: dm loaded, the entry defect parked (B³ f32 per block, D2H)
+#     MG exit (B)     grid: φ stored (full frame)
+#     gather          grid: φ loaded;  particles: N_l × (positions [+ accelerations + stamp]) loaded, accelerations + stamp stored
+#   + the resident remainder t_res (topgrid solve, resident level solves, MG iterations, host waits): kr · resident blocks + t0.
+# The constants (`STREAM_CAL_HZ`) are calibrated on one measured configuration (`calibrate_stream_hz!`) and predict others.
+const STREAM_CAL_HZ = Ref((; bw_h2d = 22.0e9, bw_d2h = 20.0e9, kp = 2.0e-10, kb = 2.0e-7, kr = 1.0e-6, t0 = 0.5, it_mg = 12.0))
+
+"Byte / visit inventory of one streamed HybridZoom step (no regrid)."
+function stream_passes_hz(hz)
+    ps = get(_PSTREAM, hz, nothing); hier = hz.hier
+    N = ps === nothing ? length(hz.parts.px) : ps.main.n
+    comp = ps === nothing ? hasproperty(hz.parts, :cx) : ps.comp
+    soft = ps !== nothing && ps.massk === :mmain
+    bins = get(_TIMEBINS, hz, nothing) !== nothing
+    dyn = get(_DYNFRAME, hz, nothing); sums = (dyn !== nothing && dyn.source !== :l1) || get(_MEANACC, hz, false)
+    g = ps === nothing ? nothing : _psg(ps)
+    sl = [l for l in 1:length(hier.levels)-1 if _isstreamed(hier.levels[l + 1]) && !isempty(hier.levels[l + 1].live)]
+    gmode = !isempty(sl)
+    passes = NamedTuple[]
+    if ps !== nothing
+        nA = 3 + 3 + 3 + (comp ? 3 : 0) + 1 + (soft ? 1 : 0)                  # x v a (c) mass (mmain)
+        push!(passes, (; name = :passA, H = N * (4nA + (bins ? 1 : 0)), D = N * 4 * (6 + (comp ? 3 : 0)), np = N, nb = 0, units = cld(N, ps.tile)))
+        push!(passes, (; name = :passB, H = N * 4 * (3 + (sums ? 1 : 0) + (gmode ? 4 : 0)), D = N * 12, np = N, nb = 0, units = cld(N, ps.tile)))
+    end
+    for (i, l) in enumerate(sort(sl; rev = true))
+        lev = hier.levels[l + 1]; ss = _stream(lev); nb = ss.nb; B3 = lev.B^3; st = lev.stride
+        pk = ss.shared[:pack]::Bool
+        dmb = (pk ? B3 : st) * 4; phib = st * 4; nch = length(ss.chunks)
+        Nl = (g === nothing || ps === nothing || !_psg_sorted(g, ps.main)) ? 0 :
+             sum(length(_psg_range(g, ps.main, l, c.c)) for c in ss.chunks; init = 0) + g.novf
+        push!(passes, (; name = Symbol(:deposit, l), H = Nl * 16, D = nb * dmb, np = Nl, nb, units = nch))
+        push!(passes, (; name = Symbol(:fold, l), H = nb * dmb, D = nb * dmb, np = 0, nb, units = nch))
+        # a streamed parent: every MG pass loads the chunk's parent window (φ frames: the Dirichlet ring and the seed)
+        wins = get(ss.shared, :pwin, nothing)
+        wb = wins === nothing ? 0 : sum(w.nw for w in wins) * hier.levels[l].stride * 8      # φ + dm frames (measured: the executor counters)
+        push!(passes, (; name = Symbol(:mgA, l), H = nb * dmb + wb, D = nb * B3 * 4, np = 0, nb, units = nch))
+        push!(passes, (; name = Symbol(:mgB, l), H = wb, D = nb * phib, np = 0, nb, units = nch))
+        push!(passes, (; name = Symbol(:gather, l), H = nb * phib + Nl * (i == 1 ? 12 : 28), D = Nl * 16, np = Nl, nb, units = nch))
+    end
+    nres = sum((length(lev.live) for lev in hier.levels if !_isstreamed(lev)); init = 0)
+    nstr = sum((length(lev.live) for lev in hier.levels if _isstreamed(lev)); init = 0)
+    return (; passes, nres, nstr, N)
+end
+
+"Predicted s/step of a streamed HybridZoom (no regrid): `(; T, passes = [(name, t, H, D)], t_res, H, D)`."
+function stream_predict_hz(hz; cal = STREAM_CAL_HZ[])
+    inv = stream_passes_hz(hz)
+    out = NamedTuple[]; T = 0.0; Ht = 0.0; Dt = 0.0
+    for p in inv.passes
+        th = p.H / cal.bw_h2d; td = p.D / cal.bw_d2h
+        k = cal.kp * p.np + cal.kb * p.nb
+        t = max(th, td, k) + (th + td) / max(p.units, 1)
+        push!(out, (; name = p.name, t, H = p.H, D = p.D)); T += t; Ht += p.H; Dt += p.D
+    end
+    # the streamed levels' MG iterations run on the resident compact vectors: kb-scaled per iteration
+    t_res = cal.t0 + cal.kr * inv.nres + cal.kb * cal.it_mg * inv.nstr
+    return (; T = T + t_res, passes = out, t_res, H = Ht, D = Dt)
+end
+
+"""
+    calibrate_stream_hz!(hz, timers; wall) -> cal
+
+Fit `STREAM_CAL_HZ` from one measured streamed HybridZoom step: `timers` = Dict(pass name => measured seconds per step)
+for the particle passes (`:passA`, `:passB`) and the streamed-level passes; `wall` the measured s/step.  The kernel
+constants kp, kb are fitted from the passes that are not copy-bound; t0 absorbs the remainder.
+"""
+function calibrate_stream_hz!(hz, timers::AbstractDict; wall::Real)
+    c = STREAM_CAL_HZ[]; inv = stream_passes_hz(hz)
+    # per-particle kernel unit from the particle passes, per-block unit from the grid passes (where the measured time
+    # exceeds the copy bound, the excess is kernel time)
+    kp = c.kp; kb = c.kb; npv = 0.0; ex_p = 0.0; nbv = 0.0; ex_b = 0.0
+    for p in inv.passes
+        haskey(timers, p.name) || continue
+        tx = max(p.H / c.bw_h2d, p.D / c.bw_d2h)
+        if p.np > 0; npv += p.np; ex_p += max(timers[p.name], tx); else; nbv += p.nb; ex_b += max(timers[p.name], tx); end
+    end
+    npv > 0 && (kp = ex_p / npv * 0.9)
+    nbv > 0 && (kb = ex_b / nbv * 0.9)
+    STREAM_CAL_HZ[] = merge(c, (; kp, kb))
+    pr = stream_predict_hz(hz)
+    STREAM_CAL_HZ[] = merge(STREAM_CAL_HZ[], (; t0 = max(0.0, c.t0 + wall - pr.T)))
+    return STREAM_CAL_HZ[]
+end
