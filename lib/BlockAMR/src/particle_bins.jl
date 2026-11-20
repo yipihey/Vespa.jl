@@ -32,6 +32,10 @@ mutable struct PBins
     nrebin::Int
     steps::Int; actsum::Float64; tilesum::Float64      # statistics: steps taken, sum of active-particle fractions, of gathered-tile fractions
     log::Vector{Any}
+    tau_ok::Bool                 # streamed: tau was computed in the last pass B (the rebin needs no extra pass)
+    tmin_new::Vector{UInt8}; pending_new::Bool; init_sums::Bool
+    dl::Float64                  # ln(a_next/a) of the step being taken
+    gprev::Vector{Float64}       # in-core: the frame acceleration of the evaluation before the last one
 end
 
 function _pb_check_hz(hz)
@@ -56,11 +60,12 @@ function set_particle_bins!(hz::HybridZoom; bmax::Int = 5, fac::Real = 1.0, qref
     ps = get(_PSTREAM, hz, nothing)
     nt = ps === nothing ? 0 : cld(np, ps.tile)
     pb = PBins(bmax, Float64(fac), Float64(qref), Float64(dlna_cap), 0, hz.nstep, true, false, zeros(3, 8), [np, 0, 0, 0, 0, 0, 0, 0],
-               zeros(UInt8, nt), zeros(nt), fill(true, nt), nothing, NaN, 0, 0, 0.0, 0.0, Any[])
+               zeros(UInt8, nt), zeros(nt), fill(true, nt), nothing, NaN, 0, 0, 0.0, 0.0, Any[], false, zeros(UInt8, nt), false, false, 0.0, zeros(3))
     if ps !== nothing
         ps.pb = pb
         pb.gpartb = device_zeros(ps.be, Float64, (3 * 8 * max(nt, 1),))
         haskey(ps.main.host, :tau) || (ps.main.host[:tau] = _st_host_alloc(ps.be, Float32, ps.main.n))
+        haskey(ps.main.host, :bin2) || (ps.main.host[:bin2] = _st_host_alloc(ps.be, UInt8, ps.main.n))
     end
     _PBINS[hz] = pb
     return pb
@@ -73,7 +78,7 @@ function clear_particle_bins!(hz::HybridZoom)
     ps === nothing || (_ps_flush!(ps); ps.pb = nothing)
     delete!(_PBINS, hz); clear_time_bins!(hz)
     if ps !== nothing
-        delete!(ps.main.host, :bin)
+        delete!(ps.main.host, :bin); delete!(ps.main.host, :bin2); delete!(ps.main.host, :tau)
     end
     return nothing
 end
@@ -136,12 +141,15 @@ function _pb_quantile(lt::AbstractVector{Float32}, q::Real)
     return Float64(mx)
 end
 
-_pb_choose_B(pb::PBins, a, a_next) = min(pb.bmax, max(0, floor(Int, log2(pb.dlna_cap / log(a_next / a)) + 1e-9)))
+_pb_choose_B(pb::PBins, a, a_next) = _pb_choose_B_dl(pb, log(a_next / a))
+_pb_choose_B_dl(pb::PBins, dl) = dl <= 0 ? 0 : min(pb.bmax, max(0, floor(Int, log2(pb.dlna_cap / dl) + 1e-9)))
 
 # per-bin sums of the raw acceleration for the dynamic frame
 _pb_need_sums(hz) = (d = get(_DYNFRAME, hz, nothing); d !== nothing && d.source !== :l1)
 _pb_gL(hz) = (d = get(_DYNFRAME, hz, nothing); d === nothing ? zeros(3) : [Float64(Float32(d.g[c] / hz.L)) for c in 1:3])
 
+_free_hint(args...) = nothing
+CUDA_free_hint(args...) = _free_hint(args...)
 # ── in-core: rebin + sums ──────────────────────────────────────────────────────────────────────────────────────────────────
 function _pb_rebin_maybe!(hz::HybridZoom, pb::PBins, a, a_next)
     (pb.due || hz.nstep - pb.n0 >= (1 << pb.B)) || return nothing
@@ -163,7 +171,7 @@ function _pb_rebin_incore!(hz::HybridZoom, pb::PBins, a, a_next)
     be = hz.hier.be; tb = _TIMEBINS[hz]
     B = _pb_choose_B(pb, a, a_next)
     np = length(hz.parts.px)
-    if B == 0
+    if B == 0 || !pb.tau_ok            # as the streamed path: the criterion needs the evaluation at the period boundary (pass B) to have run with a predicted B > 0
         if pb.active
             fill!(tb.bin, 0x00)
         end
@@ -173,13 +181,17 @@ function _pb_rebin_incore!(hz::HybridZoom, pb::PBins, a, a_next)
     plev = device_zeros(be, UInt8, (np,))
     particle_levels!(hz.hier, hz.parts, plev; lmax_dm = hz.amr_levels > 0 ? min(hz.amr_levels, length(hz.hier.levels) - 1) : 0)
     lt = device_zeros(be, Float32, (np,))
+    d_ = get(_DYNFRAME, hz, nothing)
+    gq = d_ === nothing ? (0.0f0, 0.0f0, 0.0f0) : ntuple(c -> Float32(pb.gprev[c] / hz.L) - Float32(d_.g[c] / hz.L), 3)     # a_raw - g_prev/L, as the streamed pass B (which cannot know the new g)
     for r in ptile_ranges(np)
-        _pb_lt_k!(be)(view(lt, r), view(plev, r), view(hz.ax, r), view(hz.ay, r), view(hz.az, r), (0.0f0, 0.0f0, 0.0f0), _pb_le(hz.hier); ndrange = length(r))
+        _pb_lt_k!(be)(view(lt, r), view(plev, r), view(hz.ax, r), view(hz.ay, r), view(hz.az, r), gq, _pb_le(hz.hier); ndrange = length(r))
     end
     ref = _pb_quantile(to_host(lt), pb.qref)
     lf = Float32(log2(pb.fac)); rf = Float32(ref); Bf = Float32(B)
     tb.bin .= UInt8.(clamp.(floor.(ifelse.(isnan.(lt), 0.0f0, lt .- rf .+ lf)), 0.0f0, Bf))
-    counts = [count(==(UInt8(b)), to_host(tb.bin)) for b in 0:7]
+    pb.tau_ok = false
+    hb = to_host(tb.bin); counts = zeros(Int, 8); for v in hb; counts[Int(v) + 1] += 1; end
+    CUDA_free_hint(plev, lt)
     _pb_set_period!(hz, pb, B, counts, ref)
     _pb_sums_init_incore!(hz, pb)
     return nothing
@@ -190,7 +202,8 @@ function _pb_sums_init_incore!(hz, pb)
     tb = _TIMEBINS[hz]; gL = _pb_gL(hz)
     fill!(pb.S, 0.0)
     for b in 0:pb.B, (c, a) in enumerate((hz.ax, hz.ay, hz.az))
-        pb.S[c, b + 1] = mapreduce((u, v, w) -> w == UInt8(b) ? (Float64(u) + gL[c]) * Float64(v) : 0.0, +, a, hz.mass, tb.bin; init = 0.0)
+        g = gL[c]; bb = UInt8(b)
+        pb.S[c, b + 1] = mapreduce((u, v, w) -> w == bb ? (Float64(u) + g) * Float64(v) : 0.0, +, a, hz.mass, tb.bin; init = 0.0)
     end
     return nothing
 end
@@ -200,12 +213,16 @@ function _pb_dyn_g_incore(hz::HybridZoom, pb::PBins)
     tb = _TIMEBINS[hz]; n_end = hz.nstep - pb.n0; wsum = _mass_sum(hz)
     for b in 0:pb.B
         n_end % (1 << b) == 0 || continue
+        bb = UInt8(b)
         for (c, a) in enumerate((hz.ax, hz.ay, hz.az))
-            pb.S[c, b + 1] = mapreduce((u, v, w) -> w == UInt8(b) ? Float64(u) * Float64(v) : 0.0, +, a, hz.mass, tb.bin; init = 0.0)
+            pb.S[c, b + 1] = mapreduce((u, v, w) -> w == bb ? Float64(u) * Float64(v) : 0.0, +, a, hz.mass, tb.bin; init = 0.0)
         end
     end
     return [hz.L * sum(@view pb.S[c, :]) / wsum for c in 1:3]
 end
+
+# in-core mirror of the streamed pass B's `want_tau` (end of every step)
+_pb_after_step!(hz, pb::PBins) = (pb.tau_ok = (!pb.active || (hz.nstep - pb.n0) % (1 << pb.B) == 0) && _pb_choose_B_dl(pb, pb.dl) > 0; nothing)
 
 function _pb_account!(hz, pb::PBins, nloc::Int)
     pb.steps += 1
@@ -229,11 +246,14 @@ end
 
 # what a tile does with the pending ops: (kicked, sub, acc)
 function _pb_tile_state(ps::PStream, pb::PBins, k::Int)
-    kicked = false; sub = false; acc = pb.dfacc[k]; m = Int(pb.tmin[k]) + 1
+    kicked = false; sub = false; acc = pb.dfacc[k]
     for op in ps.pend
         kind = op[1]
         if kind === :binkick
+            m = Int(length(op) >= 3 ? pb.tmin_new[k] : pb.tmin[k]) + 1
             op[2][m] != 0 && (kicked = true)
+        elseif kind === :kick
+            kicked = true
         elseif kind === :sub
             pb.gat[k] && (sub = true)
         elseif kind === :drift
@@ -250,7 +270,8 @@ function _pb_plan(ps::PStream, pb::PBins, k::Int, base, materialize::Bool)
     kicked, sub, acc = _pb_tile_state(ps, pb, k)
     C = ps.comp ? collect(_PS_C) : Symbol[]
     if kicked
-        return unique(vcat(base, collect(_PS_X), collect(_PS_V), collect(_PS_A), [:bin], C)), vcat(collect(_PS_V), collect(_PS_X), C, sub ? collect(_PS_A) : Symbol[])
+        return unique(vcat(base, collect(_PS_X), collect(_PS_V), collect(_PS_A), [:bin], pb.pending_new ? [:bin2, :mass] : Symbol[], C)),
+               vcat(collect(_PS_V), collect(_PS_X), C, sub ? collect(_PS_A) : Symbol[])
     elseif acc != 0.0
         return unique(vcat(base, collect(_PS_X), collect(_PS_V), C)), (materialize ? vcat(collect(_PS_X), C) : Symbol[])
     else
@@ -260,20 +281,27 @@ end
 
 # apply the tile's pending ops to the loaded tile (the old velocity drifts first, then the kicks, then the new drifts)
 function _pb_tile_apply!(ps::PStream, pb::PBins, t, n::Int, k::Int; materialize::Bool)
-    be = ps.be; acc = pb.dfacc[k]; kicked = false; m = Int(pb.tmin[k]) + 1
+    be = ps.be; acc = pb.dfacc[k]; kicked = false
     for op in ps.pend
         kind = op[1]
         if kind === :sub
             if pb.gat[k]
                 s = op[2]; t[:ax] .-= s[1]; t[:ay] .-= s[2]; t[:az] .-= s[3]
+                pb.init_sums && _pb_init_sums_tile!(pb, t, k, s)
             end
+        elseif kind === :kick
+            acc != 0.0 && (_pb_predict!(ps, t, n, acc); acc = 0.0)
+            kicked = true
+            _pkick_k!(be)(t[:vx], t[:vy], t[:vz], t[:ax], t[:ay], t[:az], op[2]; ndrange = n)
         elseif kind === :binkick
+            new = length(op) >= 3
+            m = Int(new ? pb.tmin_new[k] : pb.tmin[k]) + 1
             if op[2][m] != 0
                 if acc != 0.0
                     _pb_predict!(ps, t, n, acc); acc = 0.0
                 end
                 kicked = true
-                _pkick_bin_k!(be)(t[:vx], t[:vy], t[:vz], t[:ax], t[:ay], t[:az], t[:bin], op[2]; ndrange = n)
+                _pkick_bin_k!(be)(t[:vx], t[:vy], t[:vz], t[:ax], t[:ay], t[:az], new ? t[:bin2] : t[:bin], op[2]; ndrange = n)
             end
         elseif kind === :drift
             acc += Float64(op[2])
@@ -282,6 +310,15 @@ function _pb_tile_apply!(ps::PStream, pb::PBins, t, n::Int, k::Int; materialize:
     acc != 0.0 && _pb_predict!(ps, t, n, acc)
     pb.dfacc[k] = (kicked || materialize) ? 0.0 : acc
     return kicked
+end
+
+# raw per-bin sums of the new bins from the freshly subtracted accelerations (rebin step, pass A)
+function _pb_init_sums_tile!(pb::PBins, t, k::Int, s)
+    for b in 0:pb.B, (c, key) in enumerate(_PS_A)
+        j = ((k - 1) * 8 + b) * 3 + c; g = Float64(s[c]); bb = UInt8(b)
+        _devreduce!(view(pb.gpartb, j:j), (u, v, w) -> w == bb ? (Float64(u) + g) * Float64(v) : 0.0, +, t[key], t[:mass], t[:bin2])
+    end
+    return nothing
 end
 
 "Bring every streamed tile's positions to the present and apply the pending ops (bins active)."
@@ -314,9 +351,9 @@ function _pb_tiles_assign!(ps::PStream, pb::PBins)
 end
 
 function _pb_rebin_streamed!(hz::HybridZoom, pb::PBins, a, a_next)
-    ps = _PSTREAM[hz]; be = ps.be; hier = hz.hier; n = ps.main.n
+    ps = _PSTREAM[hz]; n = ps.main.n
     B = _pb_choose_B(pb, a, a_next)
-    if B == 0
+    if B == 0 || !pb.tau_ok
         if pb.active
             _ps_flush!(ps); _ps_sync!(ps)
             fill!(ps.main.host[:bin], 0x00); fill!(pb.tmin, 0x00); fill!(pb.dfacc, 0.0)
@@ -324,46 +361,40 @@ function _pb_rebin_streamed!(hz::HybridZoom, pb::PBins, a, a_next)
         _pb_set_period!(hz, pb, 0, [n, 0, 0, 0, 0, 0, 0, 0], NaN); pb.due = true; pb.active = false
         return nothing
     end
-    _ps_flush!(ps); _ps_sync!(ps)                           # old bins close their steps; positions current; the deferred frame subtraction applied
-    amr = hz.amr_levels > 0 && length(hier.levels) > 1
-    lmx = amr ? min(hz.amr_levels, length(hier.levels) - 1) : 0
-    le = _pb_le(hier)
-    _ps_pass!(ps, ps.main, vcat(collect(_PS_X), collect(_PS_A)), [:tau]; tag = :ps_binlt) do t, r, k
-        m = length(r)
-        plev = device_zeros(be, UInt8, (m,))
-        particle_levels!(hier, (px = t[:px], py = t[:py], pz = t[:pz]), plev; lmax_dm = lmx)
-        _pb_lt_k!(be)(t[:tau], plev, t[:ax], t[:ay], t[:az], (0.0f0, 0.0f0, 0.0f0), le; ndrange = m)
-    end
-    _ps_sync!(ps)
-    tau = ps.main.host[:tau]; bin = ps.main.host[:bin]
+    # tau was computed inside the last pass B (all tiles gathered at the period boundary): no extra pass over the particles
+    tau = ps.main.host[:tau]; bin2 = ps.main.host[:bin2]
     ref = _pb_quantile(tau, pb.qref)
     lf = Float32(log2(pb.fac)); rf = Float32(ref); Bf = Float32(B)
     nt = Threads.nthreads(); ch = cld(n, nt)
     Threads.@threads :static for t in 1:nt
         @inbounds for i in ((t - 1) * ch + 1):min(n, t * ch)
             v = tau[i]
-            bin[i] = isnan(v) ? 0x00 : UInt8(clamp(floor(v - rf + lf), 0.0f0, Bf))
+            bin2[i] = isnan(v) ? 0x00 : UInt8(clamp(floor(v - rf + lf), 0.0f0, Bf))
         end
     end
-    counts = _pb_tiles_assign!(ps, pb)
-    fill!(pb.dfacc, 0.0)
-    _pb_set_period!(hz, pb, B, counts, ref)
-    _pb_sums_init_streamed!(hz, pb, ps)
-    return nothing
-end
-
-function _pb_sums_init_streamed!(hz, pb, ps::PStream)
-    _pb_need_sums(hz) || return nothing
-    gL = _pb_gL(hz); nt = length(pb.tmin)
-    fill!(pb.gpartb, 0.0)
-    _ps_pass!(ps, ps.main, vcat(collect(_PS_A), [:mass, :bin]), Symbol[]; tag = :ps_binsum) do t, r, k
-        for b in 0:pb.B, (c, key) in enumerate(_PS_A)
-            j = ((k - 1) * 8 + b) * 3 + c; g = gL[c]; bb = UInt8(b)
-            _devreduce!(view(pb.gpartb, j:j), (u, v, w) -> w == bb ? (Float64(u) + g) * Float64(v) : 0.0, +, t[key], t[:mass], t[:bin])
+    # tile minima + counts of the NEW bins
+    tile = ps.tile; ntl = length(pb.tmin_new); cnt = zeros(Int, 8, nt)
+    Threads.@threads :static for t in 1:nt
+        c2 = cld(ntl, nt)
+        for k in ((t - 1) * c2 + 1):min(ntl, t * c2)
+            lo = (k - 1) * tile + 1; hi = min(n, k * tile); m = 0xff
+            @inbounds for i in lo:hi
+                b = bin2[i]; b < m && (m = b); cnt[Int(b) + 1, t] += 1
+            end
+            pb.tmin_new[k] = m
         end
     end
-    R = Array(sum(reshape(pb.gpartb, 3, 8, nt); dims = 3))
-    pb.S .= reshape(R, 3, 8)
+    counts = vec(sum(cnt; dims = 2))
+    _pb_set_period!(hz, pb, B, counts, ref)           # sets active; the step pushes its K1 with the new bins (tagged), pass A swaps bins
+    pb.tau_ok = false
+    if !pb.active                                  # every new bin is 0: nothing to swap in, the plain path continues
+        ps.main.host[:bin], ps.main.host[:bin2] = ps.main.host[:bin2], ps.main.host[:bin]; copyto!(pb.tmin, pb.tmin_new)
+        return nothing
+    end
+    pb.pending_new = true
+    if _pb_need_sums(hz)
+        pb.init_sums = true; fill!(pb.gpartb, 0.0)
+    end
     return nothing
 end
 

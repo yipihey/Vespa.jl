@@ -41,6 +41,15 @@ zout = parse.(Float64, split(get(ENV, "P15_ZOUT", "30,25,20,18,17,16.5,16,15.5")
 zout = [z for z in zout if 1 / (1 + z) <= a_end * (1 + ATOL)]; aout = [1 / (1 + z) for z in zout]
 get(ENV, "P16_STOP_AT_LAST_OUTPUT", "0") == "1" && !isempty(aout) && (a_end = aout[end]; a_end_tol = a_end * (1 + 1e-6))
 if !isempty(aout) && abs(aout[end] / a_end - 1) < ATOL; a_end = aout[end]; end   # a_end snaps to the last output
+# P19 / ADR-0009 S9: P19_SORT=1 orders the particles by Lagrangian radius |q| (the final halo's particles are the innermost ones), so that the streamed tiles are nearly bin-pure
+PERM = nothing
+if get(ENV, "P19_SORT", "0") == "1"
+    tsort_ = time(); global PERM = sortperm(Float32.(vec(sqrt.(sum(abs2, ic.q; dims = 1)))))
+    pm_(a) = a isa AbstractMatrix ? a[:, PERM] : a isa AbstractVector ? a[PERM] : a
+    global ic = merge(ic, (; x = pm_(ic.x), xrel = pm_(ic.xrel), prel = ic.prel === nothing ? nothing : pm_(ic.prel), p = pm_(ic.p), V = pm_(ic.V), level = pm_(ic.level), q = pm_(ic.q)))
+    global tier_h5 = merge(tier_h5, (; tier = tier_h5.tier[PERM]))
+    say(@sprintf("P19_SORT: particles ordered by Lagrangian radius (%.1f s)", time() - tsort_))
+end
 n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
 d_tier = tier_h5.d
 # P18: P18_LSTAT_MAX=<l> caps the static tier levels at l (the tiers finer than h_top/2^l refine only to l): level-28 ICs with the finest cell of P16 A / P17b
@@ -61,6 +70,7 @@ if !isempty(restart)
     end
     say("RESTART from $restart at a = $astart (z = $(1/astart - 1)), step $step0")
 end
+PERM !== nothing && !isempty(restart) && (global xrel0 = xrel0[:, PERM]; global prel0 = prel0[:, PERM])
 if @isdefined(XD_CK)
     _D, _xcq, _pf = BA._frame(spec, astart)
     global xrel0 = xrel0 .+ (XD_CK .- collect(_xcq)); global prel0 = prel0 .+ (PD_CK .- collect(_pf))
@@ -132,6 +142,13 @@ elseif FRAME == "g0"
     BA.set_zero_mean_accel!(hz); say("P14 post-hoc zero-mean-acceleration option ON")
 end
 get(ENV, "P13C_G0", "0") == "1" && (BA.set_zero_mean_accel!(hz); say("P13C_G0: mean acceleration forced to zero at every force evaluation (post-hoc frame fix, as P11 g0; SEPARATE run, declared in the criteria)"))
+# P19 / ADR-0009 S9: hierarchical particle time steps.  P19_BINS=bmax[,fac,qref,dlna_cap]
+if !isempty(get(ENV, "P19_BINS", ""))
+    v_ = split(ENV["P19_BINS"], ","); bm_ = parse(Int, v_[1])
+    fc_ = length(v_) >= 2 ? parse(Float64, v_[2]) : 1.0; qr_ = length(v_) >= 3 ? parse(Float64, v_[3]) : 0.003; cp_ = length(v_) >= 4 ? parse(Float64, v_[4]) : 0.016
+    BA.set_particle_bins!(hz; bmax = bm_, fac = fc_, qref = qr_, dlna_cap = cp_)
+    say("P19 particle bins: bmax $bm_ fac $fc_ qref $qr_ dlna_cap $cp_")
+end
 MOVIE = get(ENV, "P15_MOVIE", ""); TAPS = nothing; MW = nothing
 if !isempty(MOVIE) && get(ENV, "P15_NOTAP", "0") != "1"
     mv_ = ZoomMovie(); global MW = ZoomMovieWriter(MOVIE, mv_, hier; eps_gas = 0.01, eps_dm = parse(Float64, get(ENV, "P15_MOVIE_EPS", "0.05")), mstep = 1, burst = 3,
@@ -470,6 +487,15 @@ fr = norm(hz.xc .- ZL.table_eval(tab, ZL.lt_D(LT, hz.a))[2])
 dfs = BA.dynamic_frame_state(hz); dfs === nothing || say(@sprintf("dynamic frame at the end: |x_dyn - x_c(table)| = %.3e h^-1Mpc = %.3e R_T", norm(dfs.drift), norm(dfs.drift) / R_T))
 PSTR && let s_ = BA.particle_stream_stats(hz), ns_ = max(step - step0, 1)      # P18: PCIe traffic of the particle stream in the loop
     say(@sprintf("particle stream: H2D %.1f GB, D2H %.1f GB, %d passes over %d steps (%.1f / %.1f GB per step), pinned host %.1f GB", s_.h2d / 1e9, s_.d2h / 1e9, s_.passes, ns_, s_.h2d / 1e9 / ns_, s_.d2h / 1e9 / ns_, s_.host_bytes / 1e9))
+end
+let rp = BA.particle_bins_report(hz)      # P19: occupancy history
+    if rp !== nothing
+        open(joinpath(out, "bins.csv"), "w") do io
+            println(io, "nstep,a,z,B,lt_ref,c0,c1,c2,c3,c4,c5,c6,c7")
+            for l in rp.log; println(io, l.nstep, ",", l.a, ",", 1 / l.a - 1, ",", l.B, ",", l.lt_ref, ",", join(l.counts, ",")); end
+        end
+        say(@sprintf("P19 bins: %d rebins, mean active-particle fraction per step %.4f, mean gathered-tile fraction %.4f", rp.nrebin, rp.mean_active, rp.mean_gathered_tiles))
+    end
 end
 say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
 say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))

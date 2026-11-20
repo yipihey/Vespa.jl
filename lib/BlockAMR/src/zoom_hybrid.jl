@@ -347,6 +347,7 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     end
     if dyn !== nothing           # P14: dynamic frame — the frame accelerates with the external force on the particle set (see `set_dynamic_frame!`)
         g = _dyn_external_accel!(hz, dyn, D)
+        (pbg = get(_PBINS, hz, nothing)) === nothing || (pbg.gprev .= dyn.g)
         dyn.g .= g
         hz.ax .-= Float32(g[1] / L); hz.ay .-= Float32(g[2] / L); hz.az .-= Float32(g[3] / L)
     end
@@ -594,13 +595,13 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
     be = hz.hier.be
+    pb = get(_PBINS, hz, nothing)
+    pb === nothing || (pb.dl = log(a_next / a); _pb_rebin_maybe!(hz, pb, a, a_next))         # ADR-0009 S9: bins change only at a global synchronisation (criterion on the hierarchy of the last evaluation)
     if hz.policy !== nothing && hz.nstep % hz.regrid_every == 0
         _t = _tic(be)
         _do_regrid!(hz, get(_TIERREF, hz, nothing))
         _toc(be, :hz_regrid, 0, _t)
     end
-    pb = get(_PBINS, hz, nothing)
-    pb === nothing || _pb_rebin_maybe!(hz, pb, a, a_next)         # ADR-0009 S9: bins change only at a global synchronisation
     pb === nothing || pb.active && _pb_account!(hz, pb, hz.nstep - pb.n0)
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
@@ -628,6 +629,7 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)                  # second half kick with g(a_next) (set by the force evaluation just made)
     _toc(be, :hz_kick, 0, _t)
     hz.a = a_next
+    pb === nothing || haskey(_PSTREAM, hz) || _pb_after_step!(hz, pb)
     _t = _tic(be)
     HYBRIDMOVIE[] === nothing || _hybrid_movie_hook!(hz)
     _toc(be, :hz_movie, 0, _t)         # opt-in zoom movie (zoommovie_writer.jl): one Ref test when off

@@ -636,7 +636,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     planA = nothing
     if pbA !== nothing
         baseA = unique(vcat(collect(_PS_X), [ps.massk], isempty(dlev) ? Symbol[] : [:mass]))
-        loads = unique(vcat(baseA, collect(_PS_V), collect(_PS_A), [:bin], ps.comp ? collect(_PS_C) : Symbol[]))
+        loads = unique(vcat(baseA, collect(_PS_V), collect(_PS_A), [:bin], pbA.pending_new ? [:bin2, :mass] : Symbol[], ps.comp ? collect(_PS_C) : Symbol[]))
         S_ = unique(vcat(collect(_PS_V), collect(_PS_X), ps.comp ? collect(_PS_C) : Symbol[], collect(_PS_A)))
         planA = k -> _pb_plan(ps, pbA, k, baseA, false)
     end
@@ -661,6 +661,11 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         end
     end
     empty!(ps.pend)
+    if pbA !== nothing && pbA.pending_new
+        pbA.init_sums && (R_ = Array(sum(reshape(view(pbA.gpartb, 1:3 * 8 * ntile), 3, 8, ntile); dims = 3)); pbA.S .= reshape(R_, 3, 8); pbA.init_sums = false)
+        ps.main.host[:bin], ps.main.host[:bin2] = ps.main.host[:bin2], ps.main.host[:bin]
+        copyto!(pbA.tmin, pbA.tmin_new); pbA.pending_new = false
+    end
     Rev = NaN
     if useR
         _devreduce!(nb_.r2max, identity, max, view(ps.tmax, 1:ntile))
@@ -773,7 +778,16 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
             return (unique(vcat(collect(_PS_X), pr ? collect(_PS_V) : Symbol[], (pr && ps.comp) ? collect(_PS_C) : Symbol[], sb ? [:mass, :bin] : Symbol[])), collect(_PS_A))
         end
     end
-    _ps_pass!(ps, ps.main, loadsB, collect(_PS_A); tag = :ps_passB, plan = planB) do t, r, k
+    pbq = ps.pb
+    want_tau = pbq !== nothing && (!pbq.active || (hz.nstep - pbq.n0) % (1 << pbq.B) == 0) && _pb_choose_B_dl(pbq, pbq.dl) > 0
+    (pbq !== nothing && pbB === nothing) && fill!(pbq.gat, true)
+    storesB = want_tau ? vcat(collect(_PS_A), [:tau]) : collect(_PS_A)
+    if want_tau && planB !== nothing
+        planB0 = planB; planB = k -> (pl = planB0(k); pl === nothing ? nothing : (pl[1], storesB))
+    end
+    gprev = dyn === nothing ? (0.0f0, 0.0f0, 0.0f0) : (Float32(dyn.g[1] / L), Float32(dyn.g[2] / L), Float32(dyn.g[3] / L))
+    le_ = _pb_le(hier)
+    _ps_pass!(ps, ps.main, loadsB, storesB; tag = :ps_passB, plan = planB) do t, r, k
         n = length(r)
         pbB === nothing || pbB.dfacc[k] == 0.0 || _pb_predict!(ps, t, n, pbB.dfacc[k])
         tp = (px = t[:px], py = t[:py], pz = t[:pz])
@@ -800,6 +814,11 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         if gdp !== nothing
             t[:ax] .+= gdp[1]; t[:ay] .+= gdp[2]; t[:az] .+= gdp[3]
         end
+        if want_tau                                                  # ADR-0009 S9: the rebin criterion rides on this pass (period boundary: every tile is gathered)
+            plev = device_zeros(be, UInt8, (n,))
+            particle_levels!(hier, tp, plev; lmax_dm)
+            _pb_lt_k!(be)(t[:tau], plev, t[:ax], t[:ay], t[:az], gprev, le_; ndrange = n)
+        end
         if sums === :dyn && pbB !== nothing
             _pb_pass_b_sums!(t, pbB, k, abins)
         elseif sums === :dyn
@@ -816,6 +835,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     _toc(be, :hz_gather, 0, _t); _t = _tic(be)
     pbB !== nothing && (pbB.tilesum += count(pbB.gat) / max(length(pbB.gat), 1))
+    pbq === nothing || (pbq.tau_ok = want_tau)
     if sums !== :none
         if pbB !== nothing
             G = _pb_pass_b_finish!(pbB, abins, ntile)
@@ -854,7 +874,7 @@ function _hz_step_streamed!(hz::HybridZoom, a_next::Real, ps::PStream)
         _toc(be, :hz_regrid, 0, _t)
     end
     pb = ps.pb
-    pb === nothing || _pb_rebin_maybe!(hz, pb, a, a_next)
+    pb === nothing || (pb.dl = log(a_next / a); _pb_rebin_maybe!(hz, pb, a, a_next))
     pb === nothing || pb.active && _pb_account!(hz, pb, hz.nstep - pb.n0)
     hz.nstep += 1
     am = sqrt(a * a_next); k = 1.5 * sp.Ωm
@@ -864,7 +884,10 @@ function _hz_step_streamed!(hz::HybridZoom, a_next::Real, ps::PStream)
     if tb === nothing
         push!(ps.pend, (:kick, Float32(kf1)))
     else
-        hz.nstep -= 1; push!(ps.pend, (:binkick, _binned_factors!(hz, tb, :K1, a, a_next, am))); hz.nstep += 1
+        hz.nstep -= 1
+        pb !== nothing && pb.pending_new ? push!(ps.pend, (:binkick, _binned_factors!(hz, tb, :K1, a, a_next, am), :new)) :
+                                           push!(ps.pend, (:binkick, _binned_factors!(hz, tb, :K1, a, a_next, am)))
+        hz.nstep += 1
     end
     dyn === nothing || _dyn_kick_drift!(dyn, kf1, df)
     push!(ps.pend, (:drift, Float32(df / hz.hier.box)))
