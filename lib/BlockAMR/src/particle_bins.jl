@@ -36,9 +36,6 @@ mutable struct PBins
     tmin_new::Vector{UInt8}; pending_new::Bool; init_sums::Bool
     dl::Float64                  # ln(a_next/a) of the step being taken
     gprev::Vector{Float64}       # in-core: the frame acceleration of the evaluation before the last one
-    pds::Matrix{Float64}         # 3 x 8: frame momentum (after its K1) at the start of each bin's current long step
-    cum::Matrix{Float64}         # 3 x 8: cumulative frame-relative drift correction per bin (box units)
-    cum_e::Array{Float64,3}      # streamed: cum at each tile's last write-back
 end
 
 function _pb_check_hz(hz)
@@ -58,13 +55,12 @@ function set_particle_bins!(hz::HybridZoom; bmax::Int = 5, fac::Real = 1.0, qref
     clear_particle_bins!(hz)
     bmax == 0 && return nothing
     _pb_check_hz(hz)
-    haskey(_DYNFRAME, hz) || error("set_particle_bins!: needs the dynamic frame (set_dynamic_frame!): inactive particles must follow the accelerating frame")
     np = hz_nparticles(hz)
     set_time_bins!(hz, zeros(Int, np))                           # all bin 0: the S4 storage (device array, or the host store's :bin)
     ps = get(_PSTREAM, hz, nothing)
     nt = ps === nothing ? 0 : cld(np, ps.tile)
     pb = PBins(bmax, Float64(fac), Float64(qref), Float64(dlna_cap), 0, hz.nstep, true, false, zeros(3, 8), [np, 0, 0, 0, 0, 0, 0, 0],
-               zeros(UInt8, nt), zeros(nt), fill(true, nt), nothing, NaN, 0, 0, 0.0, 0.0, Any[], false, zeros(UInt8, nt), false, false, 0.0, zeros(3), zeros(3, 8), zeros(3, 8), zeros(3, 8, max(nt, 1)))
+               zeros(UInt8, nt), zeros(nt), fill(true, nt), nothing, NaN, 0, 0, 0.0, 0.0, Any[], false, zeros(UInt8, nt), false, false, 0.0, zeros(3))
     if ps !== nothing
         ps.pb = pb
         pb.gpartb = device_zeros(ps.be, Float64, (3 * 8 * max(nt, 1),))
@@ -154,68 +150,6 @@ _pb_gL(hz) = (d = get(_DYNFRAME, hz, nothing); d === nothing ? zeros(3) : [Float
 
 _free_hint(args...) = nothing
 CUDA_free_hint(args...) = _free_hint(args...)
-# ── the accelerating frame ───────────────────────────────────────────────────────────────────────────────────────────────
-# A particle between its kicks has constant WORLD momentum p, but the stored v' = (p - pd_s)/L is relative to the frame momentum at the start
-# of its long step; the frame accelerates (pd_j), so its frame-relative drift per base step is df (v' + (pd_s - pd_j)/L): the extra uniform
-# shift df (pd_s - pd_j)/L is accumulated per bin (cum) and applied to inactive particles (in-core: each step; streamed: lazily per tile).
-@kernel function _pfshift_k!(px, py, pz, cx, cy, cz, @Const(bin), s::NTuple{24,Float32})
-    p = @index(Global)
-    @inbounds begin
-        b = Int(bin[p]) * 3
-        px[p], cx[p] = _cdrift(px[p], cx[p], s[b + 1])
-        py[p], cy[p] = _cdrift(py[p], cy[p], s[b + 2])
-        pz[p], cz[p] = _cdrift(pz[p], cz[p], s[b + 3])
-    end
-end
-@kernel function _pfshift_nc_k!(px, py, pz, @Const(bin), s::NTuple{24,Float32})
-    p = @index(Global)
-    @inbounds begin
-        b = Int(bin[p]) * 3
-        px[p] = mod(px[p] + s[b + 1], 1.0f0); py[p] = mod(py[p] + s[b + 2], 1.0f0); pz[p] = mod(pz[p] + s[b + 3], 1.0f0)
-    end
-end
-_pb_tuple24(M::AbstractMatrix) = ntuple(i -> Float32(M[(i - 1) % 3 + 1, (i - 1) ÷ 3 + 1]), 24)
-
-# called right after the frame's K1 + drift: pd is the frame momentum used by this step's drift; returns the per-bin shifts of this step
-function _pb_frame_update!(hz, pb::PBins, dyn, df)
-    nl = hz.nstep - 1 - pb.n0                       # local index of the step being taken (hz.nstep was incremented)
-    term = zeros(3, 8)
-    for b in 0:pb.B
-        nl % (1 << b) == 0 && (pb.pds[:, b + 1] .= dyn.pd)
-        for c in 1:3
-            term[c, b + 1] = df * (pb.pds[c, b + 1] - dyn.pd[c]) / hz.L / hz.hier.box
-        end
-    end
-    pb.cum .+= term
-    return term
-end
-
-# in-core: shift every particle by its bin's term (inactive particles; synchronised ones have term 0)
-function _pb_incore_fshift!(hz, pb::PBins, term)
-    tb = _TIMEBINS[hz]; be = hz.hier.be; P_ = hz.parts; s = _pb_tuple24(term)
-    for r in ptile_ranges(length(P_.px))
-        if hasproperty(P_, :cx)
-            _pfshift_k!(be)(view(P_.px, r), view(P_.py, r), view(P_.pz, r), view(P_.cx, r), view(P_.cy, r), view(P_.cz, r), view(tb.bin, r), s; ndrange = length(r))
-        else
-            _pfshift_nc_k!(be)(view(P_.px, r), view(P_.py, r), view(P_.pz, r), view(tb.bin, r), s; ndrange = length(r))
-        end
-    end
-    return nothing
-end
-
-# streamed tile: apply the pending shift (cum - cum_e[k]) with the tile's (old) bins
-function _pb_fshift!(ps::PStream, pb::PBins, t, n::Int, k::Int)
-    D = pb.cum .- view(pb.cum_e, :, :, k)
-    any(!=(0.0), D) || return nothing
-    s = _pb_tuple24(D)
-    if ps.comp
-        _pfshift_k!(ps.be)(t[:px], t[:py], t[:pz], t[:cx], t[:cy], t[:cz], t[:bin], s; ndrange = n)
-    else
-        _pfshift_nc_k!(ps.be)(t[:px], t[:py], t[:pz], t[:bin], s; ndrange = n)
-    end
-    return nothing
-end
-
 # ── in-core: rebin + sums ──────────────────────────────────────────────────────────────────────────────────────────────────
 function _pb_rebin_maybe!(hz::HybridZoom, pb::PBins, a, a_next)
     (pb.due || hz.nstep - pb.n0 >= (1 << pb.B)) || return nothing
@@ -310,8 +244,6 @@ function _pb_predict!(ps::PStream, t, n::Int, acc::Real)
     return nothing
 end
 
-_pb_predict_tile!(ps, pb, t, n, k, acc) = (_pb_fshift!(ps, pb, t, n, k); _pb_predict!(ps, t, n, acc); nothing)
-
 # what a tile does with the pending ops: (kicked, sub, acc)
 function _pb_tile_state(ps::PStream, pb::PBins, k::Int)
     kicked = false; sub = false; acc = pb.dfacc[k]
@@ -341,7 +273,7 @@ function _pb_plan(ps::PStream, pb::PBins, k::Int, base, materialize::Bool)
         return unique(vcat(base, collect(_PS_X), collect(_PS_V), collect(_PS_A), [:bin], pb.pending_new ? [:bin2, :mass] : Symbol[], C)),
                vcat(collect(_PS_V), collect(_PS_X), C, sub ? collect(_PS_A) : Symbol[])
     elseif acc != 0.0
-        return unique(vcat(base, collect(_PS_X), collect(_PS_V), [:bin], C)), (materialize ? vcat(collect(_PS_X), C) : Symbol[])
+        return unique(vcat(base, collect(_PS_X), collect(_PS_V), C)), (materialize ? vcat(collect(_PS_X), C) : Symbol[])
     else
         return (isempty(base) ? nothing : (unique(vcat(base, collect(_PS_X))), Symbol[]))
     end
@@ -350,7 +282,6 @@ end
 # apply the tile's pending ops to the loaded tile (the old velocity drifts first, then the kicks, then the new drifts)
 function _pb_tile_apply!(ps::PStream, pb::PBins, t, n::Int, k::Int; materialize::Bool)
     be = ps.be; acc = pb.dfacc[k]; kicked = false
-    (acc != 0.0 || any(op -> op[1] === :drift, ps.pend)) && _pb_fshift!(ps, pb, t, n, k)
     for op in ps.pend
         kind = op[1]
         if kind === :sub
@@ -378,7 +309,6 @@ function _pb_tile_apply!(ps::PStream, pb::PBins, t, n::Int, k::Int; materialize:
     end
     acc != 0.0 && _pb_predict!(ps, t, n, acc)
     pb.dfacc[k] = (kicked || materialize) ? 0.0 : acc
-    (kicked || materialize) && (pb.cum_e[:, :, k] .= pb.cum)
     return kicked
 end
 

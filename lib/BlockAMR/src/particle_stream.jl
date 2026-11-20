@@ -81,7 +81,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     eng = ps.eng; K = ps.K; be = ps.be
     _t = _tic(be)
     pbf = (fresh && st === ps.main && ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing    # ADR-0009 S9: positions of inactive tiles are PREDICTED
-    pbf === nothing || (loads = unique(vcat(collect(Symbol, loads), collect(_PS_V), [:bin], ps.comp ? collect(_PS_C) : Symbol[])))
+    pbf === nothing || (loads = unique(vcat(collect(Symbol, loads), collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[])))
     keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores)))
     # tile buffers are created BEFORE the pass begins: their zero fill runs on the compute stream, which the copy
     # streams only wait for at `_st_pass_begin!` (a buffer born inside the pass raced its own first H2D)
@@ -99,7 +99,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
         elseif pbf !== nothing && pbf.dfacc[k] != 0.0
             pred = pbf.dfacc[k]
         else
-            ld = pbf === nothing ? loads : setdiff(loads, _PS_V, _PS_C, (:bin,))
+            ld = pbf === nothing ? loads : setdiff(loads, _PS_V, _PS_C)
         end
         s = mod1(k, K); set = ps.bufs[s]; n = length(r)
         t = Dict{Symbol,Any}()
@@ -122,7 +122,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
                 key in ld || _st_poison!(t[key])
             end
         end
-        pred != 0.0 && _pb_predict_tile!(ps, pbf, t, n, k, pred)
+        pred != 0.0 && _pb_predict!(ps, t, n, pred)
         f(t, r, k)
         _st_comp_end!(eng, s, !isempty(sto))
         if !isempty(sto)
@@ -768,14 +768,14 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         n_end = hz.nstep - pbB.n0
         abins = [b for b in 0:pbB.B if n_end % (1 << b) == 0]
         sb = sums === :dyn
-        loadsB = unique(vcat(collect(Symbol, loadsB), [:bin], sb ? [:mass] : Symbol[], collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[]))
+        loadsB = unique(vcat(collect(Symbol, loadsB), sb ? [:mass, :bin] : Symbol[], collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[]))
         sb && for b in abins; view(reshape(pbB.gpartb, 3, 8, :), :, b + 1, :) .= 0.0; end
         planB = k -> begin
             g = n_end % (1 << Int(pbB.tmin[k])) == 0
             pbB.gat[k] = g
             g || return nothing
             pr = pbB.dfacc[k] != 0.0
-            return (unique(vcat(collect(_PS_X), pr ? collect(_PS_V) : Symbol[], pr ? [:bin] : Symbol[], (pr && ps.comp) ? collect(_PS_C) : Symbol[], sb ? [:mass, :bin] : Symbol[])), collect(_PS_A))
+            return (unique(vcat(collect(_PS_X), pr ? collect(_PS_V) : Symbol[], (pr && ps.comp) ? collect(_PS_C) : Symbol[], sb ? [:mass, :bin] : Symbol[])), collect(_PS_A))
         end
     end
     pbq = ps.pb
@@ -789,7 +789,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     le_ = _pb_le(hier)
     _ps_pass!(ps, ps.main, loadsB, storesB; tag = :ps_passB, plan = planB) do t, r, k
         n = length(r)
-        pbB === nothing || pbB.dfacc[k] == 0.0 || _pb_predict_tile!(ps, pbB, t, n, k, pbB.dfacc[k])
+        pbB === nothing || pbB.dfacc[k] == 0.0 || _pb_predict!(ps, t, n, pbB.dfacc[k])
         tp = (px = t[:px], py = t[:py], pz = t[:pz])
         if fd4
             _cic_gather_k!(be)(t[:ax], t[:ay], t[:az], hz.g1, hz.g2, hz.g3, t[:px], t[:py], t[:pz], Int32(N); ndrange = n)
@@ -890,7 +890,6 @@ function _hz_step_streamed!(hz::HybridZoom, a_next::Real, ps::PStream)
         hz.nstep += 1
     end
     dyn === nothing || _dyn_kick_drift!(dyn, kf1, df)
-    (pb !== nothing && pb.active && dyn !== nothing) && _pb_frame_update!(hz, pb, dyn, df)
     push!(ps.pend, (:drift, Float32(df / hz.hier.box)))
     hybrid_compute_accel!(hz, a_next)
     kf2 = k * sp.kick_factor(am, a_next)

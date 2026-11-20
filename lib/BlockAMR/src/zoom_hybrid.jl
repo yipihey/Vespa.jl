@@ -617,7 +617,6 @@ function hybrid_step!(hz::HybridZoom, a_next::Real)
     dyn === nothing || _dyn_kick_drift!(dyn, kf1, df)             # the frame is a KDK particle: half kick with g(a), drift with the half-step momentum
     _toc(be, :hz_kick, 0, _t); _t = _tic(be)
     particles_drift!(hz.hier, hz.parts, df)
-    (pb !== nothing && pb.active && dyn !== nothing) && _pb_incore_fshift!(hz, pb, _pb_frame_update!(hz, pb, dyn, df))
     _toc(be, :hz_drift, 0, _t)
     hybrid_compute_accel!(hz, a_next)
     kf2 = k * sp.kick_factor(am, a_next)
