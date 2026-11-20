@@ -21,7 +21,7 @@ slips in the new file (no `quantile`, `==` on GPU atomics), fixed and re-run (CP
 | fac 4 (old code) | +0.52 % | – | – | 0.16 | – |
 
 Bin occupancy at the end (fac 1): bins 0…4 = 6, 45, 27, 13, 4 % (fac 2 shifts everything up by one bin; the 0.3 % reference quantile sits in bin 1).  The rebin
-count is 158 for 405 steps (B follows Δln a: 0 until ≈ z 60, 2 at z 23, 4 at z 16).  **Criteria met by fac ≤ 2** (crossing ≤ 0.3 % in a, profile ≤ 5 % beyond 0.1 R200); fac 3 misses
+count is 158 for 405 steps (B follows Δln a: 0 until z ≈ 27, 3 from z ≈ 24, 4 at z ≈ 16).  **Criteria met by fac ≤ 2** (crossing ≤ 0.3 % in a, profile ≤ 5 % beyond 0.1 R200); fac 3 misses
 the profile criterion at z = 15.5 and the frame (CoM) error grows steeply with fac, so **fac = 2 is the recommended setting**.  The frame drift is the cost of stale per-bin sums in g.
 
 Streamed at L26 (1 M tiles): total PCIe is NOT reduced (global 665 GB H2D / 462 GB D2H; fac 3: 691 / 297): the deposit needs every particle's position at every step, so inactive tiles
@@ -40,7 +40,7 @@ Steps where only the fast bins are active cost 4.5 s (2.3× cheaper); the global
 gain is bounded by the regrid/sync steps.  PCIe bytes are not the saving (H2D +19 %: predicted positions need v, c and the bin; D2H −18 %); the gain is the skipped gather/kick
 work.  Physics at L28 was not re-validated (48 steps from a collapsed state, no reference crossing); L26 is the physics test.
 
-**Projection, full level-28 run (P18b: 409 steps, 6267 s):** bins are active (B ≥ 1) from z ≈ 40 and B ≥ 3 from z ≈ 20; with the measured 0.77 on the late steps and ≈ 0.9 earlier,
+**Projection, full level-28 run (P18b: 409 steps, 6267 s):** bins are active (B ≥ 1) from z ≈ 27 and B ≥ 3 from z ≈ 24 (L26; the L28 step sizes are similar); with the measured 0.77 on the late steps and ≈ 0.9 earlier,
 ≈ 5.1–5.4 ks (−15…−20 %).  Larger gains need (i) fewer regrid steps for inactive tiles, (ii) a cached coarse-grid deposit for the slow bins (removes their H2D — the real floor),
 (iii) bin-pure tiles (ordering by Lagrangian radius gave a 0.57 gathered-tile fraction at active fraction 0.26) and (iv) dropping `c` for coarse tiles.
 
