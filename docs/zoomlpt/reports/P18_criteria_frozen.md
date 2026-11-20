@@ -67,3 +67,6 @@ M_200m history; the crossing (z, N_200; expected ≈ 3.5e7) at levels 25/26/27/2
 c/a, b/a); profiles at the crossing and z = 16, 15.5 (common bins, `compare16.py`: L28 vs L27 at the matched 0.122 kpc/h cell, r_10 % of ρ and
 M(<r), Power radius per run; no inner slope inside max(r_P, r_10 %, 2 cells)); substructure at fixed smoothing mass (`subs17.py`, 59 and
 473 M☉); the profiles figure of P17 extended to L28 (≤ 1280 px JPEG); movie (MP4 + iOS poster JPEG), frames inspected.
+
+## Amendment 2026-11-19 (P18b, before the rerun)
+P18 level 28 crossed early (z = 16.97) because of mixed Float32/Float64 deposits, fixed in a1ac17ee and a4c45e32 (`diag28.md` §5-7; 50-step control tracks L27 to 0.05 %). P18b reruns the same frozen criteria and ICs (`prep2`) from z = 200 with that code, in `run3/` (single segment; tracker `P15_RSEL` = 8 kpc/h and `P17_BRACKET_MIN` = 3e5 M☉ from the start). Budget about 1.8 GPU-h; stop at the crossing if the projection exceeds it.
