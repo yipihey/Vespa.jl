@@ -390,6 +390,15 @@ function _ps_set_lattice_hole!(hz::HybridZoom, qrel::AbstractMatrix; keep_analyt
     return hz
 end
 
+# softened-tier sub-point deposit: Float64-accumulated like the main deposit (chunk index from the parent-particle index: monotone across tiles)
+function _ps_sub_add!(be, top64, accg, rho, gi, spt, msub, N, bad, ifirst, ns3)
+    if top64
+        _top64_add!(accg[gi], rho, spt.px, spt.py, spt.pz, msub, N, bad; i0 = (ifirst - 1) * ns3 + 1)
+    else
+        _cic_top_k!(be)(rho, spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), bad; ndrange = length(msub))
+    end
+end
+
 # the lattice hole's particle part: the deposit of the fixed Lagrangian positions (main mass + softened sub-points),
 # exactly `_lattice_hole!`'s `tmp` (its own bad counter: an error, as the reference's at the first evaluation)
 function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
@@ -400,6 +409,7 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
     # the ψ = 0 image must be accumulated EXACTLY like the particles' own deposit (P18 TOPDEP64): a plain Float32-atomic sum of ~1e6-1e7 equal-mass
     # tier-0 particles per top cell drifts (diag28 §5: unmatched drift = a uniform source offset in the core, grows 8x per level)
     top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(qdep) : nothing
+    accg = top64 ? [_top64_begin!(g) for g in rg] : nothing
     _ps_pass!(ps, ps.main, [:qx, :qy, :qz, ps.massk], Symbol[]; tag = :ps_lathole) do t, r, k
         if top64
             _top64_add!(acc64, qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], N, bad0; i0 = first(r))
@@ -409,10 +419,11 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
         for g in ps.groups[k]
             tq = Dict{Symbol,Any}(:px => t[:qx], :py => t[:qy], :pz => t[:qz])
             spt, msub = _ps_group_points(tq, g)
-            _cic_top_k!(be)(rg[g.gi], spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), bad0; ndrange = length(msub))
+            _ps_sub_add!(be, top64, accg, rg[g.gi], g.gi, spt, msub, N, bad0, first(r), length(g.offx))
         end
     end
     top64 && _top64_finish!(qdep, acc64)
+    top64 && for i in eachindex(rg); _top64_finish!(rg[i], accg[i]); end
     for g in rg; qdep .+= g; end
     Int(Array(bad0)[1]) > 0 && error("HybridZoom: lattice-hole positions within 2 cells of the box edge")
     ps.qdep = qdep
@@ -590,12 +601,14 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         _dm_prepare!(hier, l)
     end
     fill!(hz.rho, 0.0f0)
-    top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(hz.rho) : nothing      # P18: Float64-accumulated top-grid deposit (zoom_external.jl)
+    top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(hz.rho) : nothing
+     # P18: Float64-accumulated top-grid deposit (zoom_external.jl)
     for i in eachindex(ps.rhog)
         length(ps.rhog[i]) == N^3 || (ps.rhog[i] = device_zeros(be, Float32, (N^3,)))
         fill!(ps.rhog[i], 0.0f0)
     end
     latc = get(_LATHOLE, hz, nothing)
+    accg = top64 ? [_top64_begin!(g) for g in ps.rhog] : nothing
     (latc !== nothing && ps.qdep === nothing) && _ps_qdep!(hz, ps, latc)
     # ── pass A: deferred ops (K2 of the previous step, K1, drift, shift) + Rmax + topgrid / tier / level deposits ──
     L_, S_ = _ps_pend_classes(ps)
@@ -617,7 +630,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         end
         for g in ps.groups[k]
             spt, msub = _ps_group_points(t, g)
-            _cic_top_k!(be)(ps.rhog[g.gi], spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), hz.bad; ndrange = length(msub))
+            _ps_sub_add!(be, top64, accg, ps.rhog[g.gi], g.gi, spt, msub, N, hz.bad, first(r), length(g.offx))
         end
         for l in dlev
             _dm_deposit_views!(hier, l, t[:px], t[:py], t[:pz], t[:mass])
@@ -634,6 +647,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     isfinite(Rbterm) && !nw && (Rev = max(Rev, Rbterm))
     top64 && _top64_finish!(hz.rho, acc64)
+    top64 && for i in eachindex(ps.rhog); _top64_finish!(ps.rhog[i], accg[i]); end
     for g in ps.rhog; hz.rho .+= g; end
     for l in dlev; _dm_fold!(hier, l); end
     _toc(be, :hz_deposit_top, 0, _t); _t = _tic(be)

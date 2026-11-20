@@ -33,3 +33,33 @@ const BA = BlockAMR
         BA.TOPDEP64[] = old; BA.TOPDEP64_CHUNK[] = oldc
     end
 end
+
+# diag28 §7: every top-grid deposit that enters the Poisson source (main, softened sub-points non-streamed + streamed, lattice-hole image) is
+# Float64-accumulated: total deposited mass = particle mass sum to <= 1e-9 with many particles per cell.
+@testset "TOPDEP64: all deposit paths conserve mass (many per cell)" begin
+    rng = MersenneTwister(28); N = 24; n = 3_000_000; ns3 = 8
+    px = Float32.(0.2 .+ 0.6 .* rand(rng, n)); py = Float32.(0.2 .+ 0.6 .* rand(rng, n)); pz = Float32.(0.2 .+ 0.6 .* rand(rng, n))
+    m = Float32.((1 .+ 0.3 .* rand(rng, n)) ./ n)
+    Mref = sum(Float64, m); be = KernelAbstractions.CPU()
+    old = BA.TOPDEP64[]; oldc = BA.TOPDEP64_CHUNK[]
+    try
+        BA.TOPDEP64[] = true; BA.TOPDEP64_CHUNK[] = 1 << 16
+        # (1) deposit_topgrid! (main particles, sub-points in _tier_deposit!, lattice-hole tmp: same call, default top64)
+        rho = zeros(Float32, N^3); bad = zeros(Int32, 1)
+        BA.deposit_topgrid!(rho, (px = px, py = py, pz = pz), m, N, bad)
+        @test abs(sum(Float64, rho) / (Mref * N^3) - 1) < 1e-9
+        # (2) streamed softened sub-points: 6 tiles, ns3 offsets per parent, helper _ps_sub_add!, two groups sharing a tile loop
+        grho = zeros(Float32, N^3); acc = [BA._top64_begin!(grho)]
+        tiles = [(i - 1) * (n ÷ 6) + 1 : i * (n ÷ 6) for i in 1:6]
+        for r in tiles
+            spx = repeat(px[r], inner = ns3); spy = repeat(py[r], inner = ns3); spz = repeat(pz[r], inner = ns3)
+            ms = repeat(m[r] ./ ns3, inner = ns3)
+            BA._ps_sub_add!(be, true, acc, grho, 1, (px = spx, py = spy, pz = spz), ms, N, bad, first(r), ns3)
+        end
+        BA._top64_finish!(grho, acc[1])
+        @test abs(sum(Float64, grho) / (Mref * N^3) - 1) < 1e-9
+        @test bad[1] == 0
+    finally
+        BA.TOPDEP64[] = old; BA.TOPDEP64_CHUNK[] = oldc
+    end
+end

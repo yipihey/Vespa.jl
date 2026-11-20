@@ -106,7 +106,7 @@ function _tier_deposit!(hz, tr::ParticleTiers)
     deposit_topgrid!(hz.rho, hz.parts, tr.mass_main, N, hz.bad)
     for g in tr.groups
         sp, msub = _group_points(hz, g)
-        deposit_topgrid!(hz.rhoext, sp, msub, N, hz.bad; top64 = false)          # rhoext is free here (assigned from rho + rhos afterwards)
+        deposit_topgrid!(hz.rhoext, sp, msub, N, hz.bad)          # rhoext is free here (assigned from rho + rhos afterwards)
         hz.rho .+= hz.rhoext
     end
     return nothing
