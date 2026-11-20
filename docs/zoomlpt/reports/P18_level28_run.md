@@ -168,3 +168,27 @@ restarted the zoom at the junction and washed out the colours; it was re-rendere
 5. `analyze16.py` FoF overflows scipy's int32 graph at L28 (> 2^31 links in the core). `analyze18.py` seeds the centre with a 1/8-subsample
    FoF.
 6. The diagnostics were 45 % of the physics because of the false bracket. That is fixed for future runs, but this run paid ~0.5 GPU-h for it.
+
+## 8. P18b: rerun with the deposit fix (a1ac17ee, a4c45e32), 2026-11-19
+
+Same frozen criteria and ICs (`prep2`); amendment committed before the run. Single segment z = 200 -> 15.5, 409 steps, `run3/runL28b/`, tracker `P15_RSEL` = 8 kpc/h and `P17_BRACKET_MIN` = 3e5 M☉ from the start (no OOM; device at the 44.4 GiB pool cap from step 75, no failure). Wrappers `p18/prod18c.sh`, `run_ana18b.sh`, `trim18b.py`, `profiles18b.py`. Data: analysis `ana_b/`, movie `movie_b/`, figure `figs/profiles_Mcross_L28b.jpg`. Wall 6267 s loop (11.1 s/step mean, 9.4 median) + ~7 min setup = **~1.97 GPU-h** (0.15 h over the 1.8 budget; the run was not stopped because the crossing came at step 393 and the end 16 steps later).
+
+**Crossing (first M_200m >= 1e6 M☉, tracker):**
+
+| level | z | N_200 |
+|---|---|---|
+| L25 | 15.70 | 6.79e4 |
+| L26 | 15.77 | 5.46e5 |
+| L27 | 15.75 | 4.37e6 |
+| **L28b (P18b)** | **15.72** | **3.49e7** (step 393, analysis 3.486e7, R_200 2.115 kpc/h) |
+| L28 (P18, superseded) | 16.97 | 3.48e7 |
+
+The early collapse is gone: L28b agrees with L27 to 0.1-1.5 % in M_200m at every output (z = 30: 2.733e4 vs 2.756e4; 20: 2.547e5 vs 2.583e5; 18: 5.40e5 vs 5.62e5 (-4 %); 17: 7.59e5 vs 7.68e5; 16: 9.39e5 vs 9.49e5; 15.5: 1.173e6 vs 1.175e6). So the P18 §5 diagnosis (outside k_c, levelmin) is superseded by the deposit bug; the level-28 ICs are consistent with levels 25-27.
+
+**Criteria:** K1 **0 / 0 / 0** tier >= 1 particles within R_200 / 2 / 3 R_200 at all 6 outputs and the crossing (nearest coarse 32 R_200 at z = 30, 5.0 at the crossing, 4.6 at z = 15.5); K2 grid mass drift max **3.98e-8**; K3 u in [0.2827, 0.7164], Phi_ext ratio 0.494, 0 non-finite; K4/K5 CoM - x_c 1.1e-4 R_T (gate 0.02), |x_c(hz) - table| 3.5e-4; K6 0.63 % (as P18, same ICs); K7 0 capped / reverted / dense fallbacks in all 8 intervals; K8 outputs written, crossing at step 393. All PASS. Relaxation at the crossing: offset 0.043 R_200, 2K/|W| 1.32 (not relaxed, as L25-L27).
+
+**Profiles at matched mass (`ana_b/cmp_L28b_L27.out`, common bins, 0.122 kpc/h cell in both):** rho within 10 % of L27 beyond r_10% = 0.57 kpc/h (0.27 R_200); M(<r) beyond 0.61 kpc/h (0.28 R_200). Inside, L28b is denser by +14 % (0.2 R_200), +22 % (0.1), +73 % (0.05 R_200); in M(<r) +21 / +63 / +66 %: the same sense as the L26 -> L27 trend (resolved inner cusp; compare the L25/L26 lines in the figure). At z = 16 r_10% = 2.0 kpc/h (0.97 R_200), at 15.5 0.35 kpc/h. Power radius 0.0108 kpc/h (first bin), far below the cell; no inner slope claimed. Figure `figs/profiles_Mcross_L28b.jpg` (1016 px) with L25-L27, P18 L28 (dotted) and L28b.
+
+**Substructure at fixed smoothing mass** (`subs18.py`, crossing, bound groups in R_200, counts >= 60 / 200 / 500 / 1500 M☉): 59 M☉ (1/64 subsample, k = 32): 5 / 0 / 0 / 0, largest 142 M☉ (L27: 8/2/0/0 and 7/1/0/0, largest 209-258); 473 M☉ (1/512): 2 / 2 / 0 / 0, largest 488 M☉ (L25: 6/6/4/0, L26: 5/5/4/0). Somewhat fewer than levels 25-27 (and than P18's 4/4/1/0 at 473 M☉), small-number statistics of one halo (one group changes the count by 1); not resolved further here.
+
+**Movie:** `movie_b/p18b.mp4` (1920x1080, 17.1 s, 410 frames, single segment, no junction) and `p18b_poster.jpg` (1280 px, z = 15.7, M_200m = 1.01e6 M☉). Poster and sampled frames show filaments and infalling clumps, no tier seams. Snapshots trimmed to 20 kpc/h as P18; `ckpt_latest.h5` kept.
