@@ -337,17 +337,34 @@ function halo_track(hz, st, step)
     end
     e1, e2, e3 = Float32.(c)
     dd = @. sqrt((x - e1)^2 + (y - e2)^2 + (z - e3)^2); CUDA.unsafe_free!(x); CUDA.unsafe_free!(y); CUDA.unsafe_free!(z)
-    o = sortperm(dd); ds = dd[o]; cm = cumsum(Float64.(w[o])); CUDA.unsafe_free!(o)
-    rho = cm ./ (4 / 3 * pi .* max.(Float64.(ds), 1e-12) .^ 3)
-    nmin = 200; R200 = NaN; M200 = NaN; i200 = 0
-    if length(rho) > nmin
-        rr = view(rho, nmin+1:length(rho)); j0 = findfirst(>=(200.0), rr)
-        if j0 !== nothing
-            bel = findfirst(<(200.0), view(rr, j0:length(rr))); i200 = nmin + j0 + (bel === nothing ? length(rr) - j0 : bel - 2)
-            R200 = Float64(Array(view(ds, i200:i200))[1]); M200 = Array(view(cm, i200:i200))[1]
+    # P18f: the SO radius is where the cumulative density FIRST drops below 200 after the first >= 200, i.e. it depends only on the sorted PREFIX of the
+    # selection.  Sort first the particles inside 0.3 / 0.6 RSEL (identical result once the drop lies inside the cut), the whole selection last: the
+    # 8 kpc/h selection of the grown halo (8.6e7 particles) OOMed the sortperm buffers at 44 GiB (P18f step 264).
+    R200 = NaN; M200 = NaN; i200 = 0; nmin = 200
+    for fr in (0.3, 0.6, 1.0)
+        if fr < 1.0
+            kk = findall(dd .< Float32(fr * RSEL)); length(kk) <= nmin + 1 && (CUDA.unsafe_free!(kk); continue)
+            ddk = dd[kk]; wk = w[kk]; CUDA.unsafe_free!(kk)
+        else
+            ddk = dd; wk = w
         end
+        o = sortperm(ddk); ds = ddk[o]; cm = cumsum(Float64.(wk[o])); CUDA.unsafe_free!(o)
+        fr < 1.0 && (CUDA.unsafe_free!(ddk); CUDA.unsafe_free!(wk))
+        rho = cm ./ (4 / 3 * pi .* max.(Float64.(ds), 1e-12) .^ 3)
+        done = fr >= 1.0
+        if length(rho) > nmin
+            rr = view(rho, nmin+1:length(rho)); j0 = findfirst(>=(200.0), rr)
+            if j0 !== nothing
+                bel = findfirst(<(200.0), view(rr, j0:length(rr)))
+                if bel !== nothing || fr >= 1.0
+                    i200 = nmin + j0 + (bel === nothing ? length(rr) - j0 : bel - 2)
+                    R200 = Float64(Array(view(ds, i200:i200))[1]); M200 = Array(view(cm, i200:i200))[1]; done = true
+                end
+            end
+        end
+        CUDA.unsafe_free!(rho); CUDA.unsafe_free!(ds); CUDA.unsafe_free!(cm)
+        done && break
     end
-    CUDA.unsafe_free!(rho); CUDA.unsafe_free!(ds); CUDA.unsafe_free!(cm)
     R2f = Float32(isnan(R200) ? 0.0 : R200)
     nc1 = isnan(R200) ? -1 : _count_coarse(tr, dd, R2f)
     nc2 = isnan(R200) ? -1 : _count_coarse(tr, dd, 2R2f)
