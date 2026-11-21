@@ -121,10 +121,10 @@ function match_chem_cosmology(E, h, zs)
 end
 
 # ── boundary conditions ──────────────────────────────────────────────────────────────────────────────────────────────
-@kernel function _gasbc_k!(D, S1, S2, S3, Tau, Ge, sp1, sp2,
+@kernel function _gasbc_k!(D, S1, S2, S3, Tau, Ge, sp1, sp2, sp3,
                            @Const(live_d), @Const(gi0), @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc),
                            @Const(bcv), @Const(bcsp), @Const(bcf),
-                           N1::Int32, N2::Int32, N3::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32)
+                           N1::Int32, N2::Int32, N3::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32, usehd::Bool)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
     nd3 = nd * nd * nd
@@ -152,14 +152,14 @@ end
                 S3[idx]  = _narrow(eltype(S3), ρ * vz / Ssc[slot])
                 Ge[idx]  = _narrow(eltype(Ge), ρ * e / Gsc[slot])
                 Tau[idx] = _narrow(eltype(Tau), ρ * (e + 0.5f0 * (vx*vx + vy*vy + vz*vz)) / Esc[slot])
-                sp1[idx] = bcsp[1]; sp2[idx] = bcsp[2]
+                sp1[idx] = bcsp[1]; sp2[idx] = bcsp[2]; usehd && (sp3[idx] = bcsp[3])
             else
                 is = (lox | hix) ? (lox ? ng : ng + B - Int32(1)) : i
                 js = (loy | hiy) ? (loy ? ng : ng + B - Int32(1)) : j
                 ks = (loz | hiz) ? (loz ? ng : ng + B - Int32(1)) : k
                 src = base + _lidx(is, js, ks, nd)
                 D[idx] = D[src]; S1[idx] = S1[src]; S2[idx] = S2[src]; S3[idx] = S3[src]
-                Tau[idx] = Tau[src]; Ge[idx] = Ge[src]; sp1[idx] = sp1[src]; sp2[idx] = sp2[src]
+                Tau[idx] = Tau[src]; Ge[idx] = Ge[src]; sp1[idx] = sp1[src]; sp2[idx] = sp2[src]; usehd && (sp3[idx] = sp3[src])
             end
         end
     end
@@ -178,7 +178,7 @@ function set_gas_bc!(hier::AMRHierarchy; rho, v, e, sp, inflow = nothing)
     lev = hier.levels[1]
     fl = inflow === nothing ? Bool[v[1] > 0, v[1] < 0, v[2] > 0, v[2] < 0, v[3] > 0, v[3] < 0] : collect(Bool, inflow)
     lev.tabs[:gasbc] = (v = to_device(lev.be, Float32[rho, v[1], v[2], v[3], e], Float32),
-                        sp = to_device(lev.be, UInt16[sp[1], sp[2]], UInt16),
+                        sp = to_device(lev.be, UInt16[sp...], UInt16), nsp = length(sp),
                         f = to_device(lev.be, Int32.(fl), Int32), flags = fl)
     return nothing
 end
@@ -192,9 +192,10 @@ function apply_gas_bc!(lev::Level, buf::Symbol)
     sp = buf === :R ? lev.sp : lev.spo
     n = length(lev.live) * lev.nd^3
     N = lev.P            # level-0 period = nbase
-    _gasbc_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], sp[1], sp[2], lev.live_d, _tabi(lev, :gi0),
+    usehd = lev.nsp >= 3 && bc.nsp >= 3
+    _gasbc_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], sp[1], sp[2], usehd ? sp[3] : sp[1], lev.live_d, _tabi(lev, :gi0),
                       lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, bc.f,
-                      Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+                      Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride), usehd; ndrange = n)
     return nothing
 end
 
@@ -205,12 +206,12 @@ end
 Fill level 0 from host `N³` arrays (index order i + N(j + N k), code units): density `D`, velocity (`vx,vy,vz`), specific internal energy `e`, and
 UInt16 species codes.  Total energy Tau = D(e + ½v²).  Builds the ghost shells (and the gas boundary if installed).
 """
-function set_level0_gas!(hier::AMRHierarchy; D, vx, vy, vz, e, sp1, sp2)
+function set_level0_gas!(hier::AMRHierarchy; D, vx, vy, vz, e, sp1, sp2, sp3 = nothing)
     lev = hier.levels[1]; N = hier.nbase; B = lev.B; ng = lev.ng; nd = lev.nd
     n = lev.cap * lev.stride
     hD = zeros(Float32, n); hS1 = zeros(Float32, n); hS2 = zeros(Float32, n); hS3 = zeros(Float32, n)
     hT = zeros(Float32, n); hG = zeros(Float32, n)
-    h1 = zeros(UInt16, n); h2 = zeros(UInt16, n)
+    h1 = zeros(UInt16, n); h2 = zeros(UInt16, n); h3 = sp3 === nothing ? nothing : zeros(UInt16, n)
     for s in lev.live
         m = lev.meta[s]; base = (Int(s) - 1) * lev.stride
         for ck in 0:B-1, cj in 0:B-1, ci in 0:B-1
@@ -221,12 +222,12 @@ function set_level0_gas!(hier::AMRHierarchy; D, vx, vy, vz, e, sp1, sp2)
             hS1[idx] = ρ * Float32(vx[g]); hS2[idx] = ρ * Float32(vy[g]); hS3[idx] = ρ * Float32(vz[g])
             hG[idx] = ρ * Float32(e[g])
             hT[idx] = ρ * (Float32(e[g]) + 0.5f0 * (Float32(vx[g])^2 + Float32(vy[g])^2 + Float32(vz[g])^2))
-            h1[idx] = sp1[g]; h2[idx] = sp2[g]
+            h1[idx] = sp1[g]; h2[idx] = sp2[g]; h3 === nothing || (h3[idx] = sp3[g])
         end
     end
     encode_from_host!(lev, hD, hS1, hS2, hS3, hT, hG)
-    copyto!(lev.sp[1], h1); copyto!(lev.sp[2], h2)
-    isempty(lev.spo) || (copyto!(lev.spo[1], h1); copyto!(lev.spo[2], h2))
+    copyto!(lev.sp[1], h1); copyto!(lev.sp[2], h2); h3 === nothing || copyto!(lev.sp[3], h3)
+    isempty(lev.spo) || (copyto!(lev.spo[1], h1); copyto!(lev.spo[2], h2); h3 === nothing || copyto!(lev.spo[3], h3))
     fill_ghosts!(hier, 0)
     return nothing
 end
@@ -253,7 +254,9 @@ mutable struct GasOutside
     X_HII::Float64        # HII mass fraction (= f_H x_e)
     X_H2::Float64
     a::Float64
+    X_HD::Float64         # HDI mass fraction (held at its initial value outside; only used when the hierarchy has nsp = 3)
 end
+GasOutside(rho, e, X_HII, X_H2, a) = GasOutside(rho, e, X_HII, X_H2, a, 1.0e-14)
 
 "x_e of the outside state."
 gas_xe(gc::GasCosmo, o::GasOutside) = o.X_HII / gas_fh(gc)
@@ -420,7 +423,9 @@ function install_bc!(gs::GasZoom, a0, a1)
     vb = gas_code_velocity(gc, a0, gs.vbc(a0))
     ρ = o.rho * (1 + gs.dlt_b(a0))
     set_gas_bc!(gs.hier; rho = ρ, v = vb, e = o.e,
-                sp = (ChemistryKernels.encode_log2sp(Float32(max(o.X_HII, 1.0e-12))), ChemistryKernels.encode_log2sp(Float32(max(o.X_H2, 1.0e-12)))),
+                sp = gs.hier.levels[1].nsp >= 3 ?
+                     (ChemistryKernels.encode_log2sp(Float32(max(o.X_HII, 1.0e-12))), ChemistryKernels.encode_log2sp(Float32(max(o.X_H2, 1.0e-12))), ChemistryKernels.encode_log2sp(Float32(max(o.X_HD, 1.0e-30)))) :
+                     (ChemistryKernels.encode_log2sp(Float32(max(o.X_HII, 1.0e-12))), ChemistryKernels.encode_log2sp(Float32(max(o.X_H2, 1.0e-12)))),
                 inflow = gs.inflow)
     return nothing
 end

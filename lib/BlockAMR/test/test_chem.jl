@@ -59,6 +59,40 @@ end
 end # for BE
 
 for BE in BACKENDS
+@testset "chem_level! with HD (nsp = 3) matches a direct deuterium solve [$BE]" begin
+    MH = 1.6726e-24; KB = 1.380649e-16; FH = 0.76; GAM = 5/3
+    z = 20.0; nH = 1.0e3; T0 = 300.0; xe = 1e-4; xh2 = 1e-3; xhd = 1e-9
+    hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, T = Float16, nsp = 3, gamma = GAM)
+    lev = init_base_level!(hier); build_level_tables!(hier, 0)
+    rho = nH * MH / FH; eint = KB * T0 / ((GAM - 1) * 1.22 * MH)
+    n = lev.cap * lev.stride
+    hD = fill(0.0, n); hG = fill(0.0, n); hz = zeros(n)
+    for s in lev.live, c in ((Int(s)-1)*lev.stride+1):((Int(s)-1)*lev.stride+lev.nd^3)
+        hD[c] = rho; hG[c] = rho * eint
+    end
+    BlockAMR.encode_from_host!(lev, hD, hz, hz, hz, hG, hG)
+    hh = fill(CKm.encode_log2sp(Float32(xe * FH)), n); hm = fill(CKm.encode_log2sp(Float32(2 * xh2 * FH)), n); hd = fill(CKm.encode_log2sp(Float32(xhd)), n)
+    copyto!(lev.sp[1], hh); copyto!(lev.sp[2], hm); copyto!(lev.sp[3], hd)
+    dt = 3e12       # ~0.1 Myr
+    kw = (; a_value = 1/(1+z), density_units = 1.0, length_units = 1.0, time_units = 1.0, fh = FH)
+    chem_level!(hier, 0, dt; kw...)
+    r = [Float32(rho)]; e = [Float32(eint)]
+    h = [CKm.encode_log2sp(Float32(xe * FH))]; m = [CKm.encode_log2sp(Float32(2 * xh2 * FH))]; d = [CKm.encode_log2sp(Float32(xhd))]
+    CKm.solve_chem_device_u16!(r, e, h, m, d; dt = dt, deuterium = true, backend = :cpu, precision = Float32, kw...)
+    s = lev.live[1]; idx = (Int(s)-1)*lev.stride + (lev.ng*lev.nd + lev.ng)*lev.nd + lev.ng + 1
+    hd1 = CKm.decode_log2sp(Float64, Array(lev.sp[3])[idx])
+    @test hd1 != xhd                                                      # HD evolved
+    @test isapprox(hd1, CKm.decode_log2sp(Float64, d[1]); rtol = 3e-2)
+    @test isapprox(CKm.decode_log2sp(Float64, Array(lev.sp[2])[idx]), CKm.decode_log2sp(Float64, m[1]); rtol = 2e-2)
+    ge = Float64(Array(lev.Ge)[idx]) * Array(lev.Esc)[s]
+    @test isapprox(ge / rho, Float64(e[1]); rtol = 2e-2)
+    # nsp = 2 hierarchies are untouched: no deuterium path, HD species absent
+    hier2 = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, T = Float32, nsp = 2, gamma = GAM)
+    @test BlockAMR.lev_nsp(hier2) == 2
+end
+end # for BE
+
+for BE in BACKENDS
 @testset "species CMA: pulse advects with the flow [$BE]" begin
     hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, nsp = 2)
     lev = init_base_level!(hier); build_level_tables!(hier, 0)
