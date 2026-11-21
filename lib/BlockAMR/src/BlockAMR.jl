@@ -80,7 +80,7 @@ export set_tiers!, clear_tiers!, get_tiers, tier_contamination, tier_refined_ove
 export set_periodic_dipole!, set_dynamic_frame!, dynamic_frame_state, gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_step!, hybrid_run!, hybrid_positions, hybrid_momenta, hybrid_positions_rel, hybrid_momenta_rel
 export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, gas_kms, gas_drag_rate, gas_drag_over_H, gas_hubble_s, gas_dadtau,
        gas_e_of_T, gas_T_of_e, match_chem_cosmology, set_gas_bc!, clear_gas_bc!, set_level0_gas!, level0_field, outside_chem_step!, gas_xe,
-       attach_gas!, detach_gas!, hole_weight, gaszoom_step!, gaszoom_run!, gas_timestep, gas_uniform_kick!, gas_gravity_kick!, install_bc!
+       attach_gas!, detach_gas!, set_gas_reset!, gas_reset_outer!, hole_weight, gaszoom_step!, gaszoom_run!, gas_timestep, gas_uniform_kick!, gas_gravity_kick!, install_bc!
 export ZoomMovie, zoommovie_tap!, zoommovie_refresh!, zoommovie_dm!, zoommovie_layers, zoommovie_composite, zoommovie_dump, set_zoommovie_units!
 export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!, HYBRIDMOVIE
 export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_particle

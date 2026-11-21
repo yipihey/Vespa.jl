@@ -289,8 +289,9 @@ function tier_regrid!(hz::HybridZoom)
     hz.acc_valid = false
     return hz
 end
-function _do_regrid!(hz, tref)
+function _do_regrid!(hz, tref; jeans_coef::Real = 0.0, jeans_efix::Real = 0.0)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
+    jeans_coef > 0 && (kw = merge(kw, (jeans_coef = Float64(jeans_coef), jeans_efix = Float64(jeans_efix))))     # gas Jeans criterion (GasZoom): OR'd with the DM / tier criteria
     kw = merge(kw, (defer_tables = overlap(:asyncregrid),))     # HybridZoom: every level solve is init = :parent (see regrid_async.jl)
     ps = get(_PSTREAM, hz, nothing)
     if ps !== nothing                                            # ADR-0009 S7: streamed particles — the driving mass is a class

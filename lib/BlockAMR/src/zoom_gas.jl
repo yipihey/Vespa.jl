@@ -199,6 +199,61 @@ function apply_gas_bc!(lev::Level, buf::Symbol)
     return nothing
 end
 
+
+# ── outer buffer: relax the gas beyond the particle zone to the UNPERTURBED outside state ────────────────────────────────────────────────────────
+# Beyond R_T the CDM is represented only by the table/shell (LPT), so a gas that is NOT advected with that displacement field feels an unbalanced frame force
+# (measured: 0.5 km/s per step at z = 200 outside R_T, 0.01 km/s inside).  The gas there is therefore held at the outside state (uniform ρ, stream velocity, T, x_e);
+# the interior r < r_reset keeps the full physics.  Level 0 only (refined levels live inside the particle zone).
+@kernel function _gasreset_k!(D, S1, S2, S3, Tau, Ge, sp1, sp2, sp3,
+                              @Const(live_d), @Const(gi0), @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc), @Const(bcv), @Const(bcsp),
+                              N1::Int32, N2::Int32, N3::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32, r2max::Float32, usehd::Bool)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    nd3 = nd * nd * nd
+    bi = t0 ÷ nd3; c = t0 % nd3
+    @inbounds begin
+        i = c % nd; j = (c ÷ nd) % nd; k = c ÷ (nd * nd)
+        slot = live_d[bi + Int32(1)]
+        gx = gi0[3 * (slot - Int32(1)) + Int32(1)] + i - ng
+        gy = gi0[3 * (slot - Int32(1)) + Int32(2)] + j - ng
+        gz = gi0[3 * (slot - Int32(1)) + Int32(3)] + k - ng
+        fx = (Float32(gx) + 0.5f0) / Float32(N1) - 0.5f0
+        fy = (Float32(gy) + 0.5f0) / Float32(N2) - 0.5f0
+        fz = (Float32(gz) + 0.5f0) / Float32(N3) - 0.5f0
+        if fx * fx + fy * fy + fz * fz > r2max
+            idx = (slot - Int32(1)) * stride + _lidx(i, j, k, nd)
+            ρ = bcv[1]; vx = bcv[2]; vy = bcv[3]; vz = bcv[4]; e = bcv[5]
+            D[idx]   = _narrow(eltype(D),  ρ / Dsc[slot])
+            S1[idx]  = _narrow(eltype(S1), ρ * vx / Ssc[slot])
+            S2[idx]  = _narrow(eltype(S2), ρ * vy / Ssc[slot])
+            S3[idx]  = _narrow(eltype(S3), ρ * vz / Ssc[slot])
+            Ge[idx]  = _narrow(eltype(Ge), ρ * e / Gsc[slot])
+            Tau[idx] = _narrow(eltype(Tau), ρ * (e + 0.5f0 * (vx*vx + vy*vy + vz*vz)) / Esc[slot])
+            sp1[idx] = bcsp[1]; sp2[idx] = bcsp[2]; usehd && (sp3[idx] = bcsp[3])
+        end
+    end
+end
+
+"""
+    gas_reset_outer!(hier, rfrac)
+
+Reset every level-0 cell (ghosts included) whose centre lies farther than `rfrac` (box fractions) from the box centre to the outside state installed with [`set_gas_bc!`](@ref).
+"""
+function gas_reset_outer!(hier::AMRHierarchy, rfrac::Real)
+    lev = hier.levels[1]; bc = lev.tabs[:gasbc]
+    isempty(lev.live) && return nothing
+    haskey(lev.tabs, :gi0) || sync_block_geometry!(lev)
+    f = gasfields(lev); N = lev.P; n = length(lev.live) * lev.nd^3
+    usehd = lev.nsp >= 3 && bc.nsp >= 3
+    _gasreset_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], lev.sp[1], lev.sp[2], usehd ? lev.sp[3] : lev.sp[1], lev.live_d, _tabi(lev, :gi0),
+                         lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride),
+                         Float32(rfrac^2), usehd; ndrange = n)
+    return nothing
+end
+const _GASRESET = IdDict{Any,Float64}()
+"Enable the outer buffer for a `GasZoom`: gas beyond `rfrac` (box fraction) is reset to the outside state at the end of every step.  `nothing`/0 disables."
+set_gas_reset!(gs, rfrac) = (rfrac === nothing || rfrac <= 0 ? delete!(_GASRESET, gs) : (_GASRESET[gs] = Float64(rfrac)); gs)
+
 # ── level-0 initialisation from global arrays ────────────────────────────────────────────────────────────────────────
 """
     set_level0_gas!(hier; D, vx, vy, vz, e, sp1, sp2)
@@ -476,7 +531,10 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     install_bc!(gs, a, a_next)
     o = gs.outside
     if hz !== nothing && hz.policy !== nothing && hz.nstep % hz.regrid_every == 0          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
-        regrid!(hier, hz.policy; parts = hz.parts, mass_code = hz.mass)
+        # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
+        jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
+        _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc)
+        hz.acc_valid = false
         hybrid_compute_accel!(hz, a)
     end
     hz !== nothing && (hz.nstep += 1)
@@ -511,6 +569,11 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         push!(gs.log, (a = a_next, z = 1 / a_next - 1, q = q, gamma_over_H = gas_drag_over_H(gc, am, xem), dtau = dτ))
     end
     gs.a = a_next; gs.nstep += 1
+    rr = get(_GASRESET, gs, 0.0)
+    if rr > 0                                            # outer buffer: state at the END of the step (outside track already advanced to a_next)
+        install_bc!(gs, a_next, a_next)
+        gas_reset_outer!(hier, rr)
+    end
     return dτ
 end
 
