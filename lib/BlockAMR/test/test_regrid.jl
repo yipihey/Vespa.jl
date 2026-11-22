@@ -157,3 +157,20 @@ for BE in BACKENDS
     @test sum(cnt0) == 0
 end
 end # for BE
+
+# dm_gas_weight: the gas density enters the total-matter test only with weight `dm_gas_weight` (two-fluid zooms use 0: DM/tier-only hierarchy, gas refines via Jeans)
+for BE in BACKENDS
+@testset "dm_gas_weight switches the gas out of the DM criterion [$BE]" begin
+    hier = AMRHierarchy(; nbase = (16, 16, 16), B = 8, backend = BE, nsp = 0, T = Float32, gamma = 5/3, cfl = 0.3)
+    init_base_level!(hier); build_level_tables!(hier, 0)
+    set_ic!(hier, 0, x -> (0.9, 0.0, 0.0, 0.0, 1.0))                       # smooth gas of density 0.9
+    be = BA.backend(BE); dv(x) = BA.to_device(be, Float32.(x), Float32)
+    parts = (px = dv([0.5]), py = dv([0.5]), pz = dv([0.5]), vx = dv([0.0]), vy = dv([0.0]), vz = dv([0.0]))
+    for (w, expect_all) in ((1.0, true), (0.0, false))
+        pol = BlockRefinementPolicy(; dthresh = 0.5, nbuf = 0, every = 1, lmax = 1, dm_criterion = true, dm_gas_weight = w)
+        _, cnt = BA._criterion_flags(hier, 0, pol; parts, mass_code = 1e-6)
+        @test (sum(cnt) == length(hier.levels[1].live) * 8^3) == expect_all
+        w == 0.0 && @test sum(cnt) == 0
+    end
+end
+end

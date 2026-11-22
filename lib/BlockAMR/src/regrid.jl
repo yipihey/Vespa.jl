@@ -71,6 +71,9 @@ Base.@kwdef struct BlockRefinementPolicy
     # base-cell count that triggers (RAMSES m_refine, ~8), robust to CIC shot
     # noise at depth.  Needs `parts` + `mass_code` passed to regrid!.
     dm_criterion :: Bool = false
+    # weight of the GAS density in the total-matter density that the DM criterion tests (1 = the historical gas + CIC-DM sum).  0 = DM/tier-only refinement: a two-fluid zoom
+    # then refines its hierarchy exactly like the DM-only run (gas follows; the Jeans criterion adds levels where the gas needs them).
+    dm_gas_weight :: Float64 = 1.0
     # ADDITIVE gas+DM mode (dm_thresh > 0 with dm_criterion=true): the GAS
     # criterion `D > dthresh·lfac^l` stays active AND the DM criterion flags on
     # total matter > dm_thresh·8^l (dm_thresh = particles per base cell, the
@@ -118,7 +121,7 @@ end
 
 @kernel function _flag_k!(flags, count, @Const(D), @Const(dm), @Const(live_d), @Const(Dsc),
                           @Const(Ge), @Const(Gsc), thresh::Float32, gthresh::Float32,
-                          dmmul::Float32,
+                          dmmul::Float32, gmul::Float32,
                           jcoef::Float32, jdx2::Float32, jfloor::Float32, efix::Float32,
                           jfloor2::Float32,
                           B::Int32, ng::Int32, nd::Int32, stride::Int32)
@@ -136,7 +139,7 @@ end
         # gas-only runs disable the dm term, historical replace-mode DM runs
         # disable the gas term.
         ρg = Float32(D[idx]) * Dsc[slot]
-        dens = ρg + dmmul * Float32(dm[idx])
+        dens = gmul * ρg + dmmul * Float32(dm[idx])
         f = (ρg > gthresh) | (dens > thresh)
         # THREE-TERM criterion (the fs14 lesson: replacing live-T Jeans with a
         # high-floor cold-T term removed ALL virial-era Jeans refinement — the
@@ -279,7 +282,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     jdx2   = usejeans ? Float32((pol.jeans_ncells * level_dx(hier, l))^2) : 0.0f0
     jfloor = Float32(pol.jeans_rho_floor)
     _flag_k!(lev.be)(flags, count, lev.D, dmarr, lev.live_d, lev.Dsc, gearr, escarr,
-                     thr, gthr, dmmul, jcoef, jdx2, jfloor, Float32(jeans_efix),
+                     thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor, Float32(jeans_efix),
                      Float32(pol.jeans_rho_floor2),
                      Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                      ndrange = length(lev.live) * lev.B^3)
