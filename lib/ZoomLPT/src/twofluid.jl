@@ -11,7 +11,7 @@ module TwoFluid
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
 using ..DeepDisp: DLevel, DRes, solve_deep
 export CLIGHT_KMS, ClassTables, read_class_tables, load_species_levels, species_psi, ball_mean, abs_value,
-       linear_velocity_history, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
+       linear_velocity_history, cic_ratio_grid, fd4_div, tf_ratio_filter, gas_ics_fields, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
 
 const CLIGHT_KMS = 299792.458
 const RHO_CRIT_H2 = 2.77536627e11              # Msun / Mpc^3 / h^2  (= (Msun/h)/(Mpc/h)^3)
@@ -156,6 +156,80 @@ function linear_velocity_history(Groot::Array{<:Real,3}, L, xt, tab::ClassTables
     end
     a = 1 ./ (1 .+ tab.z)
     (; z=copy(tab.z), a, v_c=out[:c], v_b=get(out, :b, nothing), v_g=get(out, :g, nothing))
+end
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# P7d+: baryon IC fields on a top grid from the CDM element fields (transfer-function ratios), for the tiered / table-frame deep zoom
+# ----------------------------------------------------------------------------------------------------------------------------
+"""
+    cic_ratio_grid(u, fields, w, N) -> (grids::Vector{Array{Float64,3}}, wsum)
+
+Value-weighted CIC of per-element vectors onto an N^3 grid: `grids[c] = Σ w W v_c / Σ w W` (cells with Σ w W below 1e-12 of the max are 0).  `u` is 3 x n box coordinates in [0, 1);
+`fields[c]` is a length-n vector, `w` the n weights (volumes).  Because the weights cancel in the ratio, a smooth field sampled by tiers of different particle masses (whose mass deposit is
+noisy at the tier interfaces) is transferred without that noise.  Elements within 2 cells of the edge are skipped.
+"""
+function cic_ratio_grid(u::AbstractMatrix, fields::AbstractVector, w::AbstractVector, N::Int)
+    nf = length(fields); num = [zeros(N, N, N) for _ in 1:nf]; den = zeros(N, N, N)
+    for e in axes(u, 2)
+        gx = u[1, e] * N - 0.5; gy = u[2, e] * N - 0.5; gz = u[3, e] * N - 0.5
+        i0 = floor(Int, gx); j0 = floor(Int, gy); k0 = floor(Int, gz)
+        (i0 < 2 || j0 < 2 || k0 < 2 || i0 > N - 4 || j0 > N - 4 || k0 > N - 4) && continue
+        fx = gx - i0; fy = gy - j0; fz = gz - k0
+        for c3 in 0:1, c2 in 0:1, c1 in 0:1
+            wt = w[e] * (c1 == 0 ? 1 - fx : fx) * (c2 == 0 ? 1 - fy : fy) * (c3 == 0 ? 1 - fz : fz)
+            ii = i0 + c1 + 1; jj = j0 + c2 + 1; kk = k0 + c3 + 1
+            den[ii, jj, kk] += wt
+            for c in 1:nf; num[c][ii, jj, kk] += wt * fields[c][e]; end
+        end
+    end
+    thr = 1e-12 * maximum(den)
+    for c in 1:nf, i in eachindex(den); num[c][i] = den[i] > thr ? num[c][i] / den[i] : 0.0; end
+    return num, den
+end
+
+"4th-order central divergence of (fx, fy, fz) on a grid of spacing h (non-periodic; the 2-cell rim is 0).  Local: no global ringing from a field that is cut off."
+function fd4_div(fx, fy, fz, h)
+    N = size(fx, 1); out = zeros(N, N, N)
+    d(f, a, b, c, di, dj, dk) = (8 * (f[a+di, b+dj, c+dk] - f[a-di, b-dj, c-dk]) - (f[a+2di, b+2dj, c+2dk] - f[a-2di, b-2dj, c-2dk])) / (12h)
+    for k in 3:N-2, j in 3:N-2, i in 3:N-2
+        out[i, j, k] = d(fx, i, j, k, 1, 0, 0) + d(fy, i, j, k, 0, 1, 0) + d(fz, i, j, k, 0, 0, 1)
+    end
+    return out
+end
+
+"""
+    tf_ratio_filter(f, L, k, R) -> Array
+
+Multiply the Fourier transform of the real N^3 field `f` (periodic box `L` [Mpc/h]) by R(|k|) (linear in log k between the table points `k` [h/Mpc], clamped at both ends) and transform back.
+"""
+function tf_ratio_filter(f::AbstractArray{<:Real,3}, L, k::AbstractVector, R::AbstractVector)
+    N = size(f, 1); F = rfft(Float64.(f)); kf = 2π / L; lk = log.(k)
+    for kk in 1:N, jj in 1:N, ii in 1:(N ÷ 2 + 1)
+        kx = ii - 1; ky = jj <= N ÷ 2 + 1 ? jj - 1 : jj - 1 - N; kz = kk <= N ÷ 2 + 1 ? kk - 1 : kk - 1 - N
+        km = kf * sqrt(kx^2 + ky^2 + kz^2); km == 0 && continue
+        x = log(km); j = clamp(searchsortedlast(lk, x), 1, length(k) - 1); t = clamp((x - lk[j]) / (lk[j+1] - lk[j]), 0.0, 1.0)
+        F[ii, jj, kk] *= R[j] * (1 - t) + R[j+1] * t
+    end
+    return irfft(F, N)
+end
+
+"""
+    gas_ics_fields(u, s, p, w, N, L, tab, iz) -> NamedTuple (δ_c, δ_b, vc, vb, cover)
+
+Baryon fields on the N^3 top grid from the CDM ELEMENT fields (particles and zone-S shell together): `u` 3 x n box coordinates, `s` 3 x n frame-relative displacement [Mpc/h] and `p` 3 x n
+frame-relative momentum (a²dx/dt, H0 = 1, [Mpc/h]); `w` the volumes.  δ_c = -∇·s (first order, 4th-order FD on the ratio-CIC grid), v_c = p / L (code velocity); then
+δ_b = δ_c + F⁻¹[(d_b/d_cdm - 1) δ_c] and v_b = F⁻¹[(t_b/t_cdm) v_c] with the CLASS (Newtonian gauge) transfer ratios at the table row `iz`.  The uniform streaming (k below the grid's fundamental) is NOT here:
+the caller adds v_bc.  `cover` = Σ w W > 0 mask.
+"""
+function gas_ics_fields(u, s, p, w, N::Int, L::Real, tab::ClassTables, iz::Int)
+    g, den = cic_ratio_grid(u, [view(s, 1, :), view(s, 2, :), view(s, 3, :), view(p, 1, :), view(p, 2, :), view(p, 3, :)], w, N)
+    h = L / N
+    δc = -fd4_div(g[1], g[2], g[3], h)
+    Rd = tab.db[iz, :] ./ tab.dc[iz, :]; Rt = tab.tb[iz, :] ./ tab.tc[iz, :]
+    δb = δc .+ tf_ratio_filter(δc, L, tab.k, Rd .- 1)
+    vc = ntuple(c -> g[3+c] ./ L, 3)
+    vb = ntuple(c -> tf_ratio_filter(vc[c], L, tab.k, Rt), 3)
+    return (; δc, δb, vc, vb, cover = den .> 0)
 end
 
 # ----------------------------------------------------------------------------------------------------------------------------
