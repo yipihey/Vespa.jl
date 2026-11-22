@@ -34,7 +34,7 @@ spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(bgc, :all))
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = :cuda, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
 init_base_level!(hier); build_level_tables!(hier, 0)
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
-pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = 4, lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")),
+pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")),
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(ENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
                             jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb)
@@ -60,7 +60,7 @@ if ICAMP
     say(@sprintf("GAS_ICAMP: CDM displacement x %.5f , velocity x %.5f", ad, av))
 end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
-hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
+hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
@@ -247,7 +247,7 @@ function gas_diag(hier, gc, a)      # leaf-cell stats per level: gas mass, dense
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); s2 = Array(lev.sp[2]); s1 = Array(lev.sp[1]); s3 = NSP >= 3 ? Array(lev.sp[3]) : s2
         B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l); vol = dx^3
-        ljmin = Inf; nleaf = 0; mass = 0.0; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0
+        ljmin = Inf; nleaf = 0; mass = 0.0; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in Array(lev.live)
             base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s])
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -259,12 +259,12 @@ function gas_diag(hier, gc, a)      # leaf-cell stats per level: gas mass, dense
                     T = BA.gas_T_of_e(gc, e * u.v^2, xe); h2 = CK.decode_log2sp(Float64, s2[idx]); hd = CK.decode_log2sp(Float64, s3[idx])
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
                     ljmin = min(ljmin, sqrt(jcoef_a * e / ρ) / dx)          # lambda_J / dx (the Jeans criterion's own formula: lambda_J^2 = jcoef e / rho)
-                    ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe)
+                    ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe; hdmax = hd)
                 end
             end
         end
         Mtot += mass
-        push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, xe_ρmax = xemax,
+        push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
                      h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin))
     end
     return Mtot, rows
@@ -298,10 +298,17 @@ while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= a0 * (1 + 1e-9); global nz
 st = core_state(hz); step = 0; a = a0; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
+TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = 0.0
+NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
 try
-    while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL
-        dl = dlna_dm(a, st); gs.dlnamax = dl
+    while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
+        dl = dlna_dm(a, st)
+        if TFF > 0 && rhomax_now > 1e3          # free-fall limiter (GAS_TFF = fraction of t_ff; H t_ff = 0.44 / sqrt(rho_max/mean) at Omega_m(a) ~ 1): the refinement adds one level per regrid, so the collapse must be resolved in time
+            step % 2 == 0 && (global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]))
+            dl = min(dl, max(TFF * 0.44 / sqrt(rhomax_now), 1e-6))
+        end
+        gs.dlnamax = dl
         an, _ = BA.gas_timestep(gs); an = min(an, amax); nzd <= length(zdiag) && (an = min(an, 1 / (1 + zdiag[nzd])))
         ts = time(); BA.gaszoom_step!(gs, an); CUDA.synchronize(); dt = time() - ts; push!(tl, dt)
         global a = gs.a; global step += 1
@@ -323,6 +330,14 @@ try
             let (sd, mn) = gas_dstd(hier); isdefined(@__MODULE__, :dstd0) || (global dstd0 = sd); say(@sprintf("   gas delta_b (r < R_T/2, level 0): rms %.4e (x%.3f since a0; linear D(a)/D(a0) = %.3f; CDM-like), mean %.2e", sd, sd / dstd0, ZL.lt_D(LT, a) / ZL.lt_D(LT, a0), mn)); end
             say("   v_gas - stream [km/s] by shell (R_f, R_T/2, R_T, 0.6L, out): ", join((@sprintf("(%.3f %.3f %.3f)", v...) for v in vprof(hier, gc, a)), " "))
             say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+            if get(ENV, "GAS_MEMREP", "0") == "1" && step % 40 == 0
+                let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end
+            end
+            let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3, rc = rows[rm], ljc = minimum((r.lj_min for r in rows if r.l == Lf && isfinite(r.lj_min)); init = Inf), ljall = minimum((r.lj_min for r in rows if isfinite(r.lj_min)); init = Inf)
+                say(@sprintf("   COLLAPSE nH_max %.3e cm^-3 (rho/mean %.3e) T %.1f K xH2 %.3e xHD %.3e | min lamJ/dx: cap level %.2f, any level %.2f | levels %d (Lcap %d) blocks %d", nHm * rc.ρmax, rc.ρmax, rc.T_ρmax, rc.h2_ρmax, rc.hd_ρmax, ljc, ljall, Lf + 1, lmax, sum(r.nblk for r in rows)))
+                global nH_now = nHm * rc.ρmax; global rhomax_now = rc.ρmax
+                if nH_now >= NHSTOP || (nH_now > 300 && ljall < LJSTOP); say(@sprintf("STOP: nH_max %.3e (limit %.1e) / cap-level lamJ/dx %.2f (limit %.1f)", nH_now, NHSTOP, ljc, LJSTOP)); global stopnow = true; end
+            end
             nanflag && error("NaN in gas budget")
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
