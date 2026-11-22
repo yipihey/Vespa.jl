@@ -41,3 +41,20 @@ end
     @test 1.08 < ad < 1.09 && 1.01 < av < 1.03
     @test all(TFg.cdm_split_amplitudes(tab, 1, 1.0, 0.0) .== (1.0, 1.0))
 end
+
+@testset "gas_ics_fields deconv: high-k mode amplitude recovered (top-grid CIC + FD4 response)" begin
+    N = 48; L = 1.0; h = L / N; nl = 2 * 36; nm = 9                # k = 2π 9/L: k h = 1.18 (response ~0.75)
+    k1 = 2π * nm / L; A = 2.0e-4
+    cs = ((0:nl-1) .- (nl - 1) / 2) .* (h / 2) .+ L / 2
+    n = nl^3; u = zeros(3, n); sx = zeros(3, n); pp = zeros(3, n); e = 0
+    for kz in 1:nl, jy in 1:nl, ix in 1:nl
+        e += 1; x = cs[ix]; sx[1, e] = A * sin(k1 * x); pp[1, e] = 0.4 * A * sin(k1 * x); u[:, e] .= ((x + sx[1, e]) / L, cs[jy] / L, cs[kz] / L)
+    end
+    kt = 10 .^ range(-1, 3; length = 200); z1 = ones(1, length(kt)); tab = TFg.ClassTables([200.0], collect(kt), 2.0 .* z1, 2.0 .* z1, z1, 3.0 .* z1, 3.0 .* z1, z1, 0.67, 2e-9, 0.96, 0.05)
+    r0 = TFg.gas_ics_fields(u, sx, pp, fill(h^3 / 8, n), N, L, tab, 1); r1 = TFg.gas_ics_fields(u, sx, pp, fill(h^3 / 8, n), N, L, tab, 1; deconv = true)
+    amp = A * k1; xc(i) = (i - 0.5) * h; ci = 21:28
+    e0 = maximum(abs(r0.δc[i, 24, 24] + amp * cos(k1 * xc(i))) for i in ci) / amp; e1 = maximum(abs(r1.δc[i, 24, 24] + amp * cos(k1 * xc(i))) for i in ci) / amp
+    @test e0 > 0.15 && e1 < 0.05          # the plain estimator loses > 15 % of a k h = 1.2 mode; the deconvolved one recovers it to < 5 %
+    v1 = maximum(abs(r1.vc[1][i, 24, 24] - 0.4 * A * sin(k1 * xc(i)) / L) for i in ci) / (0.4 * A / L)
+    @test v1 < 0.05
+end

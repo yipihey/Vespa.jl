@@ -81,3 +81,30 @@ Driver `lib/ZoomLPT/scripts/gas/run_gas.jl` (env: `GAS_B` 16, `GAS_NDYN`, `GAS_I
 
 ## 5. Verdict and next steps
 The memory blocker is removed (16 GiB at z = 18 instead of > 40), the outer gas and the two-fluid ICs are consistent with the table, and Jeans refinement works at L4-L7. Remaining for a first-star run: (1) raise Lcap and make the gas W-cycle cheaper (the finest 2-3 levels take > 80 % of the step; no gas time bins, no `:stream`); (2) the f16 gas (cold-cell floor); (3) check the DM lag vs run B (e.g. DM-only with f_c-scaled masses in the same code as a control); (4) the L1-L3 unrefined Jeans cells; (5) evaluate Phi_ext in the buffer so the evolved gas near r_reset sees the table force; (6) high-density chemistry (items 5-6 of section 4 above). Tests: the new `test_gas_outer.jl`, `test_regrid.jl` (dm_gas_weight), `ZoomLPT/test_gas_ics.jl`; full BlockAMR suite (cpu + cuda, one run at the end): 2284 pass, 1 fail: `TOPDEP64: Float64-accumulated top-grid deposit`, `e64 < 1e-7` evaluated 1.28e-7 in the suite; the test passes 6/6 alone (twice, same GPU) and the deposit path is untouched by this work, so it is a marginal tolerance of an order-dependent atomic sum, not a regression (not investigated further).
+
+---
+# DM-halo lag vs run B: diagnosis (branch blockamr-stream; z = 200 -> 20-26, level 25, NDYN = 3, B = 16, f32; data `deepzoom/gas/diag/`, ~1 GPU-h)
+
+Driver knobs added (`run_gas.jl`): `GAS_FB` (override f_b), `GAS_VBC` (v_bc scale), `GAS_FOLLOW`/`GAS_BOOST` (delta_b = BOOST delta_c, v_b = BOOST v_c), `GAS_T0`/`GAS_TCMBFLOOR` (cold gas), `GAS_ICAMP` (fix 1), `GAS_ICDECONV`; step-0 BOOKKEEPING lines; CORE CONC line (gas vs DM mass inside r10 / 3 r10). Table below: DM core rho10 (tier-0 rms-radius density) at fixed z, comparison script `diag/cmp.py`.
+
+| z | B (DM only) | g5 (NDYN 5) | (a) v_bc = 0 | (c) f_b = 1e-4 | (b) gas follows DM, cold, v_bc = 0 | (b3) as (b), delta_b, v_b x 1.3 | ICAMP (fix 1) | ICAMP + deconv |
+|---|---|---|---|---|---|---|---|---|
+| 40 | 4.15 | 3.81 | 3.93 | 4.40 | 4.19 | 4.43 | 4.31 | 4.34 |
+| 30 | 12.6 | 8.5 | 9.3 | 12.6 | 11.1 | 13.0 | 11.0 | 11.2 |
+| 26 | 34.9 | 14.9 | 17.7 | 34.8 | 23.4 | 37.6 | 22.2 | 22.7 |
+| 24 | 75.7 | 30.7 | 38.8 | 78.2 | - | - | 48.0 | 49.9 |
+| 22 | 220 | 67 | 102 | 231 | - | - | 149 | 156 |
+| 21 | 352 | 126 | 172 | 347 | - | - | 289 | - |
+| 20 | 376 | 230 | 293 | 387 | - | - | 417 | - |
+
+## Bookkeeping at step 0 (all consistent)
+* Top grid (r < R_T/2): mean DM deposit 0.8797 + gas 0.1622 = total 1.0419, equal to run B's DM-only deposit (1.0418; f_b = 1e-4 control: 1.04177 = rho_dm/f_c); cell-to-cell corr(total, B-equivalent) = 0.9999. Hole removes the f_c lattice + full-weight shell, gas background is -f_b W: the topgrid source in r < R_T/2 has mean -1.0 (the -1 background of the isolated solve) and rms 1.4e-3 on the control. Table Phi_ext + frame are built for TOTAL matter (shell weight 1, tf_inside = CLASS delta_m); tier masses carry f_c V (the control (c) reproduces B to 0.3 % at z = 26-30 and 3 % at z = 20-22, so the 1 - f_b scaling, hole, frame (table vs B's dynamic frame) and NDYN 3 vs 2 are fine).
+
+## Findings
+1. **Bug (IC amplitude, fixed).** The MUSIC ICs (`tf_inside` = CLASS delta_m) are the TOTAL-matter field, but the two-fluid start used them as the CDM field and put delta_b = 0.5 delta_c on top: total matter at z = 200 was f_c + f_b R_d = 0.9217 (8 %) too low (velocity 2 %). Fix `TwoFluid.cdm_split_amplitudes` + `GAS_ICAMP=1`: CDM displacement x 1.0849, velocity x 1.0203. Test `test_gas_ics.jl` (total matter conserved). rho10 at z = 26: 14.9 -> 22.2 (B 34.9), z = 21: 126 -> 289 (B 352), z = 20: 230 -> 417 (B 376).
+2. **Remaining lag is numerical (gas IC resolution), not physical.** Control (b) (delta_b = delta_c, v_b = v_c, 5 K gas, no pressure, no stream, total matter identical to B) still lags B by 33 % at z = 26 and has the same lag as the full-physics ICAMP run (23.4 vs 22.2): baryon pressure/smoothing/streaming account for only ~5 % (ICAMP vs (b)) and v_bc = 0 gives +19 % at z = 26 (a vs g5; NDYN 5 -> 3 is a confounder) so the stream is the main physical piece (+ pressure small, as expected at 1e6 Msun). Scaling the gas IC fields by 1.3 ((b3), z = 30/28/26: 13.0/16.6/37.6 vs B 12.6/16.5/34.9) restores B, so the gas IC carries ~25-30 % too little amplitude at the core scale (R_L = 0.0126 = 1.6 top cells, k ~ 100-400 h/Mpc): the gas fields exist only on the 192^3 top grid (h = 0.0078; ratio-CIC + FD4 + prolongation to the finer levels), while the DM particles carry the structure down to 4.9e-4. At z = 26-30 the gas mass inside r10 equals the DM mass x 1.08-1.15 (CORE CONC): gas has caught up, the deficit is early (z > 40).
+3. A Fourier deconvolution of the top-grid CIC + FD4 response (`topgrid_deconvolve`, `GAS_ICDECONV=1`, tested on a k h = 1.2 mode) is NOT enough (+2 %): the loss is in the sampling/prolongation of the top-grid field onto levels 1-4, not only in the estimator. It is off by default.
+4. Physical part: the lag expected from baryon smoothing + streaming + pressure is O(5-20 %) in rho10 (z = 26), the rest of the 57 % at z = 26 (g5) is the two numerical items above. B overestimates growth physically (its all-matter ODE law deviates from CLASS delta_m by 30 % at z = 15, prepare log), so exact agreement with B is NOT the goal.
+
+## Status / next
+Done: fix 1 + test + knobs (committed, not pushed). NOT done: the DM core within 10 % of B (now -36 % at z = 26, -18 % at z = 21, within +11 % at z = 20; g5 was -57 / -64 / -39 %). Needed: **gas ICs per refined level** (ratio-CIC/FD4 of the particle fields on tier sub-boxes at h_l = h_top/2^l for l = 1..4, written into the level cells + restricted), ~1-2 d; then rerun g5 and compare with (b3)-like boost = 1 as the target. `GAS_BOOST = 1.3` in follow mode is the test that the target is reachable.

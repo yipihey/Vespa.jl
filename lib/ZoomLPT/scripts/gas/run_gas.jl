@@ -96,8 +96,8 @@ if ICMODE == "lpt"
     ss = zeros(3, sh.nS); psh = zeros(3, sh.nS); for o in 1:sh.nord; ss .+= pwp[o] .* ps_[:, :, o]; psh .+= pwv[o] .* ps_[:, :, o]; end
     offs = [dq0[c] + cb0[c] * L for c in 1:3]
     u_all = hcat(ic.xrel ./ L .+ cb0, (qs .+ ss .+ offs) ./ L); s_all = hcat(ic.xrel .- ic.q, ss); p_all = hcat(ic.prel, psh); w_all = vcat(ic.V, Float64.(Array(sh.vw)))
-    gf = TFm.gas_ics_fields(u_all, s_all, p_all, w_all, N, L, ctab, izc)
-    ICMODE == "lpt" && get(ENV, "GAS_FOLLOW", "0") == "1" && (gf = merge(gf, (; δb = gf.δc, vb = gf.vc)))      # control (b): baryons start on the CDM (delta_b = delta_c, v_b = v_c)
+    gf = TFm.gas_ics_fields(u_all, s_all, p_all, w_all, N, L, ctab, izc; deconv = get(ENV, "GAS_ICDECONV", "0") == "1")
+    ICMODE == "lpt" && get(ENV, "GAS_FOLLOW", "0") == "1" && (gf = merge(gf, (; δb = parse(Float64, get(ENV, "GAS_BOOST", "1")) .* gf.δc, vb = parse(Float64, get(ENV, "GAS_BOOST", "1")) .* gf.vc)))      # control (b): baryons start on the CDM (delta_b = delta_c, v_b = v_c)
     # inside the buffer radius: IC grid; beyond it: the LPT outer target (same as the per-step buffer)
     set_gas_outer_lpt!(gs, fb); st0 = BA.gas_outer_lpt_fields!(gs, a0)
     rin = (R_T / L) - 3 * dx0                                   # box fractions

@@ -11,7 +11,7 @@ module TwoFluid
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
 using ..DeepDisp: DLevel, DRes, solve_deep
 export CLIGHT_KMS, ClassTables, read_class_tables, load_species_levels, species_psi, ball_mean, abs_value,
-       linear_velocity_history, cic_ratio_grid, cdm_split_amplitudes, fd4_div, tf_ratio_filter, gas_ics_fields, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
+       linear_velocity_history, cic_ratio_grid, cdm_split_amplitudes, topgrid_deconvolve, fd4_div, tf_ratio_filter, gas_ics_fields, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
 
 const CLIGHT_KMS = 299792.458
 const RHO_CRIT_H2 = 2.77536627e11              # Msun / Mpc^3 / h^2  (= (Msun/h)/(Mpc/h)^3)
@@ -228,6 +228,27 @@ function cdm_split_amplitudes(tab::ClassTables, iz::Int, fc::Real, fb::Real; k::
 end
 
 """
+    topgrid_deconvolve(f, L; kind, gmax = 4) -> Array
+
+Undo the top-grid IC estimator's transfer on the real N^3 field `f` (periodic box `L`): `kind = :cic` divides by the CIC window ∏ sinc²(k_d h/2) (ratio-CIC of v), `kind = :div` by that window times the 4th-order
+FD divergence response Σ_d g(k_d) k_d / |k|² with g(k) = (8 sin kh - sin 2kh)/(6 h) (δ_c = -fd4_div of the ratio-CIC displacement).  The gain is capped at `gmax` (the response → 0 at the grid Nyquist).
+Without it the baryon IC at the core scale (k ~ 100-400 h/Mpc for h_top = 0.0078) is ~30-50 % too weak and the baryons collapse late.
+"""
+function topgrid_deconvolve(f::AbstractArray{<:Real,3}, L; kind::Symbol, gmax::Real = 4.0)
+    N = size(f, 1); h = L / N; F = rfft(Float64.(f)); kf = 2π / L
+    sinc2(x) = x == 0 ? 1.0 : (sin(x / 2) / (x / 2))^2
+    gfd(k) = k == 0 ? 1.0 : (8 * sin(k * h) - sin(2 * k * h)) / (6 * h * k)          # FD4 derivative response / k
+    for kk in 1:N, jj in 1:N, ii in 1:(N ÷ 2 + 1)
+        kx = kf * (ii - 1); ky = kf * (jj <= N ÷ 2 + 1 ? jj - 1 : jj - 1 - N); kz = kf * (kk <= N ÷ 2 + 1 ? kk - 1 : kk - 1 - N)
+        k2 = kx^2 + ky^2 + kz^2; k2 == 0 && continue
+        W = sinc2(kx * h) * sinc2(ky * h) * sinc2(kz * h)
+        R = kind === :cic ? W : W * (gfd(kx) * kx^2 + gfd(ky) * ky^2 + gfd(kz) * kz^2) / k2
+        F[ii, jj, kk] *= min(1 / max(R, 1e-12), gmax)
+    end
+    return irfft(F, N)
+end
+
+"""
     gas_ics_fields(u, s, p, w, N, L, tab, iz) -> NamedTuple (δ_c, δ_b, vc, vb, cover)
 
 Baryon fields on the N^3 top grid from the CDM ELEMENT fields (particles and zone-S shell together): `u` 3 x n box coordinates, `s` 3 x n frame-relative displacement [Mpc/h] and `p` 3 x n
@@ -235,13 +256,14 @@ frame-relative momentum (a²dx/dt, H0 = 1, [Mpc/h]); `w` the volumes.  δ_c = -�
 δ_b = δ_c + F⁻¹[(d_b/d_cdm - 1) δ_c] and v_b = F⁻¹[(t_b/t_cdm) v_c] with the CLASS (Newtonian gauge) transfer ratios at the table row `iz`.  The uniform streaming (k below the grid's fundamental) is NOT here:
 the caller adds v_bc.  `cover` = Σ w W > 0 mask.
 """
-function gas_ics_fields(u, s, p, w, N::Int, L::Real, tab::ClassTables, iz::Int)
+function gas_ics_fields(u, s, p, w, N::Int, L::Real, tab::ClassTables, iz::Int; deconv::Bool = false)
     g, den = cic_ratio_grid(u, [view(s, 1, :), view(s, 2, :), view(s, 3, :), view(p, 1, :), view(p, 2, :), view(p, 3, :)], w, N)
     h = L / N
     δc = -fd4_div(g[1], g[2], g[3], h)
+    deconv && (δc = topgrid_deconvolve(δc, L; kind = :div))
     Rd = tab.db[iz, :] ./ tab.dc[iz, :]; Rt = tab.tb[iz, :] ./ tab.tc[iz, :]
     δb = δc .+ tf_ratio_filter(δc, L, tab.k, Rd .- 1)
-    vc = ntuple(c -> g[3+c] ./ L, 3)
+    vc = ntuple(c -> (deconv ? topgrid_deconvolve(g[3+c], L; kind = :cic) : g[3+c]) ./ L, 3)
     vb = ntuple(c -> tf_ratio_filter(vc[c], L, tab.k, Rt), 3)
     return (; δc, δb, vc, vb, cover = den .> 0)
 end
