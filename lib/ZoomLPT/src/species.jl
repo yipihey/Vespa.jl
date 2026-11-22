@@ -9,8 +9,8 @@
 # outside table / frame (total matter) exactly: f_c dc + f_b db = dm to the interpolation error of the tables.
 module Species
 using ..ZoomLPT: lin_T, lin_theta
-using FFTW, Statistics, Printf
-export sample_levels, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
+using FFTW, Statistics, Printf, LinearAlgebra
+export sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
 
 const SPECIES = (:dc, :db, :dm, :Gc, :Gb, :Gm)
 const KERNEL_U0 = -8.559330641989835           # ln k range of MUSIC's tf1.bin (Nyquist of the level-25 patches x sqrt 3 is 1.1e4 h/Mpc)
@@ -119,6 +119,67 @@ function sample_levels(levels, lamr0::Int, l::Int, q; dkey::Symbol=:db, vkey::Sy
         tD = cubic_sample!(zeros(n), dl, fx...); tV = [cubic_sample!(zeros(n), view(vl, :, :, :, a), fx...) for a in 1:3]
         for p in 1:n
             if isnan(D[p]) && isfinite(tD[p]); D[p] = tD[p]; for a in 1:3; V[a][p] = tV[a][p]; end; end
+        end
+    end
+    return D, V[1], V[2], V[3]
+end
+
+"""
+    inv_jacobian_delta(psi, dx) -> Array{Float32,3}
+
+Zel'dovich Eulerian density contrast 1/det(I + d psi/dq) - 1 of a displacement crop `psi` (n1 x n2 x n3 x 3, cell size `dx`), 4th-order central differences (the 2 outermost cells copy
+their neighbour).  At first order 1/J - 1 = delta_L = -div psi; the second-order part is what makes the Eulerian gas density equal the displaced-particle (CDM) one at the peaks.
+"""
+function inv_jacobian_delta(psi::AbstractArray{<:Real,4}, dx::Real)
+    n = size(psi)[1:3]; out = zeros(Float32, n)
+    c = (1 / 12, -2 / 3, 0.0, 2 / 3, -1 / 12)
+    Threads.@threads for k in 3:n[3]-2
+        @inbounds for j in 3:n[2]-2, i in 3:n[1]-2
+            Jm = zeros(3, 3)
+            for a in 1:3
+                for (t, w) in enumerate(c)
+                    w == 0.0 && continue
+                    o = t - 3
+                    Jm[a, 1] += w * psi[i+o, j, k, a]; Jm[a, 2] += w * psi[i, j+o, k, a]; Jm[a, 3] += w * psi[i, j, k+o, a]
+                end
+            end
+            Jm ./= dx
+            for a in 1:3; Jm[a, a] += 1.0; end
+            out[i, j, k] = Float32(1 / det(Jm) - 1)
+        end
+    end
+    for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        (i <= 2 || j <= 2 || k <= 2 || i > n[1] - 2 || j > n[2] - 2 || k > n[3] - 2) || continue
+        out[i, j, k] = out[clamp(i, 3, n[1] - 2), clamp(j, 3, n[2] - 2), clamp(k, 3, n[3] - 2)]
+    end
+    return out
+end
+
+"""
+    sample_levels_lag(levels, lamr0, l, x; skey, dkey, vkey, niter = 4) -> (D, V1, V2, V3)
+
+Eulerian values at the positions `x` (3 vectors, rel. to the species' frame centre) from the Lagrangian crops: the Lagrangian point q solves  x = q + s(q)  (fixed-point iteration on the
+displacement crop `levels[..][skey]`, n^3 x 3), then D = `levels[..][dkey]`(q) (the Zel'dovich 1/J - 1 of `inv_jacobian_delta`) and V = `levels[..][vkey]`(q) (the velocity stays with the
+element).  Finest level <= `l` whose crop holds q (and x), else the coarser ones; NaN where none.  This removes the O(psi'/R) mismatch of sampling a Lagrangian field at Eulerian
+positions: at a 3 sigma peak the displacement is 0.1-0.2 of the core scale already at z = 200.
+"""
+function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey::Symbol=:rb, vkey::Symbol=:vb, niter::Int=4)
+    n = length(x[1]); D = fill(NaN, n); V = [fill(NaN, n) for _ in 1:3]
+    for lv in l:-1:0
+        cr = levels[lamr0+lv]; sl = getproperty(cr, skey)
+        q = [copy(x[a]) for a in 1:3]; ok = trues(n)
+        for it in 1:niter
+            fx = ntuple(a -> (q[a] .- cr.first[a]) ./ cr.dx .+ 1, 3)
+            for a in 1:3
+                sa = cubic_sample!(zeros(n), view(sl, :, :, :, a), fx...)
+                for p in 1:n; isfinite(sa[p]) ? (q[a][p] = x[a][p] - sa[p]) : (ok[p] = false); end
+            end
+        end
+        fx = ntuple(a -> (q[a] .- cr.first[a]) ./ cr.dx .+ 1, 3)
+        dl = getproperty(cr, dkey); vl = getproperty(cr, vkey)
+        tD = cubic_sample!(zeros(n), dl, fx...); tV = [cubic_sample!(zeros(n), view(vl, :, :, :, a), fx...) for a in 1:3]
+        for p in 1:n
+            if ok[p] && isnan(D[p]) && isfinite(tD[p]); D[p] = tD[p]; for a in 1:3; V[a][p] = tV[a][p]; end; end
         end
     end
     return D, V[1], V[2], V[3]

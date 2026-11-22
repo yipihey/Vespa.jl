@@ -151,14 +151,18 @@ lg(@sprintf("CDM change: rms(x_new - x_old) = %.4e (rms displacement %.4e) ; rms
 # ---- gas level crops: delta and velocities (km/s, relative to the CDM frame / the matter frame) ---------------------------------------------------------------
 levels = Dict{Int,Any}()
 for l in lamr0:lmax
-    cc = chains[:dc].crops[l]; vel(s, ref) = begin
-        c = chains[s].crops[l]; rel = ref === s ? mean_abs[s] : mean_abs[ref]
-        v = Array{Float32,4}(undef, size(c.psi)...)
-        for a in 1:3; v[:, :, :, a] = Float32.(cf .* (Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - rel[a]))); end
-        v
-    end
-    levels[l] = (; l_amr=l - lamr0, level=l, dx=cc.dx, first=cc.first, n=size(cc.delta), dc=cc.delta, db=chains[:db].crops[l].delta, dm=chains[:dm].crops[l].delta,
-                 vc=vel(:Gc, :Gc), vb=vel(:Gb, :Gc), vm=vel(:Gm, :Gm))        # v_b relative to the CDM mean; v_m relative to the matter mean (control)
+    cc = chains[:dc].crops[l]
+    vel(s, ref) = (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
+                   for a in 1:3; v[:, :, :, a] = Float32.(cf .* (Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a]))); end; v)
+    disp(s, ref) = (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
+                    for a in 1:3; v[:, :, :, a] = Float32.(Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a])); end; v)
+    rho(s) = ZL.Species.inv_jacobian_delta(chains[s].crops[l].psi, cc.dx)           # Zel'dovich Eulerian delta = 1/J - 1 on the Lagrangian lattice
+    levels[l] = (; l_amr=l - lamr0, level=l, dx=cc.dx, first=cc.first, n=size(cc.delta),
+                 rc=rho(:dc), rb=rho(:db), rm=rho(:dm),                             # (the linear deltas are not stored: -div psi = delta_L to first order)
+                 sc=disp(:dc, :dc), sb=disp(:db, :dc), sm=disp(:dm, :dm),            # displacements [h^-1 Mpc] relative to the CDM mean (db includes d_b) / the matter mean
+                 vc=vel(:Gc, :Gc), vb=vel(:Gb, :Gc), vm=vel(:Gm, :Gm))              # velocities [km/s]: v_c, v_b rel. to the CDM mean; v_m rel. to the matter mean (control)
+    lg(@sprintf("  level %d crop %s: rms(1/J-1) c %.4e b %.4e m %.4e ; rms(delta_L) c %.4e b %.4e m %.4e", l, string(size(cc.delta)), sqrt(mean(abs2, levels[l].rc)), sqrt(mean(abs2, levels[l].rb)), sqrt(mean(abs2, levels[l].rm)),
+                sqrt(mean(abs2, cc.delta)), sqrt(mean(abs2, chains[:db].crops[l].delta)), sqrt(mean(abs2, chains[:dm].crops[l].delta))))
 end
 sp = (; a0, cf, vbc, db_shift, vcm, kx, kp, kx_lin, kp_lin, fb=lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc), levels, xrel_new, prel_new, q_ref, RT, lamr0, lmax, npart=size(ic.q, 2),
       validation=valrows, provenance="species_ics.jl, A_s kernels, ONE PANPHASIA noise, $(now())")

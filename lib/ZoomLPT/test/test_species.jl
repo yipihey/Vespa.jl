@@ -81,3 +81,20 @@ end
     D0, = ZoomLPT.Species.sample_levels(levels, 1, 0, q); @test all(isapprox.(D0, f.(q...); atol = 2e-3))      # level 0 only: coarse resolution
     Dn, = ZoomLPT.Species.sample_levels(levels, 1, 1, ([30.0], [0.0], [0.0])); @test isnan(Dn[1])
 end
+
+@testset "Species: Zel'dovich Eulerian mapping of a Lagrangian crop" begin
+    A = 0.4; kk = 2π / 20; n = 64; dx = 0.5
+    ψx(q) = A / kk * sin(kk * q) * 0.3                      # 1-D displacement along x: J = 1 + 0.3 A cos(k q)
+    first = (-16.0, -16.0, -16.0)
+    qs(i) = first[1] + dx * (i - 1)
+    psi = zeros(Float32, n, n, n, 3); for i in 1:n; psi[i, :, :, 1] .= ψx(qs(i)); end
+    rE = ZoomLPT.Species.inv_jacobian_delta(psi, dx)
+    @test maximum(abs(rE[i, 10, 10] - (1 / (1 + 0.3 * A * cos(kk * qs(i))) - 1)) for i in 6:n-5) < 2e-5
+    vel = zeros(Float32, n, n, n, 3); for i in 1:n; vel[i, :, :, 1] .= 2 * ψx(qs(i)); end
+    lev = (; first, dx, n = (n, n, n), sb = psi, rb = rE, vb = vel)
+    xs = [-5.3, 1.7, 6.2]; ys = zeros(3); zs = zeros(3)
+    D, V1, V2, V3 = ZoomLPT.Species.sample_levels_lag([lev], 1, 0, (xs, ys, zs))
+    qtrue = [begin; q = x; for _ in 1:60; q = x - ψx(q); end; q; end for x in xs]
+    @test maximum(abs.(D .- (1 ./ (1 .+ 0.3 * A .* cos.(kk .* qtrue)) .- 1))) < 2e-4
+    @test maximum(abs.(V1 .- 2 .* ψx.(qtrue))) < 2e-4
+end

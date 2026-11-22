@@ -216,7 +216,8 @@ end
 """
     cdm_split_amplitudes(tab, iz, fc, fb; k = 100.0) -> (ad, av)
 
-Factors by which a TOTAL-matter (CLASS δ_m) particle displacement / velocity field must be multiplied to give the CDM-only field of a two-fluid start:
+LEGACY (superseded by the species-resolved ICs, `ZoomLPT.Species` + scripts/species/species_ics.jl; selectable only with GAS_IC=lpt GAS_ICAMP=1): a CONSTANT factor cannot be right
+because delta_b/delta_c(k) and theta_b/theta_c(k) are scale dependent.  Factors by which a TOTAL-matter (CLASS δ_m) particle displacement / velocity field must be multiplied to give the CDM-only field of a two-fluid start:
 δ_m = f_c δ_c + f_b δ_b = (f_c + f_b R_δ) δ_c  =>  ad = 1/(f_c + f_b R_δ), av = 1/(f_c + f_b R_θ) with the CLASS ratios R_δ = d_b/d_cdm, R_θ = t_b/t_cdm at wavenumber `k` [h/Mpc]
 and table row `iz`.  (Without it the total matter starts ~8 % low at z = 200 and the DM halo lags the DM-only run.)
 """
@@ -251,7 +252,7 @@ end
 """
     gas_ics_fields(u, s, p, w, N, L, tab, iz) -> NamedTuple (δ_c, δ_b, vc, vb, cover)
 
-Baryon fields on the N^3 top grid from the CDM ELEMENT fields (particles and zone-S shell together): `u` 3 x n box coordinates, `s` 3 x n frame-relative displacement [Mpc/h] and `p` 3 x n
+LEGACY (GAS_IC=lpt only; the default is the species-resolved per-level gas of `ZoomLPT.Species`).  Baryon fields on the N^3 top grid from the CDM ELEMENT fields (particles and zone-S shell together): `u` 3 x n box coordinates, `s` 3 x n frame-relative displacement [Mpc/h] and `p` 3 x n
 frame-relative momentum (a²dx/dt, H0 = 1, [Mpc/h]); `w` the volumes.  δ_c = -∇·s (first order, 4th-order FD on the ratio-CIC grid), v_c = p / L (code velocity); then
 δ_b = δ_c + F⁻¹[(d_b/d_cdm - 1) δ_c] and v_b = F⁻¹[(t_b/t_cdm) v_c] with the CLASS (Newtonian gauge) transfer ratios at the table row `iz`.  The uniform streaming (k below the grid's fundamental) is NOT here:
 the caller adds v_bc.  `cover` = Σ w W > 0 mask.

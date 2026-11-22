@@ -108,3 +108,80 @@ Driver knobs added (`run_gas.jl`): `GAS_FB` (override f_b), `GAS_VBC` (v_bc scal
 
 ## Status / next
 Done: fix 1 + test + knobs (committed, not pushed). NOT done: the DM core within 10 % of B (now -36 % at z = 26, -18 % at z = 21, within +11 % at z = 20; g5 was -57 / -64 / -39 %). Needed: **gas ICs per refined level** (ratio-CIC/FD4 of the particle fields on tier sub-boxes at h_l = h_top/2^l for l = 1..4, written into the level cells + restricted), ~1-2 d; then rerun g5 and compare with (b3)-like boost = 1 as the target. `GAS_BOOST = 1.3` in follow mode is the test that the target is reachable.
+
+---
+# Species-resolved ICs from CLASS (branch blockamr-stream; z = 200 -> 20-21, level 25, B = 16, f32, NDYN = 2; data `deepzoom/gas/species/`, ~2.3 GPU-h incl. the suites)
+
+Replaces `TwoFluid.cdm_split_amplitudes` (CDM = total matter x 1.085 / 1.020) and the top-grid CLASS-ratio gas (`gas_ics_fields`) by the CLASS species themselves, per level.  Both legacy paths stay selectable (`GAS_IC=lpt`, `GAS_ICAMP=1`); the default is `GAS_IC=species`.
+
+## 1. Pipeline
+* **Kernels** (`ZoomLPT.Species`, `src/species.jl`): six sign-definite species at z_start from the P13 CLASS run (`LinTransfer`, N-body gauge: sync-gauge densities, theta_c = -calH d delta_c/dln a, theta_b = theta_b(sync) + theta_c): `dc, db, dm = f_c dc + f_b db` and `Gc, Gb, Gm = -theta_x` (velocity potentials, v = (c/h) psi[G]).  T_X(k) = (2 pi)^(-3/2) sqrt(2 pi^2/k^3 A_s (k h/k_piv)^(n_s-1)) X(k) straight from CLASS' A_s = 2.1064e-9, no sigma_8 matching.  **This reproduces MUSIC's `tf1.bin` of the P13 delta_m route to 6e-6 at every k (1e-3 ... 5e3 h/Mpc)**: the P13 tables were already A_s-exact (the "4-6 % low" statement is about MUSIC's *internal* CLASS route, d_tot, which no P13+ field uses), so the species fields share the amplitude of the outside table / frame / run B exactly; the new delta_m hierarchy equals the P16 MUSIC density to 3-4e-5 (f32 device convolution) with slope 0.99999 on levels 21/23/25.
+* **One noise, six transfers** (`DeepDisp.music_conv(...; tabs = ...)`, `music_conv_fields(...; tabs)`): PANPHASIA on the device (`lib/Panphasia`), one noise upload + one forward FFT per level, then one multiplier / inverse FFT / splice per table (any number of tables; the P17 two-table path is the default `tf1/tf2`).  6 species x levels 9..25 (296^3 patches): 67 s.
+* **DeepDisp** (`deepdisp_provider_ka`, f32) of every species field (dc, db, dm, Gc, Gb, Gm: 13 s per chain after warm-up), `scripts/species/species_ics.jl`:
+  * CDM particles in correction form on the SAME particle set / order as `ics.h5`: x = x_old + (psi[dc] - psi[dm]), p = p_old + (a0 c/h/100)(psi[Gc] - psi[Gm]) (exact linear difference; the old 2LPT part and the old frame convention stay).  rms(x_new - x_old) = 8.3 % of the rms displacement, rms(p_new - p_old) = 1.8 % of rms p.
+  * Gas on EVERY refined level: crops of the MUSIC level lattices 21..25 (= AMR levels 0..4, identical cell sizes) of the Zel'dovich Eulerian density 1/det(I + d psi/dq) - 1, of the displacement psi (baryons relative to the CDM mean, so the baryon-CDM displacement offset d_b is IN the field), and of the velocities v_c, v_b [km/s].  `run_gas.jl` solves x = q + s(q) per cell (fixed point), samples the crop of the cell's own level (cubic Lagrange; coarser level as fallback) and writes D, v into the live blocks with `BlockAMR.set_species_gas!` (new: per-level write + conservative restriction back to the parents).
+* **Outside table and frame**: total matter dm with the same kernels = the P16 table/frame, unchanged (the checks above show the amplitude is the same).
+
+## 2. Validation at z = 200 (`ratio_validation.csv`, `species_ics.log`)
+Mode-matched ratio of two hierarchies from the same noise per level (Hann-windowed 192^3 interior, 10 shells; the CLASS value is the |dc|^2-weighted shell average = the exact comparator):
+
+| MUSIC level | k range [h/Mpc] | max |db/dc meas/CLASS - 1| | max |Gb/Gc (= theta_b/theta_c) meas/CLASS - 1| |
+|---|---|---|---|
+| 15-22 | 0.4 ... 360 | <= 1e-4 | <= 1.6e-4 |
+| 23 | 112 ... 725 | 4.4e-4 | 1.0e-3 |
+| 24 | 223 ... 1450 | 4.1e-3 | 1.6e-2 |
+| 25 | 446 ... 2900 | 1.1e-2 | 2.7e-2 |
+| 9-14 (coarse levels, small windows, steep BAO-scale ratio) | 7e-3 ... 1.4 | 1e-3 ... 6.7e-2 | 3e-4 ... 1.3e-2 |
+The levels 24-25 numbers are the estimator (window leakage from the large-ratio low-k shells into shells where the ratio has fallen to 0.01-0.05: the top bin of level 25 is at k = 2900 with db/dc = 0.03), not the fields (the kernels are the CLASS tables).  Inside the physically relevant range (k <= 1000) all levels are within 1.6 %; levels 15-23 within 0.1 %.  Scale dependence that the constant factors missed: **db/dc = 0.55 at k = 10-100, 0.19 at 1000, 0.008 at 5000; theta_b/theta_c = 0.89 / 0.874 / 0.11 / 0.01** (CLASS Newtonian t_b/t_cdm = 0.874 at 100, P7b).  The rms(delta) of the crops: delta_b / delta_c = 0.50 (level 21), 0.47 (22), 0.43 (23), 0.40 (24), 0.36 (25).
+* **Bug fixed on the way**: `LinTransfer` read the baryon theta from column 11 of the `extra metric transfer functions` tables (p13_*), which is `h_prime` there (t_b is column 15); `lin_theta(:b)/lin_theta(:c)` came out 3.00 at every k.  The reader now takes t_g/t_b from the header.  (No earlier result used `lin_theta_rel`; the P13 law uses delta_m and d delta_m/dln a.)
+
+## 3. v_bc and the baryon-CDM displacement
+v_bc = <v_b> - <v_c> over the particle sets: **|v_bc| = 9.196 (R_L), 9.207 (R_f), 9.304 (R_T) km/s** against vbc_target.md 9.17 / 9.20 / 9.29 (R_L / R_f / R_T), direction (4.63, -0.84, -7.90) vs (4.67, -0.85, -7.88): agreement 0.3 %.  v_c - v_m = (-0.718, 0.114, 1.283) = -f_b v_bc (-0.717, 0.114, 1.281): the matter-frame consistency holds to 0.1 %.  New physics that the top-grid recipe could not carry: the baryon pattern is displaced relative to the CDM pattern by d_b = <psi[db]> - <psi[dc]> = (2.39e-2, -2.0e-3, -5.01e-2) h^-1 Mpc = **4.4 R_L** (z = 200; the BAO-scale part of the relative displacement), i.e. the gas that ends up in the minihalo comes from a Lagrangian point 4.4 R_L away from the CDM peak.  `GAS_VBC = s` scales v_bc and d_b together.
+
+## 4. Control (b): gas follows the DM (delta_b = delta_m, v_b = v_m on every level, 5 K, no chemistry, v_bc = 0) vs DM-only run B (rho10 of the tier-0 core)
+Two bugs were found by the control itself.  (i) Sampling the Lagrangian crop at Eulerian positions (first version, linear delta(q = x)): the control reproduced the OLD (b): -33 % at z = 26.  So the "gas IC resolution" diagnosis of the previous section was incomplete: at this 2.9 sigma peak the displacement is already 0.16 R_L (rms psi' = 2e-3 h^-1 Mpc vs R_L = 1.26e-2) and a first-order Lagrangian/Eulerian mismatch of the gas relative to the displaced DM particles leaves only 0.92 of the DM's mass in the DM r10 sphere at z = 60.  (ii) With the Zel'dovich mapping (x = q + s(q), delta_E = 1/J - 1) the step-0 total (DM + gas) matches the B-equivalent DM deposit to corr 0.99957 (0.9980 before), mean 1.04179 vs 1.04177, rms 0.0625 vs 0.0623.
+
+| z | B | control (b), species per-level | old (b) (top-grid gas) |
+|---|---|---|---|
+| 100 | 1.55 | 1.59 (+2.4 %) | 1.58 (+2.0 %) |
+| 60 | 2.34 | 2.33 (-0.3 %) | 2.30 (-1.6 %) |
+| 40 | 4.15 | 4.36 (+5.0 %) | 4.19 (+0.8 %) |
+| 34 | 6.93 | 6.48 (-6.4 %) | 6.12 (-11.7 %) |
+| 30 | 12.62 | 12.21 (-3.2 %) | 11.06 (-12.3 %) |
+| 28 | 16.46 | 15.40 (-6.4 %) | 13.85 (-15.9 %) |
+| 26 | 34.88 | 33.10 (-5.1 %) | 23.42 (-32.9 %) |
+| 24 | 75.66 | 74.59 (-1.4 %) | 52.08 (-31.2 %) |
+| 23 | 132.9 | 128.5 (-3.3 %) | 96.6 (-27.3 %) |
+| 22 | 220.4 | 223.3 (+1.3 %) | 163.3 (-25.9 %) |
+| 21 | 352.0 | 348.1 (-1.1 %) | 318.6 (-9.5 %) |
+| 20.35 (last step) | 367.3 | 389.3 (+6.0 %) | - |
+
+The control run (NDYN = 2; gas/DM mass ratio in the DM r10 sphere 0.99 at z = 100, 0.98 (40), 0.955 (30), 0.965 (24), 0.92-0.94 (21-20)) stopped at z = 20.3 with a pool OOM (43 GiB) as the contracted core grew; the NDYN = 3 variants stopped at z = 23 for the same reason with the 40 GiB limit.
+Result (all logged steps, z = 40 -> 22, 21 steps of rho10 vs B interpolated to the same z): mean deviation **-0.8 %**, mean |dev| 3.1 %, rms 3.8 %; z = 40 -> 20.35 (22 steps): mean -0.4 %, max |dev| 8.3 %.  Before: -33 % at z = 26.  The mean meets the "~2 %" target, the step-to-step scatter (+-4-5 %) does not: rho10 is a rank statistic of 7e4 particles sampled at the step cadence (a jump +10 % at z = 25 followed by -1.4 % at z = 24), and B is interpolated in z.  Total-matter bookkeeping at step 0: mean 1.04179 vs 1.04177.
+
+## 5. Full physics (pressure, chemistry, v_bc = 9.3 km/s, species ICs) vs B
+| z | B | species, full physics (NDYN 2) | gas/DM mass in the DM r10 sphere (norm. to f_b/f_c) |
+|---|---|---|---|
+| 100 | 1.55 | 1.62 (+4.0 %) | 0.66 |
+| 60 | 2.34 | 2.29 (-2.0 %) | 0.56 |
+| 40 | 4.15 | 3.96 (-4.7 %) | 0.42 |
+| 34 | 6.93 | 5.50 (-20.6 %) | 0.34 |
+| 30 | 12.62 | 8.98 (-28.8 %) | 0.26 |
+| 28 | 16.46 | 10.71 (-34.9 %) | - |
+| 26 | 34.88 | 16.13 (-53.8 %) | 0.17 |
+| 24 | 75.66 | 33.44 (-55.8 %) | 0.10 |
+| 22 | 220.4 | 69.51 (-68.5 %) | 0.053 |
+| 21 | 352.0 | 126.4 (-64.1 %) | 0.032 |
+| 20 | 375.7 | 221.7 (-41.0 %) | 0.030 |
+(wall 530 s, 259 steps; outside T / x_e vs CLASS: +0.5 % / +2.2 % at z = 100, +1.2 % / +4.4 % at z = 20 (the known H-only excess); v_bc = 9.21 -> 4.68 (z = 100) -> 0.97 km/s (1/a, Compton drag still off); gas mass +1.1e-4 (z = 100), +7.5e-4 (z = 20); rho_max 7.1e4 rho_b, x_H2(rho_max) 1e-3, Lmax 6 at z = 20.)  The previous g5 (top-grid two-fluid, constant-factor CDM, NDYN = 5) gave rho10 = 14.9 / 67 / 230 at z = 26 / 22 / 20 against 16.1 / 69.5 / 222 here.
+* **The DM core lags B by 40-70 % in rho10 at z = 20-30; this is NOT removed by exact ICs (the old g5 lag, 14.9 / 67 / 230 at z = 26 / 22 / 20, is reproduced: 16.1 / 69.5 / 222), and the ~10 % goal is not reached.**  It is physics, and the control proves the machinery is not the cause:
+  1. linear growth of the CDM component in the two-fluid universe is smaller than the all-matter growth of B: CLASS z = 200 -> 20 growth of delta_c is 8.57 (k = 100), 8.40 (300), 7.70 (1000 h/Mpc), of delta_m 9.16 / 8.86 / 7.92, and run B's all-matter law (`ode_law_all`, kref = Nyquist of level 25) grows by 8.85; so the CDM amplitude at z = 20 is 5 % (k = 300) to 15 % (k = 1000) below B's.  A 10 % smaller amplitude moves the collapse of the 2.9 sigma peak by Delta z ~ 2.3-2.7 (the full-physics run at z = 22 = B at z = 24.7);
+  2. the streaming at 9.3 km/s >> v_circ(1e6 Msun) ~ 3 km/s and the 4.4 R_L baryon displacement: the gas mass inside the DM r10 sphere (CORE CONC, normalised to f_b / f_c) falls 0.66 (z = 100), 0.42 (40), 0.26 (30), 0.10 (24), 0.03 (20) while the control keeps 0.92-0.99.  The top-grid start placed the baryon pattern on the CDM peak and had no 4.4 R_L offset, which is why it looked more concentrated.
+* NOT measured here (budget): the split of the lag into v_bc / d_b, baryon smoothing and pressure.  Earlier, with the top-grid ICs, v_bc = 0 gave +19 % at z = 26 and pressure ~5 % (section 'DM-halo lag').  A `GAS_VBC=0` run is one command (`species_run.sh phys_vbc0 GAS_NDYN=2 GAS_VBC=0`).
+* "Within 10 %" can therefore only be satisfied against a DM-only reference that has the two-fluid growth (not B); the physical differences are quantified above (and in `runs/*.out`).
+
+## 6. Files, tests, cost
+* Library: `lib/ZoomLPT/src/species.jl` (kernels, ratio_spectrum, cubic sampler, `inv_jacobian_delta`, `sample_levels(_lag)`), `musicconv.jl` / `deepzoom.jl` (`tabs`), `lincosmo.jl` (t_b column); `lib/BlockAMR/src/zoom_gas.jl` (`set_level_gas!`, `set_species_gas!`); scripts `lib/ZoomLPT/scripts/species/{species_ics.jl,probe_tf.jl}`, `scripts/gas/{run_gas.jl,species_run.sh}`.  Legacy: `GAS_IC=lpt`, `GAS_ICAMP=1`, `cdm_split_amplitudes`, `gas_ics_fields` (docstrings say so).
+* Tests: `test_species.jl` (cubic sampler; ONE noise x 4 transfers on a nested 2-level toy hierarchy: periodic-level ratio, delta_m = f_c dc + f_b db to 1e-6 on both levels, per-level ratio; CLASS kernels vs the MUSIC tf1.bin (A_s) and the CLASS ratios; per-level sampling with fallback; Zel'dovich mapping), `test_gas_species.jl` (per-level gas write, mask, conservative restriction onto level 0; cpu + cuda).  Suites: @SUITES@
+* Cost: species_ics 5-8 min per run (GPU, 3 runs while iterating), control/physics runs 9-60 min each (the GPU was shared with other jobs: 0.9 -> 40 s/step at the same z), ~2.3 GPU-h in total.  A first NDYN = 3 control reached z = 23 and then hit the 40 GiB pool limit (the controlled gas follows the DM into a deeper core: more blocks); NDYN = 2 is used for all comparisons.
+* Not done: T_b / x_e fluctuations in the gas IC, the 2LPT part of the gas displacement, the outside shell is still total matter (CDM frame vs matter frame differ by f_b v_bc = 1.5 km/s and 0.16 R_L in position, the offset is carried by the particles), the species run for levels 26/27, regenerating the outside table with species-specific kernels (not needed: dm = f_c dc + f_b db).
