@@ -260,9 +260,21 @@ set_gas_reset!(gs, rfrac) = (rfrac === nothing || rfrac <= 0 ? delete!(_GASRESET
 # P16 target) without the matching flow.  Instead the outer gas takes the SHELL's state:   ρ_g = f_b (1 + ρ_sh − ρ_0),   ṽ_g = ṽ_stream + p_sh/(ρ_sh L)  with ρ_sh the shell's CIC
 # density at the current D, ρ_0 the same deposit with zero displacement (coverage; the difference is the displacement-induced contrast, = 0 beyond the shell) and p_sh the shell
 # momentum density.  A uniform mode (ψ_rel = const) therefore leaves ρ_g = f_b and gives a uniform velocity; a linear mode δ ∝ cos(kx) gives ρ_g = f_b(1 + δ), v ∝ the CDM v.
+@inline function _tri3(A, i0, i1, tx, j0, j1, ty, k0, k1, tz, N0)
+    @inbounds begin
+        c00 = A[i0 + N0 * (j0 + N0 * k0) + Int32(1)] * (1.0f0 - tx) + A[i1 + N0 * (j0 + N0 * k0) + Int32(1)] * tx
+        c10 = A[i0 + N0 * (j1 + N0 * k0) + Int32(1)] * (1.0f0 - tx) + A[i1 + N0 * (j1 + N0 * k0) + Int32(1)] * tx
+        c01 = A[i0 + N0 * (j0 + N0 * k1) + Int32(1)] * (1.0f0 - tx) + A[i1 + N0 * (j0 + N0 * k1) + Int32(1)] * tx
+        c11 = A[i0 + N0 * (j1 + N0 * k1) + Int32(1)] * (1.0f0 - tx) + A[i1 + N0 * (j1 + N0 * k1) + Int32(1)] * tx
+        return (c00 * (1.0f0 - ty) + c10 * ty) * (1.0f0 - tz) + (c01 * (1.0f0 - ty) + c11 * ty) * tz
+    end
+end
+
+# Every level's cells (ghosts included) beyond the radius take the target: level l reads the level-0 target arrays (N0^3) TRILINEARLY at its own cell centre (level 0: exact).  Refined levels
+# reach beyond R_T (block-granular footprint), so a level-0-only reset is overridden by the restriction of the un-reset fine gas every step.
 @kernel function _gasreset_field_k!(D, S1, S2, S3, Tau, Ge, sp1, sp2, sp3, @Const(Dt), @Const(S1t), @Const(S2t), @Const(S3t),
                                     @Const(live_d), @Const(gi0), @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc), @Const(bcv), @Const(bcsp),
-                                    N1::Int32, N2::Int32, N3::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32, r2max::Float32, usehd::Bool)
+                                    N1::Int32, N2::Int32, N3::Int32, N0::Int32, lsh::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32, r2max::Float32, usehd::Bool)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
     nd3 = nd * nd * nd
@@ -279,8 +291,17 @@ set_gas_reset!(gs, rfrac) = (rfrac === nothing || rfrac <= 0 ? delete!(_GASRESET
         if fx * fx + fy * fy + fz * fz > r2max
             idx = (slot - Int32(1)) * stride + _lidx(i, j, k, nd)
             inb = gx >= Int32(0) && gx < N1 && gy >= Int32(0) && gy < N2 && gz >= Int32(0) && gz < N3     # ghost cells beyond the domain: the uniform outside state
-            g = gx + N1 * (gy + N2 * gz) + Int32(1)
-            ρ = inb ? Dt[g] : bcv[1]; sx = inb ? S1t[g] : bcv[1] * bcv[2]; sy = inb ? S2t[g] : bcv[1] * bcv[3]; sz = inb ? S3t[g] : bcv[1] * bcv[4]
+            ρ = bcv[1]; sx = bcv[1] * bcv[2]; sy = bcv[1] * bcv[3]; sz = bcv[1] * bcv[4]
+            if inb
+                sc = 1.0f0 / Float32(Int32(1) << lsh)
+                px = (Float32(gx) + 0.5f0) * sc - 0.5f0; py = (Float32(gy) + 0.5f0) * sc - 0.5f0; pz = (Float32(gz) + 0.5f0) * sc - 0.5f0
+                i0 = unsafe_trunc(Int32, floor(px)); j0 = unsafe_trunc(Int32, floor(py)); k0 = unsafe_trunc(Int32, floor(pz))
+                tx = px - Float32(i0); ty = py - Float32(j0); tz = pz - Float32(k0)
+                i1 = clamp(i0 + Int32(1), Int32(0), N0 - Int32(1)); j1 = clamp(j0 + Int32(1), Int32(0), N0 - Int32(1)); k1 = clamp(k0 + Int32(1), Int32(0), N0 - Int32(1))
+                i0 = clamp(i0, Int32(0), N0 - Int32(1)); j0 = clamp(j0, Int32(0), N0 - Int32(1)); k0 = clamp(k0, Int32(0), N0 - Int32(1))
+                ρ = _tri3(Dt, i0, i1, tx, j0, j1, ty, k0, k1, tz, N0)
+                sx = _tri3(S1t, i0, i1, tx, j0, j1, ty, k0, k1, tz, N0); sy = _tri3(S2t, i0, i1, tx, j0, j1, ty, k0, k1, tz, N0); sz = _tri3(S3t, i0, i1, tx, j0, j1, ty, k0, k1, tz, N0)
+            end
             e = bcv[5]
             D[idx]   = _narrow(eltype(D),  ρ / Dsc[slot])
             S1[idx]  = _narrow(eltype(S1), sx / Ssc[slot])
@@ -296,18 +317,22 @@ end
 """
     gas_reset_field!(hier, rfrac, Dt, S1t, S2t, S3t)
 
-Like [`gas_reset_outer!`](@ref) but every level-0 cell (ghosts inside the domain included) farther than `rfrac` (box fractions) takes the PER-CELL target density `Dt` and momentum density
-`S1t,S2t,S3t` (N³ device arrays, code units, index i + N(j + N k)) and the outside thermal/species state of [`set_gas_bc!`](@ref).
+Like [`gas_reset_outer!`](@ref) but every cell of EVERY level (ghosts inside the domain included) farther than `rfrac` (box fractions) takes the per-cell target density `Dt` and momentum density
+`S1t,S2t,S3t` (level-0 N³ device arrays, code units, index i + N(j + N k); refined levels interpolate them trilinearly) and the outside thermal/species state of [`set_gas_bc!`](@ref).
 """
 function gas_reset_field!(hier::AMRHierarchy, rfrac::Real, Dt, S1t, S2t, S3t)
-    lev = hier.levels[1]; bc = lev.tabs[:gasbc]
-    isempty(lev.live) && return nothing
-    haskey(lev.tabs, :gi0) || sync_block_geometry!(lev)
-    f = gasfields(lev); N = lev.P; n = length(lev.live) * lev.nd^3
-    usehd = lev.nsp >= 3 && bc.nsp >= 3
-    _gasreset_field_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], lev.sp[1], lev.sp[2], usehd ? lev.sp[3] : lev.sp[1], Dt, S1t, S2t, S3t, lev.live_d, _tabi(lev, :gi0),
-                               lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride),
-                               Float32(rfrac^2), usehd; ndrange = n)
+    bc = hier.levels[1].tabs[:gasbc]; N0 = hier.nbase[1]
+    for (l, lev) in enumerate(hier.levels)
+        isempty(lev.live) && continue
+        # LEVEL-l cell index of each block origin (`:gi0` is origin >> l, the level-0 cell, not the cell index of level l)
+        org = zeros(Int32, 3 * lev.cap); for sl in lev.live, d in 1:3; org[3 * (Int(sl) - 1) + d] = Int32(lev.meta[sl].origin[d]); end
+        orgd = to_device(lev.be, org, Int32)
+        f = gasfields(lev); N = lev.P; n = length(lev.live) * lev.nd^3
+        usehd = lev.nsp >= 3 && bc.nsp >= 3
+        _gasreset_field_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], lev.sp[1], lev.sp[2], usehd ? lev.sp[3] : lev.sp[1], Dt, S1t, S2t, S3t, lev.live_d, orgd,
+                                   lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(N0), Int32(l - 1), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride),
+                                   Float32(rfrac^2), usehd; ndrange = n)
+    end
     return nothing
 end
 
@@ -318,19 +343,96 @@ function _outer_mismatch!(gs, lp, rr, a; w = 0.04)
     global_from_level0!(hier, D; f = :D); for (c, f) in enumerate((:S1, :S2, :S3)); global_from_level0!(hier, S[c]; f); end
     Dh = Float64.(to_host(D)); Sh = [Float64.(to_host(x)) for x in S]; Dt = Float64.(to_host(lp.Dt)); St = [Float64.(to_host(x)) for x in (lp.S1, lp.S2, lp.S3)]
     r = [sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) for i in 1:N, j in 1:N, k in 1:N]
+    kms = gas_kms(gs.gc, a, (1.0, 0.0, 0.0))[1]
     function band(m)
         any(m) || return (NaN, NaN)
-        dv2 = sum(sum(abs2, (gas_kms(gs.gc, a, (Sh[c][m][q] / Dh[m][q] - St[c][m][q] / Dt[m][q], 0.0, 0.0))[1] for c in 1:3)) for q in 1:count(m)) / count(m)
-        return (sqrt(dv2), sqrt(sum(abs2, Dh[m] ./ Dt[m] .- 1) / count(m)))
+        Dm = Dh[m]; Dtm = Dt[m]; s2 = 0.0
+        for c in 1:3; s2 += sum(abs2, Sh[c][m] ./ Dm .- St[c][m] ./ Dtm) / length(Dm); end
+        return (kms * sqrt(s2), sqrt(sum(abs2, Dm ./ Dtm .- 1) / length(Dm)))
     end
     dvo, dro = band(vec((r .> rr) .& (r .< rr + w))); dvi, dri = band(vec((r .> rr - w) .& (r .<= rr)))
     push!(lp.hist, (a = a, dv_out_kms = dvo, drho_out = dro, dv_in_kms = dvi, drho_in = dri))
     return nothing
 end
 
+# The shell lattice has the spacing of the topgrid cell, where CIC mass deposit is RESONANT (O(∇s) sawtooth, ~50 % of δ at z = 200): the force tolerates it (hz.rhos), a gas TARGET does not
+# (the evolved gas, smoothed by the hydro, then differs from the noisy target by the full LPT velocity every step, measured: 5-12 km/s).  The target is therefore built from RATIOS:
+# value-weighted CIC of the displacement orders ψ_o at the LAGRANGIAN positions (weights cancel), s(a) = Σ W_o ψ_o and p(a) = Σ pw_o ψ_o on the grid, and ρ = 1/det(I + ∂s/∂q) (exact
+# continuity for the Lagrangian lattice, no deposit noise).  Shell taper: s and p are faded with c = clamp(Σw/0.45, 0, 1) where the coverage weight (taper) falls.
+@kernel function _shell_lag_k!(acc, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32, o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad)
+    j = @index(Global)
+    @inbounds begin
+        ux = (qrel[1, j] + o1) * invL; uy = (qrel[2, j] + o2) * invL; uz = (qrel[3, j] + o3) * invL
+        gx = ux * N - 0.5f0; gy = uy * N - 0.5f0; gz = uz * N - 0.5f0
+        i0 = unsafe_trunc(Int32, floor(gx)); j0 = unsafe_trunc(Int32, floor(gy)); k0 = unsafe_trunc(Int32, floor(gz))
+        if i0 < Int32(2) || j0 < Int32(2) || k0 < Int32(2) || i0 > N - Int32(4) || j0 > N - Int32(4) || k0 > N - Int32(4) || !(isfinite(gx) & isfinite(gy) & isfinite(gz))
+            KA.@atomic bad[1] += Int32(1)
+        else
+            fx = gx - Float32(i0); fy = gy - Float32(j0); fz = gz - Float32(k0); N3 = N * N * N; w = wv[j] * fac
+            for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
+                wt = w * (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
+                cell = (i0 + c1) + N * ((j0 + c2) + N * (k0 + c3)) + Int32(1)
+                KA.@atomic acc[cell] += wt
+                for o in Int32(1):nord, c in Int32(1):Int32(3)
+                    KA.@atomic acc[cell + (Int32(3) * (o - Int32(1)) + c) * N3] += wt * psi[c, j, o]
+                end
+            end
+        end
+    end
+end
+
+# per cell: s = Σ_o pw_o ψ_o / Σw, p = Σ_o vw_o ψ_o / Σw (faded by c), into gs/gp (3 + 3 arrays)
+@kernel function _shell_sp_k!(sx, sy, sz, px, py, pz, @Const(acc), nord::Int32, pw1::Float32, pw2::Float32, pw3::Float32, pw4::Float32,
+                              vw1::Float32, vw2::Float32, vw3::Float32, vw4::Float32, N3::Int32, wref::Float32)
+    t = @index(Global)
+    @inbounds begin
+        den = acc[t]
+        if den > 1.0f-6 * wref
+            c = min(den / wref, 1.0f0); inv = 1.0f0 / den
+            for d in Int32(1):Int32(3)
+                s = 0.0f0; p = 0.0f0
+                for o in Int32(1):nord
+                    pw = o == 1 ? pw1 : o == 2 ? pw2 : o == 3 ? pw3 : pw4
+                    vw = o == 1 ? vw1 : o == 2 ? vw2 : o == 3 ? vw3 : vw4
+                    a = acc[t + (Int32(3) * (o - Int32(1)) + d) * N3] * inv
+                    s += pw * a; p += vw * a
+                end
+                if d == 1; sx[t] = c * s; px[t] = c * p; elseif d == 2; sy[t] = c * s; py[t] = c * p; else; sz[t] = c * s; pz[t] = c * p; end
+            end
+        else
+            sx[t] = 0.0f0; sy[t] = 0.0f0; sz[t] = 0.0f0; px[t] = 0.0f0; py[t] = 0.0f0; pz[t] = 0.0f0
+        end
+    end
+end
+
+@inline _d4(f, t, st, cc) = (8.0f0 * (f[t + st] - f[t - st]) - (f[t + 2 * st] - f[t - 2 * st])) * cc
+# ρ/ρ̄ = 1/det(I + ∂s/∂q) (4th-order central differences, unit rim of 2 cells = unperturbed), gas target Dt = fb ρ, S = Dt (ṽ_stream + p/L)
+@kernel function _jac_target_k!(Dt, S1, S2, S3, @Const(sx), @Const(sy), @Const(sz), @Const(px), @Const(py), @Const(pz), N::Int32, invh::Float32, invL::Float32, fb::Float32,
+                                vb1::Float32, vb2::Float32, vb3::Float32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    i = t0 % N; j = (t0 ÷ N) % N; k = t0 ÷ (N * N)
+    @inbounds begin
+        ρ = 1.0f0
+        if i >= Int32(2) && j >= Int32(2) && k >= Int32(2) && i < N - Int32(2) && j < N - Int32(2) && k < N - Int32(2)
+            si = Int32(1); sj = N; sk = N * N
+            cc = invh / 12.0f0
+            a11 = 1.0f0 + _d4(sx, t, si, cc); a12 = _d4(sx, t, sj, cc); a13 = _d4(sx, t, sk, cc)
+            a21 = _d4(sy, t, si, cc); a22 = 1.0f0 + _d4(sy, t, sj, cc); a23 = _d4(sy, t, sk, cc)
+            a31 = _d4(sz, t, si, cc); a32 = _d4(sz, t, sj, cc); a33 = 1.0f0 + _d4(sz, t, sk, cc)
+            J = a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31)
+            ρ = 1.0f0 / clamp(J, 0.2f0, 5.0f0)
+        end
+        D = fb * ρ
+        Dt[t] = D
+        S1[t] = D * (vb1 + px[t] * invL); S2[t] = D * (vb2 + py[t] * invL); S3[t] = D * (vb3 + pz[t] * invL)
+    end
+end
+
 mutable struct GasOuterLPT
     fb::Float64
-    rho0::Any; mx::Any; my::Any; mz::Any
+    acc::Any
+    sg::NTuple{3,Any}; pg::NTuple{3,Any}
     Dt::Any; S1::Any; S2::Any; S3::Any
     bad::Any
     hist::Vector{NamedTuple}     # per step: mismatch between the evolved gas and the target in the bands just outside / inside the buffer radius (before the reset)
@@ -339,41 +441,34 @@ const _GASLPT = IdDict{Any,GasOuterLPT}()
 """
     set_gas_outer_lpt!(gs, fb)
 
-Make the outer buffer of `gs` (see [`set_gas_reset!`](@ref), which gives the radius) follow the table's shell (LPT) state instead of the uniform outside state: ρ_g = f_b(1 + ρ_sh − ρ_0),
-velocity = stream + shell velocity.  Needs `gs.hz` with a `ZoomSpec` carrying a shell AND `shell_pw` (law tables).  `nothing`/`0` removes it.
+Make the outer buffer of `gs` (see [`set_gas_reset!`](@ref), which gives the radius) follow the table's shell (LPT) state instead of the uniform outside state: ρ_g = f_b / det(I + ∂s/∂q),
+velocity = stream + shell velocity (ratio-CIC fields, see above).  Needs `gs.hz` with a `ZoomSpec` carrying a shell AND `shell_pw` (law tables).  `nothing`/`0` removes it.
 """
 function set_gas_outer_lpt!(gs, fb)
     (fb === nothing || fb <= 0) && (delete!(_GASLPT, gs); return gs)
     hz = gs.hz; (hz === nothing || hz.spec.shell === nothing || hz.spec.shell_pw === nothing) && error("set_gas_outer_lpt!: needs a HybridZoom whose ZoomSpec has a shell and shell_pw (law table)")
     be = gs.hier.be; N = hz.N; z() = device_zeros(be, Float32, (N^3,))
-    _GASLPT[gs] = GasOuterLPT(Float64(fb), z(), z(), z(), z(), z(), z(), z(), z(), device_zeros(be, Int32, (1,)), NamedTuple[])
+    _GASLPT[gs] = GasOuterLPT(Float64(fb), device_zeros(be, Float32, (13 * N^3,)), (z(), z(), z()), (z(), z(), z()), z(), z(), z(), z(), device_zeros(be, Int32, (1,)), NamedTuple[])
     return gs
 end
 
 """
     gas_outer_lpt_fields!(gs, a) -> GasOuterLPT
 
-Fill the outer target arrays at scale factor `a` from the shell (position weights at the table's D(a), momentum weights `spec.shell_pw(a)`), `hz.rhos` is NOT reused (recomputed here,
-so the result does not depend on the last force evaluation).  Targets: `Dt = f_b max(1 + ρ_sh − ρ_0, 0.2)`, `S = Dt ṽ_stream + f_b p_sh/L`.
+Fill the outer target arrays at scale factor `a` from the shell (position weights at the table's D(a), momentum weights `spec.shell_pw(a)`): `Dt = f_b/det(I + ∂s/∂q)`,
+`S = Dt (ṽ_stream + p/L)`.
 """
 function gas_outer_lpt_fields!(gs, a)
-    st = _GASLPT[gs]; hz = gs.hz; sp = hz.spec; N = hz.N; L = hz.L; sh = sp.shell
+    st = _GASLPT[gs]; hz = gs.hz; sp = hz.spec; N = hz.N; L = hz.L; sh = sp.shell; be = gs.hier.be
     D, _, _, _, dq = _frame(sp, a); cb = _expansion_cb(hz)
     off = (dq[1] + cb[1] * L, dq[2] + cb[2] * L, dq[3] + cb[3] * L)
-    fill!(st.bad, Int32(0))
-    deposit_shell!(st.Dt, sh, D, off, L, N, st.bad)                                         # ρ_sh (scratch: Dt)
-    z4 = ntuple(_ -> 0.0, 4)
-    deposit_shell_mom!(st.mx, st.my, st.mz, sh, shell_pos_weights(sh, D), sp.shell_pw(a), off, L, N, st.bad)
-    # ρ_0 = same deposit, ψ → 0 (zero position weights, same offset)
-    fill!(st.rho0, 0.0f0)
-    _shell_dep_k!(get_backend(st.rho0))(st.rho0, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), 0.0f0, 0.0f0, 0.0f0, 0.0f0,
-                                        Float32(off[1]), Float32(off[2]), Float32(off[3]), Float32(1 / L), Float32(N^3 / L^3), Int32(N), st.bad; ndrange = sh.nS)
-    fb = Float32(st.fb)
+    fill!(st.bad, Int32(0)); fill!(st.acc, 0.0f0)
+    _shell_lag_k!(be)(st.acc, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), Float32(off[1]), Float32(off[2]), Float32(off[3]), Float32(1 / L), Float32(N^3 / L^3), Int32(N), st.bad; ndrange = sh.nS)
+    pp = ntuple(o -> Float32(shell_pos_weights(sh, D)[o]), 4); pv = ntuple(o -> Float32(sp.shell_pw(a)[o]), 4)
+    wref = Float32(0.45 * N^3 / L^3 * Float64(sum(Array(sh.vw)) / sh.nS))          # half the full-coverage weight sum per cell (lattice spacing = cell: one element per cell)
+    _shell_sp_k!(be)(st.sg[1], st.sg[2], st.sg[3], st.pg[1], st.pg[2], st.pg[3], st.acc, Int32(sh.nord), pp..., pv..., Int32(N^3), wref; ndrange = N^3)
     vb = gas_code_velocity(gs.gc, a, gs.vbc(a))
-    st.Dt .= fb .* max.(1.0f0 .+ st.Dt .- st.rho0, 0.2f0)
-    st.S1 .= st.Dt .* Float32(vb[1]) .+ fb .* st.mx
-    st.S2 .= st.Dt .* Float32(vb[2]) .+ fb .* st.my
-    st.S3 .= st.Dt .* Float32(vb[3]) .+ fb .* st.mz
+    _jac_target_k!(be)(st.Dt, st.S1, st.S2, st.S3, st.sg..., st.pg..., Int32(N), Float32(N / L), Float32(1 / L), Float32(st.fb), Float32(vb[1]), Float32(vb[2]), Float32(vb[3]); ndrange = N^3)
     return st
 end
 
@@ -700,7 +795,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
             gas_reset_outer!(hier, rr)
         else
             gas_outer_lpt_fields!(gs, a_next)
-            gs.nstep % 10 == 0 && _outer_mismatch!(gs, lp, rr, a_next)
+            gs.nstep % 20 == 0 && _outer_mismatch!(gs, lp, rr, a_next)
             gas_reset_field!(hier, rr, lp.Dt, lp.S1, lp.S2, lp.S3)
         end
     end

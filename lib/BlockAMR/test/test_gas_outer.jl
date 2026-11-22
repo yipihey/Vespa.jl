@@ -7,8 +7,8 @@ const BAo = BlockAMR
 
 mutable struct _FakeHZ; spec::Any; N::Int; L::Float64; xcq::Vector{Float64}; Wq::Vector{Float64}; end
 
-function _lpt_shell(be, N, L; psi_fun, nlat = 48)       # lattice spacing h/2: CIC of a lattice with spacing = cell is resonant (O(psi') sawtooth)
-    h = L / N / 2; qs = Float32[]; ps = Float32[]
+function _lpt_shell(be, N, L; psi_fun, nlat = 48, sub = 2)       # lattice spacing h/sub (sub = 1: the real shell, where a CIC MASS deposit is resonant: O(psi') sawtooth)
+    h = L / N / sub; qs = Float32[]; ps = Float32[]
     cs = ((0:nlat-1) .- (nlat - 1) / 2) .* h                          # lattice offsets rel. to the target (box centre)
     q = Float32[cs[i] for i in 1:nlat, j in 1:nlat, k in 1:nlat]; qy = Float32[cs[j] for i in 1:nlat, j in 1:nlat, k in 1:nlat]; qz = Float32[cs[k] for i in 1:nlat, j in 1:nlat, k in 1:nlat]
     nS = nlat^3; qrel = Float32.(vcat(vec(q)', vec(qy)', vec(qz)'))
@@ -22,8 +22,8 @@ for BE in BACKENDS
     be = BAo.backend(BE); N = 32; L = 1.0; h = L / N; fb = 0.16; Dg = 0.5; pwv = 0.3
     k = 2π * 2 / L; A = 0.02 / (Dg * k)               # delta amplitude 0.02 at D = 0.5
     ΩE = (; Ωm = 0.3)
-    function setup(psi_fun)
-        sh = _lpt_shell(be, N, L; psi_fun)
+    function setup(psi_fun; sub = 2, nlat = 48)
+        sh = _lpt_shell(be, N, L; psi_fun, sub, nlat)
         spec = BAo.ZoomSpec(; Ωm = 0.3, L, frame_state = a -> (Dg, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), alm_at = D -> zeros(1),
                             kick_factor = (a1, a2) -> a2 - a1, drift_factor = (a1, a2) -> a2 - a1, ext = nothing, hole = nothing, shell = sh,
                             shell_pw = a -> (pwv, 0.0, 0.0, 0.0))
@@ -46,7 +46,7 @@ for BE in BACKENDS
     xc(i) = (i - 0.5) * h
     errD = maximum(abs(Dt[idx(i, j, kk)] / fb - 1 + Dg * A * k * cos(k * xc(i))) for (i, j, kk) in interior)
     errv = maximum(abs(S1[idx(i, j, kk)] / Dt[idx(i, j, kk)] - pwv * A * sin(k * xc(i)) / L) for (i, j, kk) in interior)
-    @test errD < 0.15 * 0.02                              # CIC/lattice error << the 2 % contrast
+    @test errD < 0.15 * 0.02                              # lattice + O(δ²) (1/J vs 1-δ) error << the 2 % contrast
     @test errv < 0.1 * pwv * A / L
     @test maximum(abs.(S2[idx(i, j, kk)] for (i, j, kk) in interior)) < 1e-6 * fb         # no transverse flow
     # outside the lattice: uniform state (rho_sh = rho_0 = 0)
@@ -62,6 +62,17 @@ for BE in BACKENDS
     @test D0[idx(ins...)] ≈ 2fb rtol = 1e-6
     @test D0[idx(out...)] ≈ Dt[idx(out...)] rtol = 1e-5
     @test S10[idx(out...)] ≈ S1[idx(out...)] rtol = 1e-4 atol = 1e-9
+    # refined levels beyond rfrac are reset too (trilinear from the level-0 target); a child block of the corner parent block (r > rfrac everywhere in it)
+    s1 = add_block!(hier, 1, hier.levels[1].live[1], (0, 0, 0)); lev1 = hier.levels[2]
+    BAo.gas_reset_field!(hier, 0.25, st.Dt, st.S1, st.S2, st.S3)
+    sl = lev1.live[1]; base = (Int(sl) - 1) * lev1.stride; cellv(f, i, j, kk) = Float64(Array(getfield(lev1, f))[base + ((kk + lev1.ng) * lev1.nd + (j + lev1.ng)) * lev1.nd + (i + lev1.ng) + 1]) * Float64(Array(lev1.Dsc)[sl])
+    tri(A) = sum(A[idx(1 + a, 1 + b, 1 + c)] * (a == 0 ? 0.25 : 0.75) * (b == 0 ? 0.25 : 0.75) * (c == 0 ? 0.25 : 0.75) for a in 0:1, b in 0:1, c in 0:1)   # level-1 cell 2 -> level-0 coordinate 0.75
+    @test cellv(:D, 2, 2, 2) ≈ tri(Dt) rtol = 1e-5
+    # a child whose level-0 index (origin >> 1 = 4) differs from its level-1 cell index (8): the reset must use the true cell position
+    s2 = add_block!(hier, 1, hier.levels[1].live[1], (4, 0, 0)); sl = s2; base = (Int(sl) - 1) * lev1.stride
+    BAo.gas_reset_field!(hier, 0.25, st.Dt, st.S1, st.S2, st.S3)
+    tri2(A) = sum(A[idx(5 + a, 1 + b, 1 + c)] * (a == 0 ? 0.25 : 0.75) * (b == 0 ? 0.25 : 0.75) * (c == 0 ? 0.25 : 0.75) for a in 0:1, b in 0:1, c in 0:1)    # level-1 cell 10 -> level-0 coordinate 4.75
+    @test cellv(:D, 2, 2, 2) ≈ tri2(Dt) rtol = 1e-5
     # (b) uniform mode: psi = const -> rho = f_b, uniform velocity
     gs, hz, hier = setup(q -> (2.0e-3, -1.0e-3, 0.0)); hz.Wq .= -L / 2
     set_gas_bc!(gs.hier; rho = fb, v = (0.0, 0.0, 0.0), e = 1.0e-3, sp = (CKo.encode_log2sp(1.0f-3), CKo.encode_log2sp(1.0f-9), CKo.encode_log2sp(1.0f-14)))
@@ -71,5 +82,13 @@ for BE in BACKENDS
     @test maximum(abs(Dt[idx(i, j, kk)] / fb - 1) for (i, j, kk) in interior) < 1e-4
     @test all(abs(S1[idx(i, j, kk)] / Dt[idx(i, j, kk)] - pwv * 2.0e-3 / L) < 1e-5 for (i, j, kk) in interior)
     @test all(abs(S2[idx(i, j, kk)] / Dt[idx(i, j, kk)] + pwv * 1.0e-3 / L) < 1e-5 for (i, j, kk) in interior)
+    # (c) the real shell: lattice spacing = the topgrid cell.  A CIC mass deposit is resonant there (error ~ 50 % of delta); the ratio / Jacobian target is not
+    gs, hz, hier = setup(q -> (A * sin(k * (q[1] + L / 2)), 0.0, 0.0); sub = 1, nlat = 24); hz.Wq .= -L / 2
+    set_gas_bc!(gs.hier; rho = fb, v = (0.0, 0.0, 0.0), e = 1.0e-3, sp = (CKo.encode_log2sp(1.0f-3), CKo.encode_log2sp(1.0f-9), CKo.encode_log2sp(1.0f-14)))
+    set_gas_outer_lpt!(gs, fb)
+    st = BAo.gas_outer_lpt_fields!(gs, 0.5)
+    Dt = Float64.(BAo.to_host(st.Dt)); S1 = Float64.(BAo.to_host(st.S1))
+    @test maximum(abs(Dt[idx(i, j, kk)] / fb - 1 + Dg * A * k * cos(k * xc(i))) for (i, j, kk) in interior) < 0.15 * 0.02
+    @test maximum(abs(S1[idx(i, j, kk)] / Dt[idx(i, j, kk)] - pwv * A * sin(k * xc(i)) / L) for (i, j, kk) in interior) < 0.1 * pwv * A / L
 end
 end
