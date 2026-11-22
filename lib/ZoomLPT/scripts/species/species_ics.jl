@@ -1,0 +1,166 @@
+# Species-resolved ICs for the deep-zoom gas runs (docs/zoomlpt/reports/gas_smoke.md, "Species-resolved ICs").
+#   julia -t 16 --project=../p10 species_ics.jl <prep dir (run.toml, ics.h5)> <noise dir (meta.txt, tf1.bin)> <outdir>
+# ONE PANPHASIA noise field (GPU, lib/Panphasia) is convolved with the six CLASS species kernels (ZoomLPT.Species: dc db dm Gc Gb Gm, A_s normalisation) level by level
+# (DeepDisp.music_conv, tabs = ...), the nested DeepDisp solve runs for every species field, and the output is
+#   * the CDM particles (xrel, prel) of the prep (same set / order as ics.h5) with the displacement from dc and the velocity from Gc, in correction form
+#       x = x_old + (psi[dc] - psi[dm]),   p = p_old + K (psi[Gc] - psi[Gm])      (K, and unit weight of the displacement, are CALIBRATED against the old chains: slope of p_old on psi[Gm])
+#   * per MUSIC level 21..25 (= AMR levels 0..4) crops of dc, db, dm and of the velocities v_c, v_b, v_m [km/s, relative to the CDM frame / matter frame] on the level lattice
+#   * the frame quantities: v_bc = <v_b> - <v_c> and the baryon-CDM displacement offset d_b over the particle set
+#   * validation at z = 200: measured db/dc(k) and Gb/Gc(k) (= theta_b/theta_c) per level vs CLASS, and the delta_m of the new hierarchy vs the P16 MUSIC run.
+using ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Serialization, Dates
+using Panphasia
+const ZL = ZoomLPT; const DD = ZL.DeepDisp; const SP = ZL.Species
+include(joinpath(@__DIR__, "..", "p12", "tiered.jl")); include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
+include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
+prep = ARGS[1]; dn = ARGS[2]; outdir = ARGS[3]; mkpath(outdir)
+logf = open(joinpath(outdir, "species_ics.log"), "a"); lg(args...) = (s = string(args...); println(s); println(logf, s); flush(logf); flush(stdout))
+T0 = time(); lg("== species_ics ", prep, " ", dn)
+cfg = TOML.parsefile(joinpath(prep, "run.toml")); ic = ZL.read_deep_zoom_ics(cfg["ics"])
+tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier=Int.(read(h["tier"])), r_out=read(h["r_out"]), d=read(h["d"])); end
+Lbox = 16384.0; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h; a0 = cfg["a_start"]
+q_ref = Float64.(ic.q_c); origin = ic.origin; RT = cfg["R_T"]; RL = cfg["R_L"]; L1 = cfg["L"]
+lmax = maximum(ic.level); lamr0 = lmax - 4                       # AMR level l = MUSIC level lamr0 + l
+lg("particles ", size(ic.q, 2), " levels ", extrema(ic.level), " R_T ", RT, " tier d ", tier_h5.d, " r_out ", tier_h5.r_out)
+# ---- species kernels from CLASS A_s -----------------------------------------------------------------------------------------------------------------------
+bg, lt = load_lin13()
+tabs = [SP.kernel_table(lt, s, a0) for s in SP.SPECIES]; idx = Dict(s => i for (i, s) in enumerate(SP.SPECIES))
+lg(@sprintf("kernels: %d species, a0 = %.6f", length(tabs), a0))
+# ---- device convolution of one PANPHASIA noise with all of them -------------------------------------------------------------------------------------------
+function panphasia_noise(dn)
+    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "30"))
+    return function (l, np)
+        g = Panphasia.level_geom(meta, l); g.n == Tuple(np) || error("Panphasia: level $l patch $(g.n) != music_conv's $np")
+        lp = l - 1; npp = l == meta.levelmin ? 0.0 : prod(Float64.(lp == meta.levelmin ? meta.lev[lp].tf_n : meta.lev[lp].tf_n .+ 2 * meta.margin))
+        room = devgib * 2^30 - 2 * 8 * npp - 6e9
+        st, ns = Panphasia._hostbytes(g.n[1], 3) <= room ? (:device, 3) : Panphasia._hostbytes(g.n[1], 2) <= room ? (:device, 2) : (:host, 3)
+        R = Panphasia.level_noise(eng, g; storage=st, nspec=ns, timer=Dict{String,Float64}())
+        lg(@sprintf("  Panphasia L%02d %d^3 (%s, %d spectra)", l, g.n[1], st, ns)); return R
+    end
+end
+sh = ZL.music_domain_shift(joinpath(prep, "music_inside", "music.conf_log.txt"))
+t0 = time(); r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float32, wait=false, shift=sh, noise=panphasia_noise(dn), tabs)
+M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); lg(@sprintf("music_conv: %d species hierarchies in %.1f s; %s", length(M), time() - t0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", ")))
+GC.gc(true)
+# ---- validation 1: delta_m of the new hierarchy vs the P16 MUSIC run (same noise, same tf_inside) ----------------------------------------------------------
+oldic = joinpath(prep, "music_inside", "ic.hdf5")
+if isfile(oldic)
+    mo = ZL.read_music_generic(oldic; boxlength=Lbox, shift=sh, fields=(:delta,))
+    for l in (21, 23, 25)
+        a = ZL.music_level(M[:dm], l).fields[:delta]; b = ZL.music_level(mo, l).fields[:delta]
+        sl = sum(a .* b) / sum(b .* b)
+        lg(@sprintf("  delta_m vs P16 MUSIC, level %d: slope %.6f (Din = %.6f), max|new - old| / rms(old) = %.3e, after the slope %.3e (n %s)", l, sl, ZL.lcdm_growth_ratio(200.0; Om=0.3099), maximum(abs.(a .- b)) / sqrt(mean(abs2, b)), maximum(abs.(a .- sl .* b)) / sqrt(mean(abs2, b)), string(size(a))))
+    end
+    mo = nothing
+end
+# ---- validation 2: species ratios per level vs CLASS (at z = 200) ------------------------------------------------------------------------------------------
+valrows = NamedTuple[]
+for lev in M[:dc].levels
+    l = lev.level; n = lev.n; c = min.(n, 192); i0 = (n .- c) .÷ 2
+    rg = ntuple(a -> i0[a]+1:i0[a]+c[a], 3); dx = Lbox / 2.0^l
+    dcF = ZL.music_level(M[:dc], l).fields[:delta][rg...]; dbF = ZL.music_level(M[:db], l).fields[:delta][rg...]; GcF = ZL.music_level(M[:Gc], l).fields[:delta][rg...]; GbF = ZL.music_level(M[:Gb], l).fields[:delta][rg...]
+    rd = SP.ratio_spectrum(dcF, dbF; dx, nbins=10, kmin_cells=6, kmax_frac=0.5, expect=k -> SP.class_ratio(lt, :db, :dc, k, a0))
+    rg_ = SP.ratio_spectrum(GcF, GbF; dx, nbins=10, kmin_cells=6, kmax_frac=0.5, expect=k -> SP.class_ratio(lt, :Gb, :Gc, k, a0))
+    for j in eachindex(rd.k)
+        isfinite(rd.ratio[j]) || continue
+        push!(valrows, (; l, k=rd.k[j], rd=rd.ratio[j], cd=rd.expected[j], rg=rg_.ratio[j], cg=rg_.expected[j], cd_pt=SP.class_ratio(lt, :db, :dc, rd.k[j], a0), cg_pt=SP.class_ratio(lt, :Gb, :Gc, rd.k[j], a0)))
+    end
+end
+open(joinpath(outdir, "ratio_validation.csv"), "w") do io
+    println(io, "level,k_h_per_Mpc,db_dc_measured,db_dc_CLASS_weighted,db_dc_CLASS_at_k,Gb_Gc_measured,Gb_Gc_CLASS_weighted,Gb_Gc_CLASS_at_k")
+    for v in valrows; @printf(io, "%d,%.5e,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", v.l, v.k, v.rd, v.cd, v.cd_pt, v.rg, v.cg, v.cg_pt); end
+end
+for l in sort(unique(v.l for v in valrows))
+    vv = filter(v -> v.l == l, valrows)
+    lg(@sprintf("  ratios level %2d: %2d k-bins %.2e..%.2e h/Mpc: max |meas/CLASS(|dc|^2-weighted) - 1|: db/dc %.2e, Gb/Gc (= theta_b/theta_c) %.2e", l, length(vv), minimum(v.k for v in vv), maximum(v.k for v in vv),
+                maximum(abs(v.rd / v.cd - 1) for v in vv), maximum(abs(v.rg / v.cg - 1) for v in vv)))
+end
+get(ENV, "SPECIES_ONLY_VALIDATE", "0") == "1" && (lg("validation only"); exit(0))
+# ---- nested DeepDisp of every species field, crops on levels lamr0 .. lmax and lookups at the particles ----------------------------------------------------------
+tiers_d = tier_h5.d; rout = tier_h5.r_out
+function level_halfwidth(l)           # crop half-width [h^-1 Mpc] of MUSIC level l: its tier's outer radius + 48 cells (blocks, ghost, regrid margin); level lamr0 (AMR 0): the whole R_T disc
+    dxl = Lbox / 2.0^l; it = findfirst(d -> abs(d / dxl - 1) < 1e-6, tiers_d)
+    ro = it === nothing ? RT : min(RT, rout[it]); return min(RT, ro) + 48dxl + (l == lamr0 ? 4 * dxl : 0.0) + 0.12          # + 0.12 h^-1 Mpc: the baryon pattern is sampled at q = x - d_b (d_b ~ 0.056 at this target)
+end
+function run_chain(m, name)
+    lays = music_layouts(m); w = DD.KAWork(CUDABackend(), Float32)
+    prov = DD.deepdisp_provider_ka(lays; order=1, filter=nothing, backend=CUDABackend(), T=Float32, work=w)
+    crops = Dict{Int,Any}(); Vs = Dict{Int,Vector{Float64}}(); t0 = time()
+    for (il, lev) in enumerate(m.levels)
+        l = lev.level; dx = Lbox / 2.0^l
+        ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=Lbox, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=1, first=il == 1)
+        res = prov(ld); Vs[l] = Float64.(res[3])
+        if l >= lamr0
+            st = Int64.(ZL.music_true_start(m, l)); ax = [_axis_rel(origin, a, q_ref[a], l, dx, st[a] .+ (0:lev.n[a]-1)) for a in 1:3]
+            hw = level_halfwidth(l); rg = ntuple(a -> (ii = findall(x -> abs(x) <= hw, ax[a]); isempty(ii) ? error("empty crop") : first(ii):last(ii)), 3)
+            psi = Array{Float32,4}(res[1][rg..., :])
+            crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=Array{Float32,3}(lev.fields[:delta][rg...]), V=Vs[l])
+        end
+        GC.gc(false); lg(@sprintf("  chain %s level %d done (%.0f s)", name, l, time() - t0))
+    end
+    Vf = Vs[m.levelmax]
+    for (l, c) in crops; for a in 1:3; c.psi[:, :, :, a] .+= Float32(c.V[a] - Vf[a]); end; end       # frame of the finest level (as tiered_sources)
+    DD._ka_release!(w); GC.gc(true)
+    return (; crops, Vfin=Vf)
+end
+function lookup(ch, level, q)          # psi (3 x N, Float64, finest-level frame) at the cells of the particles (cell centres rel target `q`)
+    N = size(q, 2); out = zeros(3, N)
+    for l in unique(level)
+        c = ch.crops[l]; ids = findall(==(l), level)
+        for p in ids
+            ii = ntuple(a -> round(Int, (q[a, p] - c.first[a]) / c.dx) + 1, 3)
+            (all(1 .<= ii) && ii[1] <= size(c.psi, 1) && ii[2] <= size(c.psi, 2) && ii[3] <= size(c.psi, 3)) || error("particle outside the crop of level $l")
+            for a in 1:3; out[a, p] = c.psi[ii..., a]; end
+        end
+    end
+    return out
+end
+chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = Dict{Symbol,Vector{Float64}}()
+Vw = ic.V ./ sum(ic.V)
+for s in (:dm, :dc, :db, :Gm, :Gc, :Gb)
+    chains[s] = run_chain(M[s], string(s)); part[s] = lookup(chains[s], ic.level, ic.q)
+    mean_abs[s] = chains[s].Vfin .+ [sum(Vw .* part[s][a, :]) for a in 1:3]
+    lg(@sprintf("  %s: <psi> over the %d particles (absolute, finest frame) = (%.6e, %.6e, %.6e) ; rms local psi' = %.4e", s, length(Vw), mean_abs[s]..., sqrt(mean(abs2, part[s] .- mean(part[s]; dims=2)))))
+end
+# ---- calibration against the old chains --------------------------------------------------------------------------------------------------------------------
+dpm(s) = part[s] .- reshape([sum(Vw .* part[s][a, :]) for a in 1:3], 3, 1)            # frame-relative (particle-set mean removed)
+slope(y, x) = sum(y .* x) / sum(x .* x)
+dx_old = ic.xrel .- ic.q
+kx = slope(vec(dx_old), vec(dpm(:dm))); kp = slope(vec(ic.prel), vec(dpm(:Gm)))
+lg(@sprintf("calibration: x_old - q  vs psi[dm]: slope %.6f (corr %.6f; 2LPT/rank-2 residual rms %.3e of the displacement rms %.3e);  p_old vs psi[Gm]: slope K = %.6e (a0/100 / h-scale expectation: a0*cf/100 = %.6e... see report), corr %.6f",
+            kx, cor(vec(dx_old), vec(dpm(:dm))), sqrt(mean(abs2, dx_old .- kx .* dpm(:dm))), sqrt(mean(abs2, dx_old)), kp, a0 / cf / 100 * cf, cor(vec(ic.prel), vec(dpm(:Gm)))))
+# p = a v_pec / 100 with v_pec = cf psi[G] [km/s]  => K should be a0*cf/100 * (1/ sqrt?) : print the ratio K / (a0 cf / 100)
+lg(@sprintf("   K / (a0 cf / 100) = %.6f", kp / (a0 * cf / 100)))
+# the regression slopes above include the 2LPT part of the old chains (the order-2 displacement is correlated with psi1 at a 2.9 sigma peak: 0.6 % in x, 2 x that in p), which stays in the old ICs;
+# the CORRECTION is the exact linear-theory difference of the species chains: weight 1 in x, p = a0 (c/h)/100 in the code momentum (p = a v_pec / 100, v_pec = (c/h) psi[G])
+kx_lin = 1.0; kp_lin = a0 * cf / 100
+xrel_new = ic.xrel .+ kx_lin .* (dpm(:dc) .- dpm(:dm)); prel_new = ic.prel .+ kp_lin .* (dpm(:Gc) .- dpm(:Gm))
+dmean(a, b) = [sum(Vw .* (part[a][c, :] .- part[b][c, :])) for c in 1:3]
+vbc = cf .* (mean_abs[:Gb] .- mean_abs[:Gc]); db_shift = mean_abs[:db] .- mean_abs[:dc]; vcm = cf .* (mean_abs[:Gc] .- mean_abs[:Gm])
+lg(@sprintf("v_bc = <v_b> - <v_c> over the particle set = (%.6f, %.6f, %.6f) km/s, |v_bc| = %.4f km/s  [target docs/zoomlpt/reports/vbc_target.md: (4.665668, -0.853763, -7.884628), 9.201]", vbc..., norm(vbc)))
+rq = vec(sqrt.(sum(abs2, ic.q; dims=1)))
+for (nm, R) in (("R_L", RL), ("R_f", cfg["R_f"]), ("R_T", RT))
+    sel = rq .< R; w_ = ic.V[sel] ./ sum(ic.V[sel])
+    vv = cf .* [sum(w_ .* (part[:Gb][a, sel] .- part[:Gc][a, sel])) for a in 1:3] .+ vbc .- vbc      # (local part; both chains share the finest-frame offset)
+    vv = cf .* [sum(w_ .* (part[:Gb][a, sel] .- part[:Gc][a, sel])) + (chains[:Gb].Vfin[a] - chains[:Gc].Vfin[a]) for a in 1:3]
+    lg(@sprintf("   v_bc over |q| < %s (%d particles) = (%.4f, %.4f, %.4f), |v_bc| = %.4f km/s", nm, count(sel), vv..., norm(vv)))
+end
+lg(@sprintf("v_c - v_m (CDM frame vs matter frame) = (%.4f, %.4f, %.4f) km/s (= -f_b v_bc = (%.4f, %.4f, %.4f) expected); baryon displacement offset d_b = <psi[db]> - <psi[dc]> = (%.4e, %.4e, %.4e) h^-1 Mpc = %.3f R_L",
+            vcm..., (-0.1583 .* vbc)..., db_shift..., norm(db_shift) / RL))
+lg(@sprintf("CDM change: rms(x_new - x_old) = %.4e (rms displacement %.4e) ; rms(p_new - p_old)/rms(p_old) = %.4f",
+            sqrt(mean(abs2, xrel_new .- ic.xrel)), sqrt(mean(abs2, dx_old)), sqrt(mean(abs2, prel_new .- ic.prel)) / sqrt(mean(abs2, ic.prel))))
+# ---- gas level crops: delta and velocities (km/s, relative to the CDM frame / the matter frame) ---------------------------------------------------------------
+levels = Dict{Int,Any}()
+for l in lamr0:lmax
+    cc = chains[:dc].crops[l]; vel(s, ref) = begin
+        c = chains[s].crops[l]; rel = ref === s ? mean_abs[s] : mean_abs[ref]
+        v = Array{Float32,4}(undef, size(c.psi)...)
+        for a in 1:3; v[:, :, :, a] = Float32.(cf .* (Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - rel[a]))); end
+        v
+    end
+    levels[l] = (; l_amr=l - lamr0, level=l, dx=cc.dx, first=cc.first, n=size(cc.delta), dc=cc.delta, db=chains[:db].crops[l].delta, dm=chains[:dm].crops[l].delta,
+                 vc=vel(:Gc, :Gc), vb=vel(:Gb, :Gc), vm=vel(:Gm, :Gm))        # v_b relative to the CDM mean; v_m relative to the matter mean (control)
+end
+sp = (; a0, cf, vbc, db_shift, vcm, kx, kp, kx_lin, kp_lin, fb=lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc), levels, xrel_new, prel_new, q_ref, RT, lamr0, lmax, npart=size(ic.q, 2),
+      validation=valrows, provenance="species_ics.jl, A_s kernels, ONE PANPHASIA noise, $(now())")
+serialize(joinpath(outdir, "species.jls"), sp)
+lg(@sprintf("wrote %s (levels %s: %s cells); total %.1f s", joinpath(outdir, "species.jls"), string(collect(lamr0:lmax)), join([prod(levels[l].n) for l in lamr0:lmax], "/"), time() - T0))

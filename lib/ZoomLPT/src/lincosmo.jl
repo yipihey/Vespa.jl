@@ -176,17 +176,21 @@ end
 lin_zrange(lt::LinTransfer) = (1 / exp(lt.lna[1]) - 1, 1 / exp(lt.lna[end]) - 1)
 lin_kmax(lt::LinTransfer, sp::Symbol) = exp(lt.lnk[sp][end])
 
+const _TK_COLS = Dict{Tuple{String,String},Int}()      # (file, "t_b") -> column, from the header (the extra-metric run has 4 more columns before t_g)
 function _read_tk(path)
     z = NaN
     rows = Vector{Vector{Float64}}()
     for l in eachline(path)
+        if startswith(l, "#") && occursin(r"\b1:k\b", l)         # column header: "1:k (h/Mpc)  2:d_g ..." -> remember where t_g / t_b are
+            for m in eachmatch(r"(\d+):(t_g|t_b)\b", l); _TK_COLS[(path, m.captures[2])] = parse(Int, m.captures[1]); end
+        end
         if startswith(l, "# Transfer") && occursin("redshift z=", l)
             z = parse(Float64, split(l, "z=")[end])
         end
         (isempty(strip(l)) || startswith(l, "#")) && continue
         push!(rows, parse.(Float64, split(l)))
     end
-    return z, reduce(hcat, rows)'          # columns: k d_g d_b d_cdm d_ur d_ncdm d_tot phi psi t_g t_b t_ur ...
+    return z, reduce(hcat, rows)'          # columns: k d_g d_b d_cdm d_ur d_ncdm d_tot phi psi t_g t_b t_ur ... (no extra metric columns) or ... psi h h_prime eta eta_prime t_g t_b ... (`extra metric transfer functions`)
 end
 
 """
@@ -197,15 +201,16 @@ Read `root*z<i>_tk.dat` (all i), sort by a, build the species tables and the CDM
 function LinTransfer(class_dir::AbstractString, root::AbstractString, bg::LinBackground; kmax_ext::Real=1e7, h::Real=0.677, nper_dec::Int=12, zmax::Real=Inf, bgfile::AbstractString="")
     files = filter(f -> startswith(basename(f), root) && endswith(f, "_tk.dat") && occursin(r"z\d+_tk", basename(f)), readdir(class_dir; join=true))
     data = [_read_tk(f) for f in files]
-    keep = [d[1] <= zmax for d in data]; data = data[keep]
-    o = sortperm([d[1] for d in data]; rev=true); data = data[o]          # descending z = ascending a
+    keep = [d[1] <= zmax for d in data]; data = data[keep]; files = files[keep]
+    o = sortperm([d[1] for d in data]; rev=true); data = data[o]; files = files[o]          # descending z = ascending a
     zs = [d[1] for d in data]; na = length(zs)
     k = data[1][2][:, 1]; nk = length(k)
     all(size(d[2], 1) == nk for d in data) || error("k grids differ between redshifts")
     lna = -log.(1 .+ zs)
     col(d, c) = -d[2][:, c]
     δc = hcat([col(d, 4) for d in data]...); δb = hcat([col(d, 3) for d in data]...); δg = hcat([col(d, 2) for d in data]...)
-    θb = hcat([d[2][:, 11] for d in data]...); θg = hcat([d[2][:, 10] for d in data]...)
+    # (a header-less file keeps the legacy columns t_g = 10, t_b = 11; BUG FIXED (species ICs): the `extra metric transfer functions` files (p13_*) have t_g = 14, t_b = 15, and column 11 is h_prime)
+    θb = hcat([d[2][:, get(_TK_COLS, (f, "t_b"), 11)] for (d, f) in zip(data, files)]...); θg = hcat([d[2][:, get(_TK_COLS, (f, "t_g"), 10)] for (d, f) in zip(data, files)]...)
     fb = bg.Ωb / (bg.Ωb + bg.Ωc)
     δm = (1 - fb) .* δc .+ fb .* δb
     # a-derivatives by spline per k

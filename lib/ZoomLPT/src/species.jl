@@ -1,0 +1,127 @@
+# Species-resolved deep-zoom ICs (docs/zoomlpt/reports/gas_smoke.md "Species-resolved ICs"; ADR-0008 P7b follow-up).
+#
+# ONE PANPHASIA noise field is convolved (DeepDisp.music_conv, `tabs = ...`, on the device) with the CLASS species transfers at z_start, in the N-body gauge of
+# `lin_T` / `lin_theta` (sync-gauge densities; velocity divergence theta_c = -calH dd_c/dlna, theta_b = theta_b(sync, relative to the CDM) + theta_c):
+#     dc, db, dm = f_c dc + f_b db      (density contrasts, positive-growing sign)
+#     Gc, Gb, Gm = -theta_x             (velocity potentials: v = (c/h) psi[G],  div psi[G] = -G;  1/Mpc)
+# Kernel normalisation: T_X(k) = (2 pi)^(-3/2) sqrt(2 pi^2 / k^3 * A_s (k h / k_piv)^(n_s - 1)) X(k)   [k in h/Mpc; X = the CLASS transfer normalised to R = 1], i.e. directly
+# from CLASS' A_s.  This reproduces MUSIC's `tf1.bin` of the P13 delta_m route to 1e-6 (checked, scripts/species/probe_tf.jl), so the species fields share the amplitude of the
+# outside table / frame (total matter) exactly: f_c dc + f_b db = dm to the interpolation error of the tables.
+module Species
+using ..ZoomLPT: lin_T, lin_theta
+using FFTW, Statistics, Printf
+export sample_levels, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
+
+const SPECIES = (:dc, :db, :dm, :Gc, :Gb, :Gm)
+const KERNEL_U0 = -8.559330641989835           # ln k range of MUSIC's tf1.bin (Nyquist of the level-25 patches x sqrt 3 is 1.1e4 h/Mpc)
+const KERNEL_U1 = 9.32860534719602
+
+"CLASS transfer of the species `s` in {dc, db, dm, Gc, Gb, Gm} at k [h/Mpc], scale factor a (R = 1 normalisation, growing-density sign)."
+function species_amplitude(lt, s::Symbol, k::Real, a::Real)
+    s === :dc && return lin_T(lt, :c, k, a)
+    s === :db && return lin_T(lt, :b, k, a)
+    s === :dm && return lin_T(lt, :m, k, a)
+    s === :Gc && return -lin_theta(lt, :c, k, a)
+    s === :Gb && return -lin_theta(lt, :b, k, a)
+    s === :Gm && return -lin_theta(lt, :m, k, a)
+    error("species_amplitude: unknown species $s")
+end
+"ratio of two species transfers at (k, a), e.g. `class_ratio(lt, :db, :dc, k, a)`"
+class_ratio(lt, s1::Symbol, s2::Symbol, k, a) = species_amplitude(lt, s1, k, a) / species_amplitude(lt, s2, k, a)
+
+"""
+    kernel_table(lt, s, a0; As, ns, h, kpiv = 0.05, n = 65536, u0, u1) -> (; u0, du, lt, n)
+
+MUSIC-style convolution kernel table (uniform in ln k, ln T; the format of `DeepDisp.read_tf_table`) of the species `s`.  `A_s` normalisation (see the module header).
+"""
+function kernel_table(lt, s::Symbol, a0::Real; As=2.1064e-9, ns=0.96822, h=0.67742, kpiv=0.05, n::Int=65536, u0=KERNEL_U0, u1=KERNEL_U1)
+    lnT = Vector{Float64}(undef, n)
+    for i in 1:n
+        k = exp(u0 + (u1 - u0) * (i - 1) / (n - 1))
+        T = (2π)^-1.5 * sqrt(2π^2 / k^3 * As * (k * h / kpiv)^(ns - 1)) * species_amplitude(lt, s, k, a0)
+        (isfinite(T) && T > 0) || error("kernel_table($s): non-positive kernel T = $T at k = $k h/Mpc (the log-interpolated table needs a sign-definite species)")
+        lnT[i] = log(T)
+    end
+    return (; u0=Float64(u0), du=(u1 - u0) / (n - 1), lt=lnT, n)
+end
+kernel_tables(lt, a0; names=SPECIES, kw...) = Dict(s => kernel_table(lt, s, a0; kw...) for s in names)
+
+"""
+    ratio_spectrum(a, b; dx, nbins = 20, kmin_cells = 4, kmax_frac = 0.5) -> (; k, ratio, cnt)
+
+Mode-matched estimate of the transfer ratio b(k)/a(k) of two fields made from the SAME noise: sum Re(B A*) / sum |A|^2 per |k| shell of the Hann-windowed cubes (k = 2 pi |n| / (N dx),
+shells log-spaced between `kmin_cells` fundamentals and `kmax_frac` x Nyquist).  `expect(k)` = the CLASS ratio: `expected` is its |A|^2-weighted average over each shell, the exact comparator of `ratio` (removes the shell-width bias where the ratio varies steeply within a bin).  Exact (up to the shell width of the ratio) for a periodic box, ~1 % for a nested patch interior.
+"""
+function ratio_spectrum(a::AbstractArray{<:Real,3}, b::AbstractArray{<:Real,3}; dx::Real, nbins::Int=20, kmin_cells::Real=4, kmax_frac::Real=0.5, expect=nothing)
+    n = size(a); size(b) == n || error("ratio_spectrum: size mismatch")
+    hann(m) = [sin(π * (i - 0.5) / m)^2 for i in 1:m]
+    w = hann(n[1]) .* reshape(hann(n[2]), 1, :) .* reshape(hann(n[3]), 1, 1, :)
+    A = rfft(Float64.(a) .* w); B = rfft(Float64.(b) .* w)
+    kf = 2π / (maximum(n) * dx); knyq = π / dx
+    edges = exp.(range(log(kmin_cells * kf), log(kmax_frac * knyq); length=nbins + 1))
+    num = zeros(nbins); den = zeros(nbins); cnt = zeros(Int, nbins); ksum = zeros(nbins); pred = zeros(nbins)
+    fx(i, N) = i - 1 > N ÷ 2 ? i - 1 - N : i - 1
+    for k3 in 1:n[3], k2 in 1:n[2], k1 in 1:size(A, 1)
+        kk = 2π / dx * sqrt((fx(k1, n[1]) / n[1])^2 + (fx(k2, n[2]) / n[2])^2 + (fx(k3, n[3]) / n[3])^2)
+        (kk >= edges[1] && kk < edges[end]) || continue
+        j = clamp(searchsortedlast(edges, kk), 1, nbins)
+        wgt = (k1 == 1 || (iseven(n[1]) && k1 == size(A, 1))) ? 1.0 : 2.0          # r2c half spectrum
+        num[j] += wgt * real(B[k1, k2, k3] * conj(A[k1, k2, k3])); den[j] += wgt * abs2(A[k1, k2, k3]); cnt[j] += 1; ksum[j] += wgt * kk
+        expect === nothing || (pred[j] += wgt * abs2(A[k1, k2, k3]) * expect(kk))
+    end
+
+    kc = [sqrt(edges[j] * edges[j+1]) for j in 1:nbins]
+    return (; k=kc, ratio=[den[j] > 0 ? num[j] / den[j] : NaN for j in 1:nbins], cnt, expected=[den[j] > 0 ? pred[j] / den[j] : NaN for j in 1:nbins])
+end
+
+# ---- cubic (4-point Lagrange) interpolation of a cell-centred field at fractional 1-based index coordinates ----------------------------------------------------------------
+@inline function _lag4(t)          # weights for the nodes -1, 0, 1, 2 at fractional position t in [0, 1)
+    return (-t * (t - 1) * (t - 2) / 6, (t + 1) * (t - 1) * (t - 2) / 2, -(t + 1) * t * (t - 2) / 2, (t + 1) * t * (t - 1) / 6)
+end
+"""
+    cubic_sample(A, x, y, z) -> Float64   (x, y, z: 1-based continuous indices, cell centres at the integers; 4-point Lagrange per axis, indices clamped to the array)
+`cubic_sample!(out, A, X, Y, Z)` threaded over the points.  Returns NaN outside [1, n] (the caller falls back to a coarser level).  Third-order accurate: the response at the
+cell Nyquist/2 is 0.92 (linear interpolation: 0.64), which is why it is used for the per-level gas fields instead of a trilinear sample.
+"""
+@inline function cubic_sample(A::AbstractArray{<:Real,3}, x::Real, y::Real, z::Real)
+    n1, n2, n3 = size(A)
+    (x >= 2 && y >= 2 && z >= 2 && x <= n1 - 1 && y <= n2 - 1 && z <= n3 - 1) || return NaN
+    i = floor(Int, x); j = floor(Int, y); k = floor(Int, z)
+    wx = _lag4(x - i); wy = _lag4(y - j); wz = _lag4(z - k)
+    s = 0.0
+    @inbounds for c in 1:4, b in 1:4
+        t = 0.0
+        for a in 1:4; t += wx[a] * A[i+a-2, j+b-2, k+c-2]; end
+        s += wy[b] * wz[c] * t
+    end
+    return s
+end
+function cubic_sample!(out::AbstractVector, A::AbstractArray{<:Real,3}, X, Y, Z)
+    Threads.@threads for p in eachindex(out)
+        @inbounds out[p] = cubic_sample(A, X[p], Y[p], Z[p])
+    end
+    return out
+end
+
+"""
+    sample_levels(levels, lamr0, l, q; dkey = :db, vkey = :vb) -> (D, V1, V2, V3)
+
+Per-level species gas fields: `levels[lamr0 + lv]` (lv = AMR level 0..) carries the crop of the MUSIC level lamr0 + lv with `first` (rel-target position of its first cell centre), `dx`,
+`n` and the arrays `levels[..][dkey]` (n^3), `levels[..][vkey]` (n^3 x 3).  `q` = 3 vectors of the Lagrangian positions rel. target.  Each point takes the finest level <= `l` whose crop
+holds it (4-point Lagrange); NaN where no level does.
+"""
+function sample_levels(levels, lamr0::Int, l::Int, q; dkey::Symbol=:db, vkey::Symbol=:vb)
+    n = length(q[1]); D = fill(NaN, n); V = [fill(NaN, n) for _ in 1:3]
+    for lv in l:-1:0
+        cr = levels[lamr0+lv]
+        fx = ntuple(a -> (q[a] .- cr.first[a]) ./ cr.dx .+ 1, 3)
+        dl = getproperty(cr, dkey); vl = getproperty(cr, vkey)
+        tD = cubic_sample!(zeros(n), dl, fx...); tV = [cubic_sample!(zeros(n), view(vl, :, :, :, a), fx...) for a in 1:3]
+        for p in 1:n
+            if isnan(D[p]) && isfinite(tD[p]); D[p] = tD[p]; for a in 1:3; V[a][p] = tV[a][p]; end; end
+        end
+    end
+    return D, V[1], V[2], V[3]
+end
+
+end # module Species

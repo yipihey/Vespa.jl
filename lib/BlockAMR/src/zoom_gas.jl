@@ -505,6 +505,73 @@ function set_level0_gas!(hier::AMRHierarchy; D, vx, vy, vz, e, sp1, sp2, sp3 = n
     return nothing
 end
 
+"""
+    set_level_gas!(hier, l, f; e) -> number of cells set
+
+Species-resolved gas ICs on a REFINED (or the base) level `l`: `f(X, Y, Z)` (vectors of the level-l cell centres in BOX FRACTIONS, i + 1/2 over the level period) returns
+`(D, vx, vy, vz, set)` (code density, code velocity, Bool mask); the cells with `set == true` of every live block get (D, D v, D e, D (e + v^2/2)) (specific internal energy `e`
+uniform: the IC has no temperature fluctuation), the others keep their decoded current state (the prolongation of the parent).  Ghosts are refilled; the species codes are untouched
+(uniform in the IC).  Level data are re-encoded with `encode_from_host!` (per-block scales recomputed).  Call ascending in `l`, then `restrict_level!` from the finest down so that the
+coarse cells below the refined region are the conservative means of the new fine values (see `set_species_gas!`).
+"""
+function set_level_gas!(hier::AMRHierarchy, l::Int, f::Function; e::Real)
+    lev = hier.levels[l+1]; N = hier.nbase; B = lev.B; ng = lev.ng; nd = lev.nd
+    P = Float64(N[1]) * 2.0^l
+    n = lev.cap * lev.stride
+    cur = (Array(lev.D), Array(lev.S1), Array(lev.S2), Array(lev.S3), Array(lev.Tau), Array(lev.Ge))
+    scl = (Array(lev.Dsc), Array(lev.Ssc), Array(lev.Ssc), Array(lev.Ssc), Array(lev.Esc), Array(lev.Gsc))
+    hout = ntuple(_ -> zeros(Float64, n), 6)
+    live = collect(lev.live); nb = length(live)
+    X = Vector{Float64}(undef, nb * B^3); Y = similar(X); Z = similar(X); ix = Vector{Int}(undef, nb * B^3)
+    q = 0
+    for s in live
+        m = lev.meta[s]; base = (Int(s) - 1) * lev.stride
+        for ck in 0:B-1, cj in 0:B-1, ci in 0:B-1
+            q += 1
+            X[q] = (Float64(m.origin[1]) + ci + 0.5) / P; Y[q] = (Float64(m.origin[2]) + cj + 0.5) / P; Z[q] = (Float64(m.origin[3]) + ck + 0.5) / P
+            ix[q] = base + ((ck + ng) * nd + (cj + ng)) * nd + (ci + ng) + 1
+        end
+    end
+    D, vx, vy, vz, set = f(X, Y, Z)
+    nset = 0; q = 0
+    for s in live
+        base = (Int(s) - 1) * lev.stride
+        for ck in 0:B-1, cj in 0:B-1, ci in 0:B-1
+            q += 1; idx = ix[q]
+            if set[q]
+                ρ = Float64(D[q]); nset += 1
+                hout[1][idx] = ρ; hout[2][idx] = ρ * vx[q]; hout[3][idx] = ρ * vy[q]; hout[4][idx] = ρ * vz[q]
+                hout[6][idx] = ρ * e; hout[5][idx] = ρ * (e + 0.5 * (vx[q]^2 + vy[q]^2 + vz[q]^2))
+            else
+                for fi in 1:6; hout[fi][idx] = Float64(cur[fi][idx]) * Float64(scl[fi][s]); end
+            end
+        end
+    end
+    encode_from_host!(lev, hout[1], hout[2], hout[3], hout[4], hout[5], hout[6])
+    fill_ghosts!(hier, l)
+    return nset
+end
+
+"""
+    set_species_gas!(hier, fs::Function; e, lmax = length(hier.levels) - 1) -> Vector{Int}
+
+`fs(l, X, Y, Z)` as `set_level_gas!`'s callback for level l; sets levels 1..lmax ascending, restricts them back (finest first) onto the parents, and re-derives the scales.
+Level 0 is set by the caller (`set_level0_gas!`; its cells under refined blocks are then replaced by the restriction).
+"""
+function set_species_gas!(hier::AMRHierarchy, fs::Function; e::Real, lmax::Int = length(hier.levels) - 1)
+    ns = Int[]
+    for l in 1:lmax
+        isempty(hier.levels[l+1].live) && (push!(ns, 0); continue)
+        push!(ns, set_level_gas!(hier, l, (X, Y, Z) -> fs(l, X, Y, Z); e))
+    end
+    for l in lmax:-1:1
+        isempty(hier.levels[l+1].live) && continue
+        restrict_level!(hier, l)
+    end
+    for l in 0:lmax; update_scales!(hier, l); end
+    return ns
+end
+
 "Level-0 composite (host) of a gas field: `:D`, `:S1`, `:S2`, `:S3`, `:Tau` as an N³ Float64 array (decoded, i + N(j + N k) order)."
 function level0_field(hier::AMRHierarchy, f::Symbol)
     N = hier.nbase[1]

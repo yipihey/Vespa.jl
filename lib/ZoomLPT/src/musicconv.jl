@@ -175,11 +175,13 @@ The density hierarchies (one per transfer function) from MUSIC's noise dump: `da
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
 `.done` file (MUSIC still running).  `noise = (l, np) -> Array{Float64,3}`: generate each level's noise instead of reading noise_LXX.bin (Panphasia GPU).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing)
+function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
+    # species set (docs/zoomlpt/reports/gas_smoke.md, species ICs): `tabs` = any number of kernel tables (u0, du, lt, n) (e.g. ZoomLPT.Species.kernel_table), all convolved with the SAME noise
+    # in one pass per level (one noise upload + one forward FFT, then one multiplier + inverse FFT + splice per table); default: the run's tf1/tf2.bin
     tfiles = tfs === nothing ? filter(f -> isfile(joinpath(dir, f)), ["tf1.bin", "tf2.bin"]) : tfs
-    tabs = [read_tf_table(joinpath(dir, f)) for f in tfiles]; nT = length(tabs)
+    tabs = tabs === nothing ? [read_tf_table(joinpath(dir, f)) for f in tfiles] : tabs; nT = length(tabs)
     w = KAWork(backend, T)
     dlt = [_dev(w, tb.lt) for tb in tabs]
     L = meta.boxlength; lmin = meta.levelmin; m = meta.margin

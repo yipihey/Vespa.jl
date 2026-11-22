@@ -3,7 +3,10 @@
 #   julia -t 8 --project=lib/ZoomLPT/scripts/p10 run_gas.jl <prep dir with run.toml> <outdir> [MAXSTEPS=0] [TAG=run]
 # env: GAS_NDYN(3) GAS_JEANS(16) GAS_JFLOOR(30: Jeans test only above this gas overdensity) GAS_T(Float32|Float16) GAS_ETA(0.05) GAS_DMAX(0.01) GAS_DMIN(2e-4) GAS_NREF(8)
 #      GAS_ZSTOP (stop at this z) GAS_NOCHEM, GAS_HD(1) GAS_NOJEANS, GAS_MAXWALL (s)
-using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates, FFTW
+#      GAS_IC = species (DEFAULT: species-resolved ICs from CLASS, scripts/species/species_ics.jl: CDM from dc/Gc, gas db/vb on EVERY refined level, v_bc emerges from theta_b - theta_c;
+#               GAS_SPEC = path of species.jls) | lpt (LEGACY: top-grid CLASS-ratio gas, + GAS_ICAMP=1 the constant CDM amplitude split) | uniform (legacy)
+#      GAS_FOLLOW=1 with species: control (b): CDM = the matter ICs, gas follows the matter field on every level (delta_b = delta_m, v_b = v_m; GAS_BOOST scales it)
+using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates, FFTW, Serialization
 import ChemistryKernels
 const BA = BlockAMR; const ZL = ZoomLPT; const CK = ChemistryKernels
 wd = ARGS[1]; outdir = ARGS[2]; maxsteps = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 0; TAG = length(ARGS) >= 4 ? ARGS[4] : "run"
@@ -38,7 +41,16 @@ pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, ever
 # IC AMPLITUDE (finding of the gas_smoke DM-lag diagnosis): the MUSIC ICs (tf_inside = CLASS delta_m) are the TOTAL-matter field; the two-fluid start needs
 #   delta_m = f_c delta_c + f_b delta_b = (f_c + f_b r) delta_c  =>  CDM displacement x 1/(f_c + f_b r_d), CDM velocity x 1/(f_c + f_b r_v)  (r = CLASS ratios, k = 100 h/Mpc).
 # GAS_ICAMP=1 applies it to the particles (GAS_ICAMP=0: the old, 8 % low total-matter start).
-ICAMP = get(ENV, "GAS_ICAMP", "0") == "1"
+ICMODE = get(ENV, "GAS_IC", "species"); OUTMODE = get(ENV, "GAS_OUTER", "lpt")
+FOLLOW = get(ENV, "GAS_FOLLOW", "0") == "1"
+SPEC = ICMODE == "species" ? deserialize(get(ENV, "GAS_SPEC", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L25/species.jls")) : nothing
+if SPEC !== nothing
+    SPEC.npart == size(ic.q, 2) || error("species file has $(SPEC.npart) particles, the prep $(size(ic.q, 2))")
+    FOLLOW || (global ic = merge(ic, (; xrel = SPEC.xrel_new, prel = SPEC.prel_new)))         # CDM from dc (displacement) and Gc (velocity) in correction form; control: the matter ICs
+    say(@sprintf("species ICs (%s): CDM %s; v_bc(species) = (%.4f %.4f %.4f) km/s |%.4f|; baryon displacement offset d_b = (%.3e %.3e %.3e) Mpc/h = %.3f R_L", get(ENV, "GAS_SPEC", "L25"), FOLLOW ? "= matter ICs (control)" : "from dc/Gc",
+                 SPEC.vbc..., norm(SPEC.vbc), SPEC.db_shift..., norm(SPEC.db_shift) / RL))
+end
+ICAMP = ICMODE == "lpt" && get(ENV, "GAS_ICAMP", "0") == "1"           # LEGACY (constant-factor CDM amplitude split), only with the legacy top-grid gas IC
 if ICAMP
     _cz = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
     _ct = ZL.TwoFluid.read_class_tables("/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class", _cz); _iz = argmin(abs.(_cz .- (1 / a0 - 1)))
@@ -71,7 +83,7 @@ th = let tab_ = [parse.(Float64, split(l)) for l in eachline("/zpool/nvme/data/t
 interp_z(z, y) = (j = clamp(searchsortedlast(-th.z, -z), 1, length(th.z) - 1); t = (z - th.z[j]) / (th.z[j+1] - th.z[j]); y[j] * (1 - t) + y[j+1] * t)
 T_cls(z) = interp_z(z, th.Tb); xe_cls(z) = interp_z(z, th.xe)
 zs0 = 1 / a0 - 1; xe0 = xe_cls(zs0); T0 = haskey(ENV, "GAS_T0") ? parse(Float64, ENV["GAS_T0"]) : T_cls(zs0); fh = BA.gas_fh(gc)
-VBC0 = parse(Float64, get(ENV, "GAS_VBC", "1")) .* (4.665668, -0.853763, -7.884628)                      # km/s at z = 200: members mean, docs/zoomlpt/reports/vbc_target.md (the P7b level-20 two-fluid field)
+VBC0 = parse(Float64, get(ENV, "GAS_VBC", "1")) .* (SPEC === nothing ? (4.665668, -0.853763, -7.884628) : Tuple(SPEC.vbc))                      # km/s at z = 200: members mean, docs/zoomlpt/reports/vbc_target.md (the P7b level-20 two-fluid field)
 vbc_fun = a -> ntuple(d -> VBC0[d] * a0 / a, 3)               # linear decay v ∝ 1/a (Compton drag toward the photon frame OFF: Γ/H ≈ 0.1 -> 0.01 over z = 200 -> 100; no photon-velocity table for this target)
 u0 = BA.gas_units(gc, a0)
 e0 = BA.gas_e_of_T(gc, T0, xe0) / u0.v^2
@@ -82,12 +94,41 @@ vb0 = BA.gas_code_velocity(gc, a0, vbc_fun(a0))
 # gas IC.  GAS_IC=lpt (default): delta_b and v_b on the top grid from the SAME element fields as the CDM (particles + zone-S shell) through the CLASS transfer ratios at z = 200:
 #   delta_b = delta_c + F^-1[(d_b/d_cdm - 1) delta_c],  v_b = F^-1[(t_b/t_cdm) v_c]  (+ the uniform v_bc stream); beyond the buffer radius the LPT outer state (item 2).
 # GAS_IC=uniform: the old start (delta_b = 0, v_pec = 0, v_bc stream only).
-ICMODE = get(ENV, "GAS_IC", "lpt"); OUTMODE = get(ENV, "GAS_OUTER", "lpt")
 chemkw = get(ENV, "GAS_NOCHEM", "0") == "1" ? nothing : (;)
 gs = GasZoom(; gc, hier, hz, outside = outs, vbc = vbc_fun, vtarget = a -> (0.0, 0.0, 0.0), a0, dlnamax = DMAX, drag = false, chem = chemkw)
 set_gas_bc!(hier; rho = fb, v = vb0, e = e0, sp = sp0)
 Dg = fill(fb, N^3); VX = fill(vb0[1], N^3); VY = fill(vb0[2], N^3); VZ = fill(vb0[3], N^3)
 icinfo = nothing
+species_fs = nothing
+if ICMODE == "species"
+    # species-resolved gas: delta_b and v_b from the per-level CLASS fields (crops of the MUSIC level lattices = the AMR levels 0..lstat), cubic interpolation at the Lagrangian position
+    # q = x_rel - d_b (x_rel: Eulerian, relative to the CDM frame; d_b the baryon-CDM displacement offset), falling back to the coarser level outside a crop.  No top-grid ratio filtering.
+    cb0 = collect(BA._expansion_cb(hz)); vfac = BA.gas_code_velocity(gc, a0, (1.0, 0.0, 0.0))[1]
+    sVBC = parse(Float64, get(ENV, "GAS_VBC", "1")); boost = parse(Float64, get(ENV, "GAS_BOOST", "1")); SPEC.lamr0 + lstat <= SPEC.lmax || error("species file lacks levels")
+    rin_ = (R_T / L) - 3 * dx0
+    function species_eval(l, X, Y, Z)
+        n = length(X)
+        xr = ((X .- cb0[1]) .* L, (Y .- cb0[2]) .* L, (Z .- cb0[3]) .* L)
+        q = FOLLOW ? xr : ntuple(a -> xr[a] .- sVBC .* SPEC.db_shift[a], 3)
+        D, V1, V2, V3 = ZL.Species.sample_levels(SPEC.levels, SPEC.lamr0, min(l, lstat), q; dkey = FOLLOW ? :dm : :db, vkey = FOLLOW ? :vm : :vb); V = [V1, V2, V3]
+        ok = isfinite.(D) .& (sqrt.((X .- 0.5) .^ 2 .+ (Y .- 0.5) .^ 2 .+ (Z .- 0.5) .^ 2) .< rin_)
+        vbcu = FOLLOW ? (0.0, 0.0, 0.0) : ntuple(a -> (1 - sVBC) * SPEC.vbc[a], 3)          # GAS_VBC scales the uniform stream (the fluctuating part is physics)
+        return (fb .* (1 .+ boost .* ifelse.(ok, D, 0.0)), [vfac .* boost .* ifelse.(ok, V[a], 0.0) .- vfac .* vbcu[a] .* (FOLLOW ? 0 : 1) .* ok for a in 1:3]..., ok)
+    end
+    species_fs = species_eval
+    set_gas_outer_lpt!(gs, fb); st0 = BA.gas_outer_lpt_fields!(gs, a0)
+    xs = [(i - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]; ys = [(j - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]; zs = [(k - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]
+    D0_, vx0_, vy0_, vz0_, ok0 = species_eval(0, vec(xs), vec(ys), vec(zs))
+    Dt0 = Float64.(BA.to_host(st0.Dt))
+    Dg = ifelse.(ok0, D0_, Dt0)
+    for (V_, d, v0) in ((VX, 1, vx0_), (VY, 2, vy0_), (VZ, 3, vz0_))
+        stc = Float64.(BA.to_host((st0.S1, st0.S2, st0.S3)[d])); V_ .= ifelse.(ok0, v0, stc ./ Dt0)
+    end
+    OUTMODE == "lpt" || set_gas_outer_lpt!(gs, nothing)
+    dd_ = D0_[ok0] ./ fb .- 1
+    say(@sprintf("IC (GAS_IC=species%s): level 0, %d interior cells: rms delta_b = %.4e, mean %.2e; rms v_rel = %.4f km/s (code vfac %.4e)", FOLLOW ? ", FOLLOW (control)" : "", count(ok0), std(dd_), mean(dd_),
+                 sqrt(mean(abs2, vx0_[ok0] ./ vfac)), vfac))
+end
 if ICMODE == "lpt"
     TFm = ZL.TwoFluid; CLASSDIR = "/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class"; CZ = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
     ctab = TFm.read_class_tables(CLASSDIR, CZ); izc = argmin(abs.(CZ .- zs0)); abs(CZ[izc] - zs0) < 0.5 || error("GAS_IC=lpt: no CLASS table at z = $zs0")
@@ -119,6 +160,19 @@ if ICMODE == "lpt"
 end
 set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 = fill(sp0[1], N^3), sp2 = fill(sp0[2], N^3), sp3 = USEHD ? fill(sp0[3], N^3) : nothing)
 lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+if species_fs !== nothing
+    nset = BA.set_species_gas!(hier, species_fs; e = e0, lmax = min(lstat, length(hier.levels) - 1))
+    say("species gas set on levels 1..: cells ", join(nset, "/"), " (live blocks ", join((length(l.live) for l in hier.levels), "/"), ")")
+    for l in 1:min(lstat, length(hier.levels) - 1)
+        lev = hier.levels[l+1]; isempty(lev.live) && continue
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); xg = Float64[]
+        for sl in Array(lev.live), k in 0:lev.B-1, j in 0:lev.B-1, i in 0:lev.B-1
+            idx = (Int(sl) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1; cm_[idx] != 0x00 && continue
+            push!(xg, Float64(Dh[idx]) * Float64(Dsc_[sl]) / fb - 1)
+        end
+        length(xg) > 10 && say(@sprintf("   level %d leaf cells %d: gas delta_b mean %.3e rms %.4e min %.3e max %.3e", l, length(xg), mean(xg), std(xg), minimum(xg), maximum(xg)))
+    end
+end
 for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()
 # ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------

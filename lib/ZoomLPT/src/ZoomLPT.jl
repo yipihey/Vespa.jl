@@ -44,6 +44,7 @@ include("deepdisp.jl")
 include("peakpatch.jl")
 # P7b (ADR-0008): two-fluid deep ICs with location-dependent baryon-CDM streaming
 include("twofluid.jl")
+include("species.jl")
 # P5 (ADR-0008): end-to-end deep-zoom driver core
 include("deepzoom.jl")
 include("icplan.jl")
