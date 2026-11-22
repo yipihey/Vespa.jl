@@ -252,6 +252,9 @@ function gas_reset_outer!(hier::AMRHierarchy, rfrac::Real)
 end
 const _GASRESET = IdDict{Any,Float64}()
 "Enable the outer buffer for a `GasZoom`: gas beyond `rfrac` (box fraction) is reset to the outside state at the end of every step.  `nothing`/0 disables."
+# Reference mode (GAS_REF): pin the gas of EVERY level to the uniform outside state (density f_b, bulk velocity of the outside stream) at the end of each step = a smooth, non-clustering baryon background that gravitates only as the mean.  `nothing` disables.
+const _GASPIN = IdDict{Any,Any}()
+set_gas_pinned!(gs, on::Bool) = (on ? (_GASPIN[gs] = nothing) : delete!(_GASPIN, gs); gs)
 set_gas_reset!(gs, rfrac) = (rfrac === nothing || rfrac <= 0 ? delete!(_GASRESET, gs) : (_GASRESET[gs] = Float64(rfrac)); gs)
 
 # ── outer gas that follows the table's LPT field ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -854,6 +857,14 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         push!(gs.log, (a = a_next, z = 1 / a_next - 1, q = q, gamma_over_H = gas_drag_over_H(gc, am, xem), dtau = dτ))
     end
     gs.a = a_next; gs.nstep += 1
+    if haskey(_GASPIN, gs)
+        install_bc!(gs, a_next, a_next); N0 = hier.nbase[1]; bcv = Array(hier.levels[1].tabs[:gasbc].v)
+        if _GASPIN[gs] === nothing
+            z = () -> device_zeros(hier.be, Float32, (N0^3,)); Dt = z(); Dt .= Float32(bcv[1]); _GASPIN[gs] = (Dt, z(), z(), z())
+        end
+        Dt, S1, S2, S3 = _GASPIN[gs]; S1 .= Float32(bcv[1] * bcv[2]); S2 .= Float32(bcv[1] * bcv[3]); S3 .= Float32(bcv[1] * bcv[4])
+        gas_reset_field!(hier, 1e-6, Dt, S1, S2, S3)
+    end
     rr = get(_GASRESET, gs, 0.0)
     if rr > 0                                            # outer buffer: state at the END of the step (outside track already advanced to a_next)
         install_bc!(gs, a_next, a_next)

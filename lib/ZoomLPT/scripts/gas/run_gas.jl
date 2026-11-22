@@ -43,6 +43,7 @@ pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, ever
 # GAS_ICAMP=1 applies it to the particles (GAS_ICAMP=0: the old, 8 % low total-matter start).
 ICMODE = get(ENV, "GAS_IC", "species"); OUTMODE = get(ENV, "GAS_OUTER", "lpt")
 FOLLOW = get(ENV, "GAS_FOLLOW", "0") == "1"
+REF = get(ENV, "GAS_REF", "0") == "1"      # reference: CDM from the species ICs (mass f_c), baryons a uniform, pinned (non-clustering) background; needs GAS_VBC=0
 SPEC = ICMODE == "species" ? deserialize(get(ENV, "GAS_SPEC", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L25/species.jls")) : nothing
 if SPEC !== nothing
     SPEC.npart == size(ic.q, 2) || error("species file has $(SPEC.npart) particles, the prep $(size(ic.q, 2))")
@@ -116,7 +117,7 @@ if ICMODE == "species"
         vbcu = FOLLOW ? (0.0, 0.0, 0.0) : ntuple(a -> (1 - sVBC) * SPEC.vbc[a], 3)          # GAS_VBC scales the uniform stream (the fluctuating part is physics)
         return (fb .* (1 .+ boost .* ifelse.(ok, D, 0.0)), [vfac .* boost .* ifelse.(ok, V[a], 0.0) .- vfac .* vbcu[a] .* (FOLLOW ? 0 : 1) .* ok for a in 1:3]..., ok)
     end
-    species_fs = species_eval
+    species_fs = REF ? nothing : species_eval
     set_gas_outer_lpt!(gs, fb); st0 = BA.gas_outer_lpt_fields!(gs, a0)
     xs = [(i - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]; ys = [(j - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]; zs = [(k - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]
     D0_, vx0_, vy0_, vz0_, ok0 = species_eval(0, vec(xs), vec(ys), vec(zs))
@@ -125,6 +126,7 @@ if ICMODE == "species"
     for (V_, d, v0) in ((VX, 1, vx0_), (VY, 2, vy0_), (VZ, 3, vz0_))
         stc = Float64.(BA.to_host((st0.S1, st0.S2, st0.S3)[d])); V_ .= ifelse.(ok0, v0, stc ./ Dt0)
     end
+    if REF; Dg .= fb; for (V_, d) in ((VX, 1), (VY, 2), (VZ, 3)); V_ .= vb0[d]; end; set_gas_outer_lpt!(gs, nothing); end     # reference: uniform gas (velocity = stream)
     OUTMODE == "lpt" || set_gas_outer_lpt!(gs, nothing)
     dd_ = D0_[ok0] ./ fb .- 1
     say(@sprintf("IC (GAS_IC=species%s): level 0, %d interior cells: rms delta_b = %.4e, mean %.2e; rms v_rel = %.4f km/s (code vfac %.4e)", FOLLOW ? ", FOLLOW (control)" : "", count(ok0), std(dd_), mean(dd_),
@@ -194,6 +196,7 @@ let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hie
     end
     say(@sprintf("   topgrid source rhoext after hole+gas bg (r < R_T/2): mean %.3e, rms %.4f ; Phi_ext table frame |g_f| = %.4e (table built from total matter, outside r > R_T: shell weight 1)", mean(rhoext[m]), std(rhoext[m]), norm(collect(BA._frame(hz.spec, a0)[4]))))
 end
+REF && BA.set_gas_pinned!(gs, true)
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
@@ -219,6 +222,23 @@ function core_conc(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of
         end
     end
     return (; Mg_over_fb = Mg / fb, Mdm_over_fc = Mdm, conc = Mg / fb / Mdm)
+end
+function gas_profile(hier, hz, st, facs)    # gas mass and DM mass inside fac*r10 of the DM core centre (each / mean fraction), and the gas centroid offset (gas-weighted, within the largest radius) from the DM core centre [r10 units, and R_L]
+    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev])); c = st.c; rmax = maximum(facs) * st.r10 / L
+    mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l+1]; isempty(lev.live) && continue
+        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+        hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
+        for sl in Array(lev.live), k in 0:B-1, j in 0:B-1, i in 0:B-1
+            idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
+            x = (gi0[3*(Int(sl)-1)+1] + gfr[3*(Int(sl)-1)+1] + (i + 0.5) * hl) / N; y = (gi0[3*(Int(sl)-1)+2] + gfr[3*(Int(sl)-1)+2] + (j + 0.5) * hl) / N; z = (gi0[3*(Int(sl)-1)+3] + gfr[3*(Int(sl)-1)+3] + (k + 0.5) * hl) / N
+            r2 = (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2; r2 < rmax^2 || continue; m = Float64(D[idx]) * Float64(Dsc[sl]) * vol
+            for (n_, f) in enumerate(facs); r2 < (f * st.r10 / L)^2 && (mg[n_] += m / fb); end
+            wsum += m; cen .+= m .* (x - c[1], y - c[2], z - c[3])
+        end
+    end
+    return (; facs, gas = mg, dm = mdm, off = wsum > 0 ? norm(cen ./ wsum) * L / st.r10 : NaN, offR = wsum > 0 ? norm(cen ./ wsum) * L / RL : NaN, offvec = wsum > 0 ? (cen ./ wsum) .* L ./ RL : zeros(3))
 end
 dlna_dm(a, st) = clamp(ETA * E(a) / sqrt(1.5 * Ωm * a^-3 * max(1.0, st.ρ10)), DMIN, DMAX)
 function gas_diag(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
@@ -297,6 +317,7 @@ try
             say(@sprintf("step %d z=%.3f dlna=%.4f %.2fs/step | dM=%.2e dP/P0=(%.2e,%.2e,%.2e) vs expect | Eth %.4e Ek %.4e | T_out %.2f (CLASS %.2f) xe %.3e (%.3e) | vbc %.3f (%.3f) | blocks %d Lmax %d ρmax/ρ̄ %.3e xH2(ρmax) %.2e",
                          step, z, dl, dt, bud.M / bud0.M - 1, ((bud.P[d] - bud0.P[d]) / abs(bud0.P[d]) for d in 1:3)..., bud.Eth, bud.Ek, Tout, T_cls(z), BA.gas_xe(gc, outs), xe_cls(z), norm(vcur), norm(VBC0) * a0 / a, sum(r.nblk for r in rows), Lf, rows[rm].ρmax, rows[rm].h2_ρmax))
             let cc = core_conc(hier, hz, st); say(@sprintf("   CORE CONC (r < 1 r10): gas mass/f_b = %.4e, DM mass/f_c = %.4e, ratio gas/DM = %.4f (1 = gas traces the DM)", cc.Mg_over_fb, cc.Mdm_over_fc, cc.conc)); end
+            let gp = gas_profile(hier, hz, st, (1.0, 2.0, 4.0, 8.0)); say(@sprintf("   PROFILE gas/DM(<f r10) f=1,2,4,8: %s | gas centroid (within 8 r10, gas-weighted) offset from DM centre = %.2f r10 = %.3f R_L, vec[R_L] (%.3f %.3f %.3f)", join((@sprintf("%.3f", gp.gas[i] / gp.dm[i]) for i in 1:4), " "), gp.off, gp.offR, gp.offvec...)); end
             say(@sprintf("   DM core: rho10 = %.4e r10 = %.4e (P16 run B: rho10 1.64e2 z=22.5, 3.38e2 z=21.05, 3.757e2 z=20.0); min lambda_J/dx per level (cells > floor): %s", st.ρ10, st.r10, join((@sprintf("L%d:%.1f", r.l, r.lj_min) for r in rows if isfinite(r.lj_min)), " ")))
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))
             let (sd, mn) = gas_dstd(hier); isdefined(@__MODULE__, :dstd0) || (global dstd0 = sd); say(@sprintf("   gas delta_b (r < R_T/2, level 0): rms %.4e (x%.3f since a0; linear D(a)/D(a0) = %.3f; CDM-like), mean %.2e", sd, sd / dstd0, ZL.lt_D(LT, a) / ZL.lt_D(LT, a0), mn)); end
