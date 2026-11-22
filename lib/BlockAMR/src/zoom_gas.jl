@@ -770,7 +770,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         particles_drift!(hier, hz.parts, gc.drift(a, a_next))
     end
     advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
-    outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(gs.chem, :itcap, 5000), dtfrac = get(gs.chem, :dtfrac, 0.1))
+    outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(something(gs.chem, (;)), :itcap, 5000), dtfrac = get(something(gs.chem, (;)), :dtfrac, 0.1))
     if hz !== nothing
         hybrid_compute_accel!(hz, a_next)
         gas_gravity_kick!(hier, kf2)

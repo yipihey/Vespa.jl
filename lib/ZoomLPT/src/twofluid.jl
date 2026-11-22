@@ -11,7 +11,7 @@ module TwoFluid
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
 using ..DeepDisp: DLevel, DRes, solve_deep
 export CLIGHT_KMS, ClassTables, read_class_tables, load_species_levels, species_psi, ball_mean, abs_value,
-       linear_velocity_history, cic_ratio_grid, fd4_div, tf_ratio_filter, gas_ics_fields, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
+       linear_velocity_history, cic_ratio_grid, cdm_split_amplitudes, fd4_div, tf_ratio_filter, gas_ics_fields, TwoFluidICs, build_twofluid_ics, vgamma_of_a, drag_target_of_a, Tcmb_at, write_twofluid_h5, read_class_thermo
 
 const CLIGHT_KMS = 299792.458
 const RHO_CRIT_H2 = 2.77536627e11              # Msun / Mpc^3 / h^2  (= (Msun/h)/(Mpc/h)^3)
@@ -211,6 +211,20 @@ function tf_ratio_filter(f::AbstractArray{<:Real,3}, L, k::AbstractVector, R::Ab
         F[ii, jj, kk] *= R[j] * (1 - t) + R[j+1] * t
     end
     return irfft(F, N)
+end
+
+"""
+    cdm_split_amplitudes(tab, iz, fc, fb; k = 100.0) -> (ad, av)
+
+Factors by which a TOTAL-matter (CLASS δ_m) particle displacement / velocity field must be multiplied to give the CDM-only field of a two-fluid start:
+δ_m = f_c δ_c + f_b δ_b = (f_c + f_b R_δ) δ_c  =>  ad = 1/(f_c + f_b R_δ), av = 1/(f_c + f_b R_θ) with the CLASS ratios R_δ = d_b/d_cdm, R_θ = t_b/t_cdm at wavenumber `k` [h/Mpc]
+and table row `iz`.  (Without it the total matter starts ~8 % low at z = 200 and the DM halo lags the DM-only run.)
+"""
+function cdm_split_amplitudes(tab::ClassTables, iz::Int, fc::Real, fb::Real; k::Real = 100.0)
+    lk = log.(tab.k); x = clamp(log(k), lk[1], lk[end]); j = clamp(searchsortedlast(lk, x), 1, length(lk) - 1); t = (x - lk[j]) / (lk[j+1] - lk[j])
+    itp(v) = v[j] * (1 - t) + v[j+1] * t
+    Rd = itp(tab.db[iz, :] ./ tab.dc[iz, :]); Rt = itp(tab.tb[iz, :] ./ tab.tc[iz, :])
+    return 1 / (fc + fb * Rd), 1 / (fc + fb * Rt)
 end
 
 """

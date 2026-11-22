@@ -15,13 +15,14 @@ ETA = parse(Float64, get(ENV, "GAS_ETA", "0.05")); DMAX = parse(Float64, get(ENV
 TT = get(ENV, "GAS_T", "Float32") == "Float16" ? Float16 : Float32; TT === Float16 && get(ENV, "GAS_F16_OK", "0") != "1" && error("GAS_T=Float16: the two-fluid gas is f32 by rule (f16 diverged at the first collapsing cell, report 'f16'); set GAS_F16_OK=1 to override")
  USEHD = get(ENV, "GAS_HD", "1") == "1"; NSP = USEHD ? 3 : 2
 ZSTOP = parse(Float64, get(ENV, "GAS_ZSTOP", "0")); MAXWALL = parse(Float64, get(ENV, "GAS_MAXWALL", "1e9")); BBLK = parse(Int, get(ENV, "GAS_B", "16")); NGG = parse(Int, get(ENV, "GAS_NG", "3")); NBUF = 2
-ENV["BAM_TCMB_FLOOR"] = "1"
+ENV["BAM_TCMB_FLOOR"] = get(ENV, "GAS_TCMBFLOOR", "1")
 cfg = TOML.parsefile(joinpath(wd, "run.toml")); be = BA.backend(:cuda)
 get(ENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)      # unified-memory pools (host RAM backs what does not fit on the card)
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]
 LT = ZL.LawTime(tab.growth); bgc = LT.bg; Ωb = bgc.Ωb; Ωc_ = bgc.Ωc; fc = Ωc_ / (Ωb + Ωc_); fb = 1 - fc
+haskey(ENV, "GAS_FB") && (fb = parse(Float64, ENV["GAS_FB"]); fc = 1 - fb)      # control (c): ~0 gas mass, DM carries the matter (run-B-like)
 a0 = cfg["a_start"]; a_end = cfg["a_end"]; hlittle = hasproperty(tab, :h) ? tab.h : 0.6766
 mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier); d_tier = tier_h5.d
 lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + NDYN
@@ -34,6 +35,17 @@ pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, ever
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(ENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
                             jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb)
+# IC AMPLITUDE (finding of the gas_smoke DM-lag diagnosis): the MUSIC ICs (tf_inside = CLASS delta_m) are the TOTAL-matter field; the two-fluid start needs
+#   delta_m = f_c delta_c + f_b delta_b = (f_c + f_b r) delta_c  =>  CDM displacement x 1/(f_c + f_b r_d), CDM velocity x 1/(f_c + f_b r_v)  (r = CLASS ratios, k = 100 h/Mpc).
+# GAS_ICAMP=1 applies it to the particles (GAS_ICAMP=0: the old, 8 % low total-matter start).
+ICAMP = get(ENV, "GAS_ICAMP", "0") == "1"
+if ICAMP
+    _cz = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
+    _ct = ZL.TwoFluid.read_class_tables("/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class", _cz); _iz = argmin(abs.(_cz .- (1 / a0 - 1)))
+    global ad, av = ZL.TwoFluid.cdm_split_amplitudes(_ct, _iz, fc, fb)
+    ic = merge(ic, (; xrel = ic.q .+ ad .* (ic.xrel .- ic.q), prel = av .* ic.prel))
+    say(@sprintf("GAS_ICAMP: CDM displacement x %.5f , velocity x %.5f", ad, av))
+end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = 4,
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true)
@@ -58,8 +70,8 @@ th = let tab_ = [parse.(Float64, split(l)) for l in eachline("/zpool/nvme/data/t
     o = sortperm([r[1] for r in tab_]; rev = true); (z = [tab_[i][1] for i in o], xe = [tab_[i][3] for i in o], Tb = [tab_[i][7] for i in o]) end
 interp_z(z, y) = (j = clamp(searchsortedlast(-th.z, -z), 1, length(th.z) - 1); t = (z - th.z[j]) / (th.z[j+1] - th.z[j]); y[j] * (1 - t) + y[j+1] * t)
 T_cls(z) = interp_z(z, th.Tb); xe_cls(z) = interp_z(z, th.xe)
-zs0 = 1 / a0 - 1; xe0 = xe_cls(zs0); T0 = T_cls(zs0); fh = BA.gas_fh(gc)
-VBC0 = (4.665668, -0.853763, -7.884628)                      # km/s at z = 200: members mean, docs/zoomlpt/reports/vbc_target.md (the P7b level-20 two-fluid field)
+zs0 = 1 / a0 - 1; xe0 = xe_cls(zs0); T0 = haskey(ENV, "GAS_T0") ? parse(Float64, ENV["GAS_T0"]) : T_cls(zs0); fh = BA.gas_fh(gc)
+VBC0 = parse(Float64, get(ENV, "GAS_VBC", "1")) .* (4.665668, -0.853763, -7.884628)                      # km/s at z = 200: members mean, docs/zoomlpt/reports/vbc_target.md (the P7b level-20 two-fluid field)
 vbc_fun = a -> ntuple(d -> VBC0[d] * a0 / a, 3)               # linear decay v ∝ 1/a (Compton drag toward the photon frame OFF: Γ/H ≈ 0.1 -> 0.01 over z = 200 -> 100; no photon-velocity table for this target)
 u0 = BA.gas_units(gc, a0)
 e0 = BA.gas_e_of_T(gc, T0, xe0) / u0.v^2
@@ -85,6 +97,7 @@ if ICMODE == "lpt"
     offs = [dq0[c] + cb0[c] * L for c in 1:3]
     u_all = hcat(ic.xrel ./ L .+ cb0, (qs .+ ss .+ offs) ./ L); s_all = hcat(ic.xrel .- ic.q, ss); p_all = hcat(ic.prel, psh); w_all = vcat(ic.V, Float64.(Array(sh.vw)))
     gf = TFm.gas_ics_fields(u_all, s_all, p_all, w_all, N, L, ctab, izc)
+    ICMODE == "lpt" && get(ENV, "GAS_FOLLOW", "0") == "1" && (gf = merge(gf, (; δb = gf.δc, vb = gf.vc)))      # control (b): baryons start on the CDM (delta_b = delta_c, v_b = v_c)
     # inside the buffer radius: IC grid; beyond it: the LPT outer target (same as the per-step buffer)
     set_gas_outer_lpt!(gs, fb); st0 = BA.gas_outer_lpt_fields!(gs, a0)
     rin = (R_T / L) - 3 * dx0                                   # box fractions
@@ -108,6 +121,24 @@ set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 
 lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
 for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()
+# ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------
+let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
+    m = rin_mask_early = vec([sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) < 0.5 * R_T / L for i in 1:N, j in 1:N, k in 1:N])
+    dm = rho_dm[m]; gg_ = gasD[m]; tot = dm .+ gg_; dmB = dm ./ fc
+    say(@sprintf("BOOKKEEPING step 0 (r < R_T/2, %d cells): mean rho_dm = %.5f (f_c = %.5f), mean gas = %.5f (f_b = %.5f), mean total = %.5f; run-B-equivalent DM deposit (rho_dm/f_c) mean %.5f", count(m), mean(dm), fc, mean(gg_), fb, mean(tot), mean(dmB)))
+    say(@sprintf("   rms of cell-to-cell deposit: total %.4f, B-equivalent %.4f (noisy; 2LPT-free ICs); corr(total, B-equiv) = %.5f; whole-box sums: dm %.6e gas %.6e (expect %.6e = f_c*sum rho_dm_B ...)", std(tot), std(dmB), cor(tot, dmB), sum(rho_dm), sum(gasD), sum(rho_dm) + sum(gasD)))
+    for l in 1:min(lstat, length(hier.levels) - 1)      # per-level gas vs DM density in the leaf cells (does the gas IC carry the sub-top-grid structure of the particles?)
+        lev = hier.levels[l+1]; isempty(lev.live) && continue; isempty(lev.dm) && continue
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); dmh = Array(lev.dm); B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd
+        xg = Float64[]; xd = Float64[]
+        for sl in Array(lev.live), k in 0:B_-1, j in 0:B_-1, i in 0:B_-1
+            idx = (Int(sl) - 1) * lev.stride + ((k + ng_) * nd_ + (j + ng_)) * nd_ + (i + ng_) + 1; cm_[idx] != 0x00 && continue
+            push!(xg, Float64(Dh[idx]) * Float64(Dsc_[sl])); push!(xd, Float64(dmh[idx]))
+        end
+        length(xg) > 10 && say(@sprintf("   LEVEL-%d leaf cells (%d): gas mean %.4f rms/mean %.4f | DM mean %.4f rms/mean %.4f | corr %.4f  (the DM structure the gas does NOT carry => sub-top-grid IC deficit)", l, length(xg), mean(xg), std(xg) / mean(xg), mean(xd), std(xd) / mean(xd), cor(xg, xd)))
+    end
+    say(@sprintf("   topgrid source rhoext after hole+gas bg (r < R_T/2): mean %.3e, rms %.4f ; Phi_ext table frame |g_f| = %.4e (table built from total matter, outside r > R_T: shell weight 1)", mean(rhoext[m]), std(rhoext[m]), norm(collect(BA._frame(hz.spec, a0)[4]))))
+end
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
@@ -116,6 +147,23 @@ function core_state(hz)
     cx, cy, cz = median(px), median(py), median(pz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     r10 = r[max(2, length(r) ÷ 10)]; return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
+end
+function core_conc(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
+    rs = fac * st.r10 / L; c = st.c; P = hz.parts
+    px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
+    Mdm = sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
+    Mg = 0.0
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l+1]; isempty(lev.live) && continue
+        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+        hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
+        for (n, sl) in enumerate(Array(lev.live)), k in 0:B-1, j in 0:B-1, i in 0:B-1
+            idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
+            x = (gi0[3*(Int(sl)-1)+1] + gfr[3*(Int(sl)-1)+1] + (i + 0.5) * hl) / N; y = (gi0[3*(Int(sl)-1)+2] + gfr[3*(Int(sl)-1)+2] + (j + 0.5) * hl) / N; z = (gi0[3*(Int(sl)-1)+3] + gfr[3*(Int(sl)-1)+3] + (k + 0.5) * hl) / N
+            (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2 < rs^2 && (Mg += Float64(D[idx]) * Float64(Dsc[sl]) * vol)
+        end
+    end
+    return (; Mg_over_fb = Mg / fb, Mdm_over_fc = Mdm, conc = Mg / fb / Mdm)
 end
 dlna_dm(a, st) = clamp(ETA * E(a) / sqrt(1.5 * Ωm * a^-3 * max(1.0, st.ρ10)), DMIN, DMAX)
 function gas_diag(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
@@ -193,6 +241,7 @@ try
             for r in rows; @printf(iod, "%d,%.3f,%d,%.4f,%d,%d,%.4e,%.2f,%.4e,%.4e,%.4e,%.4e,%.2f,%.2f\n", step, z, r.l, r.dx * L * 1000, r.nblk, r.nleaf, r.ρmax, r.T_ρmax, r.h2_ρmax, r.xe_ρmax, r.h2_w, r.hd_w, r.T_w, r.lj_min); end; flush(iod)
             say(@sprintf("step %d z=%.3f dlna=%.4f %.2fs/step | dM=%.2e dP/P0=(%.2e,%.2e,%.2e) vs expect | Eth %.4e Ek %.4e | T_out %.2f (CLASS %.2f) xe %.3e (%.3e) | vbc %.3f (%.3f) | blocks %d Lmax %d ρmax/ρ̄ %.3e xH2(ρmax) %.2e",
                          step, z, dl, dt, bud.M / bud0.M - 1, ((bud.P[d] - bud0.P[d]) / abs(bud0.P[d]) for d in 1:3)..., bud.Eth, bud.Ek, Tout, T_cls(z), BA.gas_xe(gc, outs), xe_cls(z), norm(vcur), norm(VBC0) * a0 / a, sum(r.nblk for r in rows), Lf, rows[rm].ρmax, rows[rm].h2_ρmax))
+            let cc = core_conc(hier, hz, st); say(@sprintf("   CORE CONC (r < 1 r10): gas mass/f_b = %.4e, DM mass/f_c = %.4e, ratio gas/DM = %.4f (1 = gas traces the DM)", cc.Mg_over_fb, cc.Mdm_over_fc, cc.conc)); end
             say(@sprintf("   DM core: rho10 = %.4e r10 = %.4e (P16 run B: rho10 1.64e2 z=22.5, 3.38e2 z=21.05, 3.757e2 z=20.0); min lambda_J/dx per level (cells > floor): %s", st.ρ10, st.r10, join((@sprintf("L%d:%.1f", r.l, r.lj_min) for r in rows if isfinite(r.lj_min)), " ")))
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))
             let (sd, mn) = gas_dstd(hier); isdefined(@__MODULE__, :dstd0) || (global dstd0 = sd); say(@sprintf("   gas delta_b (r < R_T/2, level 0): rms %.4e (x%.3f since a0; linear D(a)/D(a0) = %.3f; CDM-like), mean %.2e", sd, sd / dstd0, ZL.lt_D(LT, a) / ZL.lt_D(LT, a0), mn)); end

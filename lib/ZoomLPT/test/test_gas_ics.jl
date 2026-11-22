@@ -30,3 +30,14 @@ const TFg = ZoomLPT.TwoFluid
     r1 = TFg.gas_ics_fields(u, sx, pp, fill(h^3 / 8, n), N, L, tab1, 1)
     @test maximum(abs.(r1.δb .- r1.δc)) < 1e-12 && maximum(abs.(r1.vb[1] .- r1.vc[1])) < 1e-12
 end
+
+@testset "cdm_split_amplitudes: f_c a_d + f_b R_d a_d = 1 (total matter conserved), identity for R = 1 / f_b = 0" begin
+    kt = 10 .^ range(-1, 3; length = 200); z1 = ones(1, length(kt)); Rd(k) = 0.5 + 0.1 / (1 + (k / 60)^2); Rt(k) = 0.87
+    tab = TFg.ClassTables([200.0], collect(kt), 2.0 .* z1, 2.0 .* Rd.(kt)', z1, 3.0 .* z1, 3.0 .* Rt.(kt)', z1, 0.67, 2e-9, 0.96, 0.05)
+    fb = 0.1585; fc = 1 - fb
+    ad, av = TFg.cdm_split_amplitudes(tab, 1, fc, fb; k = 100.0)
+    @test isapprox(fc * ad + fb * Rd(100.0) * ad, 1; atol = 1e-3)
+    @test isapprox(fc * av + fb * Rt(100.0) * av, 1; atol = 1e-12)
+    @test 1.08 < ad < 1.09 && 1.01 < av < 1.03
+    @test all(TFg.cdm_split_amplitudes(tab, 1, 1.0, 0.0) .== (1.0, 1.0))
+end
