@@ -254,6 +254,129 @@ const _GASRESET = IdDict{Any,Float64}()
 "Enable the outer buffer for a `GasZoom`: gas beyond `rfrac` (box fraction) is reset to the outside state at the end of every step.  `nothing`/0 disables."
 set_gas_reset!(gs, rfrac) = (rfrac === nothing || rfrac <= 0 ? delete!(_GASRESET, gs) : (_GASRESET[gs] = Float64(rfrac)); gs)
 
+# ── outer gas that follows the table's LPT field ─────────────────────────────────────────────────────────────────────────────────────────────────
+# Beyond R_T the CDM (and, in the gravity source, the baryons) are represented by the table's zone-S shell: elements at x = q + Σ W_o(D) ψ_o with canonical momentum
+# p = a³E Σ_o dW_o/da ψ_o (frame-relative).  A gas that is merely held UNIFORM there sees the table's force (the LPT field's own acceleration, ~0.5 km/s per step at z = 200 in the
+# P16 target) without the matching flow.  Instead the outer gas takes the SHELL's state:   ρ_g = f_b (1 + ρ_sh − ρ_0),   ṽ_g = ṽ_stream + p_sh/(ρ_sh L)  with ρ_sh the shell's CIC
+# density at the current D, ρ_0 the same deposit with zero displacement (coverage; the difference is the displacement-induced contrast, = 0 beyond the shell) and p_sh the shell
+# momentum density.  A uniform mode (ψ_rel = const) therefore leaves ρ_g = f_b and gives a uniform velocity; a linear mode δ ∝ cos(kx) gives ρ_g = f_b(1 + δ), v ∝ the CDM v.
+@kernel function _gasreset_field_k!(D, S1, S2, S3, Tau, Ge, sp1, sp2, sp3, @Const(Dt), @Const(S1t), @Const(S2t), @Const(S3t),
+                                    @Const(live_d), @Const(gi0), @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc), @Const(bcv), @Const(bcsp),
+                                    N1::Int32, N2::Int32, N3::Int32, B::Int32, ng::Int32, nd::Int32, stride::Int32, r2max::Float32, usehd::Bool)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    nd3 = nd * nd * nd
+    bi = t0 ÷ nd3; c = t0 % nd3
+    @inbounds begin
+        i = c % nd; j = (c ÷ nd) % nd; k = c ÷ (nd * nd)
+        slot = live_d[bi + Int32(1)]
+        gx = gi0[3 * (slot - Int32(1)) + Int32(1)] + i - ng
+        gy = gi0[3 * (slot - Int32(1)) + Int32(2)] + j - ng
+        gz = gi0[3 * (slot - Int32(1)) + Int32(3)] + k - ng
+        fx = (Float32(gx) + 0.5f0) / Float32(N1) - 0.5f0
+        fy = (Float32(gy) + 0.5f0) / Float32(N2) - 0.5f0
+        fz = (Float32(gz) + 0.5f0) / Float32(N3) - 0.5f0
+        if fx * fx + fy * fy + fz * fz > r2max
+            idx = (slot - Int32(1)) * stride + _lidx(i, j, k, nd)
+            inb = gx >= Int32(0) && gx < N1 && gy >= Int32(0) && gy < N2 && gz >= Int32(0) && gz < N3     # ghost cells beyond the domain: the uniform outside state
+            g = gx + N1 * (gy + N2 * gz) + Int32(1)
+            ρ = inb ? Dt[g] : bcv[1]; sx = inb ? S1t[g] : bcv[1] * bcv[2]; sy = inb ? S2t[g] : bcv[1] * bcv[3]; sz = inb ? S3t[g] : bcv[1] * bcv[4]
+            e = bcv[5]
+            D[idx]   = _narrow(eltype(D),  ρ / Dsc[slot])
+            S1[idx]  = _narrow(eltype(S1), sx / Ssc[slot])
+            S2[idx]  = _narrow(eltype(S2), sy / Ssc[slot])
+            S3[idx]  = _narrow(eltype(S3), sz / Ssc[slot])
+            Ge[idx]  = _narrow(eltype(Ge), ρ * e / Gsc[slot])
+            Tau[idx] = _narrow(eltype(Tau), (ρ * e + 0.5f0 * (sx * sx + sy * sy + sz * sz) / ρ) / Esc[slot])
+            sp1[idx] = bcsp[1]; sp2[idx] = bcsp[2]; usehd && (sp3[idx] = bcsp[3])
+        end
+    end
+end
+
+"""
+    gas_reset_field!(hier, rfrac, Dt, S1t, S2t, S3t)
+
+Like [`gas_reset_outer!`](@ref) but every level-0 cell (ghosts inside the domain included) farther than `rfrac` (box fractions) takes the PER-CELL target density `Dt` and momentum density
+`S1t,S2t,S3t` (N³ device arrays, code units, index i + N(j + N k)) and the outside thermal/species state of [`set_gas_bc!`](@ref).
+"""
+function gas_reset_field!(hier::AMRHierarchy, rfrac::Real, Dt, S1t, S2t, S3t)
+    lev = hier.levels[1]; bc = lev.tabs[:gasbc]
+    isempty(lev.live) && return nothing
+    haskey(lev.tabs, :gi0) || sync_block_geometry!(lev)
+    f = gasfields(lev); N = lev.P; n = length(lev.live) * lev.nd^3
+    usehd = lev.nsp >= 3 && bc.nsp >= 3
+    _gasreset_field_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], lev.sp[1], lev.sp[2], usehd ? lev.sp[3] : lev.sp[1], Dt, S1t, S2t, S3t, lev.live_d, _tabi(lev, :gi0),
+                               lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride),
+                               Float32(rfrac^2), usehd; ndrange = n)
+    return nothing
+end
+
+# mismatch of the evolved level-0 gas against the outer target just before the reset: rms velocity [km/s] and density in the bands rr < r < rr + w (about to be overwritten) and rr - w < r < rr (kept)
+function _outer_mismatch!(gs, lp, rr, a; w = 0.04)
+    hier = gs.hier; N = gs.hz.N; be = hier.be
+    D = device_zeros(be, Float32, (N^3,)); S = [device_zeros(be, Float32, (N^3,)) for _ in 1:3]
+    global_from_level0!(hier, D; f = :D); for (c, f) in enumerate((:S1, :S2, :S3)); global_from_level0!(hier, S[c]; f); end
+    Dh = Float64.(to_host(D)); Sh = [Float64.(to_host(x)) for x in S]; Dt = Float64.(to_host(lp.Dt)); St = [Float64.(to_host(x)) for x in (lp.S1, lp.S2, lp.S3)]
+    r = [sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) for i in 1:N, j in 1:N, k in 1:N]
+    function band(m)
+        any(m) || return (NaN, NaN)
+        dv2 = sum(sum(abs2, (gas_kms(gs.gc, a, (Sh[c][m][q] / Dh[m][q] - St[c][m][q] / Dt[m][q], 0.0, 0.0))[1] for c in 1:3)) for q in 1:count(m)) / count(m)
+        return (sqrt(dv2), sqrt(sum(abs2, Dh[m] ./ Dt[m] .- 1) / count(m)))
+    end
+    dvo, dro = band(vec((r .> rr) .& (r .< rr + w))); dvi, dri = band(vec((r .> rr - w) .& (r .<= rr)))
+    push!(lp.hist, (a = a, dv_out_kms = dvo, drho_out = dro, dv_in_kms = dvi, drho_in = dri))
+    return nothing
+end
+
+mutable struct GasOuterLPT
+    fb::Float64
+    rho0::Any; mx::Any; my::Any; mz::Any
+    Dt::Any; S1::Any; S2::Any; S3::Any
+    bad::Any
+    hist::Vector{NamedTuple}     # per step: mismatch between the evolved gas and the target in the bands just outside / inside the buffer radius (before the reset)
+end
+const _GASLPT = IdDict{Any,GasOuterLPT}()
+"""
+    set_gas_outer_lpt!(gs, fb)
+
+Make the outer buffer of `gs` (see [`set_gas_reset!`](@ref), which gives the radius) follow the table's shell (LPT) state instead of the uniform outside state: ρ_g = f_b(1 + ρ_sh − ρ_0),
+velocity = stream + shell velocity.  Needs `gs.hz` with a `ZoomSpec` carrying a shell AND `shell_pw` (law tables).  `nothing`/`0` removes it.
+"""
+function set_gas_outer_lpt!(gs, fb)
+    (fb === nothing || fb <= 0) && (delete!(_GASLPT, gs); return gs)
+    hz = gs.hz; (hz === nothing || hz.spec.shell === nothing || hz.spec.shell_pw === nothing) && error("set_gas_outer_lpt!: needs a HybridZoom whose ZoomSpec has a shell and shell_pw (law table)")
+    be = gs.hier.be; N = hz.N; z() = device_zeros(be, Float32, (N^3,))
+    _GASLPT[gs] = GasOuterLPT(Float64(fb), z(), z(), z(), z(), z(), z(), z(), z(), device_zeros(be, Int32, (1,)), NamedTuple[])
+    return gs
+end
+
+"""
+    gas_outer_lpt_fields!(gs, a) -> GasOuterLPT
+
+Fill the outer target arrays at scale factor `a` from the shell (position weights at the table's D(a), momentum weights `spec.shell_pw(a)`), `hz.rhos` is NOT reused (recomputed here,
+so the result does not depend on the last force evaluation).  Targets: `Dt = f_b max(1 + ρ_sh − ρ_0, 0.2)`, `S = Dt ṽ_stream + f_b p_sh/L`.
+"""
+function gas_outer_lpt_fields!(gs, a)
+    st = _GASLPT[gs]; hz = gs.hz; sp = hz.spec; N = hz.N; L = hz.L; sh = sp.shell
+    D, _, _, _, dq = _frame(sp, a); cb = _expansion_cb(hz)
+    off = (dq[1] + cb[1] * L, dq[2] + cb[2] * L, dq[3] + cb[3] * L)
+    fill!(st.bad, Int32(0))
+    deposit_shell!(st.Dt, sh, D, off, L, N, st.bad)                                         # ρ_sh (scratch: Dt)
+    z4 = ntuple(_ -> 0.0, 4)
+    deposit_shell_mom!(st.mx, st.my, st.mz, sh, shell_pos_weights(sh, D), sp.shell_pw(a), off, L, N, st.bad)
+    # ρ_0 = same deposit, ψ → 0 (zero position weights, same offset)
+    fill!(st.rho0, 0.0f0)
+    _shell_dep_k!(get_backend(st.rho0))(st.rho0, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), 0.0f0, 0.0f0, 0.0f0, 0.0f0,
+                                        Float32(off[1]), Float32(off[2]), Float32(off[3]), Float32(1 / L), Float32(N^3 / L^3), Int32(N), st.bad; ndrange = sh.nS)
+    fb = Float32(st.fb)
+    vb = gas_code_velocity(gs.gc, a, gs.vbc(a))
+    st.Dt .= fb .* max.(1.0f0 .+ st.Dt .- st.rho0, 0.2f0)
+    st.S1 .= st.Dt .* Float32(vb[1]) .+ fb .* st.mx
+    st.S2 .= st.Dt .* Float32(vb[2]) .+ fb .* st.my
+    st.S3 .= st.Dt .* Float32(vb[3]) .+ fb .* st.mz
+    return st
+end
+
 # ── level-0 initialisation from global arrays ────────────────────────────────────────────────────────────────────────
 """
     set_level0_gas!(hier; D, vx, vy, vz, e, sp1, sp2)
@@ -572,7 +695,14 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     rr = get(_GASRESET, gs, 0.0)
     if rr > 0                                            # outer buffer: state at the END of the step (outside track already advanced to a_next)
         install_bc!(gs, a_next, a_next)
-        gas_reset_outer!(hier, rr)
+        lp = get(_GASLPT, gs, nothing)
+        if lp === nothing
+            gas_reset_outer!(hier, rr)
+        else
+            gas_outer_lpt_fields!(gs, a_next)
+            gs.nstep % 10 == 0 && _outer_mismatch!(gs, lp, rr, a_next)
+            gas_reset_field!(hier, rr, lp.Dt, lp.S1, lp.S2, lp.S3)
+        end
     end
     return dτ
 end

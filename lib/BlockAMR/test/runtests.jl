@@ -31,6 +31,7 @@ const BACKENDS = (:cpu,
     include("test_particles.jl")
     include("test_gas_drag.jl")
     include("test_tiers.jl")
+    include("test_gas_outer.jl")
     include("test_dynframe.jl")
     include("test_zoommovie.jl")
     include("test_overlap.jl")      # ADR-0009 S0/S1: instrumentation, host-wait removal, async regrid (bit-identical gates)

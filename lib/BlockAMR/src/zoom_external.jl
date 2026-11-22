@@ -157,6 +157,47 @@ function deposit_shell!(rho, sh::ShellData, D::Real, offset_phys, L::Real, N::In
     return rho
 end
 
+# zone-S momentum: the same CIC as `_shell_dep_k!`, depositing weight x (frame-relative code velocity p/L) into three arrays; p = Σ_o vw_o ψ_o
+@kernel function _shell_mom_k!(mx, my, mz, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32,
+                               pw1::Float32, pw2::Float32, pw3::Float32, pw4::Float32, vw1::Float32, vw2::Float32, vw3::Float32, vw4::Float32,
+                               o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad)
+    j = @index(Global)
+    @inbounds begin
+        v1 = qrel[1, j]; v2 = qrel[2, j]; v3 = qrel[3, j]
+        p1 = 0.0f0; p2 = 0.0f0; p3 = 0.0f0
+        for o in Int32(1):nord
+            pw = o == 1 ? pw1 : o == 2 ? pw2 : o == 3 ? pw3 : pw4
+            vw = o == 1 ? vw1 : o == 2 ? vw2 : o == 3 ? vw3 : vw4
+            v1 += pw * psi[1, j, o]; v2 += pw * psi[2, j, o]; v3 += pw * psi[3, j, o]
+            p1 += vw * psi[1, j, o]; p2 += vw * psi[2, j, o]; p3 += vw * psi[3, j, o]
+        end
+        ux = (v1 + o1) * invL; uy = (v2 + o2) * invL; uz = (v3 + o3) * invL
+        w = wv[j] * fac
+        _cic_add!(mx, ux, uy, uz, w * p1 * invL, N, bad)
+        _cic_add!(my, ux, uy, uz, w * p2 * invL, N, bad)
+        _cic_add!(mz, ux, uy, uz, w * p3 * invL, N, bad)
+    end
+end
+
+"""
+    deposit_shell_mom!(mx, my, mz, sh, pw_pos, pw_vel, offset_phys, L, N, bad)
+
+CIC-deposit the zone-S elements' MOMENTUM density (ρ̄ × frame-relative code velocity p/L; the mass weight is that of [`deposit_shell!`](@ref)) at the positions x = q + Σ pw_pos[o] ψ_o + offset.
+`pw_pos` = the D-time position weights (`sh.wfun(D)` or Dⁿ), `pw_vel` = `spec.shell_pw(a)` (p = Σ pw_vel[o] ψ_o).  Zero-fills the three arrays first.
+"""
+function deposit_shell_mom!(mx, my, mz, sh::ShellData, pw_pos, pw_vel, offset_phys, L::Real, N::Int, bad)
+    fill!(mx, 0.0f0); fill!(my, 0.0f0); fill!(mz, 0.0f0)
+    sh.nS == 0 && return mx
+    pp = ntuple(o -> o <= length(pw_pos) ? Float32(pw_pos[o]) : 0.0f0, 4); pv = ntuple(o -> o <= length(pw_vel) ? Float32(pw_vel[o]) : 0.0f0, 4)
+    _shell_mom_k!(get_backend(mx))(mx, my, mz, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pp..., pv...,
+                                    Float32(offset_phys[1]), Float32(offset_phys[2]), Float32(offset_phys[3]),
+                                    Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad; ndrange = sh.nS)
+    return mx
+end
+
+"D-time position weights of a shell: `sh.wfun(D)` (law tables) or Dⁿ."
+shell_pos_weights(sh::ShellData, D::Real) = sh.wfun === nothing ? ntuple(o -> Float64(D)^o, 4) : (w = sh.wfun(D); ntuple(o -> o <= length(w) ? Float64(w[o]) : 0.0, 4))
+
 # evaluation radius² as a host scalar or a 1-element device array (ADR-0009 S1: Rmax never leaves the device)
 @inline _r2v(x::Float32) = x
 @inline _r2v(a) = @inbounds a[1]

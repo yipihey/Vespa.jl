@@ -111,7 +111,9 @@ function BlockAMR.zoom_spec(be, table; N::Int, L::Real, Ωm::Real, rho0::Real = 
     return BlockAMR.ZoomSpec(; Ωm = Ωsrc, L = Float64(L), frame_state, frame_rel, q_c = qc, origin, alm_at,
                              kick_factor = lin === nothing ? ((a1, a2) -> ZL.kick_factor(a1, a2, Ωm)) : ((a1, a2) -> ZL.kick_factor(a1, a2, lin.bg)),
                              drift_factor = lin === nothing ? ((a1, a2) -> ZL.drift_factor(a1, a2, Ωm)) : ((a1, a2) -> ZL.drift_factor(a1, a2, lin.bg)),
-                             ext = ef, hole, shell)
+                             ext = ef, hole, shell,
+                             shell_pw = law === nothing ? nothing :
+                                        (a -> (w = ZL.lt_E(law, a) * a^3 .* ZL.lt_dWda(law, ZL.lt_D(law, a)); ntuple(o -> o <= length(w) ? Float64(w[o]) : 0.0, 4))))
 end
 
 end # module

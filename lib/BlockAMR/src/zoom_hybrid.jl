@@ -46,6 +46,7 @@ Base.@kwdef struct ZoomSpec{F1,F2,F3,F4,E,H,S}
     q_c::Vector{Float64} = zeros(3)   # absolute target (Float64, bookkeeping only); frame_rel / frame_state positions are relative to it when `frame_rel` is given
     frame_rel::Any = nothing          # a -> (D, xc_rel::NTuple3, pf, gf, dq): x_c(a) − q_c.  `nothing`: derived from frame_state (xc − q_c)
     origin::Any = nothing             # exact origin of q_c (ZoomLPT `lattice_origin`-like NamedTuple), bookkeeping only
+    shell_pw::Any = nothing           # a -> 4-tuple p-weights: shell element momentum (frame-relative, a²dx/dt, H0 = 1) = Σ_o shell_pw(a)[o] ψ_o (law tables); the outer-gas LPT state needs it
 end
 
 mutable struct HybridZoom{H,P,S,I,V,A,B}
