@@ -92,6 +92,51 @@ for BE in BACKENDS
 end
 end # for BE
 
+
+# Deep-level sub-quantum chemistry: at the finest AMR levels the per-call dt (~10^3 yr) changes
+# x_e / x_H2 by far less than half a log2-u16 ULP (0.058 %), so a u16-in/u16-out solve rounds the
+# update away EVERY call and freezes the chemistry (gas_smoke.md s12: x_e stuck at its z = 200
+# value, x_H2 stuck at ~2e-5 in the n_H ~ 0.7 cm^-3 halo core).  The default :full_f32 path must
+# keep the sub-quantum remainder (sigma-Delta carry) and track an f64 reference to ~10 %.
+for BE in BACKENDS
+@testset "chem_level! sub-quantum steps accumulate (sigma-Delta carry) [$BE]" begin
+    MH = 1.6726e-24; KB = 1.380649e-16; FH = 0.76; GAM = 5/3
+    z = 15.0; nH = 0.65; T0 = 2300.0; xe = 3.35e-4; xh2 = 1.8e-5      # mass fraction of H2
+    rho = nH * MH / FH; eint = KB * T0 / ((GAM - 1) * 1.22 * MH)
+    dt = 2.0e10; nstep = 1500                                         # ~ 660 yr x 1500 ~ 1 Myr
+    function run_mode(mode)
+        hier = AMRHierarchy(; nbase = (8, 8, 8), B = 8, backend = BE, T = Float32, nsp = 3, gamma = GAM)
+        lev = init_base_level!(hier); build_level_tables!(hier, 0)
+        n = lev.cap * lev.stride
+        hD = fill(0.0, n); hG = fill(0.0, n); hz = zeros(n)
+        for s in lev.live, c in ((Int(s)-1)*lev.stride+1):((Int(s)-1)*lev.stride+lev.nd^3); hD[c] = 1.0; hG[c] = eint; end
+        BlockAMR.encode_from_host!(lev, hD, hz, hz, hz, hG, hG)        # code density 1 <-> rho via density_units
+        copyto!(lev.sp[1], fill(CKm.encode_log2sp(Float32(xe * FH)), n))
+        copyto!(lev.sp[2], fill(CKm.encode_log2sp(Float32(xh2)), n))
+        copyto!(lev.sp[3], fill(CKm.encode_log2sp(1.0f-9), n))
+        for _ in 1:nstep
+            chem_level!(hier, 0, dt; a_value = 1/(1+z), density_units = rho, length_units = 1.0, time_units = 1.0,
+                        hubble = 67.66, Om = 0.3085, OL = 0.6915, fh = FH, mode = mode, tmax = 0.0)
+        end
+        s = lev.live[1]; idx = (Int(s)-1)*lev.stride + (lev.ng*lev.nd + lev.ng)*lev.nd + lev.ng + 1
+        (CKm.decode_log2sp(Float64, Array(lev.sp[1])[idx]) / FH, CKm.decode_log2sp(Float64, Array(lev.sp[2])[idx]))
+    end
+    # f64 reference, same dt sequence, same e (cgs) -- CPU solve_chem!
+    r = [rho]; e = [eint]; h = [xe * FH * rho]; m = [xh2 * rho]; d = [1.0e-9 * rho]
+    for _ in 1:nstep
+        CKm.solve_chem!(r, e, h, m, d; a_value = 1/(1+z), dt = dt, density_units = 1.0, length_units = 1.0, time_units = 1.0,
+                        hubble = 67.66, Om = 0.3085, OL = 0.6915, fh = FH, deuterium = true, precision = Float64)
+    end
+    xe_ref = h[1] / rho / FH; xh2_ref = m[1] / rho
+    @test xh2_ref > 1.3 * xh2                                         # the reference really evolves
+    xe32, xh2_32 = run_mode(:full_f32)
+    xe16, xh2_16 = run_mode(:full_u16)
+    @test isapprox(xh2_32, xh2_ref; rtol = 0.15)
+    @test isapprox(xe32, xe_ref; rtol = 0.05)
+    @test abs(xh2_16 / xh2 - 1) < 0.02                                # documents the u16 freeze (why it is not the default)
+end
+end # for BE
+
 for BE in BACKENDS
 @testset "species CMA: pulse advects with the flow [$BE]" begin
     hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, nsp = 2)

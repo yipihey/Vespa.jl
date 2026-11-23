@@ -149,23 +149,26 @@ end
 
 # f32 species MASS-DENSITY scratch (HII_m = ρ·X, H2I_m = 2·n_H2·mh) for the
 # full-network solve_chem_device! path (mode = :full_f32).
-function _chembufs_f32(lev::Level{V,U,F,I}) where {V,U,F,I}
+function _chembufs_f32(lev::Level{V,U,F,I}, usehd::Bool = false) where {V,U,F,I}
     nb = lev.cap * lev.B^3
+    nh = usehd ? nb : 1
     cb = get(lev.tabs, :chembuf32, nothing)
-    if cb === nothing || length((cb::Tuple{F,F})[1]) < nb
-        cb = (device_zeros(lev.be, Float32, (nb,)), device_zeros(lev.be, Float32, (nb,)))
+    if cb === nothing || length((cb::Tuple{F,F,F})[1]) < nb || length((cb::Tuple{F,F,F})[3]) < nh
+        cb = (device_zeros(lev.be, Float32, (nb,)), device_zeros(lev.be, Float32, (nb,)),
+              device_zeros(lev.be, Float32, (nh,)))
         lev.tabs[:chembuf32] = cb
     end
-    return cb::Tuple{F,F}
+    return cb::Tuple{F,F,F}
 end
 
 # u16 FRACTION → f32 MASS DENSITY (ρ·decode) before the f32 full-network solve
-@kernel function _sp_u16_to_massdens_k!(hf, mf, @Const(h16), @Const(m16), @Const(rho))
+@kernel function _sp_u16_to_massdens_k!(hf, mf, df, @Const(h16), @Const(m16), @Const(d16), @Const(rho), usehd::Bool)
     t = @index(Global)
     @inbounds begin
         ρ = rho[t]
         hf[t] = decode_log2sp(Float32, h16[t]) * ρ
         mf[t] = decode_log2sp(Float32, m16[t]) * ρ
+        usehd && (df[t] = decode_log2sp(Float32, d16[t]) * ρ)
     end
 end
 
@@ -185,11 +188,11 @@ end
 # formation) whose per-call change is below the codec quantum re-freezes to the
 # same code every call and never advances — the chem twin of the advective
 # fH2/xe pump fixed in _rk_stage_k!.
-@kernel function _chem_scatter_f32_k!(Ge, Tau, sp1, sp2, spr1, spr2,
-                                  @Const(rho32), @Const(e32), @Const(hf), @Const(mf),
+@kernel function _chem_scatter_f32_k!(Ge, Tau, sp1, sp2, sp3, spr1, spr2, spr3,
+                                  @Const(rho32), @Const(e32), @Const(hf), @Const(mf), @Const(df),
                                   @Const(D), @Const(cov), @Const(live_d), @Const(Dsc), @Const(Esc), @Const(Gsc),
                                   B::Int32, ng::Int32, nd::Int32, stride::Int32,
-                                  efloor::Float32, ecap::Float32)
+                                  efloor::Float32, ecap::Float32, usehd::Bool)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
     B3 = B * B * B
@@ -217,6 +220,10 @@ end
                 m2 = mf[Int32(t)]
                 isfinite(m1) && (sp1[idx] = _sd_spstore!(spr1, idx, max(m1, 0.0f0), ρq))
                 isfinite(m2) && (sp2[idx] = _sd_spstore!(spr2, idx, max(m2, 0.0f0), ρq))
+                if usehd
+                    m3 = df[Int32(t)]
+                    isfinite(m3) && (sp3[idx] = _sd_spstore!(spr3, idx, max(m3, 1.0f-12 * ρq), ρq))   # HDI floored like the u16 gather (codec zero → 0/0 corner)
+                end
             end
         end
     end
@@ -249,13 +256,13 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
                      OL::Real = 0.73, fh::Real = 0.76,
                      dtfrac::Real = 0.1, itcap::Int = 5000, rho_switch::Real = 0.0,
                      tmax::Real = 0.0, rate_tables = nothing, cool_tables = nothing,
-                     mode::Symbol = :full_u16, deuterium::Bool = lev_nsp(hier) >= 3)
+                     mode::Symbol = :full_f32, deuterium::Bool = lev_nsp(hier) >= 3)
     lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
     _isstreamed(lev) && _st_unsupported("chem_level! (the stream W-cycle runs chem per chunk)")
     @assert lev.nsp >= 2 "chem_level! needs nsp ≥ 2 (HII, H2I)"
     usehd = deuterium
-    usehd && @assert lev.nsp >= 3 && mode === :full_u16 "deuterium chemistry needs nsp ≥ 3 (HII, H2I, HDI) and mode = :full_u16"
+    usehd && @assert lev.nsp >= 3 && (mode === :full_u16 || mode === :full_f32) "deuterium chemistry needs nsp ≥ 3 (HII, H2I, HDI) and mode = :full_f32 | :full_u16"
     n = length(lev.live) * lev.B^3
     bufs = _chembufs(lev)
     rho32 = view(bufs[1], 1:n)
@@ -302,15 +309,16 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
     ckw = (; a_value, dt, density_units, length_units, time_units,
            hubble, Om, OL, fh, dtfrac, itcap, rate_tables, cool_tables,
            backend = hier.besym, precision = Float32)
-    local hf32, mf32
+    local hf32, mf32, df32
     if mode === :full_f32
-        hf, mf = _chembufs_f32(lev); hf = view(hf, 1:n); mf = view(mf, 1:n)
-        _sp_u16_to_massdens_k!(lev.be)(hf, mf, h16, m16, rho32; ndrange = n)
-        ChemistryKernels.solve_chem_device!(rho32, e32, hf, mf; ckw...)
+        hf, mf, df = _chembufs_f32(lev, usehd); hf = view(hf, 1:n); mf = view(mf, 1:n); df = view(df, 1:(usehd ? n : 1))
+        _sp_u16_to_massdens_k!(lev.be)(hf, mf, df, h16, m16, d16, rho32, usehd; ndrange = n)
+        usehd ? ChemistryKernels.solve_chem_device!(rho32, e32, hf, mf, df; deuterium = true, ckw...) :
+                ChemistryKernels.solve_chem_device!(rho32, e32, hf, mf; ckw...)
         # NO re-encode into h16/m16 here: the u16 encode happens in the σΔ
         # scatter below (it knows the cell index, so it can carry the per-cell
         # sub-quantum remainder in lev.spr).
-        hf32 = hf; mf32 = mf
+        hf32 = hf; mf32 = mf; df32 = df
     elseif mode === :full_u16
         usehd ? ChemistryKernels.solve_chem_device_u16!(rho32, e32, h16, m16, view(d16, 1:n); deuterium = true, ckw...) :
                 ChemistryKernels.solve_chem_device_u16!(rho32, e32, h16, m16; ckw...)
@@ -389,11 +397,11 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
         flush(stdout)
     end
     if mode === :full_f32
-        _chem_scatter_f32_k!(lev.be)(lev.Ge, lev.Tau, lev.sp[1], lev.sp[2],
-                             lev.spr[1], lev.spr[2],
-                             rho32, e32, hf32, mf32, lev.D, cov, lev.live_d, lev.Dsc, lev.Esc, lev.Gsc,
+        _chem_scatter_f32_k!(lev.be)(lev.Ge, lev.Tau, lev.sp[1], lev.sp[2], sp3,
+                             lev.spr[1], lev.spr[2], usehd ? lev.spr[3] : lev.spr[1],
+                             rho32, e32, hf32, mf32, df32, lev.D, cov, lev.live_d, lev.Dsc, lev.Esc, lev.Gsc,
                              Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
-                             Int32(lev.stride), efloor, ecap; ndrange = n)
+                             Int32(lev.stride), efloor, ecap, usehd; ndrange = n)
     else
         _chem_scatter_k!(lev.be)(lev.Ge, lev.Tau, lev.sp[1], lev.sp[2], sp3,
                              rho32, e32, h16, m16, d16, lev.D, cov, lev.live_d, lev.Dsc, lev.Esc, lev.Gsc,
