@@ -273,9 +273,9 @@ const LEVELSTEP = Ref{Any}(nothing)
 
 Enable Enzo-style per-level time steps for `advance_level_w!` (FINE-FIRST, parent frozen over the child cycle).  `clear_levelstep!()` restores the strict 2:1.
 """
-function set_levelstep!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, nmax::Int = 64, nfix = nothing)
+function set_levelstep!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, nmax::Int = 64, nfix = nothing, parent_first::Bool = true)
     memory_mode() === :stream && error("set_levelstep!: not supported with memory_mode :stream (ADR-0009 S10: the stream W-cycle keeps 2:1)")
-    LEVELSTEP[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), nmax, nfix = nfix === nothing ? nothing : collect(Int, nfix))
+    LEVELSTEP[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), nmax, nfix = nfix === nothing ? nothing : collect(Int, nfix), pf = parent_first)
     return LEVELSTEP[]
 end
 clear_levelstep!() = (LEVELSTEP[] = nothing; nothing)
@@ -320,8 +320,118 @@ end
 # walk without threading another kwarg through every call site.
 const GROWREGRID = Ref{Any}(nothing)
 
+# ── parent-first support (ADR-0009 S10): old-state stash, R/O re-arrangement, time-interpolated φ ring ──
+# A parent that has stepped holds the NEW state in R (O = dead RK stage).  The child ghost prolongation reads (1-θ)·R + θ·O of the parent,
+# so after the parent's step we put the OLD state (stashed before the hydro stage) in R and the new state in O, run the children, and swap back.
+const PFCACHE = Dict{Any,Any}()      # per-level scratch of the parent-first scheme (kept out of lev.tabs: pool.jl walks those)
+function _pf_stash!(lev::Level)
+    eltype(lev.D) === Float32 || error("parent-first level steps need Float32 gas pools (per-block scales would differ between the old and new state)")
+    st = get!(PFCACHE, (objectid(lev), :stash)) do
+        (f = map(similar, gasfields(lev)), sp = [similar(a) for a in lev.sp])
+    end
+    if length(st.f[1]) != length(lev.D) || length(st.sp) != length(lev.sp) || (!isempty(lev.sp) && length(st.sp[1]) != length(lev.sp[1]))
+        st = (f = map(similar, gasfields(lev)), sp = [similar(a) for a in lev.sp]); PFCACHE[(objectid(lev), :stash)] = st
+    end
+    for (d, a) in zip(st.f, gasfields(lev)); copyto!(d, a); end
+    for (d, a) in zip(st.sp, lev.sp); copyto!(d, a); end
+    return st
+end
+function _pf_arrange!(lev::Level, st)
+    new = gasfields(lev); junk = gasfields_o(lev); nsp = lev.sp; jsp = lev.spo
+    lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo = new
+    lev.D, lev.S1, lev.S2, lev.S3, lev.Tau, lev.Ge = st.f
+    lev.spo = nsp; lev.sp = st.sp
+    return (junk, jsp, st.sp)
+end
+function _pf_restore!(lev::Level, saved)
+    junk, jsp, stsp = saved
+    lev.D, lev.S1, lev.S2, lev.S3, lev.Tau, lev.Ge = gasfields_o(lev)
+    lev.sp = lev.spo
+    lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo = junk
+    lev.spo = jsp
+    return nothing
+end
+# Dirichlet ring for a child step spanning [θ0, θ1] of this level's step: φ(θ) = (1-θ)·φ_old + θ·φ_new, as a pair (start, end) (nothing when no pair was saved)
+function _pf_phi_ring!(lev::Level, θ0::Float32, θ1::Float32)
+    p0 = get(PFCACHE, (objectid(lev), :phi0), nothing)
+    p0 === nothing && return nothing
+    p1 = lev.phi
+    bcs = ntuple(2) do i
+        bc = get(PFCACHE, (objectid(lev), i), nothing)
+        (bc === nothing || length(bc) != length(p1)) && (bc = similar(p1); PFCACHE[(objectid(lev), i)] = bc)
+        θ = i == 1 ? θ0 : θ1
+        @. bc = (1.0f0 - θ) * p0 + θ * p1
+        bc
+    end
+    return (a = bcs[1], b = bcs[2])
+end
+
+# one level Poisson solve (cadence / MG2 / MG / red-black selection) with an optional time-interpolated parent-φ ring `bc`
+function _level_grav_solve!(hier::AMRHierarchy, l::Int, selfgrav, dosolve::Bool, bc)
+    if !dosolve
+        # cadence substep: TRACK with warm-started red-black sweeps on the
+        # POOLS (traffic ∝ real cells; no dense pyramid touched).  The
+        # collapse-driven φ changes are LOCAL — RB converges them in a few
+        # sweeps from the last solve; the long wavelengths (which RB cannot
+        # move) evolve on the slow K·dt_l timescale and are corrected by
+        # the full MG solve every gravk-th substep.  NEVER skip outright:
+        # at the free-fall-capped finest level dt ≈ 0.1·t_ff, so a skipped
+        # solve is ~t_ff-stale φ → infall overshoot and central mass
+        # pile-up (the j256g 3.5e10 spike).
+        solve_gravity_level!(hier, l; source_coef = selfgrav.coef,
+                             nsweep = get(selfgrav, :gravk_nsweep, 8),
+                             bc_phi = bc, rho_ext = get(selfgrav, :rho_ext, nothing),
+                             rho_mean = get(selfgrav, :rho_mean, 0),
+                             use_dm = get(selfgrav, :use_dm, false),
+                             residual = false)
+    elseif l >= max(1, get(selfgrav, :mg2_lmin, 3)) && get(selfgrav, :mg2, false)
+        # MG2's coarse correction carries a Dirichlet-0 halo — valid only for
+        # unions COMPACT relative to the periodic domain.  The shallow static
+        # levels (L1/L2 zoom sphere) span the box → the correction's long-
+        # wavelength part diverges (measured rend up to 1e9×r0; all 23 guard
+        # fires in the m2g bench were l ≤ 2).  They stay on the dense masked
+        # path (cheap there); mg2_lmin gates the handoff.
+        # block-topology MG (MG2): resident-pool smoothing + one SMALL dense
+        # coarse grid (bbox÷cfac) — no per-substep giant-pyramid traffic
+        solve_gravity_level_mg2!(hier, l; source_coef = selfgrav.coef,
+                                 bc_phi = bc, rho_ext = get(selfgrav, :rho_ext, nothing),
+                                 rho_mean = get(selfgrav, :rho_mean, 0),
+                                 use_dm = get(selfgrav, :use_dm, false),
+                                 ncycle = get(selfgrav, :ncycle, 2),
+                                 nsm = get(selfgrav, :nsm, 4),
+                                 cfac = get(selfgrav, :cfac, 4),
+                                 nub = get(selfgrav, :nub, 60),
+                                 mgeps = get(selfgrav, :mgeps, 0))
+    elseif l >= 1 && get(selfgrav, :mg, false)
+        # masked multigrid (RAMSES multigrid_fine): CONVERGES the level φ —
+        # gas (the level D pool) + optional DM deposit source — on any union
+        # size; plain RB-GS below only tracks small unions.  The Dirichlet
+        # ring uses the frozen parent φ (fine-first W-cycle convention; the
+        # second substep's ring is lagged dt_parent/2 — a bc_phi extrapolation
+        # from a parent φ_old is the known refinement if it ever matters).
+        solve_gravity_level_mg!(hier, l; source_coef = selfgrav.coef,
+                                bc_phi = bc, rho_ext = get(selfgrav, :rho_ext, nothing),
+                                rho_mean = get(selfgrav, :rho_mean, 0),
+                                use_dm = get(selfgrav, :use_dm, false),
+                                ncycle = get(selfgrav, :ncycle, 4),
+                                nu1 = get(selfgrav, :nu1, 3),
+                                nu2 = get(selfgrav, :nu2, 3),
+                                nub = get(selfgrav, :nub, 80),
+                                mgeps = get(selfgrav, :mgeps, 0))
+    else
+        solve_gravity_level!(hier, l; source_coef = selfgrav.coef,
+                             nsweep = l == 0 ? get(selfgrav, :nsweep0, 120) :
+                                               get(selfgrav, :nsweep, 30),
+                             bc_phi = bc, rho_ext = get(selfgrav, :rho_ext, nothing),
+                             rho_mean = get(selfgrav, :rho_mean, 0),
+                             use_dm = get(selfgrav, :use_dm, false),
+                             residual = false)     # no diagnostic sync per substep
+    end
+end
+
 function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
-                          φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2)
+                          φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2,
+                          th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
     lev = hier.levels[l + 1]
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     isempty(lev.live) && return nothing
@@ -329,7 +439,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent
     # (inside, hier.levels[l] is the window — not streamed — so this recursion happens once)
     (l >= 1 && _isstreamed(hier.levels[l])) &&
-        return _st_with_parent!(() -> advance_level_w!(hier, l, λ; φ, chem, selfgrav), hier, l)
+        return _st_with_parent!(() -> advance_level_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ), hier, l)
     # per-substep GROW-ONLY refinement: refinement latency = one substep of the
     # level that wants it (Enzo RebuildHierarchy / RAMSES refine_fine cadence) —
     # kills the Truelove-wall over-heating built by root-cadence regridding.
@@ -356,17 +466,30 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         end
     end
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
-    if haskids                                    # fine first (frozen parent state)
+    lsp = LEVELSTEP[]
+    pf = haskids && lsp !== nothing && lsp.pf          # ADR-0009 S10 parent-first order (time-interpolated ghosts / φ ring)
+    # children: n substeps of dt_l/n.  Fine-first (frozen parent) runs them BEFORE this level's step; parent-first runs them AFTER it,
+    # with the parent's start/end states in R/O so the child ghost fill reads (1-θ)·old + θ·new at the child's own time θ.
+    function run_children!(pfk)
+        nc = _child_nsub(hier, l, λ)
+        λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
+        for k in 1:nc
+            if pfk
+                θ0 = Float32((k - 1) / nc); θ1 = Float32(k / nc)
+                bc = _pf_phi_ring!(lev, θ0, θ1)
+                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc, th = (θ0, θ1), bcφ = bc)
+            else
+                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc)
+            end
+        end
+    end
+    if haskids && !pf                             # fine first (frozen parent state)
         # out-of-core: keep THIS (parent) level resident while its children run —
         # they read its φ/gas for C/F ghost prolongation + Dirichlet gravity BCs.
         prefetch_level!(lev)
         # ADR-0009 S10: opt-in per-level steps (`set_levelstep!`): n children substeps of dt_l/n, λ_child = λ·(dx_l/dx_child)/n.
         # Off (or n == 2) ⇒ λ_child = λ exactly and the two calls below are the strict 2:1 W-cycle, bit for bit.
-        nc = _child_nsub(hier, l, λ)
-        λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
-        for _ in 1:nc
-            advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc)
-        end
+        run_children!(false)
     end
     # out-of-core: pull THIS level's pools onto the GPU right before its kernels
     # (children ran first and may have evicted it).  Cold levels stay host-
@@ -406,77 +529,30 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         # level-1 Dirichlet BCs); use_dm adds the per-level particle deposit.
         # The K1 KICK runs every substep (pool φ); only the SOLVE obeys the cadence.
         _t = _tic(lev.be)
-        if !dosolve
-            # cadence substep: TRACK with warm-started red-black sweeps on the
-            # POOLS (traffic ∝ real cells; no dense pyramid touched).  The
-            # collapse-driven φ changes are LOCAL — RB converges them in a few
-            # sweeps from the last solve; the long wavelengths (which RB cannot
-            # move) evolve on the slow K·dt_l timescale and are corrected by
-            # the full MG solve every gravk-th substep.  NEVER skip outright:
-            # at the free-fall-capped finest level dt ≈ 0.1·t_ff, so a skipped
-            # solve is ~t_ff-stale φ → infall overshoot and central mass
-            # pile-up (the j256g 3.5e10 spike).
-            solve_gravity_level!(hier, l; source_coef = selfgrav.coef,
-                                 nsweep = get(selfgrav, :gravk_nsweep, 8),
-                                 rho_ext = get(selfgrav, :rho_ext, nothing),
-                                 rho_mean = get(selfgrav, :rho_mean, 0),
-                                 use_dm = get(selfgrav, :use_dm, false),
-                                 residual = false)
-        elseif l >= max(1, get(selfgrav, :mg2_lmin, 3)) && get(selfgrav, :mg2, false)
-            # MG2's coarse correction carries a Dirichlet-0 halo — valid only for
-            # unions COMPACT relative to the periodic domain.  The shallow static
-            # levels (L1/L2 zoom sphere) span the box → the correction's long-
-            # wavelength part diverges (measured rend up to 1e9×r0; all 23 guard
-            # fires in the m2g bench were l ≤ 2).  They stay on the dense masked
-            # path (cheap there); mg2_lmin gates the handoff.
-            # block-topology MG (MG2): resident-pool smoothing + one SMALL dense
-            # coarse grid (bbox÷cfac) — no per-substep giant-pyramid traffic
-            solve_gravity_level_mg2!(hier, l; source_coef = selfgrav.coef,
-                                     rho_ext = get(selfgrav, :rho_ext, nothing),
-                                     rho_mean = get(selfgrav, :rho_mean, 0),
-                                     use_dm = get(selfgrav, :use_dm, false),
-                                     ncycle = get(selfgrav, :ncycle, 2),
-                                     nsm = get(selfgrav, :nsm, 4),
-                                     cfac = get(selfgrav, :cfac, 4),
-                                     nub = get(selfgrav, :nub, 60),
-                                     mgeps = get(selfgrav, :mgeps, 0))
-        elseif l >= 1 && get(selfgrav, :mg, false)
-            # masked multigrid (RAMSES multigrid_fine): CONVERGES the level φ —
-            # gas (the level D pool) + optional DM deposit source — on any union
-            # size; plain RB-GS below only tracks small unions.  The Dirichlet
-            # ring uses the frozen parent φ (fine-first W-cycle convention; the
-            # second substep's ring is lagged dt_parent/2 — a bc_phi extrapolation
-            # from a parent φ_old is the known refinement if it ever matters).
-            solve_gravity_level_mg!(hier, l; source_coef = selfgrav.coef,
-                                    rho_ext = get(selfgrav, :rho_ext, nothing),
-                                    rho_mean = get(selfgrav, :rho_mean, 0),
-                                    use_dm = get(selfgrav, :use_dm, false),
-                                    ncycle = get(selfgrav, :ncycle, 4),
-                                    nu1 = get(selfgrav, :nu1, 3),
-                                    nu2 = get(selfgrav, :nu2, 3),
-                                    nub = get(selfgrav, :nub, 80),
-                                    mgeps = get(selfgrav, :mgeps, 0))
-        else
-            solve_gravity_level!(hier, l; source_coef = selfgrav.coef,
-                                 nsweep = l == 0 ? get(selfgrav, :nsweep0, 120) :
-                                                   get(selfgrav, :nsweep, 30),
-                                 rho_ext = get(selfgrav, :rho_ext, nothing),
-                                 rho_mean = get(selfgrav, :rho_mean, 0),
-                                 use_dm = get(selfgrav, :use_dm, false),
-                                 residual = false)     # no diagnostic sync per substep
-        end
+        _level_grav_solve!(hier, l, selfgrav, dosolve, bcφ === nothing ? nothing : bcφ.a)
         _toc(lev.be, :grav_solve, l, _t)
         _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
     elseif φ !== nothing
         _t = _tic(lev.be); grav_kick_level!(hier, l, φ, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
     end
     _nanstage!(hier, l, :grav_K1)
+    pfst = nothing
+    if pf
+        pfst = _pf_stash!(lev)                                       # start-of-step state (after K1), for the children's ghost interpolation
+        if selfgrav !== nothing && l >= 1
+            p0 = get(PFCACHE, (objectid(lev), :phi0), nothing)
+            (p0 === nothing || length(p0) != length(lev.phi)) && (p0 = similar(lev.phi); PFCACHE[(objectid(lev), :phi0)] = p0)
+            copyto!(p0, lev.phi)
+        else
+            delete!(PFCACHE, (objectid(lev), :phi0))                             # level 0: φ is the fixed external top-grid field (ring constant)
+        end
+    end
     if hier.scheme === :ctu
         # single-pass CTU: one ghost fill, one fused launch (R→O), captures from
         # the intact R, then swap.  Single-stage weights: fine ½/substep (time
         # average over the 2:1 pair), coarse 1 — same per-coarse-step totals as
         # the RK2 path's (¼,½)×2.
-        _t = _tic(lev.be); fill_ghosts!(hier, l; θ = 0.0f0, buf = :R); _toc(lev.be, :ghost, l, _t)
+        _t = _tic(lev.be); fill_ghosts!(hier, l; θ = 0.5f0 * (th[1] + th[2]), buf = :R); _toc(lev.be, :ghost, l, _t)
         _t = _tic(lev.be); ctu_level!(hier, l, λ); _toc(lev.be, :hydro, l, _t)
         _t = _tic(lev.be)
         l >= 1   && capture_fine!(hier, l, :R, 1.0f0 / Float32(nsub); λ)
@@ -484,12 +560,12 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         swap_buffers!(lev)
         _toc(lev.be, :capture, l, _t)
     else
-        fill_ghosts!(hier, l; θ = 0.0f0, buf = :R)
+        fill_ghosts!(hier, l; θ = th[1], buf = :R)
         _spwatch(hier, l, :ghost1)
         stage_level!(hier, l, λ; w = 0.0f0, IN = :R, OUT = :O)
         l >= 1   && capture_fine!(hier, l, :R, 0.5f0 / Float32(nsub))
         haskids  && capture_coarse!(hier, l + 1, :R, 0.5f0)
-        fill_ghosts!(hier, l; θ = 0.0f0, buf = :O)
+        fill_ghosts!(hier, l; θ = th[2], buf = :O)
         _spwatch(hier, l, :ghost2)
         stage_level!(hier, l, λ; w = 0.5f0, IN = :O, OUT = :R)
         _spwatch(hier, l, :stage2)
@@ -516,6 +592,18 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
             chemargs = Base.structdiff(chem, NamedTuple{(:chemk,)})
             _t = _tic(lev.be); chem_level!(hier, l, cdt; chemargs...); _toc(lev.be, :chem, l, _t)
             _nanstage!(hier, l, :chem)
+        end
+    end
+    if pf
+        prefetch_level!(lev)
+        if selfgrav !== nothing && l >= 1                            # φ at the END of the step: the ring's second node
+            _level_grav_solve!(hier, l, selfgrav, true, bcφ === nothing ? nothing : bcφ.b)
+        end
+        saved = _pf_arrange!(lev, pfst)
+        try
+            run_children!(true)
+        finally
+            _pf_restore!(lev, saved)
         end
     end
     if haskids

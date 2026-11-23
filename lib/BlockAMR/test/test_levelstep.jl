@@ -16,7 +16,7 @@ for BE in BACKENDS
     for _ in 1:6
         λ = BA.compute_lambda!(h1)
         advance_level_w!(h1, 0, λ)
-        BA.set_levelstep!(h2; nfix = [2, 2, 2, 2])
+        BA.set_levelstep!(h2; nfix = [2, 2, 2, 2], parent_first = false)
         advance_level_w!(h2, 0, λ)
         BA.clear_levelstep!()
     end
@@ -28,11 +28,11 @@ end
     σ = 2.0 / 64
     prof = x -> (r2 = (x[1] - 0.45)^2 + (x[2] - 0.5)^2 + (x[3] - 0.5)^2;
                  (1.0 + 0.5 * exp(-r2 / (2σ^2)), 0.4, 0.0, 0.0, 0.6 + 0.8 * exp(-r2 / (2σ^2))))
-    for nf in ([2, 3, 5], [2, 1, 3], [2, 5, 2])
+    for pfm in (true, false), nf in ([2, 3, 5], [2, 1, 3], [2, 5, 2], [2, 8, 3], [2, 4, 9])
         hier = tower3(; backend = BE)
         for l in 0:2; set_ic!(hier, l, x -> prof(x)); end
         M0, P0, _, _, E0 = total_conserved(hier)
-        BA.set_levelstep!(hier; nfix = [nf[1], nf[2], nf[3], nf[3]])
+        BA.set_levelstep!(hier; nfix = [nf[1], nf[2], nf[3], nf[3]], parent_first = pfm)
         λ = 0.5f0 * BA.compute_lambda!(hier)             # fine substeps ≪ CFL even at n = 1
         nroot = 4
         for _ in 1:nroot; advance_level_w!(hier, 0, λ); end
@@ -72,5 +72,68 @@ end
         @test BA._child_nsub(h3, 0, λ3) <= 2
         BA.clear_levelstep!()
     end
+end
+end # for BE
+
+# ── parent-first (S10 Stage 1): interpolated ghosts / φ ring ──────────────────────────────────────────────────────────────
+_l1err(a, b) = sum(abs.(a .- b)) / sum(abs.(b))
+for BE in BACKENDS
+@testset "parent-first vs frozen vs 2:1: moving shock, large n [$BE]" begin
+    # Sod tube along x crossing the L0/L1/L2 interfaces; the root step is the CFL step, L1 takes n substeps (2:1 reference: strict cycle)
+    sod = x -> x[1] < 0.35 ? (1.0, 0.0, 0.0, 0.0, 1.0) : (0.125, 0.0, 0.0, 0.0, 0.1)
+    mk() = (h = tower3(; backend = BE); for l in 0:2; set_ic!(h, l, sod); end; h)
+    href = mk(); λr = BA.compute_lambda!(href)
+    nroot = 4; T = 0.0
+    λ = 0.8f0 * λr                # coarse root step at the CFL (children over-resolved in time: the ghost lag is the only difference)
+    res = Dict{Symbol,Any}()
+    for (name, pfm, nf) in ((:frozen, false, 8), (:pf, true, 8), (:frozen4, false, 4), (:pf4, true, 4))
+        h = mk(); BA.set_levelstep!(h; nfix = [2, nf, nf, nf], parent_first = pfm)
+        for _ in 1:nroot; advance_level_w!(h, 0, λ); end
+        BA.clear_levelstep!(); res[name] = h
+        @test hier_clock_ok = h.nstep[2] == nf * nroot
+    end
+    # reference: the strict 2:1 cycle at the same physical time with a root step 8x smaller (time-converged: no ghost lag at any level)
+    hr = mk(); tphys = nroot * Float64(λ) * BA.level_dx(hr, 0)
+    for _ in 1:(8 * nroot); advance_level_w!(hr, 0, λ / 8); end
+    d(h, l) = Array(h.levels[l + 1].D)
+    for l in (1, 2)
+        ef = _l1err(d(res[:frozen], l), d(hr, l)); ep = _l1err(d(res[:pf], l), d(hr, l))
+        ef4 = _l1err(d(res[:frozen4], l), d(hr, l)); ep4 = _l1err(d(res[:pf4], l), d(hr, l))
+        @info "moving shock L$l: L1 err vs 2:1 ref" frozen_n8 = ef parent_first_n8 = ep frozen_n4 = ef4 parent_first_n4 = ep4
+        @test isfinite(ep) && ep < 0.05
+        @test ep <= 1.05 * ef                     # interpolated ghosts are never worse than the frozen parent
+        @test ep4 <= 1.05 * ef4
+    end
+    for k in (:frozen, :pf)
+        M0 = total_conserved(mk())[1]; M1 = total_conserved(res[k])[1]
+        @test abs(M1 - M0) / M0 < 3e-5
+    end
+end
+
+@testset "parent-first: self-gravity collapse with n >= 8 [$BE]" begin
+    σ = 0.06; A = 3.0; P0 = 0.05
+    prof = x -> (r2 = sum((x .- 0.5) .^ 2); (1.0 + A * exp(-r2 / (2σ^2)), 0.0, 0.0, 0.0, P0))
+    rho_mean = 1.0 + A * (2π)^1.5 * σ^3
+    sg = (coef = 82.0, nsweep = 25, nsweep0 = 150, rho_mean = rho_mean)
+    peak(h) = maximum(maximum(Array(h.levels[l + 1].D)) for l in 0:2)
+    mk() = (h = tower3(; backend = BE); for l in 0:2; set_ic!(h, l, prof); end; h)
+    # reference: strict 2:1, root dt 1/4 of the test root dt; test: root dt with n = 8 / 9 children at L0->L1, 8 at L1->L2
+    h0 = mk(); λ = 0.5f0 * BA.compute_lambda!(h0); λr = λ / 4; nroot = 2
+    M0 = total_conserved(mk())[1]
+    for _ in 1:(4 * nroot); advance_level_w!(h0, 0, λr; selfgrav = sg); end
+    p_ref = peak(h0)
+    out = Dict{Symbol,Float64}()
+    for (name, pfm, nf) in ((:frozen, false, 8), (:pf, true, 8), (:pf9, true, 9))
+        h = mk(); BA.set_levelstep!(h; nfix = [2, nf, nf, nf], parent_first = pfm)
+        for _ in 1:nroot; advance_level_w!(h, 0, λ; selfgrav = sg); end
+        BA.clear_levelstep!()
+        out[name] = peak(h)
+        @test all(isfinite, Array(h.levels[1].D))
+        @test abs(total_conserved(h)[1] - M0) / M0 < 3e-5
+        @test h.nstep[3] == nf * nf * nroot
+    end
+    @info "collapse peak rho" ref_2to1 = p_ref frozen_n8 = out[:frozen] parent_first_n8 = out[:pf] parent_first_n9 = out[:pf9]
+    @test abs(out[:pf] - p_ref) / p_ref < 0.1
+    @test abs(out[:pf] - p_ref) <= 1.05 * abs(out[:frozen] - p_ref) + 1e-6
 end
 end # for BE
