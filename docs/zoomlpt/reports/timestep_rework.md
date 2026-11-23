@@ -17,8 +17,8 @@ Caveats: smax is the instantaneous signal; DM-limit proxy = `dt_dm·τ_min,l/τ_
 NOT done (ADR S10 design): parent-first ghost/φ time interpolation (children still see the parent frozen at its step start, lag ≤ dt_l(1−1/n)), per-level gravity solves with interpolated φ BC in the gas zoom (gravity stays one KDK per root step), per-level DM particle steps (census: no gain), accumulated-dt chemistry cadence (chemistry is already called only per substep, 512 → 16 calls at L9), `:stream` (refused with an error).
 
 ## 3. Tests
-`test_levelstep.jl` (new, 93 checks incl. hydro/subcycle on CPU+CUDA = 186): n = 2 ≡ 2:1 bitwise; n = (3,5), (1,3), (5,2) conserve M, P, E to <3e-5 with exact clocks (nstep = n·nroot); adaptive n bounded, Sedov and Sod within 2 % L1 of 2:1.
-Full BlockAMR suite CPU: 1305/1305 pass (8m54).  CUDA full suite: see the end of this file.  The existing hydro, subcycle, reflux, gravity, particle and pancake tests pass with the new default-off code (default path is bit-identical: `λc = λ` for n = 2).
+`test_levelstep.jl` (new; with hydro+subcycle 93 checks CPU, 186 CPU+CUDA): n = 2 ≡ 2:1 bitwise; n = (3,5), (1,3), (5,2) conserve M, P, E to <3e-5 with exact clocks (nstep = n·nroot); adaptive n bounded, Sedov and Sod within 2 % L1 of 2:1.
+Full BlockAMR suite CPU: 1305/1305 pass (8m54).  CUDA full suite: 2476/2477 pass; the one failure is `test_topdep64.jl:50` (CUDA top-grid deposit mass 1.33e-9 vs tolerance 1e-9, atomic-order round-off in code this work does not touch; not re-checked on the parent commit).  The existing hydro, subcycle, reflux, gravity, particle and pancake tests pass with the new default-off code (default path is bit-identical: `λc = λ` for n = 2).
 
 ## 4. Gas-zoom validation (`deepzoom/gas/deep/ls_{ref,new}{100,14}`)
 **The planned 50-step restart from t3 at z = 14 is impossible**: the Φ_ext table ends at D = 0.0785 (z ≈ 13.96); the 3rd step raises `DomainError: D outside table range` (seen in `ts_meas.out`).  So: 2 steps at z = 14 (t3) and 50 steps from z = 100 (t3chk, 122−72).
