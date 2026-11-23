@@ -251,6 +251,7 @@ function _cov_mask!(hier::AMRHierarchy, l::Int)
 end
 
 const _CHEM_MODE_LOGGED = Ref(false)
+const _U16_WARNED = Ref(false)
 function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
                      a_value::Real, density_units::Real, length_units::Real,
                      time_units::Real, hubble::Real = 71.0, Om::Real = 0.27,
@@ -264,6 +265,10 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
     @assert lev.nsp >= 2 "chem_level! needs nsp ≥ 2 (HII, H2I)"
     usehd = deuterium
     if !_CHEM_MODE_LOGGED[]; _CHEM_MODE_LOGGED[] = true; println("CHEMMODE chem_level! active: mode=", mode, " deuterium=", deuterium, " (level ", l, ")"); flush(stdout); end
+    if mode === :full_u16 && !_U16_WARNED[]
+        _U16_WARNED[] = true
+        @warn "chem_level! mode=:full_u16 encodes u16 INSIDE the solver (ChemistryKernels fast.jl `encode_log2sp`) with NO sigma-Delta carry (lev.spr): any per-call change < half a log2-u16 ULP (0.058 %) is rounded away every call, freezing slow chemistry (x_e, H2) at deep AMR levels (dt ~ 600 yr at L9).  Use :full_f32 = u16 storage + f32 update + sigma-Delta carry (the default)."
+    end
     usehd && @assert lev.nsp >= 3 && (mode === :full_u16 || mode === :full_f32) "deuterium chemistry needs nsp ≥ 3 (HII, H2I, HDI) and mode = :full_f32 | :full_u16"
     n = length(lev.live) * lev.B^3
     bufs = _chembufs(lev)

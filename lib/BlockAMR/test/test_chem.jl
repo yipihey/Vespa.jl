@@ -137,6 +137,40 @@ for BE in BACKENDS
 end
 end # for BE
 
+# dt-LADDER regression (gas_smoke s15): the same physical time integrated with the root dt (L0, 3 calls/Myr)
+# and the deepest-level dt (L9, ~1600 calls/Myr) must agree.  :full_f32 (u16 storage + f32 update + sigma-Delta
+# carry in lev.spr) is dt-independent; :full_u16 (encode inside the solver, no carry) freezes at the L9 dt.
+for BE in BACKENDS
+@testset "chem_level! dt-ladder: x_H2 independent of call cadence; spr carry is live [$BE]" begin
+    MH = 1.6726e-24; KB = 1.380649e-16; FH = 0.76; GAM = 5/3
+    z = 15.0; nH = 0.65; T0 = 2300.0; xe = 3.35e-4; xh2 = 1.8e-5
+    rho = nH * MH / FH; eint = KB * T0 / ((GAM - 1) * 1.22 * MH)
+    tot = 3.156e13                                                    # 1 Myr
+    function run(mode, dt)
+        hier = AMRHierarchy(; nbase = (8, 8, 8), B = 8, backend = BE, T = Float32, nsp = 3, gamma = GAM)
+        lev = init_base_level!(hier); build_level_tables!(hier, 0); n = lev.cap * lev.stride
+        hD = fill(0.0, n); hG = fill(0.0, n); hz = zeros(n)
+        for s in lev.live, c in ((Int(s)-1)*lev.stride+1):((Int(s)-1)*lev.stride+lev.nd^3); hD[c] = 1.0; hG[c] = eint; end
+        BlockAMR.encode_from_host!(lev, hD, hz, hz, hz, hG, hG)
+        copyto!(lev.sp[1], fill(CKm.encode_log2sp(Float32(xe * FH)), n))
+        copyto!(lev.sp[2], fill(CKm.encode_log2sp(Float32(xh2)), n))
+        copyto!(lev.sp[3], fill(CKm.encode_log2sp(1.0f-9), n))
+        for _ in 1:round(Int, tot / dt)
+            chem_level!(hier, 0, dt; a_value = 1/(1+z), density_units = rho, length_units = 1.0, time_units = 1.0,
+                        hubble = 67.66, Om = 0.3085, OL = 0.6915, fh = FH, mode = mode)
+        end
+        s = lev.live[1]; idx = (Int(s)-1)*lev.stride + (lev.ng*lev.nd + lev.ng)*lev.nd + lev.ng + 1
+        (CKm.decode_log2sp(Float64, Array(lev.sp[2])[idx]), maximum(abs, Array(lev.spr[2])))
+    end
+    h0, _ = run(:full_f32, 1.0e13); h9, spr9 = run(:full_f32, 1.93e10)
+    @test isapprox(h9, h0; rtol = 0.05)                               # cadence-independent
+    @test h9 > 1.5 * xh2                                              # and it really evolved
+    @test spr9 > 0                                                    # the carry is actually used
+    hu, _ = run(:full_u16, 1.93e10)
+    @test abs(hu / xh2 - 1) < 0.02                                    # documents the frozen no-carry path
+end
+end # for BE
+
 for BE in BACKENDS
 @testset "species CMA: pulse advects with the flow [$BE]" begin
     hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, nsp = 2)
