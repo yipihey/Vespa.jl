@@ -250,6 +250,7 @@ function _cov_mask!(hier::AMRHierarchy, l::Int)
     return cm
 end
 
+const _CHEM_MODE_LOGGED = Ref(false)
 function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
                      a_value::Real, density_units::Real, length_units::Real,
                      time_units::Real, hubble::Real = 71.0, Om::Real = 0.27,
@@ -262,6 +263,7 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
     _isstreamed(lev) && _st_unsupported("chem_level! (the stream W-cycle runs chem per chunk)")
     @assert lev.nsp >= 2 "chem_level! needs nsp ≥ 2 (HII, H2I)"
     usehd = deuterium
+    if !_CHEM_MODE_LOGGED[]; _CHEM_MODE_LOGGED[] = true; println("CHEMMODE chem_level! active: mode=", mode, " deuterium=", deuterium, " (level ", l, ")"); flush(stdout); end
     usehd && @assert lev.nsp >= 3 && (mode === :full_u16 || mode === :full_f32) "deuterium chemistry needs nsp ≥ 3 (HII, H2I, HDI) and mode = :full_f32 | :full_u16"
     n = length(lev.live) * lev.B^3
     bufs = _chembufs(lev)

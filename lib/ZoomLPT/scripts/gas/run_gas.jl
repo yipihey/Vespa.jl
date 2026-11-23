@@ -92,7 +92,7 @@ VBC0 = parse(Float64, get(ENV, "GAS_VBC", "1")) .* (SPEC === nothing ? (4.665668
 vbc_fun = a -> ntuple(d -> VBC0[d] * a0 / a, 3)               # linear decay v ∝ 1/a (Compton drag toward the photon frame OFF: Γ/H ≈ 0.1 -> 0.01 over z = 200 -> 100; no photon-velocity table for this target)
 u0 = BA.gas_units(gc, a0)
 e0 = BA.gas_e_of_T(gc, T0, xe0) / u0.v^2
-XH2_0 = 1.0e-8; XHD_0 = 1.0e-14
+XH2_0 = parse(Float64, get(ENV, "GAS_XH2_0", "5.0e-7")); XHD_0 = 1.0e-14   # x_H2 (mass) at z=200 from the full-network IGM integral (chem_check_igm.jl: 5.1e-7)
 outs = GasOutside(fb, e0, fh * xe0, XH2_0, a0, XHD_0)
 sp0 = USEHD ? (CK.encode_log2sp(Float32(fh * xe0)), CK.encode_log2sp(Float32(XH2_0)), CK.encode_log2sp(Float32(XHD_0))) : (CK.encode_log2sp(Float32(fh * xe0)), CK.encode_log2sp(Float32(XH2_0)))
 vb0 = BA.gas_code_velocity(gc, a0, vbc_fun(a0))
