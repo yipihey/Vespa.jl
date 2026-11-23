@@ -37,6 +37,7 @@ say("Ωb=$Ωb Ωc=$Ωc_ f_b=$(round(fb, digits=4)) h=$hlittle lstat=$lstat lmax=
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(bgc, :all))
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = :cuda, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
 init_base_level!(hier); build_level_tables!(hier, 0)
+get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
 pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")),
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
@@ -64,10 +65,12 @@ if ICAMP
     say(@sprintf("GAS_ICAMP: CDM displacement x %.5f , velocity x %.5f", ad, av))
 end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
+get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 BA.set_lattice_hole!(hz, ic.q)                               # hole removes the f_c lattice + the (full-weight) shell; the gas background is removed below with -f_b W
 # ---- gas: taper weight W(r) (smooth, 1 inside R_T - 3 dx0) and its background ---------------------------------------------------------------------
 dx0 = 1 / NB; N = NB
@@ -76,8 +79,10 @@ for k in 0:N-1, j in 0:N-1, i in 0:N-1
     r = L * sqrt(((i + 0.5) / N - 0.5)^2 + ((j + 0.5) / N - 0.5)^2 + ((k + 0.5) / N - 0.5)^2)
     Wh[i + 1 + N * j + N^2 * k] = Float32(clamp((R_T - r) / (3 * L * dx0), 0, 1))
 end
+get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 79: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 Wd = BA.to_device(be, Wh, Float32); bgd = BA.to_device(be, -fb .* Wh, Float32)
 attach_gas!(hz, GasGravity(be, N; wmask = Wd, background = bgd))
+get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 81: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()          # also fills hz.rho (particle deposit on the topgrid)
 # ---- cosmology, thermodynamics at z=200 ---------------------------------------------------------------------------------------------------------
 E = a -> ZL.lt_E(LT, a)
@@ -405,6 +410,7 @@ function write_snapshot(tag)
     fn = joinpath(out, "snap_$(tag).jls"); Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
     say(@sprintf("SNAPSHOT %s written %s: %d levels, %d leaf cells, %.1f MB", tag, fn, length(cells), sum(length(c.X) for c in cells; init = 0), filesize(fn) / 1e6))
 end
+const CKPT_ZS = parse.(Float64, filter(!isempty, split(get(ENV, "GAS_CKPT_Z", ""), ","))); const CKPT_ZDONE = Float64[]
 function write_ckpt(name = "ckpt.jls")
     fn = joinpath(out, name); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
     BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
@@ -476,6 +482,7 @@ try
                 nhx >= NHSTOP && (say(@sprintf("STOP: nH_max %.3e >= %.1e (per-step probe)", nhx, NHSTOP)); global stopnow = true)
             end
         end
+        for zc in CKPT_ZS; (1 / a - 1) <= zc && !(zc in CKPT_ZDONE) && (push!(CKPT_ZDONE, zc); write_ckpt(@sprintf("ckpt_z%g.jls", zc))); end     # GAS_CKPT_Z = comma list: one extra checkpoint when z first drops below each value
         (CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN || step == CKPT_STEP) && write_ckpt(step == CKPT_STEP ? @sprintf("ckpt_s%d.jls", step) : "ckpt.jls")
     end
 catch err

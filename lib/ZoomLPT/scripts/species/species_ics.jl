@@ -19,7 +19,7 @@ cfg = TOML.parsefile(joinpath(prep, "run.toml")); ic = ZL.read_deep_zoom_ics(cfg
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier=Int.(read(h["tier"])), r_out=read(h["r_out"]), d=read(h["d"])); end
 Lbox = 16384.0; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h; a0 = cfg["a_start"]
 q_ref = Float64.(ic.q_c); origin = ic.origin; RT = cfg["R_T"]; RL = cfg["R_L"]; L1 = cfg["L"]
-lmax = maximum(ic.level); lamr0 = lmax - 4                       # AMR level l = MUSIC level lamr0 + l
+lmax = maximum(ic.level); lamr0 = lmax - (length(tier_h5.d) - 1)                       # AMR level l = MUSIC level lamr0 + l
 lg("particles ", size(ic.q, 2), " levels ", extrema(ic.level), " R_T ", RT, " tier d ", tier_h5.d, " r_out ", tier_h5.r_out)
 # ---- species kernels from CLASS A_s -----------------------------------------------------------------------------------------------------------------------
 bg, lt = load_lin13()
