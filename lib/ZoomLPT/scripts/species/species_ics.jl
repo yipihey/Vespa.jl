@@ -43,7 +43,7 @@ M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); lg(@sprintf("music_conv: %d
 GC.gc(true)
 # ---- validation 1: delta_m of the new hierarchy vs the P16 MUSIC run (same noise, same tf_inside) ----------------------------------------------------------
 oldic = joinpath(prep, "music_inside", "ic.hdf5")
-if isfile(oldic)
+if isfile(oldic) && get(ENV, "SPEC_NOVAL", "0") != "1"
     mo = ZL.read_music_generic(oldic; boxlength=Lbox, shift=sh, fields=(:delta,))
     for l in (21, 23, 25)
         a = ZL.music_level(M[:dm], l).fields[:delta]; b = ZL.music_level(mo, l).fields[:delta]

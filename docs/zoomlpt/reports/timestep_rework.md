@@ -29,3 +29,31 @@ Only 2 steps at the collapsing epoch can be compared; the lag of the C/F ghost (
 
 ## 5. Remaining
 Parent-first order with θ-interpolated ghosts/φ; per-level gravity in the zoom; validation through the collapse (n_H 1e3–1e6) where own_9 shrinks and the fine ghost lag matters; stream mode; accumulated-dt chemistry; root step cap from per-level DM limits if DM bins (S9) are enabled.
+
+## 6. Stage 1 (23 Nov 2026): parent-first per-level stepping implemented
+Code `lib/BlockAMR/src/stepping.jl` (commit 3442d2ce): `set_levelstep!(hier; parent_first = true)` (default now; `parent_first = false` = the old frozen fine-first cycle; driver `GAS_LSPF=0`).
+Order per level step: grow -> K1 (+ own Poisson solve) -> **stash the start state** (6 gas fields + species; cached per level, one extra copy of every level that has children) -> hydro (captures: coarse side first) -> K2 -> chem -> [gravity: second solve = phi at the END of the step] -> parent R/O re-arranged to (old, new) -> n children substeps, child k ghosts at theta = (k-1)/n (stage 1) and k/n (stage 2) via the existing `(1-theta)R + theta O` prolongation (CTU: midpoint) -> R/O swapped back -> restrict + `reflux_apply!` (after the children, weights unchanged: 1/n fine captures).  Dirichlet phi ring of each child solve = `(1-theta) phi_old + theta phi_new` (`bc_phi`, level 0: fixed external phi).  With `GAS_LEVELSTEP` off or `parent_first = false` the code path is untouched (n = 2 bitwise test kept, now under `parent_first = false`).
+Gas zoom note: `gaszoom_step!` still kicks gravity once per ROOT step (no Poisson inside the W-cycle), so there the gain is the gas ghosts only; the phi-ring interpolation acts in the `selfgrav` path (tests, collapse fixtures).  Requires Float32 pools (error otherwise: f16 per-block scales differ between old and new state).  Memory: +1 copy of each non-finest level's gas+species pools (~+50 % of the pools; 7.6 GB at 7 k blocks).
+**Tests** (`test_levelstep.jl`, +CPU/CUDA): conservation of M, P, E <3e-5 at ratios (3,5), (1,3), (5,2), (8,3), (4,9) for both orders; Sod tube across L0/L1/L2 with root step = CFL step, L1/L2 n = 8 and 4, reference = strict 2:1 cycle at root step/8 (time-converged), L1 density L1-error vs reference:
+
+| n | frozen | parent-first |
+|---|---|---|
+| 8 | 5.7e-3 | **8.4e-4** (6.7x) |
+| 4 | 6.5e-3 | **2.2e-3** (3.0x) |
+L2: 1.4e-3 vs 1.2e-3 (n = 8), 4.3e-3 vs 1.2e-3 (n = 4).  Self-gravity collapse (Gaussian blob, native RB gravity, f32, n = 8, 9 at both interfaces, 2 root steps, ref 2:1 at root/4): peak rho 4.69 (ref) vs 4.97 frozen / 4.96 parent-first (n = 8) / 4.98 (n = 9): both within 6 % (the residual is the coarse-step gravity/time truncation, same for both), mass conserved <3e-5, exact clocks nstep = n^2 per root step.  Full BlockAMR suite CPU + CUDA: **2687/2687 pass** (16 min), including `test_topdep64.jl:50` this time (flaky tolerance did not trip).
+
+## 7. Stage 2: the DM root-step rule is not overly conservative (level-25 DM-only, run B ICs)
+Rule: `dlna = clamp(ETA E(a)/sqrt(1.5 Omega_c a^-3 rho10), DMIN, DMAX)`, ETA = 0.05, i.e. dt = 0.05/sqrt(4 pi G rho_core) = 0.026 t_ff(rho10) (Delta ln a <= 0.02).  For comparison GADGET-style `dt = sqrt(2 eta eps/|a|)`, eta = 0.025, eps = r10/3 (about 2-3 finest cells), |a| = (4 pi/3) G rho r10 gives 0.063/sqrt(G rho) = 4.5x larger than ours in the core, so the standard core criterion would allow ~4x; the convergence test says otherwise.
+Runs: `p16/prep25/{d1,dp5,d2,d4,d8}` (ETA, DMAX, DMIN all x 1, 1.5, 2, 4, 8; z = 200 -> 15.5; steps 400/269/205/105/63; 40-80 s each; d1 reproduces run B to 0.1 %, so differences are real).  Measured on the snapshots (own analysis `deepzoom/gas/deep/t5/ana2b.py`: rho10 of the Lagrangian core s < R_L, M_200m by the P16 tracker algorithm), ratio to d1:
+
+| z | 30 | 25 | 20 | 18 | 17 | 16.5 | 16 | 15.5 |
+|---|---|---|---|---|---|---|---|---|
+| rho10 x1.5 | .998 | .997 | 1.011 | 1.005 | .944 | .995 | 1.037 | .991 |
+| rho10 x2 | .998 | .999 | 1.011 | 1.008 | .960 | .986 | 1.009 | 1.007 |
+| rho10 x4 | .993 | .981 | 1.048 | .919 | .945 | 1.014 | 1.066 | .963 |
+| rho10 x8 | .983 | .966 | 1.009 | .932 | .838 | .926 | 1.173 | .938 |
+| M200 x1.5 | .981 | .992 | 1.008 | 1.004 | .998 | .997 | .999 | 1.007 |
+| M200 x2 | .973 | 1.011 | .974 | 1.015 | .998 | .997 | 1.000 | 1.013 |
+| M200 x4 | .978 | .986 | .992 | .978 | .999 | .997 | 1.000 | .968 |
+| M200 x8 | .933 | .919 | .983 | .924 | .989 | .988 | .993 | .945 |
+(M200 at z = 30/25 is 2.6e4 / 9e4 Msun, 400-1500 particles: counting noise ~ 3 %.)  M200 stays within 2 % for x1.5 and x2 once the halo has > 1e5 Msun (z <= 25) and within ~3 % at x4; rho10 (a noisy, merger-sensitive statistic that swings 1747 -> 2814 -> 2170 between z = 17 and 16) is within 1-4 % for x2 and 6 % at x4 (5.6 % at z = 17 already for x1.5, so that point measures the transient phase, not the step).  **Verdict:** x2 is marginal (rho10 4 % at one output), x4 fails; the 2 % criterion is not met uniformly, so **the default is NOT changed** (the rule is ~4x tighter than a Gadget-type core criterion but the measured convergence is what the 2 % target needs).  The DM run costs only 0.1 s/step; in the gas runs the root step enters through the per-level n at the finest levels, so the rule is not what limits s/step once per-level stepping is on.

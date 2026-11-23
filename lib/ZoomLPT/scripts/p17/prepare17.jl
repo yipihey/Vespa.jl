@@ -125,7 +125,7 @@ E_f = (R_f + 3.5 * dxf * 2) / USED + dxf
 pad = 16
 okpad(G, lay, Rcov) = all(t -> (t.j == J - 1 ? Rcov : t.r_out) + 3.5 * t.d <= USED * G[lmax-t.j-levelmin+1] * (1 + 1e-9), lay.tiers)
 G = ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
-while !okpad(G, lay0, Rcov0)
+while PADMODE != "perlevel" && !okpad(G, lay0, Rcov0)
     global pad += 1; global G = ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
     2 * G[2] > L / 2 && error("padding $pad breaks MUSIC's half-box rule")
 end

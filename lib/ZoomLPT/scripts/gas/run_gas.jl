@@ -101,7 +101,7 @@ vb0 = BA.gas_code_velocity(gc, a0, vbc_fun(a0))
 # GAS_IC=uniform: the old start (delta_b = 0, v_pec = 0, v_bc stream only).
 chemkw = get(ENV, "GAS_NOCHEM", "0") == "1" ? nothing : (;)
 gs = GasZoom(; gc, hier, hz, outside = outs, vbc = vbc_fun, vtarget = a -> (0.0, 0.0, 0.0), a0, dlnamax = DMAX, drag = false, chem = chemkw)
-get(ENV, "GAS_LEVELSTEP", "0") == "1" && (BA.set_levelstep!(hier; nmax = parse(Int, get(ENV, "GAS_LSNMAX", "64"))); println("LEVELSTEP: per-level adaptive gas steps ON (ADR-0009 S10)"))
+get(ENV, "GAS_LEVELSTEP", "0") == "1" && (BA.set_levelstep!(hier; nmax = parse(Int, get(ENV, "GAS_LSNMAX", "64")), parent_first = get(ENV, "GAS_LSPF", "1") == "1"); println("LEVELSTEP: per-level adaptive gas steps ON (ADR-0009 S10)"))
 set_gas_bc!(hier; rho = fb, v = vb0, e = e0, sp = sp0)
 BA.set_gas_jeans_confine!(gs; fac = JCONF)
 jreg = Ref((; center = (0.5, 0.5, 0.5), radius = Inf, r_env = Inf))      # tier-0 region for diagnostics / limiters (refreshed every step)
