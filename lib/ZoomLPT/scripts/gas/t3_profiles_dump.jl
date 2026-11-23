@@ -1,5 +1,6 @@
+# NB V is in (Mpc/h)^3 (=> *1e9 to (kpc/h)^3), DM mass = V rho_bar_m.
 # t3_profiles_dump.jl <out.h5> <snap1.jls> [snap2.jls ...] : spherically averaged rho_DM(r), rho_gas(r) (units of mean-matter density) around the densest tier-0-region gas cell
-# (snap.cpeak) of each snapshot, + DM-centre offset, R200m (same finder as c9d_slices.jl), finest cell size.  Tier-weighting: DM uses V (tier mass); inside the fine region only tier-0
+# (snap.cpeak) of each snapshot, + DM-centre offset, R200m (same finder as c9d_slices.jl), finest cell size.  Tier-weighting: DM uses V (tier mass), ALL tiers (a tier-0-only cut undercounts);
 # particles (V <= 1.5 Vmin) are counted, outside it all tiers.  Gas: sum(rho dx^3)/sum(dx^3) over leaf cells in each shell (cell-centre radius).  CPU only.
 using Serialization, HDF5, LinearAlgebra, Printf
 h5open(ARGS[1], "w") do f
@@ -20,7 +21,7 @@ h5open(ARGS[1], "w") do f
     if j0 !== nothing; bel = findfirst(<(200.0), rr[j0:end]); R200 = dsr[200 + j0 + (bel === nothing ? length(rr) - j0 : bel - 2)] * kb; end
     # DM profile about cp (periodic wrap)
     w1(x, c) = (d = x - c; d - round(d)); rp = [sqrt(w1(px[i], cp[1])^2 + w1(py[i], cp[2])^2 + w1(pz[i], cp[3])^2) for i in eachindex(px)] .* kb
-    Rreg = s.region.radius * kb; t0 = Vp .<= 1.5 * Vmin; keep = t0 .| (rp .> Rreg)
+    Rreg = s.region.radius * kb; keep = trues(length(Vp))   # ALL tiers, V-mass weighted: a tier-0-only cut undercounts (z=100: 0.66 vs 0.87 within 10 ckpc/h)
     dxmin = isempty(s.cells) ? NaN : minimum(c.dx for c in s.cells) * kb
     lo = isnan(dxmin) ? 0.003 : dxmin; edges = 10 .^ range(log10(lo), log10(10.0), length = 41)
     mD = zeros(40); nD = zeros(Int, 40); mG = zeros(40); vG = zeros(40); nG = zeros(Int, 40)
@@ -31,7 +32,7 @@ h5open(ARGS[1], "w") do f
     end
     shellV = [(4π / 3) * (edges[b+1]^3 - edges[b]^3) for b in 1:40]
     g = create_group(f, replace(basename(fn), ".jls" => "") * "_" * basename(dirname(fn)))
-    g["edges"] = edges; g["rhoDM"] = mD .* kb^3 ./ shellV; g["nDM"] = nD; g["rhoGas"] = [vG[b] > 0 ? mG[b] / vG[b] : NaN for b in 1:40]; g["nGas"] = nG
+    g["edges"] = edges; g["rhoDM"] = mD .* 1e9 ./ shellV; g["nDM"] = nD; g["rhoGas"] = [vG[b] > 0 ? mG[b] / vG[b] : NaN for b in 1:40]; g["nGas"] = nG
     a = attributes(g); a["z"] = s.z; a["R200"] = R200; a["dmoff"] = norm(cdm .- cp) * kb; a["dxmin"] = dxmin; a["fb"] = s.fb; a["fc"] = s.fc; a["region_R"] = Rreg; a["nHmax"] = s.nHmax
     @printf("%s z=%.3f R200=%.3f dmoff=%.3f dxmin=%.4f nDM=%d nGas=%d\n", fn, s.z, R200, norm(cdm .- cp) * kb, dxmin, sum(nD), sum(nG))
   end

@@ -20,5 +20,5 @@ for ax, t in zip(axs, [r"DM  $\rho_{DM}/\bar\rho_m$", r"gas  $\rho_{gas}/\bar\rh
 axs[0].set_ylabel(r"$\rho/\bar\rho_m$")
 sm = matplotlib.cm.ScalarMappable(norm=norm, cmap=cm); cb = fig.colorbar(sm, ax=axs, fraction=0.02, pad=0.01); cb.set_label("z"); cb.set_ticks([14, 15, 20, 30, 50, 100]); cb.set_ticklabels(["14", "15", "20", "30", "50", "100"])
 fig.suptitle("Spherical profiles about the densest tier-0-region gas cell (snapshots: z=100 t3chk, z=15 t1, z=14.3 t2, z=14 t3; same IC, separate runs)\n"
-             "dotted tick = finest cell, dashed tick = R200m (z=15/14.3/14: 1.99/2.08/2.12 ckpc/h), triangle = DM-centre offset (0.03/0.06/0.24; z=100: 29.5), DM tier-0 only inside the fine region", fontsize=7.5, y=0.995)
+             "dotted tick = finest cell, dashed tick = R200m (z=15/14.3/14: 1.99/2.08/2.12 ckpc/h), triangle = DM-centre offset (0.03/0.06/0.24; z=100: 29.5), DM = all tiers, V-mass weighted", fontsize=7.5, y=0.995)
 fig.savefig(sys.argv[2] + ".png", dpi=100); plt.close(fig); Image.open(sys.argv[2] + ".png").convert("RGB").save(sys.argv[2] + ".jpg", quality=88)
