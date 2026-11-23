@@ -301,6 +301,55 @@ say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / a
 TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = 0.0
 NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
+# ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
+SNAPNH = [parse(Float64, s) for s in split(get(ENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH))
+CKPT_MIN = parse(Float64, get(ENV, "GAS_CKPT_MIN", "0")); SNAPR = parse(Float64, get(ENV, "GAS_SNAPR", "0.01")); tlastck = Ref(time())
+function write_snapshot(tag)
+    # compact per-level dump: all LEAF cells within SNAPR (box units) of the densest cell: cell centre (box), dx (box), n_H, T, x_H2, x_HD, v (code, peculiar+stream), + DM particles + core_state
+    z = 1 / a - 1; u = BA.gas_units(gc, a); nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; best = (ρ = 0.0, c = (0.5, 0.5, 0.5))
+    cells = Any[]
+    for pass in 1:2
+        c0 = best.c
+        for l in 0:length(hier.levels)-1
+            lev = hier.levels[l+1]; isempty(lev.live) && continue
+            cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); S = (Array(lev.S1), Array(lev.S2), Array(lev.S3)); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc)
+            s1 = Array(lev.sp[1]); s2 = Array(lev.sp[2]); s3 = NSP >= 3 ? Array(lev.sp[3]) : s2; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+            hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l)
+            X = Float64[]; Y = Float64[]; Z = Float64[]; R = Float32[]; Tv = Float32[]; H2 = Float32[]; HD = Float32[]; V1 = Float32[]; V2 = Float32[]; V3 = Float32[]
+            for sl in Array(lev.live)
+                b0 = (3 * (Int(sl) - 1)); xb = gi0[b0+1] + gfr[b0+1]; yb = gi0[b0+2] + gfr[b0+2]; zb = gi0[b0+3] + gfr[b0+3]
+                pass == 2 && (abs((xb + B * hl / 2) / N - c0[1]) > SNAPR + B * hl / N || abs((yb + B * hl / 2) / N - c0[2]) > SNAPR + B * hl / N || abs((zb + B * hl / 2) / N - c0[3]) > SNAPR + B * hl / N) && continue
+                base = (Int(sl) - 1) * lev.stride; ds = Float64(Dsc[sl]); gs_ = Float64(Gsc[sl]); ss_ = Float64(Ssc[sl])
+                for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                    idx = base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
+                    x = (xb + (i + 0.5) * hl) / N; y = (yb + (j + 0.5) * hl) / N; zc = (zb + (k + 0.5) * hl) / N
+                    ρ = Float64(D[idx]) * ds
+                    pass == 2 && (abs(x - c0[1]) > SNAPR || abs(y - c0[2]) > SNAPR || abs(zc - c0[3]) > SNAPR) && continue
+                    if pass == 1
+                        ρ / fb > best.ρ && (best = (ρ = ρ / fb, c = (x, y, zc)))
+                        continue
+                    end
+                    e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
+                    push!(X, x); push!(Y, y); push!(Z, zc); push!(R, Float32(ρ / fb)); push!(Tv, Float32(BA.gas_T_of_e(gc, e * u.v^2, xe)))
+                    push!(H2, Float32(CK.decode_log2sp(Float64, s2[idx]))); push!(HD, Float32(CK.decode_log2sp(Float64, s3[idx])))
+                    push!(V1, Float32(S[1][idx] / D[idx] * ss_ / ds)); push!(V2, Float32(S[2][idx] / D[idx] * ss_ / ds)); push!(V3, Float32(S[3][idx] / D[idx] * ss_ / ds))
+                end
+            end
+            pass == 2 && !isempty(X) && push!(cells, (; l, dx, X, Y, Z, rho = R, T = Tv, xH2 = H2, xHD = HD, vx = V1, vy = V2, vz = V3))
+        end
+        pass == 1 && say(@sprintf("SNAPSHOT %s: densest cell at (%.8f %.8f %.8f) rho/mean %.4e", tag, best.c..., best.ρ))
+    end
+    P = hz.parts; stc = core_state(hz); up = BA._upos(hz)
+    d = (; tag, step, a, z, nHm, nHmax = nHm * best.ρ, cpeak = best.c, rhomax = best.ρ, fb, fc, L, N, RL, Omega_m = Ωm, h = hlittle, vbc_kms = Tuple(SPEC.vbc), vbc_now = norm(BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))), core = stc, cells,
+          px = Float32.(up[1]), py = Float32.(up[2]), pz = Float32.(up[3]), cx0 = Float64.(up[1][1:1]), V = Float32.(Vp), gas_units = (v = u.v,), SNAPR)
+    fn = joinpath(out, "snap_$(tag).jls"); Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
+    say(@sprintf("SNAPSHOT %s written %s: %d levels, %d leaf cells, %.1f MB", tag, fn, length(cells), sum(length(c.X) for c in cells; init = 0), filesize(fn) / 1e6))
+end
+function write_ckpt()
+    fn = joinpath(out, "ckpt.jls"); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
+    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a))
+    say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
+end
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
         dl = dlna_dm(a, st)
@@ -341,10 +390,17 @@ try
             nanflag && error("NaN in gas budget")
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
+        if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
+            let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + 1 / a - 1)^3, nhx = nHm * maximum(r.ρmax for r in gas_diag(hier, gc, a)[2])
+                for (q, th) in enumerate(SNAPNH); !snapdone[q] && nhx >= th && (snapdone[q] = true; write_snapshot(@sprintf("nH%.0e_z%.4f", th, 1 / a - 1))); end
+            end
+        end
+        CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN && write_ckpt()
     end
 catch err
     fail_save(err); rethrow()
 end
+get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 say(@sprintf("GPU mem: %.2f GiB used by CUDA.jl pool (free %.1f / %.1f GiB); hier blocks/level: %s", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, CUDA.available_memory() / 2^30, CUDA.total_memory() / 2^30,
              join((length(l.live) for l in hier.levels), ",")))
