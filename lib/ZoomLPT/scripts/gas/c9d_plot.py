@@ -2,13 +2,13 @@
 import sys, h5py, numpy as np, matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle
-f = h5py.File(sys.argv[1], "r"); out = sys.argv[2]; A = f.attrs
-rows = [("nH", r"log $n_H$ [cm$^{-3}$]", "viridis", (-1.0, 5.5)), ("T", "log T [K]", "inferno", (1.0, 4.0)),
+f = h5py.File(sys.argv[1], "r"); out = sys.argv[2]; TAG = sys.argv[3] if len(sys.argv) > 3 else "c9d"; A = f.attrs
+rows = [("nH", r"log $n_H$ [cm$^{-3}$]", "viridis", tuple(float(v) for v in __import__("os").environ.get("NH_RANGE", "-1,5.5").split(","))), ("T", "log T [K]", "inferno", (1.0, 4.0)),
         ("xH2", r"log $x_{H_2}$", "cividis", (-7.0, -3.0)), ("xHD", r"log $x_{HD}$", "magma", (-13.0, -6.0))]
 planes = A["planes"]; W = A["widths_kpch"]; vbc = np.array(A["vbc"]); off = np.array(A["dm_centre_offset_kpch"]); R200 = A["R200_ckpch"]
 names = ["x-slice (y,z)", "y-slice (x,z)", "z-slice (x,y)"]
 for zi, w in enumerate(W, 1):
-    fig, axs = plt.subplots(4, 3, figsize=(12.8, 17.2), dpi=100, gridspec_kw=dict(left=0.04, right=0.93, top=0.93, bottom=0.025, wspace=0.04, hspace=0.07))
+    fig, axs = plt.subplots(4, 3, figsize=(9.4, 12.6), dpi=100, gridspec_kw=dict(left=0.04, right=0.93, top=0.93, bottom=0.025, wspace=0.04, hspace=0.07))
     for ri, (key, lab, cm, (lo, hi)) in enumerate(rows):
         for pi in range(3):
             ax = axs[ri, pi]; img = f[f"z{zi}/p{pi+1}/{key}"][...]
@@ -36,8 +36,8 @@ for zi, w in enumerate(W, 1):
             ax.plot([-0.42 * w, -0.42 * w + Lb], [-0.42 * w] * 2, "w-", lw=3)
             ax.text(-0.42 * w, -0.40 * w, f"{Lb:g} ckpc/h", color="w", fontsize=9, va="bottom", bbox=dict(fc="k", ec="none", alpha=0.5, pad=1))
         cb = fig.colorbar(im, ax=axs[ri, :], fraction=0.015, pad=0.01); cb.set_label(lab + f"  [fixed {lo:g}..{hi:g}]", fontsize=9)
-    fig.suptitle(f"c9d  z = {A['z']:.3f}   $n_{{H,max}}$ = {A['nHmax']:.2e} cm$^{{-3}}$   $M_{{200m}}$ = {A['M200_msun']:.2e} M$_\\odot$   $R_{{200}}$ = {R200:.3f} ckpc/h ({A['R200_pkpc']:.3f} pkpc)\n"
-                 f"slice width {w:g} ckpc/h centred on the densest cell;  + = DM centre, dashed = $R_{{200}}$, arrow = $v_{{bc}}$ direction (|v_bc|={A['vbc_now']:.2f} km/s)", fontsize=11, y=0.985)
+    fig.suptitle(f"{TAG}  z = {A['z']:.3f}   $n_{{H,max}}$ = {A['nHmax']:.2e} cm$^{{-3}}$   $M_{{200m}}$ = {A['M200_msun']:.2e} M$_\\odot$   $R_{{200}}$ = {R200:.3f} ckpc/h ({A['R200_pkpc']:.3f} pkpc)\n"
+                 f"slice width {w:g} ckpc/h centred on the densest cell;  + = DM centre, dashed = $R_{{200}}$, arrow = $v_{{bc}}$ direction (|v_bc|={A['vbc_now']:.2f} km/s)", fontsize=8, y=0.992)
     fig.savefig(f"{out}_zoom{zi}_{w:g}kpch.png", dpi=100); 
     from PIL import Image
     Image.open(f"{out}_zoom{zi}_{w:g}kpch.png").convert("RGB").save(f"{out}_zoom{zi}_{w:g}kpch.jpg", quality=85); plt.close(fig)
