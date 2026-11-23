@@ -1,7 +1,7 @@
 # Gas smoke test: two-fluid (CDM particles x f_c + baryon gas on the AMR hierarchy) + H2/HD chemistry + Jeans refinement in the P16 level-25/26 HybridZoom
 # (tiers, table Phi_ext, lattice hole, shell, frame force, static tier refinement), from z = 200.  See docs/zoomlpt/reports/gas_smoke.md.
 #   julia -t 8 --project=lib/ZoomLPT/scripts/p10 run_gas.jl <prep dir with run.toml> <outdir> [MAXSTEPS=0] [TAG=run]
-# env: GAS_NDYN(3) GAS_JEANS(16) GAS_JFLOOR(30: Jeans test only above this gas overdensity) GAS_T(Float32|Float16) GAS_ETA(0.05) GAS_DMAX(0.01) GAS_DMIN(2e-4) GAS_NREF(8)
+# env: GAS_NDYN(3) GAS_JEANS(16) GAS_JFLOOR(30: Jeans test only above this gas overdensity) GAS_T(Float32|Float16) GAS_ETA(0.05) GAS_DMAX(0.01) GAS_DMIN(2e-4) GAS_NREF(8: DM refinement threshold = NREF tier-0 particle masses per cell at EVERY level (dthresh*8^l, tier-0 = one particle per level-lstat cell); 4 tested, gas_smoke.md s11)
 #      GAS_ZSTOP (stop at this z) GAS_NOCHEM, GAS_HD(1) GAS_NOJEANS, GAS_MAXWALL (s)
 #      GAS_IC = species (DEFAULT: species-resolved ICs from CLASS, scripts/species/species_ics.jl: CDM from dc/Gc, gas db/vb on EVERY refined level, v_bc emerges from theta_b - theta_c;
 #               GAS_SPEC = path of species.jls) | lpt (LEGACY: top-grid CLASS-ratio gas, + GAS_ICAMP=1 the constant CDM amplitude split) | uniform (legacy)

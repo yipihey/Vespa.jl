@@ -263,3 +263,25 @@ Run B (DM only): 1e6 Msun crossing at z ~ 15.7, so streaming + gas delay the 1e6
 **Verdict.**  Once the contaminated Jeans refinement is removed there is NO gas collapse in the target halo by z = 14: the 1e6 Msun halo (v_bc ~ 0.7 km/s, c_eff ~ 1 km/s, M_J(clump) 1.9e6 > M_gas 1e5, T 800-2600 K from compression/shocks, x_H2 1e-5 << the 1e-3 of the cooling regime) is Jeans-stable; the c9d/c9e collapse (n_H 1e6) was the coarse-tier artefact.  n_H,max in the fine region is 0.6-0.9 cm^-3.
 **Projected cost to collapse.**  Not reached.  The run is table-limited at z = 14 (a_end; Phi_ext table `z_end_valid = 14`).  Extrapolating the measured cost (dlna ~ 8e-4 and falling as rho10^-1/2, 9.5-12 s/step, 6-8k blocks): z = 14 -> 11 is ~ 350-450 steps = ~ 1.2-1.5 GPU-h (needs the table / zoom prep extended past z = 14 first), the halo then (3-5e6 Msun, M_J(1e4 K-free) ~ 1e6) may cool atomically/H2 and collapse; a c9e-like collapse phase to n_H 1e6 is another ~ 250 steps at 40-67 s = ~ 0.5-1 h.  Total ~ 2-3 GPU-h beyond z = 14, ~ 4.5-5 GPU-h from z = 200 (~ 2.3 GPU-h spent here to z = 14 incl. the tests).  Continue with `GAS_RESTART=.../t1b/ckpt.jls` once the table allows.
 **Slices (final state z = 14, centred on the in-region peak = DM centre)**: `deepzoom/gas/deep/t1/t1_z14_zoom{1_20kpch,2_2kpch,3_0.2kpch}.jpg` (940 x 1260 px).
+
+## 11. Does dark-matter refinement limit the gas core? (t2: GAS_NREF = 4 from the z = 15 checkpoint)
+Script `scripts/gas/dm_core_diag.jl <snap.jls|snap.h5>` (R200/M200, DM overdensity profile, tier-0 particles per leaf cell by level); data `deepzoom/gas/deep/t2/` (run `t2_launch` = `t1_run.sh t2 ... GAS_RESTART=t1/ckpt.jls GAS_ZSTOP=14 GAS_NREF=4 GAS_MAXWALL=2300`, stopped by the wall guard at step ~503, z = 14.3175; ~0.66 GPU-h).
+
+**Threshold semantics.**  `dthresh = fc*NREF/8^lstat`, DM test `rho_DM,cell > dthresh*8^l` in units of the mean matter density.  Tier-0 = one particle per level-lstat (= 4) cell, mass fc*dx_4^3 rho_mean, so a level-l cell holding n tier-0 particles has rho = n*fc*8^(l-4): the test is exactly **n > NREF tier-0 particles per cell at every level** (NREF = 8 default; the requested "> 4 m_t0" = GAS_NREF=4, no code change).  A cell at level l reaches n = 4 only where delta_DM > 4*8^(l-4): 1.6e4 (L8), 1.3e5 (L9), 1.0e6 (L10).
+
+**1. Diagnosis (t1b z = 14, M200 = 1.01e6).**  Tier-0 particles: 2941 inside 0.1 R200, 15419 inside 0.3 R200 (R200 = 2.12 ckpc/h, N200 = 68.8k).  Finest leaf cells (L9) inside 0.1 R200 hold 0.28 tier-0 particles on average (median 0; L8: 1.6, 5 % have > 4); inside 0.3 R200 L9 0.19.  The DM is already resolved to ~ 1 particle per cell at L8 and sparser than 1 per cell at L9: further DM refinement would split particles, not resolve structure.  The core is NOT shallower than run B: delta_DM(<r) at M200 = 1e6 (B at z = 15.70 `snap_Mcross`, gas run z = 14.0): 0.05 R200 8.1e3 vs 2.1e4, 0.1 R200 4.8e3 vs 8.6e3, 0.3 R200 1.50e3 vs 1.66e3, R200 200 (both); core rho10 1.7e3 (B) vs 3.0e3 (gas run; the halo is 1.7 dz older).  So no under-resolution signature (the gas run is more concentrated; B's inner bins hold only 26-345 particles).
+
+**2. t2 vs t1b (same restart, same step 490, z = 14.42).**
+
+| | t1b (NREF 8) | t2 (NREF 4) |
+|---|---|---|
+| n_H,max (rho/mean) | 0.74 (1020.6) | 0.74 (1022.4) |
+| T, x_H2 at peak | 2371 K, 1.90e-5 | 2381 K, 1.91e-5 |
+| rho10 (DM core) | 3.22e3 / 2.94e3 | 3.23e3 / 2.95e3 |
+| blocks per level L5..L9 | 1443/1255/333/59/2 | 1757/2361/1144/373/46 |
+| total blocks, levels | 6357, 10 | 9011, 10 (max L9, as before) |
+| s/step | 9.6 | 21 (2.2x; 22.3 GiB vs ~11) |
+
+At the end (z = 14.32) n_H,max 0.71, T 2380 K, x_H2 1.9e-5, M200 9.5e5, delta_DM profile as t1b within noise (0.1 R200: 7.6e3, 0.3 R200 1.76e3); t2 tier-0 per L9 cell 0.23 (0.1 R200), fraction with > 4 particles ~ 0.
+
+**Verdict.**  DM refinement does not limit the gas core: lowering the threshold 2x adds 2-4x more blocks at L6-L9 in the halo, no extra level (L9 stays the cap; > 4 particles per L9 cell needs delta_DM > 1.3e5, i.e. r < 0.01 R200 where there are ~ 20 particles), changes n_H,max, T, x_H2, rho10 by < 1 %, and costs 2.2x per step.  The gas is Jeans-stable (lambda_J/dx 42-515), the missing collapse is physics (v_bc, M_J > M_gas), not resolution.  NOT made default (GAS_NREF = 8 kept; semantics documented in the driver header).  Cost of continuing to collapse: unchanged from section 10 (~ 2-3 GPU-h beyond z = 14 with NREF 8; NREF 4 would double it to ~ 4-6 GPU-h for no gain).
