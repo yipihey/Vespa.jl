@@ -101,6 +101,7 @@ vb0 = BA.gas_code_velocity(gc, a0, vbc_fun(a0))
 # GAS_IC=uniform: the old start (delta_b = 0, v_pec = 0, v_bc stream only).
 chemkw = get(ENV, "GAS_NOCHEM", "0") == "1" ? nothing : (;)
 gs = GasZoom(; gc, hier, hz, outside = outs, vbc = vbc_fun, vtarget = a -> (0.0, 0.0, 0.0), a0, dlnamax = DMAX, drag = false, chem = chemkw)
+get(ENV, "GAS_LEVELSTEP", "0") == "1" && (BA.set_levelstep!(hier; nmax = parse(Int, get(ENV, "GAS_LSNMAX", "64"))); println("LEVELSTEP: per-level adaptive gas steps ON (ADR-0009 S10)"))
 set_gas_bc!(hier; rho = fb, v = vb0, e = e0, sp = sp0)
 BA.set_gas_jeans_confine!(gs; fac = JCONF)
 jreg = Ref((; center = (0.5, 0.5, 0.5), radius = Inf, r_env = Inf))      # tier-0 region for diagnostics / limiters (refreshed every step)
@@ -423,6 +424,12 @@ try
         end
         gs.dlnamax = dl
         an, _ = BA.gas_timestep(gs); an = min(an, amax); nzd <= length(zdiag) && (an = min(an, 1 / (1 + zdiag[nzd])))
+        if get(ENV, "GAS_TSMEAS", "0") == "1"
+            let cz = BA.levelstep_census(gs; dt_dm = gs.gc.drift(a, a * exp(dlna_dm(a, st))), dt_cur = gs.gc.drift(a, an), dt_root_cap = gs.gc.drift(a, a * exp(DMAX)))
+                say(@sprintf("TSMEAS step %d z=%.3f dt2 %.4e dt_root(Enzo) %.4e | cells/dt: 2:1 %.4e Enzo %.4e (lit %.4e) -> x%.2f ; GAS-ONLY var-ratio @root dt2: %.4e -> x%.2f n_g=%s ; particles/dt 2:1(global) %.4e Enzo %.4e -> x%.2f", step, 1 / a - 1, cz.dt2, cz.root, cz.work2, cz.worke, cz.worke_lit, cz.work2 / cz.worke, cz.work_gv, cz.work2 / cz.work_gv, join(cz.n_g, "/"), cz.pw2g, cz.pwe, cz.pw2g / cz.pwe))
+                say("TSMEAS   L: nblk | smax | dt_gas/dt2 | np | dt_dm/dt2 | n_enzo | n_lit : ", join((@sprintf("L%d %d %.3g %.3g %d %.3g %d %d", l - 1, cz.nblk[l], cz.smax[l], cz.dt_g[l] / cz.dt2, cz.npl[l], cz.dt_p[l] / cz.dt2, cz.n_eq[l], cz.n_lit[l]) for l in eachindex(cz.nblk)), " ; "))
+            end
+        end
         ts = time(); BA.gaszoom_step!(gs, an); CUDA.synchronize(); dt = time() - ts; push!(tl, dt)
         global a = gs.a; global step += 1
         step % 4 == 0 && (global st = core_state(hz))

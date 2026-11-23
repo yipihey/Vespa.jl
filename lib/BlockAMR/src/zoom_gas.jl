@@ -821,7 +821,8 @@ Step size: the smaller of the expansion limit (Δln a ≤ `dlnamax`) and the hyd
 function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
     gc = gs.gc; hier = gs.hier; a = gs.a
     dx0 = level_dx(hier, 0)
-    λ = compute_lambda!(hier)
+    # ADR-0009 S10: with per-level steps the root is limited by level 0's OWN CFL (the finer levels take more substeps), not by the global max signal
+    λ = LEVELSTEP[] === nothing ? compute_lambda!(hier) : levelstep_root_λ(hier)
     dτ_cfl = Float64(λ) * dx0
     if gs.hz !== nothing && !isempty(gs.hz.parts.vx)
         vp = max(maximum(abs, gs.hz.parts.vx), maximum(abs, gs.hz.parts.vy), maximum(abs, gs.hz.parts.vz))

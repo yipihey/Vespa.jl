@@ -261,6 +261,59 @@ function _spwatch(hier::AMRHierarchy, l::Int, tag::Symbol)
     return nothing
 end
 
+# ── ADR-0009 S10: per-level adaptive time steps (opt-in; the strict 2:1 W-cycle stays the reference) ───────────────────────
+# `LEVELSTEP[] = (cfl, nmax, nfix)`: at every level step the number of child substeps is n = ceil(dt_l / own_{l+1}) with the child's
+# OWN stable step own = cfl·dx_{l+1}/max-signal over the child level's grids (equal division of the parent step, so the last substep
+# ends exactly at the parent time).  `nfix` (Vector, index = child level) overrides n for tests.  Flux registers weigh the child
+# captures by 1/n (capture_fine! w = ½/n per RK2 stage, 1/n CTU); `reflux_apply!` is unchanged (it multiplies the parent's λ).
+const LEVELSTEP = Ref{Any}(nothing)
+
+"""
+    set_levelstep!(; cfl = nothing, nmax = 64, nfix = nothing)
+
+Enable Enzo-style per-level time steps for `advance_level_w!` (FINE-FIRST, parent frozen over the child cycle).  `clear_levelstep!()` restores the strict 2:1.
+"""
+function set_levelstep!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, nmax::Int = 64, nfix = nothing)
+    memory_mode() === :stream && error("set_levelstep!: not supported with memory_mode :stream (ADR-0009 S10: the stream W-cycle keeps 2:1)")
+    LEVELSTEP[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), nmax, nfix = nfix === nothing ? nothing : collect(Int, nfix))
+    return LEVELSTEP[]
+end
+clear_levelstep!() = (LEVELSTEP[] = nothing; nothing)
+
+@inline function _own_dt(hier::AMRHierarchy, l::Int, cfl::Real)
+    lev = hier.levels[l + 1]
+    smax = Float64(max_signal(lev, hier.gamma))
+    scap = parse(Float64, get(ENV, "BAM_SMAXCAP", "0")); scap > 0 && (smax = min(smax, scap))
+    return smax > 0 ? Float64(cfl) * level_dx(hier, l) / smax : Inf
+end
+
+function _child_nsub(hier::AMRHierarchy, l::Int, λ::Float32)
+    p = LEVELSTEP[]
+    p === nothing && return 2
+    if p.nfix !== nothing
+        return clamp(p.nfix[l + 2], 1, p.nmax)
+    end
+    dt_l = Float64(λ) * level_dx(hier, l)
+    own = _own_dt(hier, l + 1, p.cfl)
+    isfinite(own) || return 1
+    return clamp(ceil(Int, dt_l / own - 1e-6), 1, p.nmax)
+end
+
+"Root step of the per-level scheme: dt = min(dt_max, level-0 own CFL step) -> λ_0 = dt/dx_0."
+function levelstep_root_λ(hier::AMRHierarchy; dt_max::Real = Inf)
+    p = LEVELSTEP[]; p === nothing && error("levelstep_root_λ: set_levelstep! first")
+    dt = min(Float64(dt_max), _own_dt(hier, 0, p.cfl))
+    return Float32(dt / level_dx(hier, 0))
+end
+
+"One root step of the per-level scheme (cf. `advance_hierarchy!`); returns dt_root."
+function advance_hierarchy_levelstep!(hier::AMRHierarchy; dt_max::Real = Inf, φ = nothing, chem = nothing, selfgrav = nothing)
+    λ = levelstep_root_λ(hier; dt_max); hier.λ = λ
+    selfgrav !== nothing && φ !== nothing && phi_from_global!(hier, φ)
+    advance_level_w!(hier, 0, λ; φ, chem, selfgrav)
+    return Float64(λ) * level_dx(hier, 0)
+end
+
 # Enzo/RAMSES-style per-substep refinement (see grow_level!): the driver stores
 # (pol = policy, jc = jeans_coef) here each root step; nothing = disabled.  A
 # Ref because advance_level_w! recurses — the policy travels with the hierarchy
@@ -268,7 +321,7 @@ end
 const GROWREGRID = Ref{Any}(nothing)
 
 function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
-                          φ = nothing, chem = nothing, selfgrav = nothing)
+                          φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2)
     lev = hier.levels[l + 1]
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     isempty(lev.live) && return nothing
@@ -307,8 +360,13 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         # out-of-core: keep THIS (parent) level resident while its children run —
         # they read its φ/gas for C/F ghost prolongation + Dirichlet gravity BCs.
         prefetch_level!(lev)
-        advance_level_w!(hier, l + 1, λ; φ, chem, selfgrav)
-        advance_level_w!(hier, l + 1, λ; φ, chem, selfgrav)
+        # ADR-0009 S10: opt-in per-level steps (`set_levelstep!`): n children substeps of dt_l/n, λ_child = λ·(dx_l/dx_child)/n.
+        # Off (or n == 2) ⇒ λ_child = λ exactly and the two calls below are the strict 2:1 W-cycle, bit for bit.
+        nc = _child_nsub(hier, l, λ)
+        λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
+        for _ in 1:nc
+            advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc)
+        end
     end
     # out-of-core: pull THIS level's pools onto the GPU right before its kernels
     # (children ran first and may have evicted it).  Cold levels stay host-
@@ -421,7 +479,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be); fill_ghosts!(hier, l; θ = 0.0f0, buf = :R); _toc(lev.be, :ghost, l, _t)
         _t = _tic(lev.be); ctu_level!(hier, l, λ); _toc(lev.be, :hydro, l, _t)
         _t = _tic(lev.be)
-        l >= 1   && capture_fine!(hier, l, :R, 0.5f0; λ)
+        l >= 1   && capture_fine!(hier, l, :R, 1.0f0 / Float32(nsub); λ)
         haskids  && capture_coarse!(hier, l + 1, :R, 1.0f0; λ)
         swap_buffers!(lev)
         _toc(lev.be, :capture, l, _t)
@@ -429,13 +487,13 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         fill_ghosts!(hier, l; θ = 0.0f0, buf = :R)
         _spwatch(hier, l, :ghost1)
         stage_level!(hier, l, λ; w = 0.0f0, IN = :R, OUT = :O)
-        l >= 1   && capture_fine!(hier, l, :R, 0.25f0)
+        l >= 1   && capture_fine!(hier, l, :R, 0.5f0 / Float32(nsub))
         haskids  && capture_coarse!(hier, l + 1, :R, 0.5f0)
         fill_ghosts!(hier, l; θ = 0.0f0, buf = :O)
         _spwatch(hier, l, :ghost2)
         stage_level!(hier, l, λ; w = 0.5f0, IN = :O, OUT = :R)
         _spwatch(hier, l, :stage2)
-        l >= 1   && capture_fine!(hier, l, :O, 0.25f0)
+        l >= 1   && capture_fine!(hier, l, :O, 0.5f0 / Float32(nsub))
         haskids  && capture_coarse!(hier, l + 1, :O, 0.5f0)
     end
     _nanstage!(hier, l, :hydro)

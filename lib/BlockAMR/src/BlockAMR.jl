@@ -63,6 +63,7 @@ export ctu_level!
 export build_level_tables!, build_cf_register!, capture_cf!, reflux_apply!
 export BlockRefinementPolicy, regrid!, compact_level!
 export set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, tier0_envelope, restore_checkpoint!, set_gas_jeans_confine!, update_jeans_region!, gas_jeans_envelope, gas_restart_state, restore_gas_restart_state!
+export set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
 export grav_kick_level!, sync_block_geometry!
@@ -215,6 +216,7 @@ include("stream_parent.jl")    # ADR-0009 S7: streamed parent levels (parent win
 include("stream_regrid.jl")    # ADR-0009 S7: regrid with streamed levels (chunk-wise flags, re-stream with migrated pools)
 include("particle_stream.jl")  # ADR-0009 S7: particles as a streamed class (pinned host SoA, O(tile) device residency)
 include("particle_bins.jl")    # ADR-0009 S9: hierarchical (block) particle time steps
+include("levelstep_census.jl") # ADR-0009 S10: per-level time-step census (measurement)
 include("particle_stream_grid.jl") # ADR-0009 S8: streamed particles + streamed grid levels (host bucket sort, chunk ranges, overflow)
 
 # (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)

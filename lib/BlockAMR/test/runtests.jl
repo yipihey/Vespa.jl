@@ -21,6 +21,7 @@ const BACKENDS = (:cpu,
     include("test_hydro.jl")
     include("test_regrid.jl")
     include("test_subcycle.jl")
+    include("test_levelstep.jl")    # ADR-0009 S10: per-level adaptive time steps
     include("test_ctu.jl")
     include("test_checkpoint.jl")
     include("test_f16.jl")
