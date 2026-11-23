@@ -719,3 +719,39 @@ needs the dynamic frame).
 See `docs/zoomlpt/reports/tbins.md` for the tables.
 
 **Level 28 (restart from the P18b checkpoint, z = 15.5, 48 steps, streamed 4 M tiles, 44 GiB).**  See the report.
+
+### S10 — per-level adaptive time steps (23 Nov 2026, branch `blockamr-stream`)
+
+**Why (measured, `docs/zoomlpt/reports/timestep_rework.md`).**  The strict 2:1 W-cycle runs every level at `λ·dx_l` with ONE `λ = dt_root/dx_0`, and the gas zoom sets the root step by the DM core-density rule
+(dlna ≈ 8·10⁻⁴ at z = 14).  The gas CFL of each level, `cfl·dx_l/max|v+c_s|_l`, is 1.1–19 root steps for L0–L5 and 0.55–0.08 for L6–L9 (t3, z = 14): the 2:1 cycle takes 2^l substeps at L9 (512) where the level's own CFL allows ~16.
+Chemistry follows the same count (one call per substep).
+
+**Level step and alignment (implemented, `set_levelstep!`).**  Each level takes its OWN stable step `own_l = cfl·dx_l/s_l` (`s_l` = max signal over the level's grids, one device reduction).  A level-`l` step of length `dt_l` runs
+`n = clamp(ceil(dt_l/own_{l+1}), 1, nmax)` child substeps of `dt_l/n` each (equal division: the last substep ends exactly at the parent time; Enzo's "own step, last shortened" is the same up to the split of the
+remainder and costs up to 2× more substeps at a ratio just above an integer).  `n` is re-evaluated at EVERY level step from the child's current state (Enzo `ComputeTimeStep` per level), so a deepening collapse raises n
+at the next parent step; the child's `λ_c = λ·(dx_l/dx_{l+1})/n`.  The root step is `min(root cap, own_0)` (the cap = expansion limit, DM rule and gravity as before); the global-max-signal `compute_lambda!` is not used.
+For n = 2 `λ_c = λ` exactly and the code path is the 2:1 cycle bit for bit (test).  Opt-in via `BlockAMR.set_levelstep!(hier; nmax)` (driver `GAS_LEVELSTEP=1`); `clear_levelstep!()` restores 2:1.
+
+**Flux registers with dt weights (implemented).**  The (l−1, l) register holds Σ_stage Σ_substeps w·F: coarse captures keep `w = ½` per RK2 stage (1 for CTU); fine captures take `w = ½/n` per stage (CTU `1/n`) = RK average × dt_f/dt_c.
+`reflux_apply!` still multiplies the coarse λ.  Round-off conservation of M, P, E with n = 1, 3, 5 is tested.
+
+**Ghosts and φ in time (NOT implemented; design).**  The cycle stays FINE-FIRST (children run before the parent's step, parent frozen at its start-of-step state): the C/F ghost is piecewise-constant in time over the whole parent step —
+a lag of at most `dt_l(1 − 1/n)`, up to a full parent step for the last of many substeps (the 2:1 reference lags ≤ ½).  Enzo's parent-first order (parent advances to t+dt_l, saving the old state; children interpolate `(1−θ)U_old + θU_new`,
+θ = (t_child + ½ dt_c)/dt_l, in the ghost prolongation) needs (i) a saved copy of the parent's start state (the `θ`-blend of `R`/`O` exists in `_rect_prolong_*`, `fill_ghosts!(θ, buf)`, but `O` is the RK2 stage buffer, not the end state),
+(ii) the child flux registers filled AFTER the parent step so the apply weights stay as above.  Gravity: level `l ≥ 1` solves its own Poisson at its own substep (existing `selfgrav` path, dt from `λ_l`); the Dirichlet ring comes from the parent φ,
+frozen at the parent's step start; the time-interpolated ring is `φ_p(t) = φ_old + θ(φ_new − φ_old)` once the parent-first order exists.  The gas zoom (`gaszoom_step!`) kicks gravity once per ROOT step (half-kicks around the W-cycle), unchanged: the DM rule keeps
+resolving the force evolution, so the hydro-only change is accuracy-neutral for gravity.
+
+**Particles (NOT implemented; design).**  Enzo moves a particle with the step of the finest level covering it, KDK on that level's step, with the level-`l` acceleration (gather from the level-`l` φ and parent-interpolated ring).  Assignment: `particle_levels!`
+(finest covering level) at each level-`l` step (`lmax_dm` as now); migration: a particle leaving its grid onto a coarser level is simply picked up by the coarser level's list at that level's next step (its kick/drift is advanced to the
+coarser level's time first: drift by the remaining Δt, kick with the coarse acceleration), a particle entering a finer region is advanced by the coarse step to the fine level's sync time and then belongs to the finer list from the next fine step
+(Enzo `Grid_MoveSubgridParticlesFast` + `CommunicationTransferParticles`; no mid-step teleport, so the deposit at time t needs the particles of finer levels drifted to t — the S9 "predict" machinery).  Measured potential (census) is none at z = 14:
+particle updates per unit time 0.87–0.89× (per-level DM steps are 0.5–16× the global rule, the finest levels demand SMALLER steps than the global rule), so this part was not built; S9 time bins remain the DM mechanism.
+
+**Dynamic frame and table.**  D(a) and the frame acceleration are evaluated at the ROOT times (a, a_next) in `gaszoom_step!` and the gas hydro uses super-comoving τ with a constant λ per level over the root step, so per-level steps need no per-level D(a).  A particle/gravity
+per-level scheme needs D at each level's substep times: `gc.kick(a_i, a_j)`/`drift` already take arbitrary a pairs; `_frame(spec, a)` is a function of a.  The Φ_ext table range (D ≤ 0.0785, z = 14 for prep25) limits restart tests.
+
+**Chemistry cadence.**  Per substep with that level's dt (as 2:1).  With the per-level count (L9: ~16 instead of 512 calls per root step at z = 14) the call count drops by the same factor as the hydro; an accumulate-until-own-timescale rule
+(`chemk` generalised from a count to Σdt ≥ f·t_chem,min) is the follow-up (needs the min chemistry time per level, one reduction).
+
+**`:stream` compatibility.**  `set_levelstep!` refuses `memory_mode() === :stream`: `_stream_advance_w!` recurses with the 2:1 pair and `stream.jl:1004` hard-codes the capture weight.  Lifting it = pass `nsub`/`λ_c` through `_stream_advance_w!` and the chunk captures (weights are plain scalars).

@@ -330,6 +330,7 @@ TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = RS === nothing ? 0.
 # GAS_TFFMODE = peak (default, the c9c/c9d rule: t_ff of the densest cell) | jeans (t_ff of the highest-density Jeans-UNSTABLE contour, jeans_limiter.jl; GAS_JMFAC scales M(>rho) in the test)
 include(joinpath(@__DIR__, "jeans_limiter.jl"))
 TFFMODE = get(ENV, "GAS_TFFMODE", "peak"); TFFS = parse(Float64, get(ENV, "GAS_TFFSTABLE", "0.6")); JMFAC = parse(Float64, get(ENV, "GAS_JMFAC", "1")); rho_ff_now = Ref(RS === nothing ? 0.0 : RS.rho_ff); jinfo = Ref((0.0, 0.0, 0.0, 0.0)); jdiag = Ref((0.0, 0.0, 0.0))
+const global_nsprev = Ref{Any}(nothing)
 function dense_cells(hier, gc, a)      # leaf cells above the Jeans floor: nH [cm^-3], T [K], gas mass [Msun]
     u = BA.gas_units(gc, a); z = 1 / a - 1; nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; Mu = Ωm * 2.775366e11 * L^3 / hlittle
     nHv = Float64[]; Tv = Float64[]; mv = Float64[]
@@ -433,7 +434,7 @@ try
         ts = time(); BA.gaszoom_step!(gs, an); CUDA.synchronize(); dt = time() - ts; push!(tl, dt)
         global a = gs.a; global step += 1
         step % 4 == 0 && (global st = core_state(hz))
-        if step % 10 == 0 || step <= 3 || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
+        if step % 10 == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
             bud = gas_budget(hier); z = 1 / a - 1
             Mg, rows = gas_diag(hier, gc, a); rm = argmax([r.ρmax for r in rows]); Lf = maximum(r.l for r in rows)
             Tout = BA.gas_T_of_e(gc, outs.e * BA.gas_units(gc, a).v^2, BA.gas_xe(gc, outs)); vcur = BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))
@@ -449,6 +450,9 @@ try
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))
             let (sd, mn) = gas_dstd(hier); isdefined(@__MODULE__, :dstd0) || (global dstd0 = sd); say(@sprintf("   gas delta_b (r < R_T/2, level 0): rms %.4e (x%.3f since a0; linear D(a)/D(a0) = %.3f; CDM-like), mean %.2e", sd, sd / dstd0, ZL.lt_D(LT, a) / ZL.lt_D(LT, a0), mn)); end
             say("   v_gas - stream [km/s] by shell (R_f, R_T/2, R_T, 0.6L, out): ", join((@sprintf("(%.3f %.3f %.3f)", v...) for v in vprof(hier, gc, a)), " "))
+            let ns = copy(hier.nstep); d = global_nsprev[] === nothing ? ns : ns .- global_nsprev[]; global_nsprev[] = ns
+                say("   SUBSTEPS per level since last print (L0..): ", join(d[1:min(length(d), Lf + 1)], ","))
+            end
             say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
             if get(ENV, "GAS_MEMREP", "0") == "1" && step % 40 == 0
                 let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end
