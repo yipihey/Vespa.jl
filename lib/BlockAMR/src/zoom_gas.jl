@@ -774,6 +774,46 @@ function install_bc!(gs::GasZoom, a0, a1)
 end
 
 """
+    tier0_envelope(hz; q = 0.99) -> (; center, r, n)
+
+Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_idx`) particles: the envelope of the uncontaminated fine region.  Device reductions, no particle host copy.
+"""
+function tier0_envelope(hz; q::Real = 0.99)
+    P = hz.parts; ix = hz.fine_idx
+    sel(a) = ix === nothing ? a : a[ix]
+    comp = hasproperty(P, :cx)
+    xs = ntuple(d -> (a = sel(d == 1 ? P.px : d == 2 ? P.py : P.pz); a), 3)
+    cs = comp ? ntuple(d -> sel(d == 1 ? P.cx : d == 2 ? P.cy : P.cz), 3) : nothing
+    n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
+    ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)       # f32 reference near the centre (compensated positions: px + cx)
+    rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
+    mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
+    r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
+    sort!(r2); r = sqrt(Float64(Array(view(r2, clamp(ceil(Int, q * n), 1, n):clamp(ceil(Int, q * n), 1, n)))[1]))
+    return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+end
+const _GASJFAC = IdDict{Any,Float64}()
+const _GASJENV = IdDict{Any,Any}()
+"""
+    set_gas_jeans_confine!(gs; fac = 1.5, q = 0.99)
+
+Confine the gas Jeans refinement of `gs` to `fac` x the tier-0 particle envelope (q-quantile radius about the tier-0 centroid), recomputed before every regrid (`update_jeans_region!`).  `fac = 0` removes the confinement.
+"""
+function set_gas_jeans_confine!(gs::GasZoom; fac::Real = 1.5, q::Real = 0.99)
+    if fac <= 0; delete!(_GASJFAC, gs); clear_jeans_region!(gs.hier); delete!(_GASJENV, gs); else _GASJFAC[gs] = Float64(fac); _GASJENV[gs] = (; q = Float64(q)); end
+    return gs
+end
+function update_jeans_region!(gs::GasZoom)
+    fac = get(_GASJFAC, gs, 0.0); (fac > 0 && gs.hz !== nothing) || return nothing
+    e = tier0_envelope(gs.hz; q = _GASJENV[gs].q)
+    set_jeans_region!(gs.hier; center = e.center, radius = fac * e.r)
+    _GASJENV[gs] = merge(_GASJENV[gs], (; center = e.center, r_env = e.r, radius = fac * e.r))
+    return nothing
+end
+"Last tier-0 envelope / Jeans-region record of `gs` (`nothing` when not confined)"
+gas_jeans_envelope(gs::GasZoom) = get(_GASJENV, gs, nothing)
+
+"""
     gas_timestep(gs) -> (a_next, dτ)
 
 Step size: the smaller of the expansion limit (Δln a ≤ `dlnamax`) and the hydro CFL (`compute_lambda!`) / particle CFL (0.3 dx0).
@@ -820,6 +860,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     o = gs.outside
     if hz !== nothing && hz.policy !== nothing && hz.nstep % hz.regrid_every == 0          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
         # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
+        update_jeans_region!(gs)
         jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc)
         hz.acc_valid = false
@@ -894,5 +935,37 @@ function gaszoom_run!(gs::GasZoom, a_end::Real; callback = nothing, maxsteps::In
         n += 1
         callback === nothing || callback(gs)
     end
+    return gs
+end
+
+# ── two-fluid restart state ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+"""
+    gas_restart_state(gs) -> NamedTuple
+
+Host snapshot of the non-hierarchy state of a `GasZoom` + `HybridZoom` at a root-step boundary: the RAW particle arrays (slot order: px/cx/vx ..., bit-exact, incl. the compensated low parts), the
+step counters (regrid cadence), the clock and the outside-state ODE.  Together with `save_checkpoint(hier; extra = (; gas_restart_state(gs)...))` this is the full two-fluid state; everything else
+(frame, tables, gravity, tiers, LPT outer field, policy) is a pure function of `a` / the setup and is rebuilt by the driver.  Errors when the particles are sorted/streamed (not saved).
+"""
+function gas_restart_state(gs::GasZoom)
+    hz = gs.hz; hz === nothing && error("gas_restart_state: no HybridZoom")
+    (haskey(_PSORT, hz) || haskey(_PSTREAM, hz)) && error("gas_restart_state: sorted/streamed particles are not supported")
+    P = hz.parts; o = gs.outside
+    return (; parts = NamedTuple{keys(P)}(map(a -> Array(a), values(P))), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
+            outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD))
+end
+"""
+    restore_gas_restart_state!(gs, st)
+
+Inverse of `gas_restart_state` (call AFTER `restore_checkpoint!` of the hierarchy).  Sets the particles, counters, clock and outside state, invalidates the force and re-evaluates it at `a` (which also
+re-derives the frame W, xc, p_f, D from `a`).
+"""
+function restore_gas_restart_state!(gs::GasZoom, st)
+    hz = gs.hz; P = hz.parts
+    keys(P) == keys(st.parts) || error("restore_gas_restart_state!: particle fields differ")
+    for k in keys(P); copyto!(getfield(P, k), st.parts[k]); end
+    hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
+    o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside
+    hz.a = st.hz_a; hz.acc_valid = false
+    hybrid_compute_accel!(hz, st.hz_a)
     return gs
 end

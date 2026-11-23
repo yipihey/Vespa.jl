@@ -48,7 +48,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         dmarr = usedm ? cl.dm : cl.D
         gearr = usejeans ? cl.Ge : cl.D; escarr = usejeans ? cl.Gsc : cl.Dsc
         _flag_k!(cl.be)(F, cnt, cl.D, dmarr, cl.live_d, cl.Dsc, gearr, escarr, thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor,
-                        Float32(jeans_efix), Float32(pol.jeans_rho_floor2), Int32(B), Int32(cl.ng), Int32(cl.nd),
+                        Float32(jeans_efix), Float32(pol.jeans_rho_floor2), device_ones(cl.be, UInt8, (ch.n,)), Int32(B), Int32(cl.ng), Int32(cl.nd),
                         Int32(cl.stride); ndrange = ch.n * B^3)
         return F, cnt
     end

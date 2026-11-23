@@ -6,6 +6,9 @@
 #      GAS_IC = species (DEFAULT: species-resolved ICs from CLASS, scripts/species/species_ics.jl: CDM from dc/Gc, gas db/vb on EVERY refined level, v_bc emerges from theta_b - theta_c;
 #               GAS_SPEC = path of species.jls) | lpt (LEGACY: top-grid CLASS-ratio gas, + GAS_ICAMP=1 the constant CDM amplitude split) | uniform (legacy)
 #      GAS_FOLLOW=1 with species: control (b): CDM = the matter ICs, gas follows the matter field on every level (delta_b = delta_m, v_b = v_m; GAS_BOOST scales it)
+#      GAS_JCONF (default 1.0 = the tier-0 envelope, ~R_f) = confine gas Jeans refinement, the free-fall/Jeans time-step limiters and the n_H,max / clump / snapshot diagnostics to GAS_JCONF x the tier-0 particle envelope (99 % radius) about
+#               the tier-0 centroid (uncontaminated fine region); 0 = off (old behaviour).  Dense gas OUTSIDE is reported separately as a CONTAMINATION line.
+#      GAS_RESTART = path of a ckpt.jls written by this driver: full two-fluid resume (hierarchy + species + particles + counters; the setup is rebuilt normally, the gas IC is skipped).  GAS_CKPT_STEP = also write a ckpt at that step.
 using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates, FFTW, Serialization
 import ChemistryKernels
 const BA = BlockAMR; const ZL = ZoomLPT; const CK = ChemistryKernels
@@ -18,6 +21,7 @@ ETA = parse(Float64, get(ENV, "GAS_ETA", "0.05")); DMAX = parse(Float64, get(ENV
 TT = get(ENV, "GAS_T", "Float32") == "Float16" ? Float16 : Float32; TT === Float16 && get(ENV, "GAS_F16_OK", "0") != "1" && error("GAS_T=Float16: the two-fluid gas is f32 by rule (f16 diverged at the first collapsing cell, report 'f16'); set GAS_F16_OK=1 to override")
  USEHD = get(ENV, "GAS_HD", "1") == "1"; NSP = USEHD ? 3 : 2
 ZSTOP = parse(Float64, get(ENV, "GAS_ZSTOP", "0")); MAXWALL = parse(Float64, get(ENV, "GAS_MAXWALL", "1e9")); BBLK = parse(Int, get(ENV, "GAS_B", "16")); NGG = parse(Int, get(ENV, "GAS_NG", "3")); NBUF = 2
+JCONF = parse(Float64, get(ENV, "GAS_JCONF", "1.0")); RESTART = get(ENV, "GAS_RESTART", "")
 ENV["BAM_TCMB_FLOOR"] = get(ENV, "GAS_TCMBFLOOR", "1")
 cfg = TOML.parsefile(joinpath(wd, "run.toml")); be = BA.backend(:cuda)
 get(ENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)      # unified-memory pools (host RAM backs what does not fit on the card)
@@ -98,6 +102,13 @@ vb0 = BA.gas_code_velocity(gc, a0, vbc_fun(a0))
 chemkw = get(ENV, "GAS_NOCHEM", "0") == "1" ? nothing : (;)
 gs = GasZoom(; gc, hier, hz, outside = outs, vbc = vbc_fun, vtarget = a -> (0.0, 0.0, 0.0), a0, dlnamax = DMAX, drag = false, chem = chemkw)
 set_gas_bc!(hier; rho = fb, v = vb0, e = e0, sp = sp0)
+BA.set_gas_jeans_confine!(gs; fac = JCONF)
+jreg = Ref((; center = (0.5, 0.5, 0.5), radius = Inf, r_env = Inf))      # tier-0 region for diagnostics / limiters (refreshed every step)
+function refresh_region!()
+    JCONF > 0 || return nothing
+    BA.update_jeans_region!(gs); e = BA.gas_jeans_envelope(gs); jreg[] = (; center = e.center, radius = e.radius, r_env = e.r_env); nothing
+end
+inreg(x, y, z) = (c = jreg[].center; (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2 <= jreg[].radius^2)
 Dg = fill(fb, N^3); VX = fill(vb0[1], N^3); VY = fill(vb0[2], N^3); VZ = fill(vb0[3], N^3)
 icinfo = nothing
 species_fs = nothing
@@ -161,9 +172,9 @@ if ICMODE == "lpt"
                  icinfo.n, icinfo.sdc, icinfo.sdb, icinfo.sdb / icinfo.sdc, (interp1(ctab.k, ctab.db[izc, :] ./ ctab.dc[izc, :], k_) for k_ in (20.0, 100.0, 300.0))..., icinfo.cor, icinfo.vc_rms, icinfo.dvbc_rms,
                  (interp1(ctab.k, ctab.tb[izc, :] ./ ctab.tc[izc, :], k_) - 1 for k_ in (20.0, 100.0, 300.0))...))
 end
-set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 = fill(sp0[1], N^3), sp2 = fill(sp0[2], N^3), sp3 = USEHD ? fill(sp0[3], N^3) : nothing)
-lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
-if species_fs !== nothing
+RESTART == "" && set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 = fill(sp0[1], N^3), sp2 = fill(sp0[2], N^3), sp3 = USEHD ? fill(sp0[3], N^3) : nothing)
+RESTART == "" && lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+if species_fs !== nothing && RESTART == ""
     nset = BA.set_species_gas!(hier, species_fs; e = e0, lmax = min(lstat, length(hier.levels) - 1))
     say("species gas set on levels 1..: cells ", join(nset, "/"), " (live blocks ", join((length(l.live) for l in hier.levels), "/"), ")")
     for l in 1:min(lstat, length(hier.levels) - 1)
@@ -176,10 +187,10 @@ if species_fs !== nothing
         length(xg) > 10 && say(@sprintf("   level %d leaf cells %d: gas delta_b mean %.3e rms %.4e min %.3e max %.3e", l, length(xg), mean(xg), std(xg), minimum(xg), maximum(xg)))
     end
 end
-for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
+RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()
 # ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------
-let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
+RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
     m = rin_mask_early = vec([sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) < 0.5 * R_T / L for i in 1:N, j in 1:N, k in 1:N])
     dm = rho_dm[m]; gg_ = gasD[m]; tot = dm .+ gg_; dmB = dm ./ fc
     say(@sprintf("BOOKKEEPING step 0 (r < R_T/2, %d cells): mean rho_dm = %.5f (f_c = %.5f), mean gas = %.5f (f_b = %.5f), mean total = %.5f; run-B-equivalent DM deposit (rho_dm/f_c) mean %.5f", count(m), mean(dm), fc, mean(gg_), fb, mean(tot), mean(dmB)))
@@ -241,20 +252,27 @@ function gas_profile(hier, hz, st, facs)    # gas mass and DM mass inside fac*r1
     return (; facs, gas = mg, dm = mdm, off = wsum > 0 ? norm(cen ./ wsum) * L / st.r10 : NaN, offR = wsum > 0 ? norm(cen ./ wsum) * L / RL : NaN, offvec = wsum > 0 ? (cen ./ wsum) .* L ./ RL : zeros(3))
 end
 dlna_dm(a, st) = clamp(ETA * E(a) / sqrt(1.5 * Ωm * a^-3 * max(1.0, st.ρ10)), DMIN, DMAX)
+cmax_out = Any[0.0, -1, 0.0, 0.0, 0.0]; cm_out = [0.0, 0.0]
 function gas_diag(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
+    cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
     u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); s2 = Array(lev.sp[2]); s1 = Array(lev.sp[1]); s3 = NSP >= 3 ? Array(lev.sp[3]) : s2
         B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l); vol = dx^3
+        gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         ljmin = Inf; nleaf = 0; mass = 0.0; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in Array(lev.live)
-            base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s])
+            base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
                 idx = base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1
                 cm[idx] != 0x00 && continue
                 ρ = Float64(D[idx]) * ds; nleaf += 1; mass += ρ * vol
-                if ρ > JFL * fb
+                if ρ > JFL * fb && JCONF > 0 && !inreg((gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N)
+                    # dense gas OUTSIDE the tier-0 region: not in any diagnostic/limiter, tracked separately (contamination warning)
+                    if ρ / fb > cmax_out[1]; cmax_out[1] = ρ / fb; cmax_out[2] = l; cmax_out[3] = (gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N; cmax_out[4] = (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N; cmax_out[5] = (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N; end
+                    ρ > JFL * fb && (cm_out[1] += ρ * vol; ρ / fb > 100 && (cm_out[2] += ρ * vol))
+                elseif ρ > JFL * fb
                     e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
                     T = BA.gas_T_of_e(gc, e * u.v^2, xe); h2 = CK.decode_log2sp(Float64, s2[idx]); hd = CK.decode_log2sp(Float64, s3[idx])
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
@@ -288,32 +306,42 @@ function vprof(hier, gc, a)      # mean gas velocity relative to the injected st
     end
     return res
 end
+RS = nothing
+if RESTART != ""
+    ex = BA.restore_checkpoint!(hier, RESTART)
+    haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
+    BA.restore_gas_restart_state!(gs, ex.rs); CUDA.synchronize(); global RS = ex
+    say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
+end
+refresh_region!()
 bud0 = gas_budget(hier); M0, rows0 = gas_diag(hier, gc, a0)
+RS !== nothing && (bud0 = RS.bud0; M0 = RS.M0; isdefined(@__MODULE__, :dstd0) || (global dstd0 = RS.dstd0))
 say(@sprintf("level-0 budget at a0: M=%.6e P=(%.4e,%.4e,%.4e) Eth=%.5e Ek=%.4e ; leaf-cell gas mass %.6e", bud0.M, bud0.P..., bud0.Eth, bud0.Ek, M0))
 say(@sprintf("outside: T0=%.2f K (CLASS), xe0=%.4e, v_bc0=%.3f km/s, Γ/H=%.3f, hier levels %d", T0, xe0, norm(VBC0), BA.gas_drag_over_H(gc, a0, xe0), length(hier.levels)))
 ioc = open(joinpath(out, "steps.csv"), "a"); println(ioc, "step,a,z,dlna,wall_step,wall_total,nblocks,dM,T_out,T_class,xe_out,xe_class,vbc_kms,vbc_expect,rhomax_over_mean,T_at_rhomax,xH2_at_rhomax,Lfinest,ncells_jeans_flagged,nan")
 iod = open(joinpath(out, "levels.csv"), "a"); println(iod, "step,z,l,dx_kpch,nblk,nleaf,rhomax_over_mean,T_rhomax,xH2_rhomax,xe_rhomax,xH2_w,xHD_w,T_w,lamJ_over_dx_min")
 zdiag = sort(unique(vcat(collect(200.0:-20.0:100.0), collect(90.0:-10.0:40.0), collect(38.0:-2.0:14.0))); rev = true); nzd = 1
-while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= a0 * (1 + 1e-9); global nzd += 1; end
-st = core_state(hz); step = 0; a = a0; T00 = time(); tl = Float64[]
+while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.a) * (1 + 1e-9); global nzd += 1; end
+st = RS === nothing ? core_state(hz) : RS.st; step = RS === nothing ? 0 : RS.step; a = RS === nothing ? a0 : RS.a; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
-TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = 0.0
+TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = RS === nothing ? 0.0 : RS.rhomax_now
 # GAS_TFFMODE = peak (default, the c9c/c9d rule: t_ff of the densest cell) | jeans (t_ff of the highest-density Jeans-UNSTABLE contour, jeans_limiter.jl; GAS_JMFAC scales M(>rho) in the test)
 include(joinpath(@__DIR__, "jeans_limiter.jl"))
-TFFMODE = get(ENV, "GAS_TFFMODE", "peak"); TFFS = parse(Float64, get(ENV, "GAS_TFFSTABLE", "0.6")); JMFAC = parse(Float64, get(ENV, "GAS_JMFAC", "1")); rho_ff_now = Ref(0.0); jinfo = Ref((0.0, 0.0, 0.0, 0.0)); jdiag = Ref((0.0, 0.0, 0.0))
+TFFMODE = get(ENV, "GAS_TFFMODE", "peak"); TFFS = parse(Float64, get(ENV, "GAS_TFFSTABLE", "0.6")); JMFAC = parse(Float64, get(ENV, "GAS_JMFAC", "1")); rho_ff_now = Ref(RS === nothing ? 0.0 : RS.rho_ff); jinfo = Ref((0.0, 0.0, 0.0, 0.0)); jdiag = Ref((0.0, 0.0, 0.0))
 function dense_cells(hier, gc, a)      # leaf cells above the Jeans floor: nH [cm^-3], T [K], gas mass [Msun]
     u = BA.gas_units(gc, a); z = 1 / a - 1; nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; Mu = Ωm * 2.775366e11 * L^3 / hlittle
     nHv = Float64[]; Tv = Float64[]; mv = Float64[]
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); s1 = Array(lev.sp[1])
-        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
+        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         for s in Array(lev.live)
-            base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s])
+            base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
                 idx = base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
                 ρ = Float64(D[idx]) * ds; ρ > JFL * fb || continue
+                JCONF > 0 && !inreg((gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N) && continue      # only the uncontaminated fine region feeds the Jeans limiter
                 e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
                 push!(nHv, nHm * ρ / fb); push!(Tv, BA.gas_T_of_e(gc, e * u.v^2, xe)); push!(mv, ρ * vol * Mu)
             end
@@ -331,11 +359,11 @@ end
 NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
-SNAPNH = [parse(Float64, s) for s in split(get(ENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH))
-CKPT_MIN = parse(Float64, get(ENV, "GAS_CKPT_MIN", "0")); SNAPR = parse(Float64, get(ENV, "GAS_SNAPR", "0.01")); tlastck = Ref(time())
+SNAPNH = [parse(Float64, s) for s in split(get(ENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH)); RS !== nothing && length(RS.snapdone) == length(SNAPNH) && (snapdone .= RS.snapdone)
+CKPT_MIN = parse(Float64, get(ENV, "GAS_CKPT_MIN", "0")); SNAPR = parse(Float64, get(ENV, "GAS_SNAPR", "0.01")); tlastck = Ref(time()); CKPT_STEP = parse(Int, get(ENV, "GAS_CKPT_STEP", "-1"))
 function write_snapshot(tag)
     # compact per-level dump: all LEAF cells within SNAPR (box units) of the densest cell: cell centre (box), dx (box), n_H, T, x_H2, x_HD, v (code, peculiar+stream), + DM particles + core_state
-    z = 1 / a - 1; u = BA.gas_units(gc, a); nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; best = (ρ = 0.0, c = (0.5, 0.5, 0.5))
+    z = 1 / a - 1; u = BA.gas_units(gc, a); nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; best = (ρ = 0.0, c = (0.5, 0.5, 0.5)); bestout = (ρ = 0.0, c = (0.5, 0.5, 0.5))
     cells = Any[]
     for pass in 1:2
         c0 = best.c
@@ -355,7 +383,8 @@ function write_snapshot(tag)
                     ρ = Float64(D[idx]) * ds
                     pass == 2 && (abs(x - c0[1]) > SNAPR || abs(y - c0[2]) > SNAPR || abs(zc - c0[3]) > SNAPR) && continue
                     if pass == 1
-                        ρ / fb > best.ρ && (best = (ρ = ρ / fb, c = (x, y, zc)))
+                        ρ / fb > best.ρ && inreg(x, y, zc) && (best = (ρ = ρ / fb, c = (x, y, zc)))      # densest cell INSIDE the tier-0 region
+                        ρ / fb > bestout.ρ && !inreg(x, y, zc) && (bestout = (ρ = ρ / fb, c = (x, y, zc)))
                         continue
                     end
                     e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
@@ -366,21 +395,22 @@ function write_snapshot(tag)
             end
             pass == 2 && !isempty(X) && push!(cells, (; l, dx, X, Y, Z, rho = R, T = Tv, xH2 = H2, xHD = HD, vx = V1, vy = V2, vz = V3))
         end
-        pass == 1 && say(@sprintf("SNAPSHOT %s: densest cell at (%.8f %.8f %.8f) rho/mean %.4e", tag, best.c..., best.ρ))
+        pass == 1 && say(@sprintf("SNAPSHOT %s: densest cell IN tier-0 region at (%.8f %.8f %.8f) rho/mean %.4e; densest OUTSIDE: (%.5f %.5f %.5f) rho/mean %.3e", tag, best.c..., best.ρ, bestout.c..., bestout.ρ))
     end
     P = hz.parts; stc = core_state(hz); up = BA._upos(hz)
-    d = (; tag, step, a, z, nHm, nHmax = nHm * best.ρ, cpeak = best.c, rhomax = best.ρ, fb, fc, L, N, RL, Omega_m = Ωm, h = hlittle, vbc_kms = Tuple(SPEC.vbc), vbc_now = norm(BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))), core = stc, cells,
+    d = (; tag, step, a, z, nHm, nHmax = nHm * best.ρ, cpeak = best.c, rhomax = best.ρ, contam = (; nH = nHm * bestout.ρ, c = bestout.c), region = jreg[], fb, fc, L, N, RL, Omega_m = Ωm, h = hlittle, vbc_kms = Tuple(SPEC.vbc), vbc_now = norm(BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))), core = stc, cells,
           px = Float32.(up[1]), py = Float32.(up[2]), pz = Float32.(up[3]), cx0 = Float64.(up[1][1:1]), V = Float32.(Vp), gas_units = (v = u.v,), SNAPR)
     fn = joinpath(out, "snap_$(tag).jls"); Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
     say(@sprintf("SNAPSHOT %s written %s: %d levels, %d leaf cells, %.1f MB", tag, fn, length(cells), sum(length(c.X) for c in cells; init = 0), filesize(fn) / 1e6))
 end
-function write_ckpt()
-    fn = joinpath(out, "ckpt.jls"); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
-    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a))
+function write_ckpt(name = "ckpt.jls")
+    fn = joinpath(out, name); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
+    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
     say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
 end
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
+        refresh_region!()
         dl = dlna_dm(a, st)
         if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3
             (global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]); jeans_update!(hier, gc, a))     # every step: the collapse outruns a 2-step cadence
@@ -418,6 +448,10 @@ try
             end
             let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3, rc = rows[rm], ljc = minimum((r.lj_min for r in rows if r.l == Lf && isfinite(r.lj_min)); init = Inf), ljall = minimum((r.lj_min for r in rows if isfinite(r.lj_min)); init = Inf)
                 say(@sprintf("   COLLAPSE nH_max %.3e cm^-3 (rho/mean %.3e) T %.1f K xH2 %.3e xHD %.3e | min lamJ/dx: cap level %.2f, any level %.2f | levels %d (Lcap %d) blocks %d", nHm * rc.ρmax, rc.ρmax, rc.T_ρmax, rc.h2_ρmax, rc.hd_ρmax, ljc, ljall, Lf + 1, lmax, sum(r.nblk for r in rows)))
+                JCONF > 0 && let rg = jreg[], cn = nHm * cmax_out[1], dd = L * 1000 * sqrt((cmax_out[3] - rg.center[1])^2 + (cmax_out[4] - rg.center[2])^2 + (cmax_out[5] - rg.center[3])^2)
+                    say(@sprintf("   REGION tier-0 centre (%.5f %.5f %.5f) r_env %.2f region R %.2f kpc/h | in-region nH_max %.3e | outside: nH_max %.3e (L%d, %.1f kpc/h from centre), gas M(>30x) %.3e Msun-code", rg.center..., rg.r_env * L * 1000, rg.radius * L * 1000, nHm * rc.ρmax, cn, cmax_out[2], dd, cm_out[1]))
+                    cn > 1e3 && cn > 0.1 * nHm * rc.ρmax && say(@sprintf("   WARNING CONTAMINATION: dense gas n_H = %.3e cm^-3 OUTSIDE the tier-0 region (%.1f kpc/h from its centre, region R = %.1f kpc/h); excluded from n_H,max / limiters / snapshots", cn, dd, rg.radius * L * 1000))
+                end
                 TFFMODE == "jeans" && rhomax_now > 1e3 && say(@sprintf("   JEANS contour: nH_ff %.3e (M(>) %.3e Msun vs M_J %.3e, T %.0f K; 0 = no unstable contour) | M_gas(nH>1e3) %.3e Msun, T_w %.0f K, M_BE(1e3) %.3e Msun | limiter dlna %.2e", jinfo[]..., jdiag[]..., rho_ff_now[] > 0 ? TFF * 0.44 / sqrt(rho_ff_now[]) : Inf))
                 global nH_now = nHm * rc.ρmax; global rhomax_now = rc.ρmax
                 if nH_now >= NHSTOP || (nH_now > 300 && ljall < LJSTOP); say(@sprintf("STOP: nH_max %.3e (limit %.1e) / cap-level lamJ/dx %.2f (limit %.1f)", nH_now, NHSTOP, ljc, LJSTOP)); global stopnow = true; end
@@ -431,7 +465,7 @@ try
                 nhx >= NHSTOP && (say(@sprintf("STOP: nH_max %.3e >= %.1e (per-step probe)", nhx, NHSTOP)); global stopnow = true)
             end
         end
-        CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN && write_ckpt()
+        (CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN || step == CKPT_STEP) && write_ckpt(step == CKPT_STEP ? @sprintf("ckpt_s%d.jls", step) : "ckpt.jls")
     end
 catch err
     fail_save(err); rethrow()

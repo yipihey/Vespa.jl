@@ -123,7 +123,7 @@ end
                           @Const(Ge), @Const(Gsc), thresh::Float32, gthresh::Float32,
                           dmmul::Float32, gmul::Float32,
                           jcoef::Float32, jdx2::Float32, jfloor::Float32, efix::Float32,
-                          jfloor2::Float32,
+                          jfloor2::Float32, @Const(jon),
                           B::Int32, ng::Int32, nd::Int32, stride::Int32)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
@@ -153,7 +153,7 @@ end
         #   rebuilt the walls in fs13).
         # Jeans (jcoef>0): refine if λ_J < N_J·dx, i.e. λ_J² < (N_J·dx)².
         # λ_J² = jcoef·(Ge·Esc)/ρ²  ⇒  jcoef·Ge·Esc < jdx2·ρ² (ρ = gas density).
-        if jcoef > 0.0f0
+        if jcoef > 0.0f0 && jon[slot] != 0x00      # jon: per-block enable (set_jeans_region!: gas Jeans refinement only inside the uncontaminated fine region)
             # live-T term (floor jfloor): interior resolution, tracks the physics
             f |= (ρg > jfloor) &&
                  ((jcoef * Float32(Ge[idx]) * Gsc[slot]) < (jdx2 * ρg * ρg))
@@ -207,6 +207,34 @@ end
         end
         oct[t0 + Int32(1)] = v
     end
+end
+
+# ── gas-Jeans refinement region (confinement to the uncontaminated fine region) ────────────────────────────────────────────────────────────────────
+# Outside the tier-0 (fine-particle) region the DM is a few HEAVY coarse particles: gas there is shock/filament-compressed against them and Jeans-refining it chases a numerical
+# artefact (c9d/c9e: the densest gas, n_H 1e6, sat 97 ckpc/h from the target halo).  `set_jeans_region!` limits the gas-Jeans term of the refinement criterion (the density/DM/tier terms
+# are untouched) to blocks whose centre lies within `radius` (box units, periodic) of `center`.  Block-granular (the finest blocks are tiny vs the region).  Per hierarchy.
+device_ones(be, ::Type{T}, dims) where {T} = (a = device_zeros(be, T, dims); fill!(a, one(T)); a)
+const _JEANS_REGION = IdDict{Any,NamedTuple}()
+set_jeans_region!(hier::AMRHierarchy; center, radius::Real) = (_JEANS_REGION[hier] = (; center = NTuple{3,Float64}(center), radius = Float64(radius)); hier)
+clear_jeans_region!(hier::AMRHierarchy) = (delete!(_JEANS_REGION, hier); hier)
+jeans_region(hier::AMRHierarchy) = get(_JEANS_REGION, hier, nothing)
+"True if the box-unit point `x` lies in the Jeans region of `hier` (always true when no region is set)."
+function in_jeans_region(hier::AMRHierarchy, x, y, z)
+    rg = jeans_region(hier); rg === nothing && return true
+    d2 = 0.0
+    for (v, c) in zip((x, y, z), rg.center); δ = abs(v - c); δ = min(δ, 1 - δ); d2 += δ * δ; end
+    return d2 <= rg.radius^2
+end
+"Device UInt8 per slot (1 = gas Jeans refinement allowed) for level `l`."
+function _jeans_block_mask(hier::AMRHierarchy, l::Int)
+    lev = hier.levels[l + 1]; rg = jeans_region(hier)
+    rg === nothing && return device_ones(lev.be, UInt8, (lev.cap,))
+    h = zeros(UInt8, lev.cap); P = ntuple(d -> hier.nbase[d] * 2^l, 3)
+    for s in lev.live
+        o = lev.meta[s].origin
+        h[s] = in_jeans_region(hier, (o[1] + lev.B / 2) / P[1], (o[2] + lev.B / 2) / P[2], (o[3] + lev.B / 2) / P[3]) ? 0x01 : 0x00
+    end
+    return to_device(lev.be, h, UInt8)
 end
 
 "Criterion flags for level l: device UInt8 (interior of live blocks) + host counts."
@@ -283,7 +311,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     jfloor = Float32(pol.jeans_rho_floor)
     _flag_k!(lev.be)(flags, count, lev.D, dmarr, lev.live_d, lev.Dsc, gearr, escarr,
                      thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor, Float32(jeans_efix),
-                     Float32(pol.jeans_rho_floor2),
+                     Float32(pol.jeans_rho_floor2), usejeans ? _jeans_block_mask(hier, l) : device_ones(lev.be, UInt8, (lev.cap,)),
                      Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                      ndrange = length(lev.live) * lev.B^3)
     _hwa!(:rg_flagcount, count, 4 * length(count))

@@ -104,6 +104,26 @@ function load_checkpoint(path::AbstractString; backend::Symbol = :cpu,
                         Lcap = Lcap === nothing ? ck.Lcap : Lcap,
                         gamma = ck.gamma, cfl = ck.cfl, scheme = ck.scheme)
     init_base_level!(hier)
+    _restore_levels!(hier, ck, dbg)
+    return hier, ck.extra
+end
+
+"""
+    restore_checkpoint!(hier, path_or_state) -> extra
+
+Restore a checkpoint INTO an existing hierarchy that holds only its base level (fresh `init_base_level!`, no refined blocks): the topology, fields, species, φ and scales of the saved state
+replace level 0's contents and the refined levels are re-added.  Lets a driver build all its other state (particles, tables, gravity, policy) normally and then resume.  Returns the `extra` NamedTuple.
+"""
+function restore_checkpoint!(hier::AMRHierarchy, src)
+    ck = src isa AbstractString ? Serialization.deserialize(src) : src
+    (hier.nbase == ck.nbase && hier.B == ck.B && hier.ng == ck.ng && eltype(hier.levels[1].D) == ck.T && hier.levels[1].nsp == ck.nsp) || error("restore_checkpoint!: hierarchy geometry/type differs from the checkpoint")
+    length(hier.levels) == 1 || error("restore_checkpoint!: hierarchy already has refined levels")
+    _restore_levels!(hier, ck, false)
+    return ck.extra
+end
+
+function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool)
+    _t() = time()
     slotmaps = Vector{Vector{Int32}}()
     push!(slotmaps, Int32[hier.levels[1].byorigin[org] for org in ck.levels[1].origins])
     tg = _t()
@@ -177,5 +197,5 @@ function load_checkpoint(path::AbstractString; backend::Symbol = :cpu,
         (l >= 1 && !grav_only) && build_cf_register!(hier, l)
         dbg && (@printf("load: built tables L%d in %.1fs\n", l, _t()-tb); flush(stdout); tb = _t())
     end
-    return hier, ck.extra
+    return nothing
 end

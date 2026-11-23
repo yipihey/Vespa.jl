@@ -55,3 +55,26 @@ for BE in BACKENDS
     rm(ckf; force = true)
 end
 end # for BE
+
+# restore_checkpoint!: resume INTO an existing hierarchy that has only its base level (the two-fluid driver builds everything else normally, then resumes) ≡ continuous run, bit-identical
+for BE in BACKENDS
+@testset "restore_checkpoint! into a fresh base-level hierarchy [$BE]" begin
+    σ = 2.0 / 128; prof = sedov(σ, 1.0, 1e-5)
+    c1 = BA.ChemistryKernels.encode_log2sp(1.0f-4); c2 = BA.ChemistryKernels.encode_log2sp(3.0f-6)
+    ha = _ctu_center_refined(; backend = BE, nsp = 2, scheme = :ctu); set_ic!(ha, 0, prof); set_ic!(ha, 1, prof); _set_uniform_sp!(ha, 0, c1, c2); _set_uniform_sp!(ha, 1, c1, c2)
+    for _ in 1:4; advance_hierarchy!(ha); end
+    ckf = tempname() * ".jls"; save_checkpoint(ckf, ha; extra = (mark = 7,))
+    hb = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, T = Float32, nsp = 2, scheme = :ctu); init_base_level!(hb); build_level_tables!(hb, 0)
+    @test restore_checkpoint!(hb, ckf).mark == 7
+    @test length(hb.levels) == length(ha.levels) && hb.nstep == ha.nstep
+    for _ in 1:3; advance_hierarchy!(ha); advance_hierarchy!(hb); end
+    for l in 0:1, f in (:D, :S1, :Tau, :Ge)
+        ma = Dict(ha.levels[l+1].meta[s].origin => Array(getfield(ha.levels[l+1], f))[(Int(s)-1)*ha.levels[l+1].stride+1:Int(s)*ha.levels[l+1].stride] for s in ha.levels[l+1].live)
+        mb = Dict(hb.levels[l+1].meta[s].origin => Array(getfield(hb.levels[l+1], f))[(Int(s)-1)*hb.levels[l+1].stride+1:Int(s)*hb.levels[l+1].stride] for s in hb.levels[l+1].live)
+        @test keys(ma) == keys(mb) && all(ma[k] == mb[k] for k in keys(ma))
+    end
+    hc = _ctu_center_refined(; backend = BE, nsp = 2, scheme = :ctu)
+    @test_throws ErrorException restore_checkpoint!(hc, ckf)                     # refined levels already present
+    rm(ckf; force = true)
+end
+end # for BE

@@ -174,3 +174,32 @@ for BE in BACKENDS
     end
 end
 end
+
+# ── gas-Jeans refinement confined to a region (set_jeans_region!): the Jeans term acts only in blocks whose centre is inside; density/DM terms untouched
+for BE in BACKENDS
+@testset "Jeans region confinement [$BE]" begin
+    hier = AMRHierarchy(; nbase=(32,32,32), B=16, backend=BE, T=Float16, nsp=0, gamma=5/3, cfl=0.3, Lcap=1, scheme=:ctu)
+    lev = init_base_level!(hier); build_level_tables!(hier, 0)
+    n = lev.cap*lev.stride; hD=ones(n); hG=ones(n); hz=zeros(n)
+    BA.encode_from_host!(lev, hD,hz,hz,hz,copy(hG),hG)
+    pol = BlockRefinementPolicy(; dthresh=1e30, lmax=1, jeans_ncells=64.0)        # Jeans-unstable everywhere (see the threshold test)
+    nblk(cnt) = count(>(0), cnt[lev.live])
+    _, c0 = BA._criterion_flags(hier, 0, pol; jeans_coef=1.0)
+    @test nblk(c0) == length(lev.live) == 8
+    set_jeans_region!(hier; center=(0.25,0.25,0.25), radius=0.1)                  # only the block centred at (.25,.25,.25) of the 2x2x2 blocks
+    _, c1 = BA._criterion_flags(hier, 0, pol; jeans_coef=1.0)
+    @test nblk(c1) == 1 && sum(c1) == 16^3
+    @test in_jeans_region(hier, 0.3, 0.2, 0.25) && !in_jeans_region(hier, 0.75, 0.75, 0.75)
+    set_jeans_region!(hier; center=(0.02,0.5,0.5), radius=0.1); @test in_jeans_region(hier, 0.97, 0.5, 0.5) && !in_jeans_region(hier, 0.5, 0.5, 0.5)     # periodic
+    set_jeans_region!(hier; center=(0.25,0.25,0.25), radius=0.1)
+    clear_jeans_region!(hier)
+    _, c2 = BA._criterion_flags(hier, 0, pol; jeans_coef=1.0)
+    @test nblk(c2) == 8 && jeans_region(hier) === nothing
+    # density term is NOT confined: dthresh below the density flags every block even with a tiny region
+    pol_d = BlockRefinementPolicy(; dthresh=0.5, lmax=1, jeans_ncells=64.0)
+    set_jeans_region!(hier; center=(0.25,0.25,0.25), radius=0.1)
+    _, c3 = BA._criterion_flags(hier, 0, pol_d; jeans_coef=1.0)
+    @test nblk(c3) == 8
+    clear_jeans_region!(hier)
+end
+end # for BE

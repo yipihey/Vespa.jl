@@ -31,6 +31,8 @@ M200_h = M200 * Mu; M200_phys = M200_h / snap.h; R200_ckpch = R200 * box_kpch
 ncoarse = isnan(R200) ? -1 : count((Vp .> 1.5 * Vmin) .& (dp .< R200))
 @printf("DM centre %s (shrink r %.2e; |centre - tier-0 core| %.2e, |gas peak - DM centre| = %.1f ckpc/h), M200m = %.3e Msun/h = %.3e Msun, N200 = %d, R200 = %.4f ckpc/h (%.4f pkpc), coarse(non-tier-0) in R200: %d\n",
         cdm, rsh, norm(cdm .- collect(snap.core.c)), norm(cdm .- cp) * box_kpch, M200_h, M200_phys, N200, R200_ckpch, R200_ckpch / snap.h / (1 + snap.z), ncoarse)
+hasproperty(snap, :contam) && @printf("TIER-0 REGION (centre %s, R = %.1f ckpc/h): the dump / peak / clump below are IN the region; dense gas OUTSIDE it: n_H,max = %.3e cm^-3 at (%.4f %.4f %.4f)%s\n",
+        snap.region.center, snap.region.radius * box_kpch, snap.contam.nH, snap.contam.c..., snap.contam.nH > 1e3 && snap.contam.nH > 0.1 * snap.nHmax ? "  ** CONTAMINATION WARNING **" : "")
 @printf("DM core (run-time diagnostic): rho10 = %.1f  r10 = %.3e\n", snap.core.ρ10, snap.core.r10)
 # gas mass in code units: rho_code * dx^3 with rho_code = fb * rho/mean_b (mean total density = 1)
 gx = vcat((c.X for c in cells)...); gy = vcat((c.Y for c in cells)...); gz = vcat((c.Z for c in cells)...)
