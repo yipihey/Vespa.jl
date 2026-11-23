@@ -299,6 +299,35 @@ st = core_state(hz); step = 0; a = a0; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
 TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = 0.0
+# GAS_TFFMODE = peak (default, the c9c/c9d rule: t_ff of the densest cell) | jeans (t_ff of the highest-density Jeans-UNSTABLE contour, jeans_limiter.jl; GAS_JMFAC scales M(>rho) in the test)
+include(joinpath(@__DIR__, "jeans_limiter.jl"))
+TFFMODE = get(ENV, "GAS_TFFMODE", "peak"); TFFS = parse(Float64, get(ENV, "GAS_TFFSTABLE", "0.6")); JMFAC = parse(Float64, get(ENV, "GAS_JMFAC", "1")); rho_ff_now = Ref(0.0); jinfo = Ref((0.0, 0.0, 0.0, 0.0)); jdiag = Ref((0.0, 0.0, 0.0))
+function dense_cells(hier, gc, a)      # leaf cells above the Jeans floor: nH [cm^-3], T [K], gas mass [Msun]
+    u = BA.gas_units(gc, a); z = 1 / a - 1; nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; Mu = Ωm * 2.775366e11 * L^3 / hlittle
+    nHv = Float64[]; Tv = Float64[]; mv = Float64[]
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l+1]; isempty(lev.live) && continue
+        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); s1 = Array(lev.sp[1])
+        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
+        for s in Array(lev.live)
+            base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s])
+            for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                idx = base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
+                ρ = Float64(D[idx]) * ds; ρ > JFL * fb || continue
+                e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
+                push!(nHv, nHm * ρ / fb); push!(Tv, BA.gas_T_of_e(gc, e * u.v^2, xe)); push!(mv, ρ * vol * Mu)
+            end
+        end
+    end
+    return nHv, Tv, mv, nHm
+end
+function jeans_update!(hier, gc, a)
+    nHv, Tv, mv, nHm = dense_cells(hier, gc, a)
+    nff, Mab, MJ, Tw = jeans_unstable_contour(nHv, Tv, mv; mfac = JMFAC)
+    sel = nHv .> 1e3; M3 = sum(mv[sel]); T3 = M3 > 0 ? sum(mv[sel] .* Tv[sel]) / M3 : 0.0
+    rho_ff_now[] = nff / nHm; jinfo[] = (nff, Mab, MJ, Tw); jdiag[] = (M3, T3, T3 > 0 ? be_mass_msun(1e3, T3) : 0.0)
+    return nothing
+end
 NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
@@ -353,7 +382,12 @@ end
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
         dl = dlna_dm(a, st)
-        if TFF > 0 && rhomax_now > 1e3          # free-fall limiter (GAS_TFF = fraction of t_ff; H t_ff = 0.44 / sqrt(rho_max/mean) at Omega_m(a) ~ 1): the refinement adds one level per regrid, so the collapse must be resolved in time
+        if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3
+            (global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]); jeans_update!(hier, gc, a))     # every step: the collapse outruns a 2-step cadence
+            rho_ff_now[] > 0 && (dl = min(dl, max(TFF * 0.44 / sqrt(rho_ff_now[]), 1e-6)))
+            # resolution safeguard (c9e v1: with no limit at all the refinement, one level per regrid, could not follow: lamJ/dx fell to 2.5): densest cell, relaxed fraction GAS_TFFSTABLE (0 = off)
+            TFFS > 0 && (dl = min(dl, max(TFFS * 0.44 / sqrt(rhomax_now), 1e-6)))
+        elseif TFF > 0 && rhomax_now > 1e3          # free-fall limiter (GAS_TFF = fraction of t_ff; H t_ff = 0.44 / sqrt(rho_max/mean) at Omega_m(a) ~ 1): the refinement adds one level per regrid, so the collapse must be resolved in time
             step % 2 == 0 && (global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]))
             dl = min(dl, max(TFF * 0.44 / sqrt(rhomax_now), 1e-6))
         end
@@ -384,6 +418,7 @@ try
             end
             let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3, rc = rows[rm], ljc = minimum((r.lj_min for r in rows if r.l == Lf && isfinite(r.lj_min)); init = Inf), ljall = minimum((r.lj_min for r in rows if isfinite(r.lj_min)); init = Inf)
                 say(@sprintf("   COLLAPSE nH_max %.3e cm^-3 (rho/mean %.3e) T %.1f K xH2 %.3e xHD %.3e | min lamJ/dx: cap level %.2f, any level %.2f | levels %d (Lcap %d) blocks %d", nHm * rc.ρmax, rc.ρmax, rc.T_ρmax, rc.h2_ρmax, rc.hd_ρmax, ljc, ljall, Lf + 1, lmax, sum(r.nblk for r in rows)))
+                TFFMODE == "jeans" && rhomax_now > 1e3 && say(@sprintf("   JEANS contour: nH_ff %.3e (M(>) %.3e Msun vs M_J %.3e, T %.0f K; 0 = no unstable contour) | M_gas(nH>1e3) %.3e Msun, T_w %.0f K, M_BE(1e3) %.3e Msun | limiter dlna %.2e", jinfo[]..., jdiag[]..., rho_ff_now[] > 0 ? TFF * 0.44 / sqrt(rho_ff_now[]) : Inf))
                 global nH_now = nHm * rc.ρmax; global rhomax_now = rc.ρmax
                 if nH_now >= NHSTOP || (nH_now > 300 && ljall < LJSTOP); say(@sprintf("STOP: nH_max %.3e (limit %.1e) / cap-level lamJ/dx %.2f (limit %.1f)", nH_now, NHSTOP, ljc, LJSTOP)); global stopnow = true; end
             end
@@ -393,6 +428,7 @@ try
         if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
             let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + 1 / a - 1)^3, nhx = nHm * maximum(r.ρmax for r in gas_diag(hier, gc, a)[2])
                 for (q, th) in enumerate(SNAPNH); !snapdone[q] && nhx >= th && (snapdone[q] = true; write_snapshot(@sprintf("nH%.0e_z%.4f", th, 1 / a - 1))); end
+                nhx >= NHSTOP && (say(@sprintf("STOP: nH_max %.3e >= %.1e (per-step probe)", nhx, NHSTOP)); global stopnow = true)
             end
         end
         CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN && write_ckpt()

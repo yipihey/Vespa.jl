@@ -5,32 +5,38 @@ snap = deserialize(ARGS[1]); outh5 = ARGS[2]
 L = snap.L; Mpc2kpc = 1000.0; box_kpch = L * Mpc2kpc            # comoving kpc/h per box unit
 cells = snap.cells; cp = collect(snap.cpeak)
 npx = 400; widths = [20.0, 2.0, 0.2]                            # kpc/h comoving
-# ---- DM centre (shrinking sphere on the DM particles around the densest gas cell) and M200m, R200 ----
+# ---- DM halo centre and M200m (FIXED: c9d first version centred on the densest GAS cell, which sits ~90 ckpc/h from the DM halo among coarse-tier particles,
+# and gave a spurious 1.3e6 Msun).  Now the P16 finder (run16.jl halo_track / analyze16.py): shrinking sphere (0.9, nmin 200) started at the tier-0 core
+# centre snap.core.c, particle weights w = V/fc (every tier, "DM carries all matter", rho_bar_m comoving), first outward crossing of 200 rho_bar_m.
+# The gas dump only covers SNAPR around the gas peak, so gas inside R200 of the DM halo is not available; the DM-only (V/fc) mass already carries the baryons.
 px, py, pz, Vp = Float64.(snap.px), Float64.(snap.py), Float64.(snap.pz), Float64.(snap.V)
-function shrink(c, r0; nmin = 300)
+Vall = Vp ./ snap.fc; Vmin = minimum(Vp)
+function shrink(c, r0, w; nmin = 200)
     r = r0
     while true
         m = (px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< r^2
-        n = count(m); n < 10 && return c, r
-        cn = [sum(Vp[m] .* p[m]) / sum(Vp[m]) for p in (px, py, pz)]
-        n < nmin && return cn, r
-        c = cn; r *= 0.95
+        count(m) < nmin && return c, r
+        c = [sum(w[m] .* p[m]) / sum(w[m]) for p in (px, py, pz)]; r *= 0.9
     end
 end
-cdm, rsh = shrink(cp, 0.006)
-cdm, rsh = shrink(cdm, 0.003)
+cdm, rsh = shrink(collect(snap.core.c), 0.012, Vall)
+dp = sqrt.((px .- cdm[1]) .^ 2 .+ (py .- cdm[2]) .^ 2 .+ (pz .- cdm[3]) .^ 2); o = sortperm(dp); dsr = dp[o]; cmm = cumsum(Vall[o]) ./ L^3
+rho_enc = cmm ./ (4π / 3 .* max.(dsr, 1e-12) .^ 3); rr = rho_enc[201:end]; j0 = findfirst(>=(200.0), rr)
+R200 = NaN; M200 = NaN; N200 = 0
+if j0 !== nothing
+    bel = findfirst(<(200.0), rr[j0:end]); N200 = 200 + j0 + (bel === nothing ? length(rr) - j0 : bel - 2); R200 = dsr[N200]; M200 = cmm[N200]
+end
+Mu = snap.Omega_m * 2.775366e11 * L^3                           # Msun/h per unit of mean-matter box mass
+M200_h = M200 * Mu; M200_phys = M200_h / snap.h; R200_ckpch = R200 * box_kpch
+ncoarse = isnan(R200) ? -1 : count((Vp .> 1.5 * Vmin) .& (dp .< R200))
+@printf("DM centre %s (shrink r %.2e; |centre - tier-0 core| %.2e, |gas peak - DM centre| = %.1f ckpc/h), M200m = %.3e Msun/h = %.3e Msun, N200 = %d, R200 = %.4f ckpc/h (%.4f pkpc), coarse(non-tier-0) in R200: %d\n",
+        cdm, rsh, norm(cdm .- collect(snap.core.c)), norm(cdm .- cp) * box_kpch, M200_h, M200_phys, N200, R200_ckpch, R200_ckpch / snap.h / (1 + snap.z), ncoarse)
+@printf("DM core (run-time diagnostic): rho10 = %.1f  r10 = %.3e\n", snap.core.ρ10, snap.core.r10)
 # gas mass in code units: rho_code * dx^3 with rho_code = fb * rho/mean_b (mean total density = 1)
 gx = vcat((c.X for c in cells)...); gy = vcat((c.Y for c in cells)...); gz = vcat((c.Z for c in cells)...)
 gdx = vcat((fill(c.dx, length(c.X)) for c in cells)...); grho = vcat((Float64.(c.rho) for c in cells)...); gT = vcat((Float64.(c.T) for c in cells)...)
 gh2 = vcat((Float64.(c.xH2) for c in cells)...); glev = vcat((fill(c.l, length(c.X)) for c in cells)...)
 gm = snap.fb .* grho .* gdx .^ 3
-rg = sqrt.((gx .- cdm[1]) .^ 2 .+ (gy .- cdm[2]) .^ 2 .+ (gz .- cdm[3]) .^ 2); rp = sqrt.((px .- cdm[1]) .^ 2 .+ (py .- cdm[2]) .^ 2 .+ (pz .- cdm[3]) .^ 2)
-Menc(r) = sum(Vp[rp .< r]) / L^3 + sum(gm[rg .< r])
-rgrid = 10 .^ range(log10(2e-6), log10(0.015), length = 600); M200 = 0.0; R200 = NaN
-for r in rgrid; (Menc(r) / (4π / 3 * r^3) >= 200) && (global R200 = r; global M200 = Menc(r)); end   # outermost radius with mean enclosed density >= 200 (mean matter = 1)
-Mu = snap.Omega_m * 2.775366e11 * L^3                           # Msun/h per unit of mean-matter box mass
-M200_h = M200 * Mu; M200_phys = M200_h / snap.h; R200_ckpch = R200 * box_kpch
-@printf("DM centre %s (shrink r %.2e), M200m = %.3e Msun/h = %.3e Msun, R200 = %.4f ckpc/h (%.4f pkpc)\n", cdm, rsh, M200_h, M200_phys, R200_ckpch, R200_ckpch / snap.h / (1 + snap.z))
 # ---- clump: connected rho > 0.1 rho_max (A) and connected n_H > 1e3 (B) containing the peak ----
 nH = snap.nHm .* grho; ipk = argmax(grho)
 function component(sel)
