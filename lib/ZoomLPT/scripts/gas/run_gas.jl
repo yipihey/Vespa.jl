@@ -410,6 +410,7 @@ function write_snapshot(tag)
     fn = joinpath(out, "snap_$(tag).jls"); Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
     say(@sprintf("SNAPSHOT %s written %s: %d levels, %d leaf cells, %.1f MB", tag, fn, length(cells), sum(length(c.X) for c in cells; init = 0), filesize(fn) / 1e6))
 end
+const SNAP_ZS = parse.(Float64, filter(!isempty, split(get(ENV, "GAS_SNAPZ", ""), ","))); const SNAP_ZDONE = Float64[]
 const CKPT_ZS = parse.(Float64, filter(!isempty, split(get(ENV, "GAS_CKPT_Z", ""), ","))); const CKPT_ZDONE = Float64[]
 function write_ckpt(name = "ckpt.jls")
     fn = joinpath(out, name); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
@@ -476,12 +477,13 @@ try
             nanflag && error("NaN in gas budget")
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
-        if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
+        if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone) && (nH_now > 10 || step % 5 == 0)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
             let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + 1 / a - 1)^3, nhx = nHm * maximum(r.ρmax for r in gas_diag(hier, gc, a)[2])
                 for (q, th) in enumerate(SNAPNH); !snapdone[q] && nhx >= th && (snapdone[q] = true; write_snapshot(@sprintf("nH%.0e_z%.4f", th, 1 / a - 1))); end
                 nhx >= NHSTOP && (say(@sprintf("STOP: nH_max %.3e >= %.1e (per-step probe)", nhx, NHSTOP)); global stopnow = true)
             end
         end
+        for zc in SNAP_ZS; (1 / a - 1) <= zc && !(zc in SNAP_ZDONE) && (push!(SNAP_ZDONE, zc); write_snapshot(@sprintf("z%g_%.4f", zc, 1 / a - 1))); end     # GAS_SNAPZ = comma list: leaf-cell snapshot when z first drops below each value
         for zc in CKPT_ZS; (1 / a - 1) <= zc && !(zc in CKPT_ZDONE) && (push!(CKPT_ZDONE, zc); write_ckpt(@sprintf("ckpt_z%g.jls", zc))); end     # GAS_CKPT_Z = comma list: one extra checkpoint when z first drops below each value
         (CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN || step == CKPT_STEP) && write_ckpt(step == CKPT_STEP ? @sprintf("ckpt_s%d.jls", step) : "ckpt.jls")
     end
