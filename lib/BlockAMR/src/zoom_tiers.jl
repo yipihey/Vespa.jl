@@ -289,7 +289,20 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
             (parts = sp, mass = ms)
         end
     end
-    _TIERREF[hz] = TierRefinement(lj, l -> sel(l).parts, l -> sel(l).mass, lst, rt, (cache = cache, sel = sel))
+    # dynamic (baryon) frame: the frozen IC selection must follow the particles through the window, i.e. shift by -(x_d - x_c,table)/L = c_b - 1/2 (Float64 shift of the frozen Float32 positions, per-level scratch copy)
+    shifted = Dict{Int,Any}()
+    function sparts(l)
+        sp = sel(l).parts
+        haskey(_DYNFRAME, hz) || return sp
+        cb = _expansion_cb(hz); s = ntuple(c -> Float64(cb[c]) - 0.5, 3)
+        maximum(abs, s) < 1e-12 && return sp
+        sc = get!(shifted, l) do
+            (px = similar(sp.px), py = similar(sp.py), pz = similar(sp.pz))
+        end
+        sc.px .= Float32.(Float64.(sp.px) .+ s[1]); sc.py .= Float32.(Float64.(sp.py) .+ s[2]); sc.pz .= Float32.(Float64.(sp.pz) .+ s[3])
+        return sc
+    end
+    _TIERREF[hz] = TierRefinement(lj, sparts, l -> sel(l).mass, lst, rt, (cache = cache, sel = sel))
     return (; lj, lstatic = lst)
 end
 
