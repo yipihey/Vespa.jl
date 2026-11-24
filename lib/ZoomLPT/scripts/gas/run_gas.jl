@@ -371,6 +371,7 @@ function jeans_update!(hier, gc, a)
     rho_ff_now[] = nff / nHm; jinfo[] = (nff, Mab, MJ, Tw); jdiag[] = (M3, T3, T3 > 0 ? be_mass_msun(1e3, T3) : 0.0)
     return nothing
 end
+LIMNH = parse(Float64, get(ENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(ENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(ENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(ENV, "GAS_PROBEN", "5"))
 NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
@@ -429,7 +430,7 @@ try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
         refresh_region!()
         dl = dlna_dm(a, st)
-        if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3
+        if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3 && (nH_now > LIMNH || step % LIMEV == 0)      # GAS_LIMNH/GAS_LIMEV: below n_H = LIMNH the (host-side, ~20 s) limiter diagnostics run only every LIMEV steps
             (global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]); jeans_update!(hier, gc, a))     # every step: the collapse outruns a 2-step cadence
             rho_ff_now[] > 0 && (dl = min(dl, max(TFF * 0.44 / sqrt(rho_ff_now[]), 1e-6)))
             # resolution safeguard (c9e v1: with no limit at all the refinement, one level per regrid, could not follow: lamJ/dx fell to 2.5): densest cell, relaxed fraction GAS_TFFSTABLE (0 = off)
@@ -449,7 +450,7 @@ try
         ts = time(); BA.gaszoom_step!(gs, an); CUDA.synchronize(); dt = time() - ts; push!(tl, dt)
         global a = gs.a; global step += 1
         step % 4 == 0 && (global st = core_state(hz); tgt_c[] = st.c)
-        if step % 10 == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
+        if step % DIAGN == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
             bud = gas_budget(hier); z = 1 / a - 1
             Mg, rows = gas_diag(hier, gc, a); rm = argmax([r.ρmax for r in rows]); Lf = maximum(r.l for r in rows)
             Tout = BA.gas_T_of_e(gc, outs.e * BA.gas_units(gc, a).v^2, BA.gas_xe(gc, outs)); vcur = BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))
@@ -485,8 +486,8 @@ try
             nanflag && error("NaN in gas budget")
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
-        if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone) && (nH_now > 10 || step % 5 == 0)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
-            let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + 1 / a - 1)^3, nhx = nHm * maximum(r.ρmax for r in gas_diag(hier, gc, a)[2])
+        if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone) && (nH_now > 10 || step % PROBEN == 0)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
+            let nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + 1 / a - 1)^3, nhx = nHm * maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]); global nH_now = nhx
                 for (q, th) in enumerate(SNAPNH); !snapdone[q] && nhx >= th && (snapdone[q] = true; write_snapshot(@sprintf("nH%.0e_z%.4f", th, 1 / a - 1))); end
                 nhx >= NHSTOP && (say(@sprintf("STOP: nH_max %.3e >= %.1e (per-step probe)", nhx, NHSTOP)); global stopnow = true)
             end
