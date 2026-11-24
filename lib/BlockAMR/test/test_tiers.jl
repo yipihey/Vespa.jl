@@ -50,7 +50,7 @@ end
     m = fill(1f-3, n)
     lat = BA.LatticeHole(q, nothing, zeros(Float32, N^3), zeros(Float32, N^3), zeros(Float32, N^3), false)
     hz = (N = N, L = 1.0, mass = m, bad = zeros(Int32, 1))
-    BA._lattice_hole!(hz, lat, nothing, 0.0, (0.0, 0.0, 0.0))
+    BA._lattice_hole!(hz, lat, nothing, 0.0, (0.5, 0.5, 0.5))      # off = c_b L = L/2 (table frame: the image is the frozen lattice)
     rho = zeros(Float32, N^3); BA.deposit_topgrid!(rho, q, m, N, zeros(Int32, 1))
     @test maximum(abs.(lat.buf .+ rho)) == 0 && sum(lat.buf) < 0
     # with softened tiers the hole uses the same sub-points
@@ -60,7 +60,7 @@ end
     push!(groups, BA.TierGroup(Int32.(1:50), 2, ox, oy, oz, (fill(2.0f0 / N, 50), m[1:50] ./ 8)))
     mm = copy(m); mm[1:50] .= 0
     tr = BA.ParticleTiers(zeros(Int8, n), fill(1.0 / N, n), true, groups, mm, 50, Dict(1 => 2))
-    BA._lattice_hole!(hz, lat, tr, 0.0, (0.0, 0.0, 0.0))
+    BA._lattice_hole!(hz, lat, tr, 0.0, (0.5, 0.5, 0.5))
     h2 = (parts = q, N = N, rho = zeros(Float32, N^3), rhoext = zeros(Float32, N^3), bad = zeros(Int32, 1))
     BA._tier_deposit!(h2, tr)
     @test maximum(abs.(lat.buf .+ h2.rho)) < 1f-6
