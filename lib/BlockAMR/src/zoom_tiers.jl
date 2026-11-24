@@ -210,13 +210,25 @@ end
 clear_lattice_hole!(hz::HybridZoom) = (delete!(_LATHOLE, hz); hz.use_hole = true; hz)
 
 # fills lat.buf with −(ψ = 0 image of particles + shell) on the topgrid
+const _LATSHIFT = IdDict{Any,Any}()      # lattice -> scratch positions of a dynamic (baryon) frame
+function _lattice_parts(hz, lat::LatticeHole, off)
+    # The frozen lattice image sits at q/L + 1/2 (expansion centre = window centre).  A dynamic frame displaces the expansion centre to c_b = off/L: the image follows it (a copy shifted in Float64, Float32-rounded).
+    s = ntuple(c -> Float64(off[c]) / hz.L - 0.5, 3)
+    maximum(abs, s) < 1e-12 && return lat.qparts
+    sc = get!(_LATSHIFT, lat) do
+        (px = similar(lat.qparts.px), py = similar(lat.qparts.py), pz = similar(lat.qparts.pz))
+    end
+    sc.px .= Float32.(Float64.(lat.qparts.px) .+ s[1]); sc.py .= Float32.(Float64.(lat.qparts.py) .+ s[2]); sc.pz .= Float32.(Float64.(lat.qparts.pz) .+ s[3])
+    return sc
+end
 function _lattice_hole!(hz, lat::LatticeHole, tiers, D, off)
     fill!(lat.buf, 0.0f0)
+    qp = _lattice_parts(hz, lat, off)
     if tiers !== nothing && tiers.nsoft > 0
-        h2 = (parts = lat.qparts, N = hz.N, rho = lat.tmp, rhoext = lat.tmp2, bad = hz.bad)
+        h2 = (parts = qp, N = hz.N, rho = lat.tmp, rhoext = lat.tmp2, bad = hz.bad)
         _tier_deposit!(h2, tiers)
     else
-        deposit_topgrid!(lat.tmp, lat.qparts, hz.mass, hz.N, hz.bad)      # same (TOPDEP64) accumulation as the particles' own deposit, else the drift does not cancel
+        deposit_topgrid!(lat.tmp, qp, hz.mass, hz.N, hz.bad)      # same (TOPDEP64) accumulation as the particles' own deposit, else the drift does not cancel
     end
     lat.buf .-= lat.tmp
     if lat.shell0 !== nothing

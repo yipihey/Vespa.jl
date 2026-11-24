@@ -107,7 +107,7 @@ function set_periodic_dipole!(hz::HybridZoom; L_box::Real, shell, coef::Real = -
 end
 
 # frame at scale factor a RELATIVE to the target: (D, xc − q_c, pf, gf, dq)
-function _frame(sp::ZoomSpec, a)
+function _frame(sp, a)
     sp.frame_rel !== nothing && return sp.frame_rel(a)
     D, xc, pf, gf, dq = sp.frame_state(a)
     return (D, Tuple(collect(xc) .- sp.q_c), pf, gf, dq)

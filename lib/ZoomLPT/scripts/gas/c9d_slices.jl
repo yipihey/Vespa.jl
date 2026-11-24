@@ -88,6 +88,10 @@ levs = sort(collect(keys(tabs)); rev = true); dxs = Dict(c.l => c.dx for c in ce
 planes = ((2, 3, 1), (1, 3, 2), (1, 2, 3))                      # (horizontal axis, vertical axis, normal axis): x-slice shows (y,z), y-slice (x,z), z-slice (x,y)
 planes = ((2, 3, 1), (1, 3, 2), (1, 2, 3))
 fields = (("nH", nH), ("T", gT), ("xH2", gh2), ("xHD", vcat((Float64.(c.xHD) for c in cells)...)))
+if hasproperty(cells[1], :vx)           # |v_gas| [km/s] in the run's frame (code velocity v~ = a v/(100 L)); baryon-frame runs: relative to the gas bulk, else to the table frame (incl. the stream)
+    kms = 100 * L / (1 / (1 + snap.z))
+    fields = (fields..., ("vmag", vcat((kms .* sqrt.(Float64.(c.vx) .^ 2 .+ Float64.(c.vy) .^ 2 .+ Float64.(c.vz) .^ 2) for c in cells)...)))
+end
 h5open(outh5, "w") do f
     for (zi, w) in enumerate(widths), (pi_, (ax1, ax2, axn)) in enumerate(planes)
         half = w / 2 / box_kpch; us = range(-half, half, length = npx + 1); us = (us[1:end-1] .+ us[2:end]) ./ 2

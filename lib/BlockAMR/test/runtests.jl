@@ -35,6 +35,7 @@ const BACKENDS = (:cpu,
     include("test_gas_outer.jl")
     include("test_gas_species.jl")
     include("test_dynframe.jl")
+    include("test_baryon_frame.jl")
     include("test_zoommovie.jl")
     include("test_overlap.jl")      # ADR-0009 S0/S1: instrumentation, host-wait removal, async regrid (bit-identical gates)
     include("test_psort.jl")        # ADR-0009 S2: particles sorted by owner block

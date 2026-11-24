@@ -470,7 +470,7 @@ function gas_outer_lpt_fields!(gs, a)
     pp = ntuple(o -> Float32(shell_pos_weights(sh, D)[o]), 4); pv = ntuple(o -> Float32(sp.shell_pw(a)[o]), 4)
     wref = Float32(0.45 * N^3 / L^3 * Float64(sum(Array(sh.vw)) / sh.nS))          # half the full-coverage weight sum per cell (lattice spacing = cell: one element per cell)
     _shell_sp_k!(be)(st.sg[1], st.sg[2], st.sg[3], st.pg[1], st.pg[2], st.pg[3], st.acc, Int32(sh.nord), pp..., pv..., Int32(N^3), wref; ndrange = N^3)
-    vb = gas_code_velocity(gs.gc, a, gs.vbc(a))
+    vb = _stream_code(gs, a)
     _jac_target_k!(be)(st.Dt, st.S1, st.S2, st.S3, st.sg..., st.pg..., Int32(N), Float32(N / L), Float32(1 / L), Float32(st.fb), Float32(vb[1]), Float32(vb[2]), Float32(vb[3]); ndrange = N^3)
     return st
 end
@@ -686,11 +686,41 @@ mutable struct GasGravity{A}
     scratch::A
     wmask::Any
     bg::Any
+    taper::Any                  # nothing | (; R_T, L, fb, cb) : opt-in recentring of W and the background -fb W on the expansion centre of a dynamic (baryon) frame, see `set_gas_taper!`
 end
 function GasGravity(be, N::Int; wmask = nothing, background = false)
     s = device_zeros(be, Float32, (N^3,))
     bg = background === true ? (b = device_zeros(be, Float32, (N^3,)); fill!(b, -1.0f0); b) : (background === false ? nothing : background)
-    return GasGravity(s, wmask, bg)
+    return GasGravity(s, wmask, bg, nothing)
+end
+
+@kernel function _taper_k!(W, @Const(dummy), N::Int32, c1::Float64, c2::Float64, c3::Float64, L::Float64, R_T::Float64, wid::Float64)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    i = t0 % N; j = (t0 ÷ N) % N; k = t0 ÷ (N * N)
+    @inbounds begin
+        x = (Float64(i) + 0.5) / N - c1; y = (Float64(j) + 0.5) / N - c2; z = (Float64(k) + 0.5) / N - c3
+        r = L * sqrt(x * x + y * y + z * z)
+        W[t] = Float32(clamp((R_T - r) / wid, 0.0, 1.0))
+    end
+end
+
+"""
+    set_gas_taper!(gg, N; R_T, L, fb)
+
+The gas taper W(r) = clamp((R_T - r)/(3 L/N), 0, 1) and its background -f_b W are centred on the BOX centre.  With a dynamic (baryon) frame the matter sources (lattice hole, shell, Φ_ext) stay centred on the table frame's expansion centre
+`c_b`, which is displaced from the box centre by the DM drift; this opt-in recentres W and -f_b W on `c_b` at every force evaluation (otherwise the mismatch is a displaced uniform sphere = a spurious dipole force on the gas).
+"""
+set_gas_taper!(gg::GasGravity; R_T::Real, L::Real, fb::Real) = (gg.taper = (; R_T = Float64(R_T), L = Float64(L), fb = Float32(fb), cb = Ref((NaN, NaN, NaN))); gg)
+
+function _gas_update_taper!(hz, gg::GasGravity)
+    tp = gg.taper; (tp === nothing || !haskey(_DYNFRAME, hz)) && return nothing
+    cb = _expansion_cb(hz); cb == tp.cb[] && return nothing
+    N = hz.N; be = hz.hier.be
+    _taper_k!(be)(gg.wmask, gg.wmask, Int32(N), Float64(cb[1]), Float64(cb[2]), Float64(cb[3]), tp.L, tp.R_T, 3 * tp.L / N; ndrange = N^3)
+    gg.bg .= .-tp.fb .* gg.wmask
+    tp.cb[] = cb
+    return nothing
 end
 
 "W(r) on the N³ topgrid from a `ZoomHole` (the hole is −W as a density)."
@@ -705,6 +735,7 @@ attach_gas!(hz::HybridZoom, gg::GasGravity) = (_GASHOOK[hz] = gg; hz)
 detach_gas!(hz::HybridZoom) = (delete!(_GASHOOK, hz); hz)
 
 function _gas_topgrid_source!(hz::HybridZoom, gg::GasGravity)
+    _gas_update_taper!(hz, gg)
     global_from_level0!(hz.hier, gg.scratch; f = :D)           # composite gas density (units of ρ̄_m: mean = f_b)
     if gg.wmask === nothing
         hz.rhoext .+= gg.scratch
@@ -715,6 +746,7 @@ function _gas_topgrid_source!(hz::HybridZoom, gg::GasGravity)
     return nothing
 end
 function _gas_level_background!(hz::HybridZoom, gg::GasGravity)
+    _gas_update_taper!(hz, gg)
     gg.bg === nothing || (hz.rhoext .+= gg.bg)
     return nothing
 end
@@ -763,7 +795,7 @@ gradient across the boundary and stays exactly uniform.
 """
 function install_bc!(gs::GasZoom, a0, a1)
     gc = gs.gc; o = gs.outside
-    vb = gas_code_velocity(gc, a0, gs.vbc(a0))
+    vb = _stream_code(gs, a0)
     ρ = o.rho * (1 + gs.dlt_b(a0))
     set_gas_bc!(gs.hier; rho = ρ, v = vb, e = o.e,
                 sp = gs.hier.levels[1].nsp >= 3 ?
@@ -876,9 +908,15 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     if hz !== nothing
         hz.acc_valid || hybrid_compute_accel!(hz, a)
         gas_gravity_kick!(hier, kf1)
-        _, _, _, gf1, _ = _frame(hz.spec, a)
-        gas_uniform_kick!(hier, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
+        dyn = get(_DYNFRAME, hz, nothing)
+        if dyn === nothing
+            _, _, _, gf1, _ = _frame(hz.spec, a)
+            gas_uniform_kick!(hier, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
+        else                                              # dynamic / baryon frame: the frame is a particle kicked by the external (l = 1) force; gas and DM feel -g
+            gas_uniform_kick!(hier, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
+        end
         particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+        dyn === nothing || _dyn_kick_drift!(dyn, kf1, hz.spec.drift_factor(a, a_next))
         particles_drift!(hier, hz.parts, gc.drift(a, a_next))
     end
     advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
@@ -886,9 +924,14 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     if hz !== nothing
         hybrid_compute_accel!(hz, a_next)
         gas_gravity_kick!(hier, kf2)
-        _, _, _, gf2, _ = _frame(hz.spec, a_next)
-        gas_uniform_kick!(hier, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
+        if dyn === nothing
+            _, _, _, gf2, _ = _frame(hz.spec, a_next)
+            gas_uniform_kick!(hier, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
+        else
+            gas_uniform_kick!(hier, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
+        end
         particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+        dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)
         hz.a = a_next
     end
     if gs.drag
@@ -947,12 +990,48 @@ Host snapshot of the non-hierarchy state of a `GasZoom` + `HybridZoom` at a root
 step counters (regrid cadence), the clock and the outside-state ODE.  Together with `save_checkpoint(hier; extra = (; gas_restart_state(gs)...))` this is the full two-fluid state; everything else
 (frame, tables, gravity, tiers, LPT outer field, policy) is a pure function of `a` / the setup and is rebuilt by the driver.  Errors when the particles are sorted/streamed (not saved).
 """
+# ── baryon rest frame (docs/zoomlpt/reports/baryon_frame.md) ──────────────────────────────────────────────────────────────────────────────────────────
+"""
+    set_baryon_frame!(gs, vbc_code; shift_gas = true)
+
+Run the gas in its own bulk frame.  `vbc_code` = the baryon-minus-CDM bulk velocity at `a0` in code units (box-normalised, super-comoving: ṽ = a v/(100 L); p_bc = L ṽ is constant while v_bc ∝ 1/a).
+The window follows a DYNAMIC frame (`set_dynamic_frame!(hz; source = :l1)`) started with momentum p_f + p_bc, so the CDM particles get p_rel = -p_bc, and every gas cell has ṽ_bc subtracted
+(the IC; `shift_gas = false` when the gas IC already is in the baryon frame).  Φ_ext, the hole and the shell stay centred on the table frame (the dynamic frame's expansion centre), so they are
+evaluated at the true offset p_bc·τ.  The stream of the outer buffer / boundary is the physical stream minus (p_d - p_f,table)/L (`_stream_code`).  Call before the first step, after the gas IC.
+"""
+function set_baryon_frame!(gs::GasZoom, vbc_code; shift_gas::Bool = true)
+    hz = gs.hz; hz === nothing && error("set_baryon_frame!: needs a HybridZoom")
+    v = collect(Float64.(vbc_code))
+    set_dynamic_frame!(hz; source = :l1, pd0 = hz.pf .+ v .* hz.L)
+    shift_gas && gas_uniform_kick!(gs.hier, ntuple(i -> -v[i], 3))
+    _BARYFRAME[gs] = true
+    return gs
+end
+const _BARYFRAME = IdDict{Any,Any}()
+
+"Code velocity of the outside stream relative to the WINDOW: gas_code_velocity(vbc(a)) minus the offset (p_d - p_f,table(a))/L of a dynamic frame (0 for the table frame)."
+function _stream_code(gs, a)
+    vb = gas_code_velocity(gs.gc, a, gs.vbc(a))
+    hz = gs.hz; hz === nothing && return vb
+    dyn = get(_DYNFRAME, hz, nothing); dyn === nothing && return vb
+    pf = _frame(hz.spec, a)[3]
+    return ntuple(i -> vb[i] - (dyn.pd[i] - pf[i]) / hz.L, 3)
+end
+
+"Offset p_d - p_f,table(a) of the dynamic (baryon) frame momentum from the table frame [h^-1 Mpc, H0 = 1], and the drift x_d - x_c,table [h^-1 Mpc]; `nothing` for the table frame."
+function baryon_frame_state(gs::GasZoom, a)
+    hz = gs.hz; dyn = get(_DYNFRAME, hz, nothing); dyn === nothing && return nothing
+    pf = _frame(hz.spec, a)[3]
+    return (; dp = dyn.pd .- collect(pf), drift = dyn.xd .- dyn.xtab, g = copy(dyn.g))
+end
+
 function gas_restart_state(gs::GasZoom)
     hz = gs.hz; hz === nothing && error("gas_restart_state: no HybridZoom")
     (haskey(_PSORT, hz) || haskey(_PSTREAM, hz)) && error("gas_restart_state: sorted/streamed particles are not supported")
     P = hz.parts; o = gs.outside
     return (; parts = NamedTuple{keys(P)}(map(a -> Array(a), values(P))), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
-            outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD))
+            outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD),
+            dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab))))
 end
 """
     restore_gas_restart_state!(gs, st)
@@ -966,6 +1045,9 @@ function restore_gas_restart_state!(gs::GasZoom, st)
     for k in keys(P); copyto!(getfield(P, k), st.parts[k]); end
     hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
     o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside
+    if hasproperty(st, :dyn) && st.dyn !== nothing
+        _DYNFRAME[hz] = DynFrame(:l1, copy(st.dyn.xd), copy(st.dyn.pd), copy(st.dyn.g), copy(st.dyn.xtab)); hz.xcq .= st.dyn.xd; hz.pf .= st.dyn.pd; _BARYFRAME[gs] = true
+    end
     hz.a = st.hz_a; hz.acc_valid = false
     hybrid_compute_accel!(hz, st.hz_a)
     return gs

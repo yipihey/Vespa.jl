@@ -5,13 +5,14 @@ from matplotlib.patches import Circle
 f = h5py.File(sys.argv[1], "r"); out = sys.argv[2]; TAG = sys.argv[3] if len(sys.argv) > 3 else "c9d"; A = f.attrs
 rows = [("nH", r"log $n_H$ [cm$^{-3}$]", "viridis", tuple(float(v) for v in __import__("os").environ.get("NH_RANGE", "-1,5.5").split(","))), ("T", "log T [K]", "inferno", (1.0, 4.0)),
         ("xH2", r"log $x_{H_2}$", "cividis", (-7.0, -2.0)), ("xHD", r"log $x_{HD}$", "magma", (-13.0, -6.0))]
+if "vmag" in f["z1/p1"]: rows.append(("vmag", r"log $|v_{gas}|$ [km/s] (in the frame)", "plasma", (-1.0, 1.5)))
 planes = A["planes"]; W = A["widths_kpch"]; vbc = np.array(A["vbc"]); off = np.array(A["dm_centre_offset_kpch"]); R200 = A["R200_ckpch"]
 names = ["x-slice (y,z)", "y-slice (x,z)", "z-slice (x,y)"]
 NHR = [tuple(float(v) for v in r.split(",")) for r in __import__("os").environ["NH_RANGES"].split(";")] if "NH_RANGES" in __import__("os").environ else None  # per-zoom log nH ranges "lo,hi;lo,hi;lo,hi"
 SUF = __import__("os").environ.get("OUT_SUFFIX", "")
 for zi, w in enumerate(W, 1):
     if NHR: rows[0] = rows[0][:3] + (NHR[zi-1],)
-    fig, axs = plt.subplots(4, 3, figsize=(9.4, 12.6), dpi=100, gridspec_kw=dict(left=0.04, right=0.93, top=0.93, bottom=0.025, wspace=0.04, hspace=0.07))
+    fig, axs = plt.subplots(len(rows), 3, figsize=(9.4, min(3.15 * len(rows), 12.6)), dpi=100, gridspec_kw=dict(left=0.04, right=0.93, top=0.93, bottom=0.025, wspace=0.04, hspace=0.07))
     for ri, (key, lab, cm, (lo, hi)) in enumerate(rows):
         for pi in range(3):
             ax = axs[ri, pi]; img = f[f"z{zi}/p{pi+1}/{key}"][...]

@@ -2,6 +2,7 @@
 # (tiers, table Phi_ext, lattice hole, shell, frame force, static tier refinement), from z = 200.  See docs/zoomlpt/reports/gas_smoke.md.
 #   julia -t 8 --project=lib/ZoomLPT/scripts/p10 run_gas.jl <prep dir with run.toml> <outdir> [MAXSTEPS=0] [TAG=run]
 # env: GAS_NDYN(3) GAS_JEANS(16) GAS_JFLOOR(30: Jeans test only above this gas overdensity) GAS_T(Float32|Float16) GAS_ETA(0.05) GAS_DMAX(0.01) GAS_DMIN(2e-4) GAS_NREF(8: DM refinement threshold = NREF tier-0 particle masses per cell at EVERY level (dthresh*8^l, tier-0 = one particle per level-lstat cell); 4 tested, gas_smoke.md s11)
+#      GAS_BARYONFRAME=1: run the gas in its own (baryon) bulk frame (docs/zoomlpt/reports/baryon_frame.md): window = dynamic frame with momentum p_f + p_bc (p_bc measured from the species fields over R_f), DM p_rel = -p_bc, gas v - v_bc
 #      GAS_ZSTOP (stop at this z) GAS_NOCHEM, GAS_HD(1) GAS_NOJEANS, GAS_MAXWALL (s)
 #      GAS_IC = species (DEFAULT: species-resolved ICs from CLASS, scripts/species/species_ics.jl: CDM from dc/Gc, gas db/vb on EVERY refined level, v_bc emerges from theta_b - theta_c;
 #               GAS_SPEC = path of species.jls) | lpt (LEGACY: top-grid CLASS-ratio gas, + GAS_ICAMP=1 the constant CDM amplitude split) | uniform (legacy)
@@ -82,7 +83,7 @@ for k in 0:N-1, j in 0:N-1, i in 0:N-1
 end
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 79: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 Wd = BA.to_device(be, Wh, Float32); bgd = BA.to_device(be, -fb .* Wh, Float32)
-attach_gas!(hz, GasGravity(be, N; wmask = Wd, background = bgd))
+attach_gas!(hz, GasGravity(be, N; wmask = Wd, background = bgd)); get(ENV, "GAS_BARYONFRAME", "0") != "0" && BA.set_gas_taper!(BA._GASHOOK[hz]; R_T = R_T, L = L, fb = fb)      # baryon frame: W and -fb W follow the expansion centre
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 81: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()          # also fills hz.rho (particle deposit on the topgrid)
 # ---- cosmology, thermodynamics at z=200 ---------------------------------------------------------------------------------------------------------
@@ -209,6 +210,26 @@ if species_fs !== nothing && RESTART == ""
     end
 end
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
+BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
+function measure_vbc()      # region (r < R_f about the tier-0 centroid) mean gas velocity minus tier-0 DM mean velocity, code units (p/L); level-0 composite gas
+    P = hz.parts; ux = Float64.(Array(P.px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(Array(P.cx)[tier0]) : 0.0); uy = Float64.(Array(P.py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(Array(P.cy)[tier0]) : 0.0); uz = Float64.(Array(P.pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(Array(P.cz)[tier0]) : 0.0)
+    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(Array(getproperty(P, (:vx, :vy, :vz)[d]))[tier0])), 3)
+    D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; m = falses(N^3)
+    for k in 1:N, j in 1:N, i in 1:N; m[i + N * (j - 1) + N^2 * (k - 1)] = L^2 * (((i - 0.5) / N - c[1])^2 + ((j - 0.5) / N - c[2])^2 + ((k - 0.5) / N - c[3])^2) < cfg["R_f"]^2; end
+    w = sum(D[m]); vg = ntuple(d -> sum(S[d][m]) / w, 3); return ntuple(d -> vg[d] - vdm[d], 3), count(m), vg, vdm
+end
+if BARYON && RESTART == ""
+    vm, ncell, vg0, vd0 = measure_vbc(); pb = ntuple(d -> vg0[d] * L, 3)       # frame offset = the gas bulk velocity (R_f mean) relative to the table (LPT) frame: |v_gas| = 0 on average in the window
+    say(@sprintf("BARYONFRAME: measured region-mean v_bc (gas - DM, %d level-0 cells in R_f) = (%.4f %.4f %.4f) km/s |%.4f| ; species full-set mean (%.4f %.4f %.4f) |%.4f| ; angle %.2f deg ; p_bc = a v/100 = (%.4e %.4e %.4e) h^-1 Mpc",
+                 ncell, BA.gas_kms(gc, a0, (vm[1], 0.0, 0.0))[1], BA.gas_kms(gc, a0, (vm[2], 0.0, 0.0))[1], BA.gas_kms(gc, a0, (vm[3], 0.0, 0.0))[1], norm(BA.gas_kms(gc, a0, vm)), SPEC.vbc..., norm(SPEC.vbc),
+                 acosd(clamp(dot(collect(BA.gas_kms(gc, a0, vm)), collect(SPEC.vbc)) / (norm(BA.gas_kms(gc, a0, vm)) * norm(SPEC.vbc)), -1, 1)), pb...))
+    say(@sprintf("BARYONFRAME: R_f means in the table frame (km/s): gas (%.3f %.3f %.3f) |%.3f| , tier-0 DM (%.3f %.3f %.3f) |%.3f| ; frame offset p_bc = gas mean (the DM-frame + (gas - DM) choice would leave %.3f km/s of bulk gas advection)", BA.gas_kms(gc, a0, vg0)..., norm(BA.gas_kms(gc, a0, vg0)), BA.gas_kms(gc, a0, vd0)..., norm(BA.gas_kms(gc, a0, vd0)), norm(BA.gas_kms(gc, a0, vd0))))
+    BA.set_baryon_frame!(gs, BARYONMODE == "2" ? (0.0, 0.0, 0.0) : vg0)
+    vm2, _, vg2, vd2 = measure_vbc()
+    say(@sprintf("BARYONFRAME: window = dynamic frame (p_d = p_f + p_bc); after the shift (R_f means, km/s): gas (%.3f %.3f %.3f) |%.3f| , DM (%.3f %.3f %.3f) |%.3f| ; gas - DM |%.4f| (code %.4e, before %.4e)",
+                 BA.gas_kms(gc, a0, vg2)..., norm(BA.gas_kms(gc, a0, vg2)), BA.gas_kms(gc, a0, vd2)..., norm(BA.gas_kms(gc, a0, vd2)), norm(BA.gas_kms(gc, a0, vm2)), norm(vm2), norm(vm)))
+    say(@sprintf("BARYONFRAME: expected DM drift through the grid z=%.0f -> 20: %.2f ckpc/h (v_bc a0/(H0 sqrt(Om)) * 2 (a0^-1/2 - a1^-1/2), EdS estimate)", zs0, 1000 * norm(pb) * 2 * (a0^-0.5 - (1 / 21)^-0.5) / (a0^0 * sqrt(Ωm)) ))
+end
 hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()
 # ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------
 RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
@@ -349,7 +370,7 @@ function gas_budget(hier)
 end
 RB = [0.0, cfg["R_f"], 0.5 * R_T, R_T, 0.6 * L, 10.0]; rmap = [L * sqrt(((i + 0.5) / N - 0.5)^2 + ((j + 0.5) / N - 0.5)^2 + ((k + 0.5) / N - 0.5)^2) for i in 1:N, j in 1:N, k in 1:N]   # (shell index i fastest)
 function vprof(hier, gc, a)      # mean gas velocity relative to the injected stream [km/s] per radial shell (level-0 composite): the force-balance diagnostic
-    D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; vb = BA.gas_code_velocity(gc, a, vbc_fun(a)); res = NTuple{3,Float64}[]
+    D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; vb = BA._stream_code(gs, a); res = NTuple{3,Float64}[]
     for b in 1:length(RB)-1
         m = vec((rmap .>= RB[b]) .& (rmap .< RB[b+1])); w = sum(D[m])
         push!(res, ntuple(d -> w > 0 ? BA.gas_kms(gc, a, (sum(S[d][m]) / w - vb[d],  0.0, 0.0))[1] : 0.0, 3))
@@ -512,6 +533,7 @@ try
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))
             tsec[4] += time() - ts0; ts0 = time()
             xdiag && let (sd, mn) = gas_dstd(hier); isdefined(@__MODULE__, :dstd0) || (global dstd0 = sd); say(@sprintf("   gas delta_b (r < R_T/2, level 0): rms %.4e (x%.3f since a0; linear D(a)/D(a0) = %.3f; CDM-like), mean %.2e", sd, sd / dstd0, ZL.lt_D(LT, a) / ZL.lt_D(LT, a0), mn)); end
+            BARYON && let bs = BA.baryon_frame_state(gs, a); vm_, _, vg_, vd_ = measure_vbc(); say(@sprintf("   BARYONFRAME: p_d - p_f = (%.4e %.4e %.4e) ; window drift x_d - x_c,table = (%.3f %.3f %.3f) ckpc/h = %.3f ; <v_gas> = %.3f km/s, <v_DM> = %.3f km/s (R_f means in the window); VEC window gas (%.3f %.3f %.3f) DM (%.3f %.3f %.3f) offset p_d-p_f (%.3f %.3f %.3f) km/s; v_gas - v_DM = %.4f km/s (a/a0 x v = %.4f; expect v_bc a0/a = %.4f)", bs.dp..., (1000 .* bs.drift)..., 1000 * norm(bs.drift), norm(BA.gas_kms(gc, a, vg_)), norm(BA.gas_kms(gc, a, vd_)), BA.gas_kms(gc, a, vg_)..., BA.gas_kms(gc, a, vd_)..., (100 .* bs.dp ./ a)..., norm(BA.gas_kms(gc, a, vm_)), norm(BA.gas_kms(gc, a, vm_)) * a / a0, norm(VBC0) * a0 / a)) end
             xdiag && say("   v_gas - stream [km/s] by shell (R_f, R_T/2, R_T, 0.6L, out): ", join((@sprintf("(%.3f %.3f %.3f)", v...) for v in vprof(hier, gc, a)), " "))
             tsec[5] += time() - ts0
             let ns = copy(hier.nstep); d = global_nsprev[] === nothing ? ns : ns .- global_nsprev[]; global_nsprev[] = ns
