@@ -24,7 +24,9 @@ TT = get(ENV, "GAS_T", "Float32") == "Float16" ? Float16 : Float32; TT === Float
 ZSTOP = parse(Float64, get(ENV, "GAS_ZSTOP", "0")); MAXWALL = parse(Float64, get(ENV, "GAS_MAXWALL", "1e9")); BBLK = parse(Int, get(ENV, "GAS_B", "16")); NGG = parse(Int, get(ENV, "GAS_NG", "3")); NBUF = 2
 JCONF = parse(Float64, get(ENV, "GAS_JCONF", "1.0")); RESTART = get(ENV, "GAS_RESTART", "")
 ENV["BAM_TCMB_FLOOR"] = get(ENV, "GAS_TCMBFLOOR", "1")
-cfg = TOML.parsefile(joinpath(wd, "run.toml")); be = BA.backend(:cuda)
+cfg = TOML.parsefile(joinpath(wd, "run.toml")); GBE = Symbol(get(ENV, "GAS_BACKEND", "cuda")); be = BA.backend(GBE)
+gsync() = GBE === :cuda ? CUDA.synchronize() : nothing    # GAS_BACKEND=cpu: KernelAbstractions CPU backend (benchmark vs GPU)
+gmem() = GBE === :cuda ? (CUDA.total_memory() - CUDA.available_memory()) / 2^30 : 0.0
 get(ENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)      # unified-memory pools (host RAM backs what does not fit on the card)
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
@@ -36,7 +38,7 @@ mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier); d_tier = tier
 lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + NDYN
 say("Ωb=$Ωb Ωc=$Ωc_ f_b=$(round(fb, digits=4)) h=$hlittle lstat=$lstat lmax=$lmax T=$TT nsp=$NSP Jeans=$NJ floor=$JFL")
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(bgc, :all))
-hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = :cuda, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
+hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = GBE, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
 init_base_level!(hier); build_level_tables!(hier, 0)
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
@@ -85,7 +87,7 @@ get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 79: %
 Wd = BA.to_device(be, Wh, Float32); bgd = BA.to_device(be, -fb .* Wh, Float32)
 attach_gas!(hz, GasGravity(be, N; wmask = Wd, background = bgd)); get(ENV, "GAS_BARYONFRAME", "0") != "0" && BA.set_gas_taper!(BA._GASHOOK[hz]; R_T = R_T, L = L, fb = fb)      # baryon frame: W and -fb W follow the expansion centre
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 81: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
-BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()          # also fills hz.rho (particle deposit on the topgrid)
+BA.hybrid_compute_accel!(hz, a0); gsync()          # also fills hz.rho (particle deposit on the topgrid)
 # ---- cosmology, thermodynamics at z=200 ---------------------------------------------------------------------------------------------------------
 E = a -> ZL.lt_E(LT, a)
 om, ol = BA.match_chem_cosmology(E, hlittle, collect(15.0:15.0:210.0))
@@ -230,7 +232,7 @@ if BARYON && RESTART == ""
                  BA.gas_kms(gc, a0, vg2)..., norm(BA.gas_kms(gc, a0, vg2)), BA.gas_kms(gc, a0, vd2)..., norm(BA.gas_kms(gc, a0, vd2)), norm(BA.gas_kms(gc, a0, vm2)), norm(vm2), norm(vm)))
     say(@sprintf("BARYONFRAME: expected DM drift through the grid z=%.0f -> 20: %.2f ckpc/h (v_bc a0/(H0 sqrt(Om)) * 2 (a0^-1/2 - a1^-1/2), EdS estimate)", zs0, 1000 * norm(pb) * 2 * (a0^-0.5 - (1 / 21)^-0.5) / (a0^0 * sqrt(Ωm)) ))
 end
-hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); CUDA.synchronize()
+hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); gsync()
 # ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------
 RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
     m = rin_mask_early = vec([sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) < 0.5 * R_T / L for i in 1:N, j in 1:N, k in 1:N])
@@ -307,7 +309,7 @@ function leaf_sums(lev, cmd, Dsc, vol)
     pat = get!(_INTERIOR, (lev.B, lev.ng, lev.stride)) do
         v = zeros(Bool, lev.stride); B = lev.B; ng = lev.ng; nd = lev.nd
         for k in 0:B-1, j in 0:B-1, i in 0:B-1; v[((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1] = true; end
-        CUDA.CuArray(v)
+        BA.to_device(be, v, Bool)
     end
     live = Array(lev.live); isempty(live) && return 0, 0.0
     Dm = reshape(lev.D, lev.stride, :); cmr = reshape(cmd, lev.stride, :)
@@ -377,11 +379,12 @@ function vprof(hier, gc, a)      # mean gas velocity relative to the injected st
     end
     return res
 end
+TIMERS = get(ENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
 RS = nothing
 if RESTART != ""
     ex = BA.restore_checkpoint!(hier, RESTART)
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
-    BA.restore_gas_restart_state!(gs, ex.rs); CUDA.synchronize(); global RS = ex
+    BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
 refresh_region!()
@@ -407,7 +410,7 @@ function dense_cells(hier, gc, a)      # leaf cells above the Jeans floor: nH [c
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); isempty(slots) && continue
-        csd = CUDA.CuArray(Int32.(slots)); gat(x) = Array(reshape(x, lev.stride, :)[:, csd])
+        csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = Array(reshape(x, lev.stride, :)[:, csd])
         cm = gat(BA._cov_mask!(hier, l)); D = gat(lev.D); Ge = gat(lev.Ge); s1 = gat(lev.sp[1]); Gsc = Array(lev.Gsc)
         B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         for (n, s) in enumerate(slots)
@@ -511,8 +514,9 @@ try
                 say("TSMEAS   L: nblk | smax | dt_gas/dt2 | np | dt_dm/dt2 | n_enzo | n_lit : ", join((@sprintf("L%d %d %.3g %.3g %d %.3g %d %d", l - 1, cz.nblk[l], cz.smax[l], cz.dt_g[l] / cz.dt2, cz.npl[l], cz.dt_p[l] / cz.dt2, cz.n_eq[l], cz.n_lit[l]) for l in eachindex(cz.nblk)), " ; "))
             end
         end
-        ts = time(); BA.gaszoom_step!(gs, an); CUDA.synchronize(); dt = time() - ts; push!(tl, dt)
+        ts = time(); BA.gaszoom_step!(gs, an); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
+        if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
         step % 4 == 0 && (tm0 = time(); global st = core_state(hz); tgt_c[] = st.c; tdiag[4] += time() - tm0)
         if step % DIAGN == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
             tmd = time(); ndiagp[] += 1; xdiag = (ndiagp[] % DIAGX == 1 || step <= 3 || step == maxsteps)
@@ -539,7 +543,7 @@ try
             let ns = copy(hier.nstep); d = global_nsprev[] === nothing ? ns : ns .- global_nsprev[]; global_nsprev[] = ns
                 say("   SUBSTEPS per level since last print (L0..): ", join(d[1:min(length(d), Lf + 1)], ","))
             end
-            say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+            GBE === :cuda && say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
             if get(ENV, "GAS_MEMREP", "0") == "1" && step % 40 == 0
                 let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end
             end
@@ -566,12 +570,17 @@ try
         end
         for zc in SNAP_ZS; (1 / a - 1) <= zc && !(zc in SNAP_ZDONE) && (push!(SNAP_ZDONE, zc); write_snapshot(@sprintf("z%g_%.4f", zc, 1 / a - 1))); end     # GAS_SNAPZ = comma list: leaf-cell snapshot when z first drops below each value
         for zc in CKPT_ZS; (1 / a - 1) <= zc && !(zc in CKPT_ZDONE) && (push!(CKPT_ZDONE, zc); write_ckpt(@sprintf("ckpt_z%g.jls", zc))); end     # GAS_CKPT_Z = comma list: one extra checkpoint when z first drops below each value
-        (CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN || step == CKPT_STEP) && write_ckpt(step == CKPT_STEP ? @sprintf("ckpt_s%d.jls", step) : "ckpt.jls")
+        (CKPT_MIN > 0 && time() - tlastck[] > 60 * CKPT_MIN || step == CKPT_STEP) && (tck0 = time(); write_ckpt(step == CKPT_STEP ? @sprintf("ckpt_s%d.jls", step) : "ckpt.jls"); global TCK += time() - tck0)
     end
 catch err
     fail_save(err); rethrow()
 end
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
-say(@sprintf("GPU mem: %.2f GiB used by CUDA.jl pool (free %.1f / %.1f GiB); hier blocks/level: %s", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, CUDA.available_memory() / 2^30, CUDA.total_memory() / 2^30,
+if TIMERS && length(tl) > 1
+    nb = length(tl) - 1; tw = time() - TBENCH0 - TCK
+    say(@sprintf("BENCH backend=%s steps_timed=%d wall_per_step=%.3f gaszoom_step_mean=%.3f host_outside_step=%.3f (diag/limiter/probe: %s s total)", GBE, nb, tw / nb, mean(tl[2:end]), tw / nb - mean(tl[2:end]), join((@sprintf("%.1f", x) for x in tdiag .- TDIAG0), "/")))
+    BA.timer_report()
+end
+GBE === :cuda && say(@sprintf("GPU mem: %.2f GiB used by CUDA.jl pool (free %.1f / %.1f GiB); hier blocks/level: %s", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, CUDA.available_memory() / 2^30, CUDA.total_memory() / 2^30,
              join((length(l.live) for l in hier.levels), ",")))
