@@ -203,3 +203,29 @@ for BE in BACKENDS
     clear_jeans_region!(hier)
 end
 end # for BE
+
+# grow-only regrid (adaptive-regrid trigger): never derefines; margin-scaled policy refines a superset
+for BE in BACKENDS
+@testset "grow_only regrid never removes blocks, margin policy is a superset [$BE]" begin
+    hier = AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE, cap0 = 2)
+    init_base_level!(hier)
+    pol = BlockRefinementPolicy(; dthresh = 1.05, nbuf = 2, every = 4, lmax = 1)
+    prof(c) = x -> begin
+        r2 = sum(d -> (mod(x[d] - c[d] + 0.5, 1.0) - 0.5)^2, 1:3)
+        (1.0 + 0.5 * exp(-r2 / (2 * 0.05^2)), 0.0, 0.0, 0.0, 1.0)
+    end
+    set_ic!(hier, 0, prof((0.3, 0.3, 0.5))); build_level_tables!(hier, 0)
+    regrid!(hier, pol)
+    org1 = Set(hier.levels[2].meta[s].origin for s in hier.levels[2].live)
+    set_ic!(hier, 0, prof((0.7, 0.7, 0.5)))                  # the pulse moved away: a full regrid would derefine the old blocks
+    regrid!(hier, pol; grow_only = true)
+    org2 = Set(hier.levels[2].meta[s].origin for s in hier.levels[2].live)
+    @test issubset(org1, org2) && length(org2) > length(org1)
+    @test check_nesting(hier)
+    regrid!(hier, pol)                                       # a full regrid derefines again
+    org3 = Set(hier.levels[2].meta[s].origin for s in hier.levels[2].live)
+    @test length(org3) < length(org2)
+    pm = BA._scaled_policy(pol, 0.25)
+    @test pm.dthresh ≈ pol.dthresh / 1.25 && pm.lmax == pol.lmax && pm.nbuf == pol.nbuf
+end
+end

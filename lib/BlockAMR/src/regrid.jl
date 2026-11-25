@@ -425,7 +425,7 @@ tables and C/F registers are rebuilt.
 """
 function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool = true,
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
-                 static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false)
+                 static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false)
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
     # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
     stold = Dict{Int,Any}()
@@ -521,6 +521,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # survives every regrid).
     _toc(hier.be, :rg_flag, 0, _tt); _tt = _tic(hier.be)
     tFLAG = time() - _t0; _t1 = time()
+    _rgstat = haskey(ENV, "BAM_RGSTAT") ? Dict{Int,Tuple{Int,Int}}() : nothing
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
     for l in keys(stold); hier.levels[l + 1].tabs[:st_regrid] = true; end     # S7: pool-less during the topology change
     resnews = Dict{Int,Vector{Origin}}()                                       # S7: resident levels under a streamed parent
@@ -644,13 +645,15 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             born = get(_LEV_BORN, lc - 1, typemin(Int) ÷ 2)
             Int(hier.nstep[1]) - born < pol.newlev_delay && empty!(want)
         end
-        changed[lc + 1] = _rebuild_level!(hier, lc, want; resnews) > 0
+        nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only)
+        changed[lc + 1] = nch_ > 0; _rgstat !== nothing && (_rgstat[lc] = (nch_, length(hier.levels[lc + 1].live)))
         if !isempty(hier.levels[lc + 1].live)
             haskey(_LEV_BORN, lc) || (_LEV_BORN[lc] = Int(hier.nstep[1]))
         else
             delete!(_LEV_BORN, lc)
         end
     end
+    _rgstat !== nothing && println("RGSTAT changed(blocks changed/live) ", join(("L$(l):$(v[1])/$(v[2])" for (l, v) in sort!(collect(_rgstat)) if v[1] > 0), " "))
     _toc(hier.be, :rg_rebuild, 0, _tt); _tt = _tic(hier.be)
     tRB = time() - _t1
     # Morton slot compaction of the churned levels, coarse→fine (parent remaps
@@ -849,7 +852,7 @@ end
 
 "Rebuild one level's block set from its `want` footprint map; returns adds+frees."
 function _rebuild_level!(hier::AMRHierarchy, lc::Int,
-                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing)
+                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing, keep::Bool = false)
     plev = hier.levels[lc]
     lev  = ensure_level!(hier, lc)
     # ADR-0009 S7: a streamed level — metadata + scales only; S8: also a level born pool-less under `defer_pools` (memory
@@ -864,7 +867,7 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
     # free vanished, rebuild `live` in ONE filter!, add with sync=false, sync ONCE.
     nchg = 0
     nremoved = 0
-    for s in lev.live
+    for s in (keep ? Int32[] : lev.live)      # keep (grow-only regrid): never derefine
         if !haskey(want, lev.meta[s].origin)
             remove_block!(hier, lc, s; sync = false, defer_live = true); nremoved += 1
         end

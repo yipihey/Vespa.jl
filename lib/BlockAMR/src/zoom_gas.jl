@@ -891,14 +891,17 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     # outside state: evolve to a_next first (its mid-point value defines the drag), boundary installed with the START state
     install_bc!(gs, a, a_next)
     o = gs.outside
-    if hz !== nothing && hz.policy !== nothing && hz.nstep % hz.regrid_every == 0          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
+    trig = get(_RGTRIG, gs, nothing)                     # adaptive regrid trigger (set_adaptive_regrid!); nothing = the fixed cadence hz.regrid_every
+    if hz !== nothing && hz.policy !== nothing && (trig === nothing ? hz.nstep % hz.regrid_every == 0 : _regrid_due!(gs, trig, a))          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
         # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
         update_jeans_region!(gs)
         jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
-        _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc)
+        _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
         hz.acc_valid = false
         hybrid_compute_accel!(hz, a)
+        trig === nothing || _regrid_done!(gs, trig)
     end
+    trig !== nothing && trig.verify && hz !== nothing && hz.policy !== nothing && _regrid_verify!(gs, trig, a)
     hz !== nothing && (hz.nstep += 1)
     xe0 = gas_xe(gc, o)
     gs.drag && drag_snapshot!(hier)
@@ -1058,4 +1061,142 @@ function restore_gas_restart_state!(gs::GasZoom, st)
     hz.a = st.hz_a; hz.acc_valid = false
     hybrid_compute_accel!(hz, st.hz_a)
     return gs
+end
+
+
+# ── adaptive regrid trigger ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Replaces the fixed cadence (`regrid_every`, 1 in the collapse runs) by a test that GUARANTEES the refinement criteria hold on the mesh every step starts with.
+#   The regrid BUILDS the mesh with every threshold tightened by (1 + build_margin) (anticipates the growth), the trigger CHECKS with the tighter-than-build `margin` <= build_margin, so a
+#   regrid is only needed once the fields have grown by (1+build_margin)/(1+margin) (guarantee: with margin >= 0 the criteria hold on the mesh every step starts with).
+#   The test runs the regrid's own criterion flags (`_criterion_flags`: gas density, DM / tier / must-refine presence, gas Jeans) with every threshold tightened by (1 + margin)
+#   (λ_J/Δx < N_J (1+margin), ρ > ρ_thr / (1+margin), ...) and asks whether any flagged cell is a LEAF (not covered by a finer level) on a refinable level inside the zoom spheres.
+#   If none, the mesh a regrid would build refines nothing new (only derefinement / buffer changes are skipped), so every criterion holds with the margin.  If some, regrid (the old path).
+#   Additional triggers: (b) the max gas density on any level grew by > `growth` since the last regrid; (d) `maxint` steps since the last regrid.  Streamed levels: always regrid.
+# The checks are device reductions (flag kernel + coverage mask), nothing but one count per level goes to the host.
+mutable struct RegridTrigger
+    margin::Float64; build_margin::Float64; growth::Float64; maxint::Int; verify::Bool
+    vlog::Vector{Any}
+    fullevery::Int; since_full::Int; streak::Int; go::Bool
+    last::Int; dref::Vector{Float64}
+    nchk::Int; nreg::Int; reasons::Dict{Symbol,Int}; tchk::Float64; nviol_skipped::Int
+end
+RegridTrigger(; margin = 0.05, build_margin = 0.25, growth = 1.5, maxint = 16, verify = false, fullevery = 1, backoff = true) = RegridTrigger(margin, build_margin, growth, maxint, verify, Any[], fullevery, 0, backoff ? 0 : -(10^9), false, -1, Float64[], 0, 0, Dict{Symbol,Int}(), 0.0, 0)
+const _RGTRIG = IdDict{Any,RegridTrigger}()
+set_adaptive_regrid!(gs; kw...) = (_RGTRIG[gs] = RegridTrigger(; kw...))
+clear_adaptive_regrid!(gs) = delete!(_RGTRIG, gs)
+regrid_trigger(gs) = get(_RGTRIG, gs, nothing)
+
+function _scaled_policy(pol::BlockRefinementPolicy, m::Real)
+    kw = Dict{Symbol,Any}(f => getfield(pol, f) for f in fieldnames(BlockRefinementPolicy))
+    kw[:dthresh] = pol.dthresh / (1 + m); kw[:dm_thresh] = pol.dm_thresh / (1 + m); kw[:must_refine_thr] = pol.must_refine_thr / (1 + m); kw[:jeans_ncells] = pol.jeans_ncells * (1 + m)
+    return BlockRefinementPolicy(; kw...)
+end
+
+"device UInt8 per slot of level l: 1 if a child tile of this block can survive the regrid's zoom-sphere filters (conservative: block centre within the child-level keep radius + the block's half diagonal)"
+function _zoom_slot_mask(hier::AMRHierarchy, pol::BlockRefinementPolicy, l::Int)
+    lev = hier.levels[l + 1]; lc = l + 1
+    (pol.zoom_r > 0 && lc >= pol.zoom_lmin) || (pol.zoom_r2 > 0 && lc >= pol.zoom_lmin2) || return device_ones(lev.be, UInt8, (lev.cap,))
+    function reff(zr, zl)
+        mg = 0.0
+        for k in (zl + 1):lc; mg += sqrt(3.0) * (hier.B + hier.ng + pol.nbuf) / (hier.nbase[1] * 2.0^(k - 1)); end
+        max(zr - mg, 0.0)
+    end
+    r1 = (pol.zoom_r > 0 && lc >= pol.zoom_lmin) ? reff(pol.zoom_r, pol.zoom_lmin) : Inf
+    r2 = (pol.zoom_r2 > 0 && lc >= pol.zoom_lmin2) ? reff(pol.zoom_r2, pol.zoom_lmin2) : Inf
+    half = sqrt(3.0) * (hier.B / 2) / (hier.nbase[1] * 2.0^l)
+    h = zeros(UInt8, lev.cap); P = ntuple(d -> hier.nbase[d] * 2^l, 3)
+    for s in lev.live
+        o = lev.meta[s].origin; d2 = 0.0
+        for d in 1:3
+            δ = abs((Float64(o[d]) + lev.B / 2) / P[d] - pol.zoom_center[d]); δ = min(δ, 1 - δ); d2 += δ * δ
+        end
+        d = sqrt(d2)
+        h[s] = (d <= r1 + half && d <= r2 + half) ? 0x01 : 0x00
+    end
+    return to_device(lev.be, h, UInt8)
+end
+
+"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; `nothing` if the hierarchy has streamed levels / a particle stream (caller regrids)"
+function _criterion_violations(gs, margin::Real, a::Real)
+    hz = gs.hz; hier = gs.hier; pol0 = hz.policy
+    get(_PSTREAM, hz, nothing) === nothing || return nothing
+    any(l -> _isstreamed(l), hier.levels) && return nothing
+    pol = margin == 0 ? pol0 : _scaled_policy(pol0, margin)
+    tref = get(_TIERREF, hz, nothing)
+    kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
+    jc = pol0.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
+    jc > 0 && (kw = merge(kw, (jeans_coef = Float64(jc), jeans_efix = 0.0)))
+    if hz.fine_idx === nothing
+        kw = merge(kw, (parts = hz.parts, mass_code = hz.mass))
+    else
+        ix = hz.fine_idx; pt = hz.parts
+        kw = merge(kw, (parts = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix]), mass_code = hz.mass[ix]))
+    end
+    ltop = min(min(pol.lmax, hier.Lcap) - 1, length(hier.levels) - 1)
+    nv = 0
+    for l in 0:ltop
+        lev = hier.levels[l + 1]; isempty(lev.live) && continue
+        F, cnt = _criterion_flags(hier, l, pol; kw...)
+        sum(cnt) == 0 && continue
+        cm = _cov_mask!(hier, l); sm = _zoom_slot_mask(hier, pol0, l)
+        Fm = reshape(F, lev.stride, :); Cm = reshape(cm, lev.stride, :)
+        nv += Int(count((Fm .!= 0x00) .& (Cm .== 0x00) .& (reshape(sm, 1, :) .!= 0x00)))
+    end
+    return nv
+end
+
+function _level_rhomax(hier)
+    r = zeros(length(hier.levels))
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l + 1]; isempty(lev.live) && continue
+        mx = Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); ds = Array(lev.Dsc)
+        r[l + 1] = maximum(Float64(mx[Int(s)]) * Float64(ds[Int(s)]) for s in lev.live)
+    end
+    return r
+end
+
+function _regrid_due!(gs, trig::RegridTrigger, a)
+    hz = gs.hz; hier = gs.hier; t0 = time(); trig.nchk += 1
+    reason = :none
+    trig.go = false
+    if trig.last < 0; reason = :first
+    elseif hz.nstep - trig.last >= trig.maxint; reason = :maxint
+    elseif trig.streak >= 3 && trig.nchk % 4 != 0; reason = :streak        # every-step phase: skip the (wasted) check except every 4th step
+    else
+        update_jeans_region!(gs)
+        rm = _level_rhomax(hier)
+        for l in 1:min(length(rm), length(trig.dref))
+            trig.dref[l] > 0 && rm[l] > trig.growth * trig.dref[l] && (reason = :growth; break)
+        end
+        if trig.verify && get(ENV, "GAS_RGLADDER", "0") == "1"      # diagnostic: violation counts at a ladder of margins on the state the step ends with (before the regrid decision)
+            push!(trig.vlog, (hz.nstep, :pre, Tuple(_criterion_violations(gs, m, a) for m in (0.0, 0.02, 0.05, 0.1, 0.2))))
+        end
+        if reason === :none
+            nv = _criterion_violations(gs, trig.margin, a)
+            nv === nothing ? (reason = :stream) : (nv > 0 && (reason = :criteria))
+        end
+    end
+    if reason === :criteria || reason === :streak
+        trig.streak += 1
+        if trig.since_full + 1 < trig.fullevery; trig.go = true; trig.since_full += 1; else; trig.since_full = 0; end      # grow-only regrids between full ones
+    elseif reason !== :none
+        trig.since_full = 0; trig.streak = 0
+    else
+        trig.streak = 0
+    end
+    trig.tchk += time() - t0
+    trig.reasons[reason] = get(trig.reasons, reason, 0) + 1
+    return reason !== :none
+end
+function _regrid_done!(gs, trig::RegridTrigger)
+    trig.last = gs.hz.nstep; trig.nreg += 1; trig.dref = _level_rhomax(gs.hier)
+end
+"verification (GAS verify mode): strict (margin 0) violation count on the mesh the step starts with; must be 0"
+function _regrid_verify!(gs, trig::RegridTrigger, a)
+    nv = _criterion_violations(gs, 0.0, a)
+    nv === nothing && return nothing
+    push!(trig.vlog, (gs.hz.nstep, :post, nv))
+    nv > 0 && (trig.nviol_skipped += 1)
+    trig.reasons[nv > 0 ? :verify_violation : :verify_ok] = get(trig.reasons, nv > 0 ? :verify_violation : :verify_ok, 0) + 1
+    return nv
 end

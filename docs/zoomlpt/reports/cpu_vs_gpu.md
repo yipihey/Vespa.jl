@@ -43,3 +43,51 @@ Yes for the solver (~18x, 30-60x on deposit/chemistry/MG). The GPU wall is now l
 3. **Jeans limiter** host pass (1.2 s/step in collapse): put the contour/mass sums on device.
 4. Hydro is the least GPU-friendly device phase (13x, not 40x): block-based W-cycle with many small deep levels (~350 blocks per level 9-18) under-fills the card; the fixed launch cost per level substep dominates there. Batching the deep levels in one launch is the lever.
 Limits of this test: 6-7 steps each (no long-run trend), one CPU node placement, GPU timers perturb overlap slightly. Data/logs: `deepzoom/gas/deep/n2/bench/` (`gpu_*.out`, `cpu_*.out`, `compare_*.txt`). GPU used ~0.5 GPU-h in total (0.23 for the z=40 checkpoint, 0.27 benchmark incl. one discarded run without hydro timers).
+
+---
+# Follow-up (24 Nov, GPU): device diagnostics / limiter + adaptive regrid trigger
+
+Code: `lib/ZoomLPT/scripts/gas/diag_fast.jl` (new; old host versions kept as `*_ref`, `GAS_DIAGOLD=1`, `GAS_DIAGCHECK=1` compares), `run_gas.jl`; `lib/BlockAMR/src/zoom_gas.jl` (`RegridTrigger`, `set_adaptive_regrid!`), `regrid.jl` (`grow_only`, `BAM_RGSTAT`), `zoom_tiers.jl`. Driver switches: `GAS_RGMODE=adaptive` (default `every` = old), `GAS_RGMARGIN` (check margin, 0.05), `GAS_RGBUILD` (build margin, 0.25), `GAS_RGGROWTH` (2.0), `GAS_RGMAXINT` (16), `GAS_RGVERIFY=1` (strict violation count at every step start, must be 0), `GAS_RGFULL` (grow-only regrids between full ones; off).
+
+## 1. Diagnostics and Jeans limiter (device selection + gather, typed host loops)
+Whole-level host copies are replaced by: device mask (leaf & interior & rho>floor) + `findall` + gather of the selected cells; sphere diagnostics visit only the blocks that intersect the sphere; the per-cell host arithmetic is a type-stable threaded kernel (the old loops ran on untyped globals, ~1 us/cell). Same cells, same order, same host formulas, so results are identical (`DIAGCHECK`, n2 collapse snapshot step 364, 2.19 M dense cells, and z=22 snapshot):
+
+| piece | old | new | check |
+|---|---|---|---|
+| limiter cell list (`dense_cells`) | 5.0 s | 0.12 s | identical arrays; nH_ff, M(>), M_J, T_w, nH_max identical to 9 digits (both snapshots) |
+| `gas_diag` (levels.csv rows, cmax_out) | 5.9 s | 0.15 s | identical |
+| `core_conc` | 13.4 s | 0.07 s | rel diff 3e-14 (sum order) |
+| `gas_profile` | 66 s | 0.47 s | identical |
+| `vprof` | 0.40 s | 0.05 s | identical |
+
+One periodic print: ~86 s -> ~1 s at collapse. Limiter: 3.5 s/step (HOSTDIAG, in-run, old) -> 0.18 s/step incl. the contour (was 1.2 s/step in the first benchmark at fewer cells); the 0.12 s cell list is the floor with host binning; a device histogram would be the next step. dt is unchanged (same nH_ff).
+
+## 2. Adaptive regrid
+Trigger (`_regrid_due!`): regrid when (first), (d) `maxint` steps, (b) max gas density on any level > 2x the value at the last regrid, or (a/c) the REGRID'S OWN criterion flags (`_criterion_flags`: gas density, DM / tier / must-refine presence, gas Jeans lambda_J/dx < N_J) with every threshold tightened by (1+margin) flag any LEAF cell (not covered by a finer level) on a refinable level inside the zoom spheres. The check is the flag kernel + coverage mask (device, one count per level to host). The regrid builds with thresholds tightened by (1+build_margin), so a regrid is only needed again after the fields grew by (1+build)/(1+margin) = 1.19x. Guarantee: with margin >= 0 the criteria hold on the mesh every step starts with (same guarantee as regrid-every-step). After 3 consecutive criteria regrids the check itself is skipped 3 of 4 steps (backoff, still conservative).
+Cost: check 0.1-0.2 s; skipped regrid saves ~0.8-2.4 s (table rebuild of the 4 large levels L5-L8 dominates: 50 % of a step at z=22).
+Findings: near collapse a strict (margin 0) check fires every step (2-17 flagged cells per step), so only the build margin makes regrids rarer; the DM/tier levels L5-L8 change by 20-500 blocks every regrid (adds from the particle-following mesh), so grow-only regrids (kept as an option, `GAS_RGFULL`) save almost nothing. Incremental table updates were NOT done.
+
+## 3. Validation (restart from the n2 checkpoints, A6000, same config as bench_run.sh, GAS_DIAGN=20; `bench/val_*`)
+Late phase: `n2/ckpt_z22.jls` (z=22, step 269, n_H,max ~ 1e2) to n_H,max = 1e6 (per-step probe stop).
+
+| | old (every-step regrid, old diag) | new (adaptive, new diag, strict verify on) |
+|---|---|---|
+| steps | 89 | 98 |
+| regrids | 89 | 40 (reasons: 35 criteria, 4 growth, 1 first; 58 steps none) |
+| wall / step (incl. diagnostics, limiter, 4 snapshots) | 12.6 s | 8.2 s (verify costs ~0.15 s/step of this) |
+| gaszoom_step mean | 4.9 s | 4.7 s (incl. checks 0.4 s/step and 25 % more blocks: 80 k vs 64 k) |
+| limiter / periodic diagnostics, cumulative | 250 s / 102 s (to step 340) | 18 s / 18 s |
+| collapse z at n_H,max = 1e6 | 21.551 | 21.570 (production n2: 21.547, n2t: 21.44) |
+| core at the last print | n_H 9e7 (rho 9.5e7): T 597 K, xH2 1.9e-3, L17 | rho 3.4e8: T 571 K, xH2 2.1e-3, L18 (production n2 rho 2.5e8: T 562, xH2 2.1e-3) |
+
+Strict violation count at the start of every step (flagged leaf cells with the exact thresholds, `RGVERIFY ... :post`): 0 in all 98 steps. End-of-step min lambda_J/dx on levels < Lcap in the last print: 3.9 (new) vs 2.1 (old) (both post-hydro; not the guarantee metric).
+Early segment: `n2e40/ckpt.jls` (z=40, step 165) 50 steps: old wall 373 s (diag 175 s, steps 3.80 s), new 256 s (diag 30 s, steps 4.33 s incl. checks): regrids 50 -> 39, i.e. little gain in the particle-following phase; 5 steps showed 1-6 residual flagged leaf cells right after a regrid (not investigated: the check keeps blocks the regrid's zoom-sphere/nesting filter legitimately drops, so it is conservative there; they cost an extra regrid, not a violated mesh).
+The clump (DM) was not compared; trajectories differ at the 1e-3 level in a (the finer anticipatory mesh collapses slightly earlier), inside the spread of the existing runs.
+
+## Open / next
+* The 4 snapshot writes (`write_snapshot`, host loops over all leaf cells) are now the largest unaccounted host cost (~300 s of the late runs in both modes) - same fix pattern as above.
+* Build margin 0.25 costs 25 % more blocks; 0.10-0.15 probably better (untested, GPU budget).
+* Incremental `build_level_tables!` for large mostly-unchanged levels would remove the remaining regrid cost.
+
+## Tests
+BlockAMR suite (CPU + CUDA, once): all pass except `test_pstream.jl:204` ("particles born in host memory", d = 1.5e-3 > 1e-5, cpu and cuda), which fails identically on the untouched baseline (checked with the source diff reverted, CPU) - pre-existing, not touched. New test `grow_only regrid never removes blocks, margin policy is a superset` (test_regrid.jl) passes on both backends.

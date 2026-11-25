@@ -314,19 +314,21 @@ function tier_regrid!(hz::HybridZoom)
     hz.acc_valid = false
     return hz
 end
-function _do_regrid!(hz, tref; jeans_coef::Real = 0.0, jeans_efix::Real = 0.0)
+function _do_regrid!(hz, tref; jeans_coef::Real = 0.0, jeans_efix::Real = 0.0, grow_only::Bool = false, margin::Real = 0.0)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
     jeans_coef > 0 && (kw = merge(kw, (jeans_coef = Float64(jeans_coef), jeans_efix = Float64(jeans_efix))))     # gas Jeans criterion (GasZoom): OR'd with the DM / tier criteria
+    grow_only && (kw = merge(kw, (grow_only = true,)))
     kw = merge(kw, (defer_tables = overlap(:asyncregrid),))     # HybridZoom: every level solve is init = :parent (see regrid_async.jl)
+    pol = margin == 0 ? hz.policy : _scaled_policy(hz.policy, margin)       # adaptive trigger: build with tightened thresholds
     ps = get(_PSTREAM, hz, nothing)
     if ps !== nothing                                            # ADR-0009 S7: streamed particles — the driving mass is a class
-        regrid!(hz.hier, hz.policy; parts = PSel(ps, ps.main, _PS_X, ps.fine ? :mfine : :mass), mass_code = 0.0, kw...)
+        regrid!(hz.hier, pol; parts = PSel(ps, ps.main, _PS_X, ps.fine ? :mfine : :mass), mass_code = 0.0, kw...)
     elseif hz.fine_idx === nothing
-        regrid!(hz.hier, hz.policy; parts = hz.parts, mass_code = hz.mass, kw...)
+        regrid!(hz.hier, pol; parts = hz.parts, mass_code = hz.mass, kw...)
     else
         ix = hz.fine_idx; pt = hz.parts
         fp = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix])
-        regrid!(hz.hier, hz.policy; parts = fp, mass_code = hz.mass[ix], kw...)
+        regrid!(hz.hier, pol; parts = fp, mass_code = hz.mass[ix], kw...)
     end
 end
 

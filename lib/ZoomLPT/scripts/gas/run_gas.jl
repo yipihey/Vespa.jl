@@ -261,7 +261,7 @@ function core_state(hz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     r10 = r[max(2, length(r) ÷ 10)]; return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
 end
-function core_conc(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
+function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
     px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
     Mdm = sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
@@ -278,7 +278,7 @@ function core_conc(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of
     end
     return (; Mg_over_fb = Mg / fb, Mdm_over_fc = Mdm, conc = Mg / fb / Mdm)
 end
-function gas_profile(hier, hz, st, facs)    # gas mass and DM mass inside fac*r10 of the DM core centre (each / mean fraction), and the gas centroid offset (gas-weighted, within the largest radius) from the DM core centre [r10 units, and R_L]
+function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fac*r10 of the DM core centre (each / mean fraction), and the gas centroid offset (gas-weighted, within the largest radius) from the DM core centre [r10 units, and R_L]
     P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev])); c = st.c; rmax = maximum(facs) * st.r10 / L
     mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
     for l in 0:length(hier.levels)-1
@@ -321,7 +321,7 @@ function leaf_sums(lev, cmd, Dsc, vol)
     for s in live; nleaf += Int(ns[Int(s)]); mass += sm[Int(s)] * Float64(dsc[Int(s)]) * vol; end
     return nleaf, mass
 end
-function gas_diag(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
+function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
     cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
     u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
     for l in 0:length(hier.levels)-1
@@ -371,13 +371,17 @@ function gas_budget(hier)
     return (M = sum(D), P = (sum(S1), sum(S2), sum(S3)), Eth = sum(Tau .- ke), Ek = sum(ke))
 end
 RB = [0.0, cfg["R_f"], 0.5 * R_T, R_T, 0.6 * L, 10.0]; rmap = [L * sqrt(((i + 0.5) / N - 0.5)^2 + ((j + 0.5) / N - 0.5)^2 + ((k + 0.5) / N - 0.5)^2) for i in 1:N, j in 1:N, k in 1:N]   # (shell index i fastest)
-function vprof(hier, gc, a)      # mean gas velocity relative to the injected stream [km/s] per radial shell (level-0 composite): the force-balance diagnostic
+function vprof_ref(hier, gc, a)      # mean gas velocity relative to the injected stream [km/s] per radial shell (level-0 composite): the force-balance diagnostic
     D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; vb = BA._stream_code(gs, a); res = NTuple{3,Float64}[]
     for b in 1:length(RB)-1
         m = vec((rmap .>= RB[b]) .& (rmap .< RB[b+1])); w = sum(D[m])
         push!(res, ntuple(d -> w > 0 ? BA.gas_kms(gc, a, (sum(S[d][m]) / w - vb[d],  0.0, 0.0))[1] : 0.0, 3))
     end
     return res
+end
+include(joinpath(@__DIR__, "diag_fast.jl"))
+if get(ENV, "GAS_DIAGOLD", "0") == "1"      # baseline timing: the original host implementations
+    gas_diag(h, g, a) = gas_diag_ref(h, g, a); dense_cells(h, g, a) = dense_cells_ref(h, g, a); core_conc(h, z, s; fac = 1.0) = core_conc_ref(h, z, s; fac = fac); gas_profile(h, z, s, f) = gas_profile_ref(h, z, s, f); vprof(h, g, a) = vprof_ref(h, g, a)
 end
 TIMERS = get(ENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
 RS = nothing
@@ -404,7 +408,7 @@ TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = RS === nothing ? 0.
 include(joinpath(@__DIR__, "jeans_limiter.jl"))
 TFFMODE = get(ENV, "GAS_TFFMODE", "peak"); TFFS = parse(Float64, get(ENV, "GAS_TFFSTABLE", "0.6")); JMFAC = parse(Float64, get(ENV, "GAS_JMFAC", "1")); rho_ff_now = Ref(RS === nothing ? 0.0 : RS.rho_ff); jinfo = Ref((0.0, 0.0, 0.0, 0.0)); jdiag = Ref((0.0, 0.0, 0.0))
 const global_nsprev = Ref{Any}(nothing)
-function dense_cells(hier, gc, a)      # leaf cells above the Jeans floor: nH [cm^-3], T [K], gas mass [Msun]   (n1: only the candidate blocks are gathered on the device and copied)
+function dense_cells_ref(hier, gc, a)      # leaf cells above the Jeans floor: nH [cm^-3], T [K], gas mass [Msun]   (n1: only the candidate blocks are gathered on the device and copied)
     u = BA.gas_units(gc, a); z = 1 / a - 1; nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; Mu = Ωm * 2.775366e11 * L^3 / hlittle
     nHv = Float64[]; Tv = Float64[]; mv = Float64[]
     for l in 0:length(hier.levels)-1
@@ -493,6 +497,9 @@ function write_ckpt(name = "ckpt.jls")
     BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
     say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
 end
+get(ENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(ENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(ENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(ENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(ENV, "GAS_RGMAXINT", "16")), verify = get(ENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(ENV, "GAS_RGFULL", "1")), backoff = get(ENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
+function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
+get(ENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
         refresh_region!()
@@ -516,6 +523,7 @@ try
         end
         ts = time(); BA.gaszoom_step!(gs, an); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
+        (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")
         if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
         step % 4 == 0 && (tm0 = time(); global st = core_state(hz); tgt_c[] = st.c; tdiag[4] += time() - tm0)
         if step % DIAGN == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
@@ -559,6 +567,7 @@ try
             end
             nanflag && error("NaN in gas budget")
             tdiag[2] += time() - tmd
+            say("   RGSTATS ", rg_report())
             say(@sprintf("   HOSTDIAG cumulative s: limiter %.0f, periodic %.0f, probe %.0f, core_state %.0f | hydro %.0f | wall %.0f | periodic sections budget %.0f gas_diag %.0f core_conc %.0f profile %.0f dstd+vprof %.0f", tdiag..., sum(tl), time() - T00, tsec[1], tsec[2], tsec[3], tsec[4], tsec[5]))
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
@@ -576,6 +585,7 @@ catch err
     fail_save(err); rethrow()
 end
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
+say("RGSTATS ", rg_report())
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 if TIMERS && length(tl) > 1
     nb = length(tl) - 1; tw = time() - TBENCH0 - TCK
