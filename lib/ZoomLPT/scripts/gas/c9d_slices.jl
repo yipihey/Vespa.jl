@@ -4,7 +4,7 @@ using Serialization, HDF5, Printf, LinearAlgebra, Statistics
 snap = deserialize(ARGS[1]); outh5 = ARGS[2]
 L = snap.L; Mpc2kpc = 1000.0; box_kpch = L * Mpc2kpc            # comoving kpc/h per box unit
 cells = snap.cells; cp = collect(snap.cpeak)
-npx = 400; widths = [20.0, 2.0, 0.2]                            # kpc/h comoving
+npx = 400; widths = parse.(Float64, split(get(ENV, "WIDTHS", "20,2,0.2"), ","))   # kpc/h comoving
 # ---- DM halo centre and M200m (FIXED: c9d first version centred on the densest GAS cell, which sits ~90 ckpc/h from the DM halo among coarse-tier particles,
 # and gave a spurious 1.3e6 Msun).  Now the P16 finder (run16.jl halo_track / analyze16.py): shrinking sphere (0.9, nmin 200) started at the tier-0 core
 # centre snap.core.c, particle weights w = V/fc (every tier, "DM carries all matter", rho_bar_m comoving), first outward crossing of 200 rho_bar_m.
@@ -112,6 +112,6 @@ h5open(outh5, "w") do f
     a["dm_centre_offset_kpch"] = collect((cdm .- cp) .* box_kpch); a["vbc"] = collect(snap.vbc_kms); a["widths_kpch"] = widths; a["vbc_now"] = snap.vbc_now; a["step"] = snap.step
     a["planes"] = [collect(p) for p in planes] |> x -> reduce(hcat, x)
     for (nm, c) in (("A", cA), ("B", cB), ("C", cC)); c === nothing && continue; a["clump$(nm)"] = Float64[c.Mc, c.Tw, c.nHw, c.h2w, c.MJ, c.MBE, c.off, c.offR200, c.n]; end
-    a["T_peak"] = Float64(gT[ipk]); a["xH2_peak"] = Float64(gh2[ipk]); a["dx_peak_kpch"] = gdx[ipk] * box_kpch
+    a["T_peak"] = Float64(gT[ipk]); a["xH2_peak"] = Float64(gh2[ipk]); a["dx_peak_kpch"] = gdx[ipk] * box_kpch; a["dx_levels_kpch"] = [dxs[l] * box_kpch for l in sort(collect(keys(dxs)))]; a["levels"] = sort(collect(keys(dxs)))
 end
 println("wrote ", outh5)
