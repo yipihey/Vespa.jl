@@ -907,6 +907,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     kf2 = hz === nothing ? 0.0 : k * gc.kick(am, a_next)
     if hz !== nothing
         hz.acc_valid || hybrid_compute_accel!(hz, a)
+        _tg = _tic(hier.be)
         gas_gravity_kick!(hier, kf1)
         dyn = get(_DYNFRAME, hz, nothing)
         if dyn === nothing
@@ -915,14 +916,18 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         else                                              # dynamic / baryon frame: the frame is a particle kicked by the external (l = 1) force; gas and DM feel -g
             gas_uniform_kick!(hier, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
         end
+        _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
         particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
         dyn === nothing || _dyn_kick_drift!(dyn, kf1, hz.spec.drift_factor(a, a_next))
         particles_drift!(hier, hz.parts, gc.drift(a, a_next))
+        _toc(hier.be, :gz_pkickdrift, 0, _tg)
     end
     advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
     outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(something(gs.chem, (;)), :itcap, 5000), dtfrac = get(something(gs.chem, (;)), :dtfrac, 0.1))
     if hz !== nothing
+        _tg = _tic(hier.be)
         hybrid_compute_accel!(hz, a_next)
+        _toc(hier.be, :gz_accel2, 0, _tg); _tg = _tic(hier.be)
         gas_gravity_kick!(hier, kf2)
         if dyn === nothing
             _, _, _, gf2, _ = _frame(hz.spec, a_next)
@@ -930,7 +935,9 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         else
             gas_uniform_kick!(hier, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
         end
+        _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
         particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+        _toc(hier.be, :gz_pkickdrift, 0, _tg)
         dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)
         hz.a = a_next
     end

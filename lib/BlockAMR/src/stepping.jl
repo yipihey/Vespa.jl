@@ -560,6 +560,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         swap_buffers!(lev)
         _toc(lev.be, :capture, l, _t)
     else
+        _t = _tic(lev.be)
         fill_ghosts!(hier, l; θ = th[1], buf = :R)
         _spwatch(hier, l, :ghost1)
         stage_level!(hier, l, λ; w = 0.0f0, IN = :R, OUT = :O)
@@ -571,6 +572,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _spwatch(hier, l, :stage2)
         l >= 1   && capture_fine!(hier, l, :O, 0.5f0 / Float32(nsub))
         haskids  && capture_coarse!(hier, l + 1, :O, 0.5f0)
+        _toc(lev.be, :hydro, l, _t)                       # RK2 hydro: ghost fills + both stages + captures
     end
     _nanstage!(hier, l, :hydro)
     if selfgrav !== nothing && (l >= 1 || φ === nothing)           # KDK: K2
