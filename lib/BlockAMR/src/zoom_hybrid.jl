@@ -368,6 +368,8 @@ mutable struct DynFrame
     pd::Vector{Float64}       # frame canonical momentum p_f (physical units)
     g::Vector{Float64}        # external (frame) acceleration of the last force evaluation, physical (h^-1 Mpc units, as the table's g = -grad Phi_hat)
     xtab::Vector{Float64}     # the table's frame x_c(D) at the last evaluation, relative to q_c: the multipole EXPANSION CENTRE (Phi_ext, hole and shell are defined about it)
+    gx::Vector{Float64}       # EXTRA frame acceleration (time-dependent frame boost, `set_frame_accel!`; added to g, so gas and DM feel -gx consistently); 0 = none
+    DynFrame(source, xd, pd, g, xtab, gx = zeros(3)) = new(source, xd, pd, g, xtab, gx)
 end
 const _DYNFRAME = IdDict{Any,Any}()
 
@@ -415,10 +417,29 @@ function set_dynamic_frame!(hz::HybridZoom; source::Symbol = :gathered, xd0 = no
     return hz
 end
 
+"""
+    set_frame_accel!(hz, gx)
+
+Time-dependent frame boost (minihalo-following frame, docs/zoomlpt/reports/collapse_convergence.md): add the EXTRA frame acceleration `gx` (physical, h^-1 Mpc units like `dyn.g`) to the dynamic frame's
+acceleration.  The frame is kicked with g + gx (`_dyn_kick_drift!`, positions follow through the drift), and every particle gets the fictitious acceleration -gx/L through the same `-g` subtraction as the
+l = 1 force (the gas gets -kf gx/L from `gaszoom_step!`), so DM, gas, the outer-stream offset and the table/hole/shell offsets (x_d - x_c,table) stay consistent.  Call between steps; a valid cached
+acceleration is corrected in place (no re-evaluation), later evaluations include `gx` themselves.  `gx = 0` restores the constant frame.
+"""
+function set_frame_accel!(hz, gx)
+    d = get(_DYNFRAME, hz, nothing); d === nothing && error("set_frame_accel!: needs a dynamic frame (set_dynamic_frame! / set_baryon_frame!)")
+    g1 = Float64.(collect(gx)); Δ = g1 .- d.gx
+    if hz.acc_valid && any(!iszero, Δ)
+        L = hz.L; hz.ax .-= Float32(Δ[1] / L); hz.ay .-= Float32(Δ[2] / L); hz.az .-= Float32(Δ[3] / L)
+        d.g .+= Δ
+    end
+    d.gx .= g1
+    return hz
+end
+
 "`(; xd, pd, xtab, drift, g)` of the dynamic frame (relative to q_c; `drift` = x_dyn − x_c,table), or `nothing`."
 function dynamic_frame_state(hz::HybridZoom)
     d = get(_DYNFRAME, hz, nothing); d === nothing && return nothing
-    return (; xd = copy(d.xd), pd = copy(d.pd), xtab = copy(d.xtab), drift = d.xd .- d.xtab, g = copy(d.g))
+    return (; xd = copy(d.xd), pd = copy(d.pd), xtab = copy(d.xtab), drift = d.xd .- d.xtab, g = copy(d.g), gx = copy(d.gx))
 end
 
 # expansion centre relative to the window (box units): the table frame; for a dynamic frame the window follows the dynamic frame
@@ -431,7 +452,8 @@ function _dyn_kick_drift!(d::DynFrame, kf::Real, df::Real)
     return d
 end
 
-function _dyn_external_accel!(hz, d::DynFrame, D)
+_dyn_external_accel!(hz, d::DynFrame, D) = (g = _dyn_external_accel0!(hz, d, D); iszero(d.gx) ? g : g .+ d.gx)
+function _dyn_external_accel0!(hz, d::DynFrame, D)
     pbq = get(_PBINS, hz, nothing)
     (pbq !== nothing && pbq.active && d.source !== :l1) && return _pb_dyn_g_incore(hz, pbq)     # ADR-0009 S9: per-bin sums
     if d.source === :l1

@@ -258,7 +258,8 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
                      OL::Real = 0.73, fh::Real = 0.76,
                      dtfrac::Real = 0.1, itcap::Int = 5000, rho_switch::Real = 0.0,
                      tmax::Real = 0.0, rate_tables = nothing, cool_tables = nothing,
-                     mode::Symbol = :full_f32, deuterium::Bool = lev_nsp(hier) >= 3)
+                     mode::Symbol = :full_f32, deuterium::Bool = lev_nsp(hier) >= 3,
+                     highdens = nothing)
     lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
     _isstreamed(lev) && _st_unsupported("chem_level! (the stream W-cycle runs chem per chunk)")
@@ -316,6 +317,13 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
     ckw = (; a_value, dt, density_units, length_units, time_units,
            hubble, Om, OL, fh, dtfrac, itcap, rate_tables, cool_tables,
            backend = hier.besym, precision = Float32)
+    # highdens = ChemistryKernels.HighDensity(...): three-body H₂ (selectable), H₂/HD line
+    # opacity (Jeans length from the cell's own ρ,T), CIE; needs the dense closure.  f32 path
+    # only (u16 storage + σΔ carry are untouched: the physics lives inside the f32 update).
+    if highdens !== nothing
+        mode === :full_f32 || error("chem_level!: highdens needs mode = :full_f32")
+        ckw = merge(ckw, (; highdens, dense = true))
+    end
     local hf32, mf32, df32
     if mode === :full_f32
         hf, mf, df = _chembufs_f32(lev, usehd); hf = view(hf, 1:n); mf = view(mf, 1:n); df = view(df, 1:(usehd ? n : 1))

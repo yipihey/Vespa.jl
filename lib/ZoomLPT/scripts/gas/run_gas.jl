@@ -383,6 +383,39 @@ include(joinpath(@__DIR__, "diag_fast.jl"))
 if get(ENV, "GAS_DIAGOLD", "0") == "1"      # baseline timing: the original host implementations
     gas_diag(h, g, a) = gas_diag_ref(h, g, a); dense_cells(h, g, a) = dense_cells_ref(h, g, a); core_conc(h, z, s; fac = 1.0) = core_conc_ref(h, z, s; fac = fac); gas_profile(h, z, s, f) = gas_profile_ref(h, z, s, f); vprof(h, g, a) = vprof_ref(h, g, a)
 end
+# ---- minihalo-following frame (GAS_HF=1; docs/zoomlpt/reports/collapse_convergence.md) --------------------------------------------------------------------------------------
+# Opt-in, on top of the baryon frame (GAS_BARYONFRAME=1).  Once n_H,max > GAS_HF_NH the frame momentum is relaxed toward the velocity of the DM core of the target minihalo (mean velocity of the tier-0
+# DM particles within GAS_HF_R comoving kpc/h of its shrinking-sphere centre, in the frame): per step dv = w(a) min(1, dlna/tau) v_core, w = smoothstep((ln a - ln a_switch)/GAS_HF_RAMP) (the switch is
+# smooth), applied as a constant extra frame acceleration over the step (BA.set_frame_boost!) = the same fictitious force on gas and DM.  GAS_HFMON=1: measure and log only (no boost).
+HF = get(ENV, "GAS_HF", "0") == "1"; HFMON = HF || get(ENV, "GAS_HFMON", "0") == "1"; HF && !BARYON && error("GAS_HF=1 needs GAS_BARYONFRAME=1")
+HF_NH = parse(Float64, get(ENV, "GAS_HF_NH", "30")); HF_RAMP = parse(Float64, get(ENV, "GAS_HF_RAMP", "0.004")); HF_TAU = parse(Float64, get(ENV, "GAS_HF_TAU", "0.002")); HF_R = parse(Float64, get(ENV, "GAS_HF_R", "3.0")) / (1000 * L)
+hf_on = Ref(false); hf_lna0 = Ref(0.0); hf_cum = Ref((0.0, 0.0, 0.0)); hf_io = Ref{Any}(nothing)
+function dm_core_vel()      # shrinking-sphere centre of the tier-0 DM about the core, mean velocity inside HF_R (code velocity, in the window frame)
+    P = hz.parts; px = Array(P.px[coredev]); py = Array(P.py[coredev]); pz = Array(P.pz[coredev]); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
+    for _ in 1:40
+        rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
+        count(m) < 50 && return nothing
+        c = [mean(px[m]), mean(py[m]), mean(pz[m])]; rad <= HF_R && break
+    end
+    m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
+    return (; c, n = count(m), v = ntuple(d -> mean(Array(getproperty(P, (:vx, :vy, :vz)[d])[coredev])[m]), 3))
+end
+function hf_step!(an)       # called before every root step a -> an
+    HFMON || return nothing
+    cv = dm_core_vel(); cv === nothing && return nothing
+    nH_now > HF_NH && !hf_on[] && HF && (hf_on[] = true; hf_lna0[] = log(a); say(@sprintf("HF: switch at step %d z=%.4f n_H,max %.2e > %.1e: frame starts following the DM core (ramp %.4f, tau %.4f in ln a, R %.1f ckpc/h)", step, 1 / a - 1, nH_now, HF_NH, HF_RAMP, HF_TAU, 1000 * L * HF_R)))
+    dv = (0.0, 0.0, 0.0)
+    if hf_on[]
+        w = let s_ = clamp((log(a) - hf_lna0[]) / HF_RAMP, 0.0, 1.0); 3s_^2 - 2s_^3 end
+        γ = w * min(1.0, log(an / a) / HF_TAU); dv = ntuple(d -> γ * cv.v[d], 3)
+        BA.set_frame_boost!(gs, dv, a, an); hf_cum[] = ntuple(d -> hf_cum[][d] + dv[d], 3)
+    end
+    if hf_io[] === nothing; hf_io[] = open(joinpath(out, "hf.csv"), "a"); println(hf_io[], "step,a,z,nH_max,n_part,vcore_kms,vx,vy,vz,dv_kms,cum_boost_kms,on"); end
+    kv = BA.gas_kms(gc, a, cv.v); kd = BA.gas_kms(gc, a, dv); kc = BA.gas_kms(gc, a, hf_cum[])
+    @printf(hf_io[], "%d,%.8f,%.5f,%.4e,%d,%.4f,%.4f,%.4f,%.4f,%.5f,%.4f,%d\n", step, a, 1 / a - 1, nH_now, cv.n, norm(kv), kv..., norm(kd), norm(kc), hf_on[]); flush(hf_io[])
+    step % 10 == 0 && say(@sprintf("   HF step %d z=%.4f: DM core (n=%d, R<%.1f ckpc/h) v_frame = %.3f km/s (%.3f %.3f %.3f) ; dv this step %.4f km/s ; cumulative boost %.3f km/s ; on=%s", step, 1 / a - 1, cv.n, 1000 * L * HF_R, norm(kv), kv..., norm(kd), norm(kc), hf_on[]))
+    nothing
+end
 TIMERS = get(ENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
 RS = nothing
 if RESTART != ""
@@ -595,6 +628,7 @@ try
                 say("TSMEAS   L: nblk | smax | dt_gas/dt2 | np | dt_dm/dt2 | n_enzo | n_lit : ", join((@sprintf("L%d %d %.3g %.3g %d %.3g %d %d", l - 1, cz.nblk[l], cz.smax[l], cz.dt_g[l] / cz.dt2, cz.npl[l], cz.dt_p[l] / cz.dt2, cz.n_eq[l], cz.n_lit[l]) for l in eachindex(cz.nblk)), " ; "))
             end
         end
+        HFMON && hf_step!(an)
         ts = time(); BA.gaszoom_step!(gs, an); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
         (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")

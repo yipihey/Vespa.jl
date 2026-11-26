@@ -1021,6 +1021,18 @@ function set_baryon_frame!(gs::GasZoom, vbc_code; shift_gas::Bool = true)
 end
 const _BARYFRAME = IdDict{Any,Any}()
 
+"""
+    set_frame_boost!(gs, dv, a, a_next)
+
+Minihalo-following frame: change the frame velocity by `dv` (code velocity ṽ = p/L, i.e. the same units as the particle/gas velocities relative to the window) over the root step `a -> a_next`, as a
+constant extra frame acceleration `gx = L dv / (1.5 Ωm kick(a, a_next))` (`set_frame_accel!`).  Gas and DM velocities in the window drop by `dv` over the step (fictitious force, both halves of the KDK
+step), the frame momentum rises by L dv.  `dv = 0` ends the boost.
+"""
+function set_frame_boost!(gs, dv, a, a_next)
+    hz = gs.hz; kf = 1.5 * hz.spec.Ωm * gs.gc.kick(a, a_next)
+    set_frame_accel!(hz, ntuple(i -> dv[i] * hz.L / kf, 3))
+end
+
 "Code velocity of the outside stream relative to the WINDOW: gas_code_velocity(vbc(a)) minus the offset (p_d - p_f,table(a))/L of a dynamic frame (0 for the table frame)."
 function _stream_code(gs, a)
     vb = gas_code_velocity(gs.gc, a, gs.vbc(a))
@@ -1043,7 +1055,7 @@ function gas_restart_state(gs::GasZoom)
     P = hz.parts; o = gs.outside
     return (; parts = NamedTuple{keys(P)}(map(a -> Array(a), values(P))), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
             outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD),
-            dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab))))
+            dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab), gx = copy(d.gx))))
 end
 """
     restore_gas_restart_state!(gs, st)
@@ -1058,7 +1070,7 @@ function restore_gas_restart_state!(gs::GasZoom, st)
     hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
     o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside
     if hasproperty(st, :dyn) && st.dyn !== nothing
-        _DYNFRAME[hz] = DynFrame(:l1, copy(st.dyn.xd), copy(st.dyn.pd), copy(st.dyn.g), copy(st.dyn.xtab)); hz.xcq .= st.dyn.xd; hz.pf .= st.dyn.pd; _BARYFRAME[gs] = true
+        _DYNFRAME[hz] = DynFrame(:l1, copy(st.dyn.xd), copy(st.dyn.pd), copy(st.dyn.g), copy(st.dyn.xtab), hasproperty(st.dyn, :gx) ? copy(st.dyn.gx) : zeros(3)); hz.xcq .= st.dyn.xd; hz.pf .= st.dyn.pd; _BARYFRAME[gs] = true
     end
     hz.a = st.hz_a; hz.acc_valid = false
     hybrid_compute_accel!(hz, st.hz_a)
