@@ -112,7 +112,12 @@ over budget.  Host RSS is that of the GPU-stage process; MUSIC is a separate pro
 """
 function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget=600e9, music_threads=32, music_cell_threads=music_threads, cal=IC_PLAN_CAL,
                  conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9,
-                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false, ooc_group::Int=0, ics_v2::Bool=false, cufft_frac::Real=0.0)
+                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false, ooc_group::Int=0, ics_v2::Bool=false, cufft_frac::Real=0.0,
+                 level_stream::Bool=false, no_table_only::Bool=false, finest_stream::Bool=false, lvl_frac::Real=0.12)
+    # l29-run (docs/zoomlpt/reports/level29.md) -- DESIGN PROJECTION, not yet implemented in prepare17:
+    # level_stream: noise -> convolution -> DeepDisp per level, Float32 densities, two adjacent levels held, per-level outputs (gathered psi, zone-F accumulators) on NVMe
+    #   (gathered blocks / sources / geometry are O(lvl_frac x all elements) in memory);  no_table_only: the table's zone-F elements are never materialised (accumulated per level);
+    #   finest_stream: the finest DeepDisp level keeps only delta + psi (4 Float32 fields) on the host, T / psi2 on NVMe, S slab-wise.
     # ooc_group = 1: DeepDisp Path B one output spectrum pinned at a time (DEEPDISP_OOC_GROUP); ics_v2: particles written as produced (deepzoom-ics/2, P17_ICS_FORMAT=2)
     # IC-fast 5: pan_ts = bytes per real of the stored PANPHASIA spectra (8: round 4, 4: Float32, the round-5 default); pan_fused = the spectrum hand-off
     # (in-core levels: device spectrum, no noise array; out-of-core levels: pan_nspec_fused blocked host spectra, pinned, that also hold the convolution's
@@ -145,7 +150,8 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     # the noise array (8 np^3) and its conversion copy exist only without the hand-off; fused OOC levels: the blocked spectra are the only pinned term
     noisearr = fused ? 0.0 : 2 * 8 * maximum(NP)
     fused && (pin_conv = isempty(iooc) ? 0.0 : maximum(pan_nspec_fused * 2.0 * pan_ts * (np[i] ÷ 2 + 1) * np[i] * np[i] for i in iooc))
-    h_conv = cal["h_conv"] * (nT * 8 * sum(NTF) + noisearr + nT * 8 * (nl > 1 ? NP[end-1] : 0.0) + (fused ? pin_conv : 0.0)) + base
+    fieldsC = level_stream ? nT * 4.0 * maximum(i -> NTF[i] + (i > 1 ? NTF[i-1] : 0.0), 1:nl) : nT * 8 * sum(NTF)
+    h_conv = cal["h_conv"] * (fieldsC + noisearr + nT * 8 * (nl > 1 ? NP[end-1] : 0.0) + (fused ? pin_conv : 0.0)) + base
     ccrop(i) = (K = DeepDisp._conv_K((np[i] ÷ 2, np[i] ÷ 2, np[i] ÷ 2)); 16.0 * (K[1] + 1) * (2K[2] + 1) * (2K[3] + 1))      # IC-fast 5: cropped splice spectra
     cdev(i) = (b = 16.0 * (np[i] ÷ 2)^3; b <= 12 * 2^30 ? b : 0.0)                                                          # the coarse block's FFT, if on the device
     dev_conv = maximum(i -> convmode[i] == "OOC" ? conv_engine + (cropC ? nT * ccrop(i) + cdev(i) : nT * 16 * (np[i] ÷ 4 + 1) * (np[i] ÷ 2)^2) : DeepDisp._conv_bytes((np[i], np[i], np[i]), (i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0), nT), 1:nl)
@@ -155,13 +161,13 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     push!(st, (; stage="convolution", mode=(noise_gen == :gpu ? "Panphasia GPU + " : "") * (isempty(iooc) ? "all levels in-core (Float64)" : "levels $(lay.levelmin .+ iooc .- 1) out of core (Path B Float64), rest in-core"),
                chunk=isempty(iooc) ? "-" : "pencil blocks c = $(DeepDisp_pencil(conv_engine, np[end], 8))", host=h_conv, pinned=pin_conv, device=dev_conv, wall=w_conv, process=:gpu))
     # ---- DeepDisp (4 chains: order-2 + filtered order-1, inside and outside; one level at a time)
-    fields = nT * 8 * sum(N)                                        # the MUSIC density hierarchies (Float64), both fields
-    geo = 2 * (geo_qm ? 32.0 : 8.0) * (lay.N_out + lay.N_in)       # tier geometry: sel (Int64) [+ qm (3 Float64), dropped in round 5] per element and field
-    blocks = (72.0 + 8) * (lay.N_out + lay.N_in)                    # gathered psi blocks (3 chains x 3 Float64) + the delta selection
+    fields = level_stream ? nT * 4.0 * maximum(i -> N[i] + (i > 1 ? N[i-1] : 0.0), 1:nl) : nT * 8 * sum(N)                                        # the MUSIC density hierarchies (Float64), both fields
+    geo = 2 * (geo_qm ? 32.0 : 8.0) * (lay.N_out + lay.N_in) * (level_stream ? lvl_frac : 1.0)       # tier geometry: sel (Int64) [+ qm (3 Float64), dropped in round 5] per element and field
+    blocks = (72.0 + 8) * (lay.N_out + lay.N_in) * (level_stream ? lvl_frac : 1.0)    # gathered psi blocks (3 chains x 3 Float64) + the delta selection
     ddmode = [i == 1 ? "root" : (ka_level_bytes_plan(n[i], i < nl) > resident_budget ? "host" : "in-core") for i in 1:nl]
     ih = findall(==("host"), ddmode)
     Nh = isempty(ih) ? 0.0 : N[ih[end]]
-    lvl_fields = isempty(ih) ? 0.0 : 4.0 * 11 * Nh + 8 * Nh          # the host level's Float32 fields (psi 3, T 6, S, Sw) + the delta / D copy
+    lvl_fields = isempty(ih) ? 0.0 : (finest_stream ? 4.0 * 4 * Nh : 4.0 * 11 * Nh + 8 * Nh)          # the host level's Float32 fields (psi 3, T 6, S, Sw) + the delta / D copy
     pin_dd = isempty(ih) ? 0.0 : maximum(i -> (P = 2n[i]; 8.0 * (P ÷ 2 + 1) * P * n[i] * (1 + min(ooc_group > 0 ? ooc_group : 3, floor(Int, ooc_host_group / (8.0 * (P ÷ 2 + 1) * P * n[i]))))), ih)
     h_dd = cal["h_deepdisp"] * (fields + geo + blocks + lvl_fields) + base
     # host levels: the engine budget during the fine solves (the footprint blocks wait on the host), the coarse-footprint solves before them
@@ -169,7 +175,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     # IC-fast 5: + the cuFFT work areas of the level's resident solve (outside the pool; cufft_frac x the Float32 half spectrum of P = 2n, measured with
     # cufftEstimateMany in scripts/icfast/test_cardroute_gpu.jl); the routing (deepdisp_ka.jl _iso_card_ok) sends a solve that would exceed the card elsewhere
     cwork(m) = cufft_frac * 8.0 * (m + 1) * (2m)^2
-    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) + cwork(n[i]) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))
+    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) + cwork(n[i]) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, finest_stream ? 0.0 : 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))   # finest_stream: the footprint state is host-resident (coarse-footprint solves through Path B)
     ddmode[1] = DeepDisp.ka_root_bytes((n[1], n[1], n[1]), 2) > resident_budget ? "host" : "in-core"
     ddmode[1] == "host" && pushfirst!(ih, 1)
     w_dd = sum(i -> (ddmode[i] == "host" ? cal["t_dd_host"] : cal["t_dd_core"]) * N[i] * (12 + 3 + 3), 2:nl)      # outputs per level: order-2 9 + 3, order-1 3 (x2 fields / 2)
@@ -177,20 +183,20 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
                chunk=isempty(ih) ? "-" : "pencil c = $(DeepDisp_pencil(ooc_engine, 2n[end], 4)), z-slab $(max(1, floor(Int, 4 * 2^30 / (28 * n[end]^2))))",
                host=h_dd, pinned=pin_dd, device=dev_dd, wall=w_dd, process=:gpu))
     # ---- assembly of the NestedSources (blocks + the assembled copies alive together), then the fields are freed
-    srcb = (24.0 + 8 + 1 + 8 + 72) * (lay.N_out + lay.N_in)
+    srcb = (24.0 + 8 + 1 + 8 + 72) * (lay.N_out + lay.N_in) * (level_stream ? lvl_frac : 1.0)
     h_asm = cal["h_assembly"] * (fields + blocks + srcb) + base
     push!(st, (; stage="assembly", mode="host, threaded", chunk="-", host=h_asm, pinned=0.0, device=0.0, wall=cal["t_assembly"] * (lay.N_out + lay.N_in), process=:gpu))
     # ---- nested_setup / valid range / frames (host), table (device: resident or streamed), particles + writes (host task)
-    nab = lay.N_inner + lay.N_rem
+    nab = no_table_only ? 0.0 : lay.N_inner + lay.N_rem
     nb = _nest_bytes_plan(nab)
     tabmode = nb > nest_budget ? "streamed" : "resident"
     pin_tab = tabmode == "streamed" ? 76.0 * nab : 0.0
-    ns_b = (8.0 * 4) * lay.N_out                                    # nested_setup: index / weight vectors over the outside set
+    ns_b = (8.0 * 4) * lay.N_out * (level_stream ? lvl_frac : 1.0)                                    # nested_setup: index / weight vectors over the outside set
     part_b = (24.0 * 4 + 16) * lay.N_part                           # hybrid particles: xrel, p, prel, qrel (3 Float64 each), V, level
     ics_v2 && (part_b = 1.0 * lay.N_part)                          # deepzoom-ics/2 streamed writer: O(block) + the level byte
     h_tab = cal["h_table"] * (srcb + ns_b + 4.0 * 19 * nab + part_b) + base
     dev_tab = tabmode == "streamed" ? 80.0 * min(nab, 2.0^26) + 2 * 33 * 4 * (3 * 48)^3 : nb + 2 * 4 * (3 * 48)^3
-    w_tab = 33 * (cal["t_table_direct"] * lay.N_inner + cal["t_table_other"] * nab) + cal["t_table_upload"] * 80 * nab * (tabmode == "streamed" ? 1 : 1)
+    w_tab = 33 * (cal["t_table_direct"] * lay.N_inner + cal["t_table_other"] * (lay.N_inner + lay.N_rem)) + cal["t_table_upload"] * 80 * nab * (tabmode == "streamed" ? 1 : 1)
     push!(st, (; stage="setup+table", mode="table $tabmode" * (tabmode == "streamed" ? " ($(cld(round(Int, nab), 1 << 26)) chunks of 64 Mi elements, each uploaded once)" : ""),
                chunk=tabmode == "streamed" ? "64 Mi elements" : "-", host=h_tab, pinned=pin_tab, device=dev_tab,
                wall=cal["t_setup"] * lay.N_out + max(w_tab, cal["t_particles"] * lay.N_part), process=:gpu))
@@ -204,7 +210,8 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
                                                        join([s.stage for s in st if (s.process == :gpu ? s.host : s.host + st[2].host) > host_budget], ", ")))
     peak_pin > pinned_budget && push!(refused, @sprintf("pinned %.0f GB > budget %.0f GB", _gb(peak_pin), _gb(pinned_budget)))
     peak_dev > device_budget && push!(refused, @sprintf("device %.1f GiB > budget %.1f GiB", peak_dev / 2^30, device_budget / 2^30))
-    return (; level=lay.level, lay, stages=st, peak_host, peak_both, peak_pinned=peak_pin, peak_device=peak_dev, wall, ok=isempty(refused), refused)
+    nvme = level_stream ? (72.0 + 8 + 33) * (lay.N_out + lay.N_in) + (finest_stream && !isempty(ih) ? 4.0 * 9 * Nh : 0.0) : 0.0
+    return (; level=lay.level, lay, nvme, stages=st, peak_host, peak_both, peak_pinned=peak_pin, peak_device=peak_dev, wall, ok=isempty(refused), refused)
 end
 ka_level_bytes_plan(n, haschild) = DeepDisp.ka_level_bytes((n, n, n), 2, haschild)
 _nest_bytes_plan(nab) = nab * (12 * 6 + 8)

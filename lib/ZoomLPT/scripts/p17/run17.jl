@@ -42,7 +42,7 @@ function _h5vec!(h, name, v::AbstractVector)
     for lo in 1:(1 << 24):length(v); r = lo:min(lo + (1 << 24) - 1, length(v)); d[r] = v[r]; end
     close(d); return nothing
 end
-tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int8.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
 LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
 a0 = cfg["a_start"]; a_end = cfg["a_end"]; a_end_tol = cfg["a_end"] * (1 + 1e-6)
@@ -50,6 +50,36 @@ zout = parse.(Float64, split(get(ENV, "P15_ZOUT", "30,25,20,18,17,16.5,16,15.5")
 zout = [z for z in zout if 1 / (1 + z) <= a_end * (1 + ATOL)]; aout = [1 / (1 + z) for z in zout]
 get(ENV, "P16_STOP_AT_LAST_OUTPUT", "0") == "1" && !isempty(aout) && (a_end = aout[end]; a_end_tol = a_end * (1 + 1e-6))
 if !isempty(aout) && abs(aout[end] / a_end - 1) < ATOL; a_end = aout[end]; end   # a_end snaps to the last output
+# l29-run: O(chunk) helpers (no n-sized Float64 temporaries: at level 29 each is 50 GB)
+function vwmean(f::AbstractVector, V::AbstractVector)         # sum_i f[i] V[i] / sum_i V[i] (Float64, threaded chunks)
+    n = length(V); nt = Threads.nthreads(); ch = cld(n, nt); sf = zeros(nt); sv = zeros(nt)
+    Threads.@threads :static for t in 1:nt
+        a = 0.0; b = 0.0
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); v = Float64(V[i]); a += Float64(f[i]) * v; b += v; end
+        sf[t] = a; sv[t] = b
+    end
+    return sum(sf) / sum(sv)
+end
+rowwmean(M::AbstractMatrix, V::AbstractVector) = [vwmean(view(M, c, :), V) for c in 1:size(M, 1)]
+function _tfind_eq(a::AbstractVector, x)                     # findall(==(x), a), order-preserving, threaded
+    n = length(a); nt = Threads.nthreads(); ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
+    Threads.@threads :static for t in 1:nt
+        v = Int[]; @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); a[i] == x && push!(v, i); end; parts[t] = v
+    end
+    return reduce(vcat, parts)
+end
+function _core_find(mt::AbstractVector{Int8}, q::AbstractMatrix, rc::Float64)   # tier 0 and |q| < rc
+    n = length(mt); nt = Threads.nthreads(); ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
+    Threads.@threads :static for t in 1:nt
+        v = Int[]
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch)
+            mt[i] == 0 || continue
+            sqrt(Float64(q[1, i])^2 + Float64(q[2, i])^2 + Float64(q[3, i])^2) < rc && push!(v, i)
+        end
+        parts[t] = v
+    end
+    return reduce(vcat, parts)
+end
 # P19 / ADR-0009 S9: P19_SORT=1 orders the particles by Lagrangian radius |q| (the final halo's particles are the innermost ones), so that the streamed tiles are nearly bin-pure
 PERM = nothing
 if get(ENV, "P19_SORT", "0") == "1"
@@ -59,7 +89,7 @@ if get(ENV, "P19_SORT", "0") == "1"
     global tier_h5 = merge(tier_h5, (; tier = tier_h5.tier[PERM]))
     say(@sprintf("P19_SORT: particles ordered by Lagrangian radius (%.1f s)", time() - tsort_))
 end
-n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
+n = length(ic.V); mtier = tier_h5.tier; tier0 = _tfind_eq(mtier, Int8(0))
 d_tier = tier_h5.d
 # P18: P18_LSTAT_MAX=<l> caps the static tier levels at l (the tiers finer than h_top/2^l refine only to l): level-28 ICs with the finest cell of P16 A / P17b
 # (0.122 kpc/h = level 7 at h_top 15.6 kpc/h) instead of the tier-0 spacing (level 8).  NREF keeps its meaning (tier-0 masses per cell at the finest static level).
@@ -129,18 +159,18 @@ lmax > 0 && for k_ in 1:lmax+1
     tsay("tier_regrid! $k_")
 end
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-w0 = ic.V ./ sum(ic.V)
 D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
-A_ = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
-ID_PP = norm(prel0 * w0) / norm(collect(pf_)); ID_GG = norm(A_ * w0) / norm(collect(gf_))
-isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(A_ * w0)))
+wmacc() = L .* [vwmean(acc_host(hz, c), ic.V) for c in (:ax, :ay, :az)]         # = (A' .* L) * w0 without the 3 x n Float64 matrix
+Aw_ = wmacc()
+ID_PP = norm(rowwmean(prel0, ic.V)) / norm(collect(pf_)); ID_GG = norm(Aw_) / norm(collect(gf_))
+isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(Aw_)))
 if get(ENV, "P13C_DECOMP", "0") == "1"      # mean acceleration at a_start by component (P6c/P10d method)
     gfv = collect(gf_)
     function meanacc(; ext, hole, shell, frame)
         hz.use_ext = ext; hz.use_hole = hole; hz.use_shell = shell
         BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-        A = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
-        frame || (A .-= gfv); return A * w0
+        A = wmacc()
+        frame || (A = A .- gfv); return A
     end
     lat = BA._LATHOLE[hz]
     T = Dict("self" => meanacc(ext = false, hole = false, shell = false, frame = false), "shell" => meanacc(ext = false, hole = false, shell = true, frame = false),
@@ -156,14 +186,13 @@ FRAME = get(ENV, "P14_FRAME", "table")
 if FRAME in ("dyn", "dynl1")
     xd0 = nothing; pd0 = nothing
     if !isempty(restart)      # particles carry the old frame's CoM offset: start the dynamic frame at the set's mean position / momentum (the library re-expresses the window and the coordinates)
-        wq = ic.V ./ sum(ic.V); xd0 = collect(hz.xcq) .+ xrel0 * wq; pd0 = collect(hz.pf) .+ prel0 * wq
-        say(@sprintf("restart: dynamic frame initial offset from the table frame %.3e h^-1Mpc (%.2e R_T), momentum offset %.3e (|p_f| %.3e)", norm(xrel0 * wq), norm(xrel0 * wq) / R_T, norm(prel0 * wq), norm(collect(hz.pf))))
+        xw_ = rowwmean(xrel0, ic.V); pw_ = rowwmean(prel0, ic.V); xd0 = collect(hz.xcq) .+ xw_; pd0 = collect(hz.pf) .+ pw_
+        say(@sprintf("restart: dynamic frame initial offset from the table frame %.3e h^-1Mpc (%.2e R_T), momentum offset %.3e (|p_f| %.3e)", norm(xw_), norm(xw_) / R_T, norm(pw_), norm(collect(hz.pf))))
     end
     BA.set_dynamic_frame!(hz; source = FRAME == "dyn" ? :gathered : :l1, xd0, pd0)
     say("P14 dynamic frame ON (source ", FRAME == "dyn" ? ":gathered" : ":l1", "): the frame is kicked with the external force on the particle set; <p'> = 0 by construction")
     BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-    A2 = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
-    global ID_GG = norm(A2 * w0) / norm(collect(gf_))
+    global ID_GG = norm(wmacc()) / norm(collect(gf_))
     say(@sprintf("S1 IDENTITY a_start with the dynamic frame: <g'>/|g_f(table)| = %.3e ; frame accel (dyn) %s vs table %s", ID_GG, string(round.(BA.dynamic_frame_state(hz).g, sigdigits = 5)), string(round.(-collect(gf_), sigdigits = 5))))
 elseif FRAME == "g0"
     BA.set_zero_mean_accel!(hz); say("P14 post-hoc zero-mean-acceleration option ON")
@@ -219,7 +248,7 @@ let pl = mem_report("start")
     say(@sprintf("P16 memory: stream_plan fits = %s (grid %.2f GiB incl. 1.5 GiB reserve), CUDA used %.2f GiB -> memory mode %s", string(pl.fits), pl.total / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, string(BA.memory_mode())))
 end
 RCORE = 1.0RL     # P13c: 25.9 particles per R_L: the core = tier-0 particles with Lagrangian s < R_L (~7e4)
-coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE))
+coreidx = _core_find(mtier, ic.q, RCORE)
 # P18: with streamed particles the tracker selects on the host (below), so no O(N_part) script arrays live on the device (6.6 GB at level 28)
 coredev = PSTR ? nothing : BA.to_device(be, Int32.(coreidx), Int32); t0dev = PSTR ? nothing : BA.to_device(be, Int32.(tier0), Int32)
 say("core (tier 0, Lagrangian s < R_L): $(length(coreidx)) particles; tier 0: $(length(tier0))")

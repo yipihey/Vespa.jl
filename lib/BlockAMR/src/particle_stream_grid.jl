@@ -49,8 +49,8 @@ mutable struct PSGrid
     nlev   :: Int
     sorts  :: IdDict{Any,PSGSort}
     cum_d  :: Any                          # device copy of the main store's cum (Int64)
-    ids    :: Union{Nothing,Vector{Int32}} # main store: slot -> original index
-    inv    :: Union{Nothing,Vector{Int32}} # original -> slot
+    ids    :: Union{Nothing,Vector{<:Integer}} # main store: slot -> original index
+    inv    :: Union{Nothing,Vector{<:Integer}} # original -> slot
     ovf    :: Dict{Symbol,Any}
     cap    :: Int
     novf   :: Int
@@ -129,6 +129,8 @@ end
 function _psg_get!(ps::PStream, hier::AMRHierarchy)
     g = _psg(ps)
     g === nothing || return g
+    any(k -> startswith(String(k), "selm_"), keys(get(_PSVIRT, ps, Dict{Symbol,Any}()))) &&
+        error("S8 streamed grid levels need the legacy particle store (BAM_PLEAN=0): lean static selections use the main store's frozen positions")
     be = ps.be; n = ps.main.n
     cap = parse(Int, get(ENV, "BAM_PSG_OVF", string(clamp(n ÷ 64, 1 << 12, 1 << 22))))
     ovf = Dict{Symbol,Any}(:cnt => device_zeros(be, Int32, (1,)), :idx => device_zeros(be, Int32, (cap,)),
@@ -153,7 +155,7 @@ function _psg_tcopy!(dst, src; nt::Int = Threads.nthreads())
     end
     return dst
 end
-function _psg_scatter!(tmp::Vector{T}, h::Vector{T}, dest::Vector{Int32}, n::Int; nt::Int = Threads.nthreads()) where {T}
+function _psg_scatter!(tmp::Vector{T}, h::Vector{T}, dest::Vector{<:Integer}, n::Int; nt::Int = Threads.nthreads()) where {T}
     ch = cld(max(n, 1), nt)
     Threads.@threads :static for t in 1:nt
         lo = (t - 1) * ch + 1; hi = min(n, t * ch)
@@ -174,13 +176,13 @@ function _psg_buckets!(bk::Vector{Int32}, hist::Matrix{Int}, px::Vector{Float32}
     end
     return nothing
 end
-function _psg_dest!(dest::Vector{Int32}, bk::Vector{Int32}, start::Matrix{Int}, n::Int, nt::Int)
+function _psg_dest!(dest::Vector{I}, bk::Vector{Int32}, start::Matrix{Int}, n::Int, nt::Int) where {I<:Integer}
     ch = cld(max(n, 1), nt)
     Threads.@threads :static for t in 1:nt
         lo = (t - 1) * ch + 1; hi = min(n, t * ch)
         pos = start[:, t]
         @inbounds for i in lo:hi
-            b = bk[i] + 1; pos[b] += 1; dest[i] = Int32(pos[b])
+            b = bk[i] + 1; pos[b] += 1; dest[i] = I(pos[b])
         end
     end
     return nothing
@@ -188,16 +190,17 @@ end
 
 """
 Permute every class of store `st` by `dest` (slot i → slot dest[i]).  With a pinned SPARE per class (`BAM_PSG_DBUF=1`,
-default: one extra pinned copy of the store, allocated at the first sort) the scatter writes the spare and the two swap
+opt-in, memory x2: one extra pinned copy of the store) the scatter writes the spare and the two swap
 (one pass over memory); otherwise through a temporary and a copy back into the same pinned array.
 """
 const _PSG_SPARE = IdDict{Any,Dict{Symbol,Any}}()
-function _psg_permute!(st::PStore, dest::Vector{Int32}; be = nothing)
+function _psg_permute!(st::PStore, dest::Vector{<:Integer}; be = nothing)
     n = st.n; tmps = Dict{DataType,Any}()
-    dbuf = be !== nothing && get(ENV, "BAM_PSG_DBUF", "1") == "1"
+    dbuf = be !== nothing && get(ENV, "BAM_PSG_DBUF", "0") == "1"
     sp = dbuf ? get!(() -> Dict{Symbol,Any}(), _PSG_SPARE, st) : nothing
     for k in collect(keys(st.host))
         h = st.host[k]
+        h isa VirtVec && continue
         length(h) >= n || continue
         T = eltype(h)
         if dbuf
@@ -235,7 +238,8 @@ function _psg_sort!(ps::PStream, st::PStore, g::PSGrid)
         for t in 1:nt; start[b, t] = acc; acc += hist[b, t]; end
     end
     cum[m + 2] = acc
-    dest = Vector{Int32}(undef, n)
+    I = n < typemax(Int32) ? Int32 : Int64           # l29-run: > 2^31 particles need 64-bit slot indices
+    dest = Vector{I}(undef, n)
     _psg_dest!(dest, bk, start, n, nt)
     bk = nothing
     ident = true
@@ -243,10 +247,10 @@ function _psg_sort!(ps::PStream, st::PStore, g::PSGrid)
     ident || _psg_permute!(st, dest; be = ps.be)
     if st === ps.main
         if !ident
-            old = g.ids === nothing ? Int32.(1:n) : g.ids
-            ids = Vector{Int32}(undef, n); _psg_scatter!(ids, old, dest, n)
-            inv = Vector{Int32}(undef, n)
-            Threads.@threads :static for s in 1:n; @inbounds inv[ids[s]] = Int32(s); end
+            old = g.ids === nothing ? I.(1:n) : g.ids
+            ids = Vector{I}(undef, n); _psg_scatter!(ids, old, dest, n)
+            inv = Vector{I}(undef, n)
+            Threads.@threads :static for s in 1:n; @inbounds inv[ids[s]] = I(s); end
             g.ids = ids; g.inv = inv
         end
         g.cum_d = to_device(ps.be, Int64.(cum), Int64)
