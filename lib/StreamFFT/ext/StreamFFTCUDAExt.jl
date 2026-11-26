@@ -288,7 +288,7 @@ function pass1_fwd!(e::Engine{T}, src, H, P, n, off, real_in, c, nb, P1h, n3e, s
 end
 
 # ---------------------------------------------------------------------------------------- pass 2 (pencil blocks along dim 3)
-function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, do_inv, real_in, filter, h, slots; kmul=nothing, ios=1:length(ods)) where {T}
+function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, do_inv, real_in, filter, h, slots; kmul=nothing, ios=1:length(ods), src_fill=nothing) where {T}
     P2, P3 = P[2], P[3]
     q1all = CuArray(T.([i <= length(qtab(P[1], real_in)) ? qtab(P[1], real_in)[i] : 0.0 for i in 1:c*nb]))
     q2 = dev_q(T, P2, false); q3 = dev_q(T, P3, false)
@@ -317,8 +317,12 @@ function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, 
                 (; xp, yb, bp = Dict{Any,Any}(), fb = filter === nothing ? nothing : CuArray{T}(undef, c, P2, P3),
                    fplan = do_fwd ? plan_fft!(xp, (3,)) : nothing)
             end
-            padded3 && do_fwd && fill!(B.xp, 0)
-            h2d!(B.xp, off3e * c * P2 + 1, H, (b - 1) * c * P2 * n3e + 1, c * P2 * n3e)
+            if src_fill !== nothing                              # IC-fast 5: the caller produces the (fully transformed) pencil block on this stream
+                src_fill(B.xp, (b - 1) * c, c, mod1(b, ns))
+            else
+                padded3 && do_fwd && fill!(B.xp, 0)
+                h2d!(B.xp, off3e * c * P2 + 1, H, (b - 1) * c * P2 * n3e + 1, c * P2 * n3e)
+            end
             do_fwd && (B.fplan * B.xp)
             if filter !== nothing
                 h2d!(B.fb, 1, fstage[mod1(b, ns)], 1, c * P2 * P3); B.xp .*= B.fb
@@ -345,7 +349,13 @@ function pass2!(e::Engine{T}, H, Houts, ods, P, c, nb, P1h, n3e, off3e, do_fwd, 
                     p = get!(B.bp, (Q2, Q3)) do; plan_bfft!(y, (3,)); end
                     p * y
                 end
-                d2h!(Houts[io], (b - 1) * c * Q2 * od.m3e + 1, y, od.o3e * c * Q2 + 1, c * Q2 * od.m3e)
+                if eltype(Houts[io]) === Complex{T}
+                    d2h!(Houts[io], (b - 1) * c * Q2 * od.m3e + 1, y, od.o3e * c * Q2 + 1, c * Q2 * od.m3e)
+                else                                                 # IC-fast 5: output spectra stored in another precision (converted on the device)
+                    yc = get!(slot.bufs, (:yc, eltype(Houts[io]))) do; (; a = CuArray{eltype(Houts[io])}(undef, length(B.yb))); end.a
+                    ycv = view(yc, 1:length(y)); ycv .= vec(y)
+                    d2h!(Houts[io], (b - 1) * c * Q2 * od.m3e + 1, yc, od.o3e * c * Q2 + 1, c * Q2 * od.m3e)
+                end
             end
         end
     end
@@ -388,9 +398,12 @@ function pass3_inv!(e::Engine{T}, Hout, od::OD, dest, o::Out, c, real_out_ok, sl
                 rc = CuArray{Eout}(undef, m[1], m[2], sz)
                 (; cb, z, r, pl, rc)
             end
+            conv = eltype(Hout) !== Complex{T}
+            cbs = conv ? get!(slot.bufs, (:p3s, sz, od.Q, od.nbo, eltype(Hout))) do; (; a = CuArray{eltype(Hout)}(undef, size(B.cb))); end.a : B.cb
             for b in 1:od.nbo
-                h2d!(B.cb, (b - 1) * c * Q[2] * sz + 1, Hout, (b - 1) * c * Q[2] * od.m3e + (k0 - 1) * c * Q[2] + 1, c * Q[2] * sz)
+                h2d!(cbs, (b - 1) * c * Q[2] * sz + 1, Hout, (b - 1) * c * Q[2] * od.m3e + (k0 - 1) * c * Q[2] + 1, c * Q[2] * sz)
             end
+            conv && (B.cb .= cbs)
             unlayout!(B.z, B.cb, c, Q1h, Q[2], sz, od.K1cnt)
             if real_out_ok
                 mul!(B.r, B.pl, B.z)
@@ -431,7 +444,7 @@ function apply_B!(e::Engine{T}, src, outs, P, off, h, filter, est) where {T}
     ig = 1
     while ig <= length(ods)
         grp = Int[]; tot = 0
-        while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= avail); push!(grp, ig); tot += hostO[ig]; ig += 1; end
+        while ig <= length(ods) && (isempty(grp) || (tot + hostO[ig] <= avail && (e.group == 0 || length(grp) < e.group))); push!(grp, ig); tot += hostO[ig]; ig += 1; end
         Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
         addstat!(e, "B_groups", 1)
         ta = time_ns()
@@ -465,7 +478,7 @@ function apply_kmul!(e::Engine{T}, src, outs, P, off, h, est, kmul) where {T}
     ig = 1
     while ig <= length(ods)
         grp = Int[]; tot = 0
-        while ig <= length(ods) && (isempty(grp) || tot + hostO[ig] <= e.host_budget); push!(grp, ig); tot += hostO[ig]; ig += 1; end
+        while ig <= length(ods) && (isempty(grp) || (tot + hostO[ig] <= e.host_budget && (e.group == 0 || length(grp) < e.group))); push!(grp, ig); tot += hostO[ig]; ig += 1; end
         Houts = [acq(e, (:O, gi), Complex{T}, hostO[i] ÷ (2 * sizeof(T))) for (gi, i) in enumerate(grp)]
         addstat!(e, "B_groups", 1)
         ta = time_ns()
@@ -477,6 +490,30 @@ function apply_kmul!(e::Engine{T}, src, outs, P, off, h, est, kmul) where {T}
         tc = time_ns()
         addstat!(e, "B_pass2_s", (tb - ta) * 1e-9); addstat!(e, "B_pass3_s", (tc - tb) * 1e-9)
     end
+    freeslots!(slots)
+    return nothing
+end
+
+"""IC-fast 5: Path B from a producer of the forward spectrum (no input array, no pass 1): `src_fill(xp, i0, c, slot)` fills each pencil block,
+`kmul` maps it per output, the outputs are inverted (pass 2 over dim 3, pass 3 slabs); output spectra in `store` (caller's host vectors, may alias the
+producer's storage block for block) or pooled (eltype Complex{Ts}).  Unpruned output layout (c, P2, P3, nb), one output group."""
+function apply_fill!(e::Engine{T}, src_fill, outs, P, c, kmul, store, Ts) where {T}
+    ods = [make_od(T, o, P, 1.0, true, c, false, :mult) for o in outs]
+    P1h = P[1] ÷ 2 + 1; nb = cld(P1h, c)
+    slots = [Slot() for _ in 1:e.nslots]
+    len = nb * c * P[2] * P[3]
+    Houts = store === nothing ? [acq(e, (:O, i), Complex{Ts}, len) for i in eachindex(ods)] : store
+    all(length(H) >= len for H in Houts) || error("StreamFFT.spectral_apply_fill!: output store shorter than nb c P2 P3 = $len")
+    # (the store should be page-locked for overlap -- StreamFFT.pinned_array or CUDA.pin, e.g. Panphasia's blocked spectra; StreamFFT's registry only knows
+    # its own pins, so this is not checked: pageable memory is still correct, cudaMemcpyAsync then stages synchronously)
+    t0 = time_ns()
+    pass2!(e, nothing, Houts, ods, P, c, nb, P1h, P[3], 0, false, true, true, nothing, 1.0, slots; kmul, ios=1:length(ods), src_fill); freeslots!(slots; gc=false)
+    t1 = time_ns()
+    for i in eachindex(ods)
+        pass3_inv!(e, Houts[i], ods[i], outs[i].dest, outs[i], c, true, slots); freeslots!(slots; gc=false)
+    end
+    t2 = time_ns()
+    addstat!(e, "F_pass2_s", (t1 - t0) * 1e-9); addstat!(e, "F_pass3_s", (t2 - t1) * 1e-9)
     freeslots!(slots)
     return nothing
 end
@@ -511,7 +548,7 @@ function transform!(e::Engine{T}, path, dir, A, X, n, real_in) where {T}
     return nothing
 end
 
-noprune(e::Engine{T}) where {T} = Engine{T}(e.budget, e.host_budget, :B, e.nslots, e.chunk, false, e.threads, e.verbose, e.stats, :B, e.backend, e.pool)
+noprune(e::Engine{T}) where {T} = Engine{T}(e.budget, e.host_budget, :B, e.nslots, e.chunk, false, e.threads, e.verbose, e.stats, :B, e.backend, e.pool, e.group)
 function full_od(P, c, nb, P1h, coef, ::Type{T}) where {T}
     OD(P, 0, 0, 0, coef, [1:P[2]], [1:P[2]], [1:P[3]], [1:P[3]], P1h, nb, 0, P[3], coef == 1.0, false)
 end
@@ -548,6 +585,6 @@ end
 function __init__()
     _init_safe_release()
     SF.GPU_BACKEND[] = (; functional = () -> CUDA.functional(), default_budget, pin, apply! = (e, path, src, outs, P, off, h, filter, est) ->
-        path == :A ? apply_A!(e, src, outs, P, off, h, filter) : apply_B!(e, src, outs, P, off, h, filter, est), apply_kmul! = apply_kmul!, transform!, fft_blocked = (e, A, tag) -> fft_blocked(e, A, tag), ifft_blocked = (e, B, out) -> ifft_blocked(e, B, out), is_pinned)
+        path == :A ? apply_A!(e, src, outs, P, off, h, filter) : apply_B!(e, src, outs, P, off, h, filter, est), apply_kmul! = apply_kmul!, apply_fill! = apply_fill!, transform!, fft_blocked = (e, A, tag) -> fft_blocked(e, A, tag), ifft_blocked = (e, B, out) -> ifft_blocked(e, B, out), is_pinned)
 end
 end # module

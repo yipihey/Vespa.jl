@@ -101,15 +101,27 @@ function tiered_geometry(m1; q_ref, origin, rin::AbstractDict, smax::Real=Inf)
                 end
             end
         end
-        sel = reduce(vcat, per); ne = length(sel)            # (no init: the specialised vcat; with init it is a quadratic fold)
-        qm = Matrix{Float64}(undef, 3, ne)
-        Threads.@threads for e in 1:ne
-            q = sel[e] - 1; i = q % n[1] + 1; j = (q ÷ n[1]) % n[2] + 1; k = q ÷ (n[1] * n[2]) + 1
-            @inbounds qm[1, e] = ax[1][i]; @inbounds qm[2, e] = ax[2][j]; @inbounds qm[3, e] = ax[3][k]
-        end
-        push!(geo, (; level=l, dx, n=Tuple(n), start=st, sel, qm))
+        sel = reduce(vcat, per)            # (no init: the specialised vcat; with init it is a quadratic fold)
+        # IC-fast 5 (round-4 saving #5): no qm (3 x ne Float64, 72 GB at level 28) is stored; the per-axis centre offsets `ax` are, and the
+        # cell-centre offsets are formed from sel + ax where they are used (geo_qm / _qrel_cat): the same values
+        push!(geo, (; level=l, dx, n=Tuple(n), start=st, sel, ax=[Float64.(a) for a in ax]))
     end
     return geo
+end
+"the cell-centre offsets (3 x ne) of a tiered_geometry level, written into `out[:, o+1 : o+ne]` (default: a new matrix)"
+function geo_qm(g, out=Matrix{Float64}(undef, 3, length(g.sel)), o::Int=0)
+    sel = g.sel; n = g.n; ax = g.ax; ne = length(sel)
+    Threads.@threads for e in 1:ne
+        q = sel[e] - 1; i = q % n[1] + 1; j = (q ÷ n[1]) % n[2] + 1; k = q ÷ (n[1] * n[2]) + 1
+        @inbounds out[1, o+e] = ax[1][i]; @inbounds out[2, o+e] = ax[2][j]; @inbounds out[3, o+e] = ax[3][k]
+    end
+    return out
+end
+"qrel of all levels (= reduce(hcat, qm of every level)), formed directly"
+function _qrel_cat(geo)
+    cnt = [length(g.sel) for g in geo]; out = Matrix{Float64}(undef, 3, sum(cnt)); o = 0
+    for (g, c) in zip(geo, cnt); geo_qm(g, out, o); o += c; end
+    return out
 end
 
 "`tiered_sources` on a precomputed `tiered_geometry`: providers that understand `ld.sel` (deepdisp_provider_ka) return 3 x ne gathered blocks."
@@ -146,7 +158,7 @@ function tiered_sources_geo(m1, geo; q_ref, D::Real, provider, order::Int, verbo
     end
     N = sum(cnt); offs = cumsum(vcat(0, cnt[1:end-1]))
     li = UInt8[]; for (ip, c) in enumerate(cnt); append!(li, fill(UInt8(ip), c)); end
-    qrel = reduce(hcat, [g.qm for g in geo]); V = reduce(vcat, [fill(g.dx^3, length(g.sel)) for g in geo])
+    qrel = _qrel_cat(geo); V = reduce(vcat, [fill(g.dx^3, length(g.sel)) for g in geo])
     psi = [reduce(hcat, [p[o] for p in psi_l]) for o in 1:order]
     hasd = (sum(length, dlt_l) == N)
     dl = hasd ? reduce(vcat, dlt_l) : Float64[]
@@ -206,6 +218,8 @@ function _tvcat(vs::Vector{Vector{Float64}})
     Threads.@threads for i in eachindex(vs); @inbounds copyto!(out, offs[i] + 1, vs[i], 1, cnt[i]); end
     return out
 end
+"IC-fast 5 (GC slack): return the freed heap of dropped arrays to the OS (glibc malloc_trim; Julia's big arrays are malloc'd)"
+_trim() = (Sys.islinux() && ccall(:malloc_trim, Cint, (Csize_t,), 0); nothing)
 "threaded δ / D of a level (the same per-element division as music_delta)"
 function _tdelta(lev, D)
     A = lev.fields[:delta]; B = similar(A); nk = size(A, 3); Df = Float64(D)
@@ -262,7 +276,7 @@ function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta
             dlt = nothing
         end
         ZLf.DeepDisp.ledger!("gathered blocks so far (all chains, both fields)", Float64(sum(sum(sizeof, sl; init=0) for pf in psi for sl in pf)); ev="live")
-        free_fields && (for f in 1:nf; ZLf.DeepDisp.ledger!("MUSIC delta freed", Float64(sum(sizeof, values(ms[f].levels[il].fields); init=0)); ev="free"); empty!(ms[f].levels[il].fields); end; GC.gc(false))
+        free_fields && (for f in 1:nf; ZLf.DeepDisp.ledger!("MUSIC delta freed", Float64(sum(sizeof, values(ms[f].levels[il].fields); init=0)); ev="free"); empty!(ms[f].levels[il].fields); end; GC.gc(false); _trim())
     end
     tm === nothing || (tm["chains"] = time() - t0)
     after_sweep === nothing || after_sweep()
@@ -270,10 +284,10 @@ function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta
     for f in 1:nf
         geo = geos[f]; cnt = [length(g.sel) for g in geo]; N = sum(cnt); offs = cumsum(vcat(0, cnt[1:end-1]))
         li = Vector{UInt8}(undef, N); for (ip, c) in enumerate(cnt); fill!(view(li, offs[ip]+1:offs[ip]+c), UInt8(ip)); end
-        qrel = _thcat3([g.qm for g in geo], [zeros(3) for _ in geo])
+        qrel = _qrel_cat(geo)
         V = Vector{Float64}(undef, N); for (ip, g) in enumerate(geo); fill!(view(V, offs[ip]+1:offs[ip]+cnt[ip]), g.dx^3); end
         # per chain: the frame shift of each level (Vs[level] - Vs[finest]) added while concatenating, as tiered_sources_geo
-        cat(slot, jc, k) = (Vfin = Vs[f][jc][end]; o = _thcat3(psi[f][slot], [[Vs[f][jc][ip][c, k] - Vfin[c, k] for c in 1:3] for ip in 1:nlev]); empty!(psi[f][slot]); GC.gc(false); o)
+        cat(slot, jc, k) = (Vfin = Vs[f][jc][end]; o = _thcat3(psi[f][slot], [[Vs[f][jc][ip][c, k] - Vfin[c, k] for c in 1:3] for ip in 1:nlev]); empty!(psi[f][slot]); GC.gc(false); _trim(); o)
         p1_o2 = cat(1, 1, 1); p2_o2 = cat(2, 1, 2)
         pc = Dict(ci => cat(1 + jc, jc, 1) for (jc, (o, ci, _)) in enumerate(chains[f]) if jc > 1)
         Vfin2 = Vs[f][1][end]

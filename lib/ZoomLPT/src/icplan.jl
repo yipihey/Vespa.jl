@@ -82,7 +82,8 @@ Calibration of the host terms (measured peak / modelled bytes per stage, levels 
 """
 const IC_PLAN_CAL = Dict{String,Float64}(
     # host-RSS scale per stage (fitted; 1.0 = the bare array bytes of the model)
-    "h_music" => 1.0, "h_conv" => 1.0, "h_deepdisp" => 1.0, "h_assembly" => 1.0, "h_table" => 1.0, "h_base" => 6e9,
+    # IC-fast 5 (scripts/icfast/plan_cal5.jl): least-squares fits to the round-4 GPU stages of levels 26 (l26d), 27 (l27), 28 (l28final), measured counts
+    "h_music" => 1.0, "h_conv" => 1.274, "h_deepdisp" => 1.335, "h_assembly" => 1.335, "h_table" => 1.291, "h_base" => 6e9,
     # wall rates
     "t_music_cell" => 2.6e-8,       # s x threads per PANPHASIA cell (two passes, 9 components) at <= 64 threads, linear
     "t_music_fft" => 1.1e-9,        # s per np^3 log2(np^3) at 32 threads (FFTW + build loops)
@@ -111,7 +112,11 @@ over budget.  Host RSS is that of the GPU-stage process; MUSIC is a separate pro
 """
 function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget=600e9, music_threads=32, music_cell_threads=music_threads, cal=IC_PLAN_CAL,
                  conv_budget=28 * 2^30, resident_budget=34 * 2^30, nest_budget=30 * 2^30, ooc_engine=30 * 2^30, conv_engine=20 * 2^30, ooc_host_group=200e9,
-                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3)
+                 noise_gen::Symbol=:music, pan_dev_gib=32, pan_nspec=3, pan_ts::Int=8, pan_fused::Bool=false, pan_nspec_fused::Int=2, geo_qm::Bool=true, cropC::Bool=false, ooc_group::Int=0, ics_v2::Bool=false, cufft_frac::Real=0.0)
+    # ooc_group = 1: DeepDisp Path B one output spectrum pinned at a time (DEEPDISP_OOC_GROUP); ics_v2: particles written as produced (deepzoom-ics/2, P17_ICS_FORMAT=2)
+    # IC-fast 5: pan_ts = bytes per real of the stored PANPHASIA spectra (8: round 4, 4: Float32, the round-5 default); pan_fused = the spectrum hand-off
+    # (in-core levels: device spectrum, no noise array; out-of-core levels: pan_nspec_fused blocked host spectra, pinned, that also hold the convolution's
+    # output spectra: no noise array, no Path B input spectrum / output pool); geo_qm = false: the tier geometry stores sel only (round-5 saving #5)
     st = NamedTuple[]
     n = lay.n; np = lay.np; tfn = lay.tfn; N = Float64.(n) .^ 3; NP = Float64.(np) .^ 3; NTF = Float64.(tfn) .^ 3; nl = length(n); nT = 2
     base = cal["h_base"]
@@ -124,7 +129,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
         # device up to pan_dev_gib, else in host memory staged through the device) inside the convolution stage of the GPU process
         S = [16.0 * (np[i] ÷ 2 + 1) * np[i] * np[i] for i in 1:nl]
         hostlev = [pan_nspec * S[i] > pan_dev_gib * 2^30 for i in 1:nl]
-        pan_host = maximum(i -> hostlev[i] ? max(pan_nspec * S[i], S[i] + 8 * NP[i]) : 0.0, 1:nl)
+        pan_host = maximum(i -> hostlev[i] ? max(pan_nspec * S[i] * pan_ts / 8, S[i] * pan_ts / 8 + 8 * NP[i]) : 0.0, 1:nl)
         pan_dev = maximum(i -> (hostlev[i] ? 0.0 : pan_nspec * S[i]) + min(6e9, 1.2 * 9 * 8 * NP[i] / np[i] * 64), 1:nl)
         w_pan = sum(i -> (hostlev[i] ? cal["t_pan_host"] : cal["t_pan_dev"]) * NP[i] * (pan_nspec == 2 ? 1.6 : 1.0), 1:nl) + 25.0   # + kernel compilation
         h_mus = 1e9; w_mus = cal["t_meta"]
@@ -136,25 +141,35 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     convmode = [i == 1 ? "in-core" : (DeepDisp._conv_bytes((np[i], np[i], np[i]), (np[i-1], np[i-1], np[i-1]), nT) > conv_budget ? "OOC" : "in-core") for i in 1:nl]
     iooc = findall(==("OOC"), convmode)
     pin_conv = isempty(iooc) ? 0.0 : maximum(16.0 * (np[i] ÷ 2 + 1) * np[i] * np[i] * (1 + nT) for i in iooc)
-    h_conv = cal["h_conv"] * (nT * 8 * sum(NTF) + 2 * 8 * maximum(NP) + nT * 8 * (nl > 1 ? NP[end-1] : 0.0)) + base
-    dev_conv = maximum(i -> convmode[i] == "OOC" ? conv_engine + nT * 16 * (np[i] ÷ 4 + 1) * (np[i] ÷ 2)^2 : DeepDisp._conv_bytes((np[i], np[i], np[i]), (i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0), nT), 1:nl)
+    fused = noise_gen == :gpu && pan_fused
+    # the noise array (8 np^3) and its conversion copy exist only without the hand-off; fused OOC levels: the blocked spectra are the only pinned term
+    noisearr = fused ? 0.0 : 2 * 8 * maximum(NP)
+    fused && (pin_conv = isempty(iooc) ? 0.0 : maximum(pan_nspec_fused * 2.0 * pan_ts * (np[i] ÷ 2 + 1) * np[i] * np[i] for i in iooc))
+    h_conv = cal["h_conv"] * (nT * 8 * sum(NTF) + noisearr + nT * 8 * (nl > 1 ? NP[end-1] : 0.0) + (fused ? pin_conv : 0.0)) + base
+    ccrop(i) = (K = DeepDisp._conv_K((np[i] ÷ 2, np[i] ÷ 2, np[i] ÷ 2)); 16.0 * (K[1] + 1) * (2K[2] + 1) * (2K[3] + 1))      # IC-fast 5: cropped splice spectra
+    cdev(i) = (b = 16.0 * (np[i] ÷ 2)^3; b <= 12 * 2^30 ? b : 0.0)                                                          # the coarse block's FFT, if on the device
+    dev_conv = maximum(i -> convmode[i] == "OOC" ? conv_engine + (cropC ? nT * ccrop(i) + cdev(i) : nT * 16 * (np[i] ÷ 4 + 1) * (np[i] ÷ 2)^2) : DeepDisp._conv_bytes((np[i], np[i], np[i]), (i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0, i > 1 ? np[i-1] : 0), nT), 1:nl)
     w_conv = sum(convmode[i] == "OOC" ? cal["t_conv_ooc"] * NP[i] * nT : cal["t_conv_dev"] * NP[i] * nT for i in 1:nl)
-    noise_gen == :gpu && (h_conv += pan_host; dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
+    noise_gen == :gpu && !fused && (h_conv += pan_host; dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
+    fused && (dev_conv = max(dev_conv, pan_dev); w_conv += w_pan)
     push!(st, (; stage="convolution", mode=(noise_gen == :gpu ? "Panphasia GPU + " : "") * (isempty(iooc) ? "all levels in-core (Float64)" : "levels $(lay.levelmin .+ iooc .- 1) out of core (Path B Float64), rest in-core"),
                chunk=isempty(iooc) ? "-" : "pencil blocks c = $(DeepDisp_pencil(conv_engine, np[end], 8))", host=h_conv, pinned=pin_conv, device=dev_conv, wall=w_conv, process=:gpu))
     # ---- DeepDisp (4 chains: order-2 + filtered order-1, inside and outside; one level at a time)
     fields = nT * 8 * sum(N)                                        # the MUSIC density hierarchies (Float64), both fields
-    geo = 2 * 32.0 * (lay.N_out + lay.N_in)                         # tier geometry: sel (Int64) + qm (3 Float64) per element and field
+    geo = 2 * (geo_qm ? 32.0 : 8.0) * (lay.N_out + lay.N_in)       # tier geometry: sel (Int64) [+ qm (3 Float64), dropped in round 5] per element and field
     blocks = (72.0 + 8) * (lay.N_out + lay.N_in)                    # gathered psi blocks (3 chains x 3 Float64) + the delta selection
     ddmode = [i == 1 ? "root" : (ka_level_bytes_plan(n[i], i < nl) > resident_budget ? "host" : "in-core") for i in 1:nl]
     ih = findall(==("host"), ddmode)
     Nh = isempty(ih) ? 0.0 : N[ih[end]]
     lvl_fields = isempty(ih) ? 0.0 : 4.0 * 11 * Nh + 8 * Nh          # the host level's Float32 fields (psi 3, T 6, S, Sw) + the delta / D copy
-    pin_dd = isempty(ih) ? 0.0 : maximum(i -> (P = 2n[i]; 8.0 * (P ÷ 2 + 1) * P * n[i] * (1 + min(3, floor(Int, ooc_host_group / (8.0 * (P ÷ 2 + 1) * P * n[i]))))), ih)
+    pin_dd = isempty(ih) ? 0.0 : maximum(i -> (P = 2n[i]; 8.0 * (P ÷ 2 + 1) * P * n[i] * (1 + min(ooc_group > 0 ? ooc_group : 3, floor(Int, ooc_host_group / (8.0 * (P ÷ 2 + 1) * P * n[i]))))), ih)
     h_dd = cal["h_deepdisp"] * (fields + geo + blocks + lvl_fields) + base
     # host levels: the engine budget during the fine solves (the footprint blocks wait on the host), the coarse-footprint solves before them
     # (parent state 14 (n/2)^3 Float32 + the parity buffers 3 Q^3 complex, Q = n/2)
-    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))
+    # IC-fast 5: + the cuFFT work areas of the level's resident solve (outside the pool; cufft_frac x the Float32 half spectrum of P = 2n, measured with
+    # cufftEstimateMany in scripts/icfast/test_cardroute_gpu.jl); the routing (deepdisp_ka.jl _iso_card_ok) sends a solve that would exceed the card elsewhere
+    cwork(m) = cufft_frac * 8.0 * (m + 1) * (2m)^2
+    dev_dd = max(maximum(i -> ddmode[i] == "in-core" ? ka_level_bytes_plan(n[i], i < nl) + cwork(n[i]) : 0.0, 2:nl), isempty(ih) ? 0.0 : max(ooc_engine, 4.0 * 14 / 8 * Nh + 24.0 * Nh / 8))
     ddmode[1] = DeepDisp.ka_root_bytes((n[1], n[1], n[1]), 2) > resident_budget ? "host" : "in-core"
     ddmode[1] == "host" && pushfirst!(ih, 1)
     w_dd = sum(i -> (ddmode[i] == "host" ? cal["t_dd_host"] : cal["t_dd_core"]) * N[i] * (12 + 3 + 3), 2:nl)      # outputs per level: order-2 9 + 3, order-1 3 (x2 fields / 2)
@@ -172,6 +187,7 @@ function ic_plan(lay; host_budget=1.4e12, device_budget=44 * 2^30, pinned_budget
     pin_tab = tabmode == "streamed" ? 76.0 * nab : 0.0
     ns_b = (8.0 * 4) * lay.N_out                                    # nested_setup: index / weight vectors over the outside set
     part_b = (24.0 * 4 + 16) * lay.N_part                           # hybrid particles: xrel, p, prel, qrel (3 Float64 each), V, level
+    ics_v2 && (part_b = 1.0 * lay.N_part)                          # deepzoom-ics/2 streamed writer: O(block) + the level byte
     h_tab = cal["h_table"] * (srcb + ns_b + 4.0 * 19 * nab + part_b) + base
     dev_tab = tabmode == "streamed" ? 80.0 * min(nab, 2.0^26) + 2 * 33 * 4 * (3 * 48)^3 : nb + 2 * 4 * (3 * 48)^3
     w_tab = 33 * (cal["t_table_direct"] * lay.N_inner + cal["t_table_other"] * nab) + cal["t_table_upload"] * 80 * nab * (tabmode == "streamed" ? 1 : 1)

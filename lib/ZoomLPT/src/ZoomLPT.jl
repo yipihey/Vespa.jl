@@ -47,6 +47,7 @@ include("twofluid.jl")
 include("species.jl")
 # P5 (ADR-0008): end-to-end deep-zoom driver core
 include("deepzoom.jl")
+include("deepzoom_ics2.jl")      # deepzoom-ics/2: compact particle format, streamed writer, lean readers
 include("icplan.jl")
 # WP-E (zoom driver, oracle control, T1)
 include("zoom.jl")

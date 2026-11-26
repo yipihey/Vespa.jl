@@ -37,7 +37,8 @@ function _ooc_engine(::Type{T}) where {T}
     e = OOC_ENGINE[]
     (e === nothing || typeof(e).parameters[1] !== T) || return e
     OOC_ENGINE[] = StreamFFT.Engine(T; budget=Int(round(parse(Float64, get(ENV, "DEEPDISP_OOC_GIB", "30")) * 2^30)),
-                                    host_budget=Int(round(parse(Float64, get(ENV, "DEEPDISP_OOC_HOST_GIB", "200")) * 2^30)), path=:B)
+                                    host_budget=Int(round(parse(Float64, get(ENV, "DEEPDISP_OOC_HOST_GIB", "200")) * 2^30)), path=:B,
+                                    group=parse(Int, get(ENV, "DEEPDISP_OOC_GROUP", "0")))     # IC-fast 5: DEEPDISP_OOC_GROUP = 1: one output spectrum pinned at a time
     return OOC_ENGINE[]
 end
 "drop the pinned host spectra of the out-of-core engine (after the last host-resident level)"

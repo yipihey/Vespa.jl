@@ -119,7 +119,7 @@ end
     end
 end
 
-_hostbytes(n, nspec=3) = nspec * (n ÷ 2 + 1) * Float64(n) * n * 16
+_hostbytes(n, nspec=3, Ts=Float64) = nspec * (n ÷ 2 + 1) * Float64(n) * n * 2 * sizeof(Ts)
 
 """
     level_noise(e::Engine, g::LevelGeom; storage=:auto, nspec=3, sx=0, nb=0, device_gib=30, out=nothing, timer=nothing) -> Array{Float64,3}
@@ -128,14 +128,15 @@ The PANPHASIA white noise of one MUSIC level (fill_grid output R, Julia order (z
 `storage = :device | :host | :auto` (spectra on the device if they fit in `device_gib`); `nspec = 3` (A0, A1, G held at once) or 2 (the independent
 field in a second sweep: two thirds of the memory, the cells evaluated twice; same result bits); `sx` slab thickness, `nb` ky-block (0: by size).
 """
-function level_noise(e::Engine, g::LevelGeom; storage::Symbol=:auto, nspec::Int=3, sx::Int=0, nb::Int=0, device_gib::Real=30, out=nothing, timer=nothing)
+function level_noise(e::Engine, g::LevelGeom; storage::Symbol=:auto, nspec::Int=3, sx::Int=0, nb::Int=0, device_gib::Real=30, out=nothing, timer=nothing,
+                     Ts::Type{<:AbstractFloat}=Float64, invx::Bool=true)
     be = e.backend
     n = g.n[1]
     g.n == (n, n, n) || error("Panphasia: non-cubic patch")
     nh = n ÷ 2 + 1
-    T = ComplexF64
+    T = Complex{Ts}                                     # IC-fast 5: storage type of the three spectra (device arithmetic stays Float64)
     tt(k, t0) = timer === nothing || (timer[k] = get(timer, k, 0.0) + time() - t0)
-    storage == :auto && (storage = (be isa KA.CPU || _hostbytes(n, nspec) <= device_gib * 2^30) ? :device : :host)
+    storage == :auto && (storage = (be isa KA.CPU || _hostbytes(n, nspec, Ts) <= device_gib * 2^30) ? :device : :host)
     sx = sx > 0 ? sx : clamp(2 * ((Int(floor(4e9 / (n * n * (9 * 8 + 5 * 16 / 2)))) ÷ 2)), 2, 64)
     nb = nb > 0 ? nb : clamp(Int(floor(3e9 / (3 * nh * n * 16))), 1, n)
     fzh, gzh = axis_factors(n, nh); fn, gn = axis_factors(n)
@@ -147,20 +148,31 @@ function level_noise(e::Engine, g::LevelGeom; storage::Symbol=:auto, nspec::Int=
     if nspec == 3
         AG = alloc()
         t0 = time(); _pass1!(e, g, (A0, A1, AG), Pny, fac, sx, dev, timer, :all); tt("pass1", t0)
-        t0 = time(); _pass2!(be, (A0, A1, AG), Pny, fac, n, nb, dev, :all); tt("pass2", t0)
+        t0 = time(); _pass2!(be, (A0, A1, AG), Pny, fac, n, nb, dev, :all; invx); tt("pass2", t0)
         dev && (_free(A1); _free(AG)); A1 = nothing; AG = nothing
     else
         t0 = time(); _pass1!(e, g, (A0, A1, nothing), Pny, fac, sx, dev, timer, :legendre); tt("pass1", t0)
         t0 = time(); _pass2!(be, (A0, A1, nothing), Pny, fac, n, nb, dev, :legendre); tt("pass2", t0)
         t0 = time(); _pass1!(e, g, (nothing, nothing, A1), Pny, fac, sx, dev, timer, :indep); tt("pass1b", t0)
-        t0 = time(); _pass2!(be, (A0, nothing, A1), Pny, fac, n, nb, dev, :indep); tt("pass2b", t0)
+        t0 = time(); _pass2!(be, (A0, nothing, A1), Pny, fac, n, nb, dev, :indep; invx); tt("pass2b", t0)
         dev && _free(A1); A1 = nothing
     end
     _free(Pny)
+    invx || return A0                                   # IC-fast 5 hand-off: the spectrum N(kz, ky, kx) itself (see level_spectrum)
     t0 = time(); R = _pass3!(be, A0, n, sx, dev, out); tt("pass3", t0)
     dev && _free(A0)
     return R
 end
+
+"""
+    level_spectrum(e::Engine, g::LevelGeom; nspec=3, sx=0, nb=0, timer=nothing) -> device Array{ComplexF64,3} (n/2+1, n, n)
+
+IC-fast 5 (the spectrum hand-off, docs/zoomlpt/reports/IC_fast5.md): the half spectrum N(k) of the level's white noise (kz the halved axis 1, Julia
+(z, y, x) order, unnormalised: noise = brfft(N) / n^3, so rfft(noise) = N up to round-off), i.e. `level_noise` without pass 2's inverse x-FFT and pass 3.
+Device storage (the in-core convolution levels).  The out-of-core levels use `level_spectrum_blocked`.
+"""
+level_spectrum(e::Engine, g::LevelGeom; nspec::Int=3, sx::Int=0, nb::Int=0, timer=nothing) =
+    level_noise(e, g; storage=:device, nspec, sx, nb, timer, Ts=Float64, invx=false)
 
 # pass 1: x-slabs -> the (kz, ky)-spectra; which = :all (A0, A1, G), :legendre (A0, A1, Pny), :indep (G only)
 function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which)
@@ -186,7 +198,7 @@ function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which)
         off = nh * n * x0 + 1; len = nh * n * s
         for k in 1:3
             As[k] === nothing && continue
-            copyto!(As[k], off, B.S[k], 1, len)
+            _put!(be, As[k], off, B.S[k], len)
             KA.synchronize(be)
         end
     end
@@ -194,11 +206,13 @@ function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which)
     return nothing
 end
 # pass 2: ky-blocks, FFT over x and the combination; which = :all, :legendre (A0 <- f_x A0 + sqrt3 g_x A1, kx spectral), :indep (A0 += K G, inverse over x)
-function _pass2!(be, As, Pny, fac, n, nb, dev, which)
+function _pass2!(be, As, Pny, fac, n, nb, dev, which; invx::Bool=true)
     nh = n ÷ 2 + 1; T = ComplexF64
     dfz, dgz, dfn, dgn = fac
     use = [As[k] !== nothing for k in 1:3]
-    mk(b) = (B = [use[k] ? KA.allocate(be, T, nh, b, n) : nothing for k in 1:3], h = (dev || !(be isa KA.CPU)) ? nothing : Array{T,3}(undef, nh, b, n))
+    Ts = eltype(something(As...))
+    mk(b) = (B = [use[k] ? KA.allocate(be, T, nh, b, n) : nothing for k in 1:3], h = (dev || !(be isa KA.CPU)) ? nothing : Array{Ts,3}(undef, nh, b, n),
+             stg = (dev || be isa KA.CPU || Ts == T) ? nothing : KA.allocate(be, Ts, nh, b, n))
     W = mk(nb)
     for j0 in 0:nb:n-1
         b = min(nb, n - j0)
@@ -206,23 +220,23 @@ function _pass2!(be, As, Pny, fac, n, nb, dev, which)
         for k in 1:3
             use[k] || continue
             (which == :indep && k == 1) && continue                       # A0 is already kx-spectral
-            dev ? _gather_k!(be)(W.B[k], As[k], j0; ndrange=size(W.B[k])) : _blk_h2d!(be, W.B[k], As[k], j0, W.h)
+            dev ? _gather_k!(be)(W.B[k], As[k], j0; ndrange=size(W.B[k])) : _blk_h2dc!(be, W.B[k], As[k], j0, W.h, W.stg)
             plan_fft!(W.B[k], 3) * W.B[k]
         end
         if which == :indep
-            dev ? _gather_k!(be)(W.B[1], As[1], j0; ndrange=size(W.B[1])) : _blk_h2d!(be, W.B[1], As[1], j0, W.h)
+            dev ? _gather_k!(be)(W.B[1], As[1], j0; ndrange=size(W.B[1])) : _blk_h2dc!(be, W.B[1], As[1], j0, W.h, W.stg)
             _addmag_k!(be)(W.B[1], W.B[3], j0, dfz, dgz, dfn, dgn, dfn, dgn, n; ndrange=size(W.B[1]))
         elseif which == :legendre
             _combL_k!(be)(W.B[1], W.B[2], Pny, j0, dfn, dgn, n; ndrange=size(W.B[1]))
         else
             _comb_k!(be)(W.B[1], W.B[2], W.B[3], Pny, j0, dfz, dgz, dfn, dgn, dfn, dgn, n; ndrange=size(W.B[1]))
         end
-        which == :legendre || (plan_bfft!(W.B[1], 3) * W.B[1])
+        (which == :legendre || !invx) || (plan_bfft!(W.B[1], 3) * W.B[1])
         KA.synchronize(be)
-        dev ? _scatter_k!(be)(As[1], W.B[1], j0; ndrange=size(W.B[1])) : _blk_d2h!(be, As[1], W.B[1], j0, W.h)
+        dev ? _scatter_k!(be)(As[1], W.B[1], j0; ndrange=size(W.B[1])) : _blk_d2hc!(be, As[1], W.B[1], j0, W.h, W.stg)
     end
     KA.synchronize(be)
-    foreach(x -> x === nothing || _free(x), W.B)
+    foreach(x -> x === nothing || _free(x), W.B); W.stg === nothing || _free(W.stg)
     return nothing
 end
 # pass 3: x-slabs, inverse FFT over (z, y), times 1/n^3
@@ -237,7 +251,7 @@ function _pass3!(be, A0, n, sx, dev, out)
         s = min(sx, n - x0)
         s != size(B.S, 3) && (B = mk(s); pb = plan_brfft(B.S, n, (1, 2)))
         off = nh * n * x0 + 1; len = nh * n * s
-        copyto!(B.S, 1, A0, off, len); KA.synchronize(be)
+        _get!(be, B.S, A0, off, len); KA.synchronize(be)
         mul!(B.Y, pb, B.S)
         _scale_k!(be)(B.Y, nrm; ndrange=length(B.Y))
         KA.synchronize(be)
@@ -261,3 +275,44 @@ function _host_scatter!(A, hb, j0)
         @inbounds for j in 1:b, k in 1:nh; A[k, j0+j, x] = hb[k, j, x]; end
     end
 end
+
+# IC-fast 5: copies between the (Float64) device work arrays and spectra stored in another precision (Float32 noise spectra, approved by T. Abel)
+@kernel function _cvt_k!(D, @Const(S))
+    i = @index(Global, Linear)
+    @inbounds D[i] = S[i]
+end
+@kernel function _cpoff_k!(D, doff::Int, @Const(S), soff::Int)
+    i = @index(Global, Linear)
+    @inbounds D[doff+i] = S[soff+i]
+end
+const _STG = Dict{Any,Any}()          # device staging buffers for host spectra of another precision, by (backend, eltype)
+function _stage(be, ::Type{E}, len) where {E}
+    k = (typeof(be), E); b = get(_STG, k, nothing)
+    (b === nothing || length(b) < len) && (b === nothing || _free(b); b = KA.allocate(be, E, len); _STG[k] = b)
+    return b
+end
+release_staging!() = (foreach(_free, values(_STG)); empty!(_STG); nothing)
+"A[off : off+len-1] = S[1:len] (S a device work array; A device or host storage, any complex precision)"
+function _put!(be, A, off, S, len)
+    if eltype(A) == eltype(S) || be isa KA.CPU
+        copyto!(A, off, S, 1, len)
+    elseif !(A isa Array)
+        _cpoff_k!(be)(A, off - 1, S, 0; ndrange=len)
+    else
+        st = _stage(be, eltype(A), len); _cvt_k!(be)(st, S; ndrange=len); KA.synchronize(be); copyto!(A, off, st, 1, len)
+    end
+    return A
+end
+"S[1:len] = A[off : off+len-1]"
+function _get!(be, S, A, off, len)
+    if eltype(A) == eltype(S) || be isa KA.CPU
+        copyto!(S, 1, A, off, len)
+    elseif !(A isa Array)
+        _cpoff_k!(be)(S, 0, A, off - 1; ndrange=len)
+    else
+        st = _stage(be, eltype(A), len); copyto!(st, 1, A, off, len); _cvt_k!(be)(S, st; ndrange=len)
+    end
+    return S
+end
+_blk_h2dc!(be, B, A, j0, h, stg) = stg === nothing ? _blk_h2d!(be, B, A, j0, h) : (_blk_h2d!(be, stg, A, j0, h); _cvt_k!(be)(B, stg; ndrange=length(B)); KA.synchronize(be); B)
+_blk_d2hc!(be, A, B, j0, h, stg) = stg === nothing ? _blk_d2h!(be, A, B, j0, h) : (_cvt_k!(be)(stg, B; ndrange=length(B)); KA.synchronize(be); _blk_d2h!(be, A, stg, j0, h))
