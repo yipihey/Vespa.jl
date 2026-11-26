@@ -229,3 +229,39 @@ for BE in BACKENDS
     @test pm.dthresh ≈ pol.dthresh / 1.25 && pm.lmax == pol.lmax && pm.nbuf == pol.nbuf
 end
 end
+
+# refinement-lag guarantee: a regrid refines level l+1 only from the cells flagged on the mesh it started from, so a block it CREATES can already hold flagged cells (cascade lag).
+# `_flag_violations` (the adaptive trigger's check) sees them; repeating the regrid (`_regrid_cascade!`'s loop) closes them within Lcap rounds.  Cells whose child block the zoom-sphere filter drops are
+# legitimately unrefinable: the check excludes them explicitly (exact octant mask) instead of chasing them.
+for BE in BACKENDS
+@testset "regrid cascade lag is detected and closed [$BE]" begin
+    hier = AMRHierarchy(; nbase = (32, 32, 32), B = 8, backend = BE, cap0 = 2, Lcap = 3)
+    init_base_level!(hier)
+    pol = BlockRefinementPolicy(; dthresh = 1.2, nbuf = 2, every = 1, lmax = 3, lfac = 1.0)
+    prof = x -> (1.0 + 4.0 * exp(-sum(d -> (x[d] - 0.4)^2, 1:3) / (2 * 0.04^2)), 0.0, 0.0, 0.0, 1.0)
+    set_ic!(hier, 0, prof); build_level_tables!(hier, 0)
+    regrid!(hier, pol)
+    @test BA._flag_violations(hier, pol, pol, (;)) > 0       # level 1 was just born: its dense cells are not refined to level 2 yet
+    nr = 1
+    while BA._flag_violations(hier, pol, pol, (;)) > 0 && nr < 6
+        nb = sum(length(l.live) for l in hier.levels); regrid!(hier, pol); nr += 1
+        sum(length(l.live) for l in hier.levels) == nb && break
+    end
+    @test BA._flag_violations(hier, pol, pol, (;)) == 0
+    @test nr <= 3 && check_nesting(hier) && !isempty(hier.levels[end].live)
+end
+@testset "flagged cells whose child block the zoom sphere drops are excluded, not violations [$BE]" begin
+    hier = AMRHierarchy(; nbase = (32, 32, 32), B = 8, backend = BE, cap0 = 2, Lcap = 3)
+    init_base_level!(hier)
+    # the pulse sits 0.4 from the zoom centre: level 1 (keep radius 0.6) is allowed, level 2 (keep radius 0.6 - 0.325 = 0.275) is not
+    pol = BlockRefinementPolicy(; dthresh = 1.2, nbuf = 2, every = 1, lmax = 3, lfac = 1.0, zoom_r = 0.6, zoom_lmin = 1, zoom_center = (0.8, 0.4, 0.4))
+    prof = x -> (1.0 + 4.0 * exp(-sum(d -> (x[d] - 0.4)^2, 1:3) / (2 * 0.04^2)), 0.0, 0.0, 0.0, 1.0)
+    set_ic!(hier, 0, prof); build_level_tables!(hier, 0)
+    for _ in 1:4; regrid!(hier, pol); end                      # settled: the regrid cannot refine the remaining flagged cells
+    polnz = BlockRefinementPolicy(; dthresh = 1.2, nbuf = 2, every = 1, lmax = 3, lfac = 1.0)      # same criteria, zoom filter off
+    @test !isempty(hier.levels[2].live)
+    @test BA._flag_violations(hier, polnz, pol, (;)) > 0       # without the exact octant mask the criterion flags (uncovered) leaf cells whose child block is dropped ...
+    @test BA._flag_violations(hier, pol, pol, (;)) == 0        # ... with it they are excluded explicitly: legitimately unrefinable, not lag
+    @test all(==(0x00), Array(BA._zoom_octant_mask(hier, pol, 1))[9, :])
+end
+end

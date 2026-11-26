@@ -444,11 +444,11 @@ const limstep = Ref(-1); const tdiag = zeros(4); const tsec = zeros(6)     # tse
 DIAGX = parse(Int, get(ENV, "GAS_DIAGX", "4")); ndiagp = Ref(0)
 LIMNH = parse(Float64, get(ENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(ENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(ENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(ENV, "GAS_PROBEN", "5"))
 NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
-function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
+function fail_save(err); (@isdefined(snap_flush)) && snap_flush(); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
 SNAPNH = [parse(Float64, s) for s in split(get(ENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH)); RS !== nothing && length(RS.snapdone) == length(SNAPNH) && (snapdone .= RS.snapdone)
 CKPT_MIN = parse(Float64, get(ENV, "GAS_CKPT_MIN", "0")); SNAPR = parse(Float64, get(ENV, "GAS_SNAPR", "0.01")); tlastck = Ref(time()); CKPT_STEP = parse(Int, get(ENV, "GAS_CKPT_STEP", "-1"))
-function write_snapshot(tag)
+function write_snapshot_ref(tag; fn_override = nothing)
     # compact per-level dump: all LEAF cells within SNAPR (box units) of the densest cell: cell centre (box), dx (box), n_H, T, x_H2, x_HD, v (code, peculiar+stream), + DM particles + core_state
     z = 1 / a - 1; u = BA.gas_units(gc, a); nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; best = (ρ = 0.0, c = (0.5, 0.5, 0.5)); bestout = (ρ = 0.0, c = (0.5, 0.5, 0.5))
     cells = Any[]
@@ -487,8 +487,82 @@ function write_snapshot(tag)
     P = hz.parts; stc = core_state(hz); up = BA._upos(hz)
     d = (; tag, step, a, z, nHm, nHmax = nHm * best.ρ, cpeak = best.c, rhomax = best.ρ, contam = (; nH = nHm * bestout.ρ, c = bestout.c), region = jreg[], fb, fc, L, N, RL, Omega_m = Ωm, h = hlittle, vbc_kms = Tuple(SPEC.vbc), vbc_now = norm(BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))), core = stc, cells,
           px = Float32.(up[1]), py = Float32.(up[2]), pz = Float32.(up[3]), cx0 = Float64.(up[1][1:1]), V = Float32.(Vp), gas_units = (v = u.v,), SNAPR)
-    fn = joinpath(out, "snap_$(tag).jls"); Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
+    fn = fn_override === nothing ? joinpath(out, "snap_$(tag).jls") : fn_override; Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
     say(@sprintf("SNAPSHOT %s written %s: %d levels, %d leaf cells, %.1f MB", tag, fn, length(cells), sum(length(c.X) for c in cells; init = 0), filesize(fn) / 1e6))
+end
+# ---- device-compacted snapshot + background file write (GAS_SNAPOLD=1: the old host loops; GAS_SNAPCHECK=1: write both, compare the files byte for byte) ----
+# Same cells in the same order and the same host formulas on the selected cells => the file is byte-identical to write_snapshot_ref's.  Pass 1 (densest cell inside / outside the target region) is a
+# device first-maximum per level (BA.leaf_cell_densest); pass 2 selects the leaf cells in the SNAPR box on the device (BA.leaf_cells_in_box, widened bound) and gathers only those; the exact host
+# box test + per-cell arithmetic run on the gathered cells.  The data tuple is self-contained (copies), so Serialization runs on a background task while the run continues.
+const SNAP_TASKS = Task[]
+function snap_flush(); for t in SNAP_TASKS; try; wait(t); catch err; say("SNAPSHOT writer failed: ", sprint(showerror, err)); end; end; empty!(SNAP_TASKS); nothing; end
+function _gather(f, idx_d); length(idx_d) == 0 ? eltype(f)[] : Array(vec(f)[idx_d]); end
+# per-cell host arithmetic of the snapshot, threaded (cells independent => the same values as the sequential loop; the formulas are the old loop's)
+function _snap_cells_k!(R, Tv, H2, HD, V1, V2, V3, keep, slot, Dv, S1v, S2v, S3v, Gev, s1, s2, s3, Dsc, Gsc, Ssc, fhh, fbb, uv, gc)
+    Threads.@threads :static for n in eachindex(keep)
+        @inbounds begin
+            q = keep[n]; sl = slot[q]; ds = Float64(Dsc[sl]); gs_ = Float64(Gsc[sl]); ss_ = Float64(Ssc[sl]); ρ = Float64(Dv[q]) * ds
+            e = Float64(Gev[q]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[q]) / fhh
+            R[n] = Float32(ρ / fbb); Tv[n] = Float32(BA.gas_T_of_e(gc, e * uv^2, xe))
+            H2[n] = Float32(CK.decode_log2sp(Float64, s2[q])); HD[n] = Float32(CK.decode_log2sp(Float64, s3[q]))
+            V1[n] = Float32(S1v[q] / Dv[q] * ss_ / ds); V2[n] = Float32(S2v[q] / Dv[q] * ss_ / ds); V3[n] = Float32(S3v[q] / Dv[q] * ss_ / ds)
+        end
+    end
+end
+function write_snapshot(tag)
+    get(ENV, "GAS_SNAPOLD", "0") == "1" && return write_snapshot_ref(tag)
+    t0 = time(); z = 1 / a - 1; u = BA.gas_units(gc, a); nHm = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 + z)^3; best = (ρ = 0.0, c = (0.5, 0.5, 0.5)); bestout = (ρ = 0.0, c = (0.5, 0.5, 0.5))
+    cs, r2s = _intgt_params()
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l+1]; isempty(lev.live) && continue
+        gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); Dsc = Array(lev.Dsc); hl = 2.0^(-l)
+        for ins in (true, false)
+            r = BA.leaf_cell_densest(hier, l, N, cs, r2s, ins); r === nothing && continue
+            ρ = r.rho; ρ / fb > (ins ? best.ρ : bestout.ρ) || continue
+            b0 = 3 * (r.slot - 1)
+            c = ((gi0[b0+1] + gfr[b0+1] + (r.i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (r.j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (r.k + 0.5) * hl) / N)
+            ins ? (best = (ρ = ρ / fb, c = c)) : (bestout = (ρ = ρ / fb, c = c))
+        end
+    end
+    say(@sprintf("SNAPSHOT %s: densest cell IN tier-0 region at (%.8f %.8f %.8f) rho/mean %.4e; densest OUTSIDE: (%.5f %.5f %.5f) rho/mean %.3e", tag, best.c..., best.ρ, bestout.c..., bestout.ρ))
+    t1 = time(); c0 = best.c; cells = Any[]; tpass1 = t1 - t0
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l+1]; isempty(lev.live) && continue
+        sel = BA.leaf_cells_in_box(hier, l, c0, SNAPR, N); isempty(sel.idx) && continue
+        id = BA.to_device(lev.be, Int32.(sel.idx), Int32)
+        Dv = _gather(lev.D, id); S1v = _gather(lev.S1, id); S2v = _gather(lev.S2, id); S3v = _gather(lev.S3, id); Gev = _gather(lev.Ge, id)
+        s1 = _gather(lev.sp[1], id); s2 = _gather(lev.sp[2], id); s3 = NSP >= 3 ? _gather(lev.sp[3], id) : s2
+        Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
+        keep = Int[]; X = Float64[]; Y = Float64[]; Z = Float64[]
+        for q in eachindex(sel.idx)               # exact host box test (cheap, sequential: same order)
+            sl = sel.slot[q]; i = sel.i[q]; j = sel.j[q]; k = sel.k[q]; b0 = 3 * (sl - 1)
+            xb = gi0[b0+1] + gfr[b0+1]; yb = gi0[b0+2] + gfr[b0+2]; zb = gi0[b0+3] + gfr[b0+3]
+            x = (xb + (i + 0.5) * hl) / N; y = (yb + (j + 0.5) * hl) / N; zc = (zb + (k + 0.5) * hl) / N
+            (abs(x - c0[1]) > SNAPR || abs(y - c0[2]) > SNAPR || abs(zc - c0[3]) > SNAPR) && continue
+            push!(keep, q); push!(X, x); push!(Y, y); push!(Z, zc)
+        end
+        nk = length(keep); R = Vector{Float32}(undef, nk); Tv = similar(R); H2 = similar(R); HD = similar(R); V1 = similar(R); V2 = similar(R); V3 = similar(R)
+        _snap_cells_k!(R, Tv, H2, HD, V1, V2, V3, keep, sel.slot, Dv, S1v, S2v, S3v, Gev, s1, s2, s3, Dsc, Gsc, Ssc, fh, fb, u.v, gc)
+        isempty(X) || push!(cells, (; l, dx, X, Y, Z, rho = R, T = Tv, xH2 = H2, xHD = HD, vx = V1, vy = V2, vz = V3))
+    end
+    P = hz.parts; stc = core_state(hz); up = BA._upos(hz)
+    d = (; tag, step, a, z, nHm, nHmax = nHm * best.ρ, cpeak = best.c, rhomax = best.ρ, contam = (; nH = nHm * bestout.ρ, c = bestout.c), region = jreg[], fb, fc, L, N, RL, Omega_m = Ωm, h = hlittle, vbc_kms = Tuple(SPEC.vbc), vbc_now = norm(BA.gas_kms(gc, a, BA.gas_code_velocity(gc, a, vbc_fun(a)))), core = stc, cells,
+          px = Float32.(up[1]), py = Float32.(up[2]), pz = Float32.(up[3]), cx0 = Float64.(up[1][1:1]), V = Float32.(Vp), gas_units = (v = u.v,), SNAPR)
+    fn = joinpath(out, "snap_$(tag).jls"); tgather = time() - t0
+    check = get(ENV, "GAS_SNAPCHECK", "0") == "1"
+    ncell = sum(length(c.X) for c in cells; init = 0); nlev = length(cells)
+    function writer()
+        tw = time(); Serialization.serialize(fn * ".tmp", d); mv(fn * ".tmp", fn; force = true)
+        say(@sprintf("SNAPSHOT %s written %s: %d levels, %d leaf cells, %.1f MB (gather %.2f s on the critical path [pass 1 %.2f s], write %.1f s in background)", tag, fn, nlev, ncell, filesize(fn) / 1e6, tgather, tpass1, time() - tw))
+    end
+    if check
+        writer(); fr = joinpath(out, "snapref_$(tag).jls"); tref = @elapsed write_snapshot_ref(tag; fn_override = fr)
+        same = success(`cmp -s $fn $fr`)
+        say(@sprintf("SNAPCHECK %s: old writer %.1f s (all on the critical path) vs new gather %.2f s; ", tag, tref, tgather), "new == old byte for byte: ", same, " (", filesize(fn), " vs ", filesize(fr), " bytes)"); same && rm(fr; force = true)
+    else
+        filter!(!istaskdone, SNAP_TASKS); push!(SNAP_TASKS, Threads.@spawn(writer()))
+    end
+    return nothing
 end
 const SNAP_ZS = parse.(Float64, filter(!isempty, split(get(ENV, "GAS_SNAPZ", ""), ","))); const SNAP_ZDONE = Float64[]
 const CKPT_ZS = parse.(Float64, filter(!isempty, split(get(ENV, "GAS_CKPT_Z", ""), ","))); const CKPT_ZDONE = Float64[]
@@ -585,6 +659,7 @@ catch err
     fail_save(err); rethrow()
 end
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
+snap_flush()
 say("RGSTATS ", rg_report())
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 if TIMERS && length(tl) > 1

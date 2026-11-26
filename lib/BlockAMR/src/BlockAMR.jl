@@ -78,6 +78,7 @@ export save_checkpoint, load_checkpoint
 # opt-in hybrid zoom (ADR-0008 P3)
 export zoom_spec, isolated_topgrid, isolated_solve!, IsolatedTopgrid, ExternalField, ZoomHole, ShellData, ZoomSpec, HybridZoom
 export add_external_potential!, set_external_coefficients!, add_hole_potential!, add_hole_density!, deposit_shell!, deposit_shell_mom!, shell_pos_weights, deposit_topgrid!
+export leaf_cells_in_box, leaf_cell_densest
 export set_tiers!, clear_tiers!, get_tiers, tier_contamination, tier_refined_overlap, set_lattice_hole!, clear_lattice_hole!, set_tier_refinement!, tier_regrid!, ext_footprint_check, refined_union_radius, tier_refine_violations
 export set_periodic_dipole!, set_dynamic_frame!, dynamic_frame_state, set_baryon_frame!, baryon_frame_state, set_gas_taper!, gather_topgrid_fd4!, hybrid_compute_accel!, hybrid_step!, hybrid_run!, hybrid_positions, hybrid_momenta, hybrid_positions_rel, hybrid_momenta_rel
 export GasCosmo, GasOutside, GasZoom, GasGravity, gas_units, gas_code_velocity, gas_kms, gas_drag_rate, gas_drag_over_H, gas_hubble_s, gas_dadtau,
@@ -209,6 +210,7 @@ include("particle_sort.jl")    # ADR-0009 S2: particles sorted by owner block (M
 include("particle_compact.jl") # ADR-0009 S2: compact particle format (16-bit block offsets + f16 velocities), opt-in
 include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (per-level additive E/S images, gas moments + NGP DM)
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
+include("leaf_select.jl")      # device-side ordered leaf-cell selection (snapshot writers)
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
 include("stream.jl")           # ADR-0009 S3/S4: pinned staging executor (memory mode :stream) + residency policy
 include("stream_model.jl")     # ADR-0009 S6: cost model, predicted-vs-measured line, auto-tuner

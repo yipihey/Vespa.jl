@@ -428,7 +428,8 @@ end
 
 # the lattice hole's particle part: the deposit of the fixed Lagrangian positions (main mass + softened sub-points),
 # exactly `_lattice_hole!`'s `tmp` (its own bad counter: an error, as the reference's at the first evaluation)
-function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
+const _PS_QSHIFT = IdDict{Any,Any}()      # PStream -> the lattice shift (c_b - 1/2 in box units) the cached qdep was built for
+function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
     be = ps.be; N = hz.N
     bad0 = device_zeros(be, Int32, (1,))
     qdep = device_zeros(be, Float32, (N^3,))
@@ -437,7 +438,10 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
     # tier-0 particles per top cell drifts (diag28 §5: unmatched drift = a uniform source offset in the core, grows 8x per level)
     top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(qdep) : nothing
     accg = top64 ? [_top64_begin!(g) for g in rg] : nothing
+    sh = maximum(abs, s) < 1e-12 ? nothing : s
+    shf(v, c) = sh === nothing ? v : Float32.(Float64.(v) .+ sh[c])      # = `_lattice_parts`: shifted in Float64, Float32-rounded
     _ps_pass!(ps, ps.main, [:qx, :qy, :qz, ps.massk], Symbol[]; tag = :ps_lathole) do t, r, k
+        t = sh === nothing ? t : merge(t, Dict{Symbol,Any}(:qx => shf(t[:qx], 1), :qy => shf(t[:qy], 2), :qz => shf(t[:qz], 3)))
         if top64
             _top64_add!(acc64, qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], N, bad0; i0 = first(r))
         else
@@ -453,7 +457,7 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat)
     top64 && for i in eachindex(rg); _top64_finish!(rg[i], accg[i]); end
     for g in rg; qdep .+= g; end
     Int(Array(bad0)[1]) > 0 && error("HybridZoom: lattice-hole positions within 2 cells of the box edge")
-    ps.qdep = qdep
+    ps.qdep = qdep; _PS_QSHIFT[ps] = s
     return qdep
 end
 
@@ -643,7 +647,11 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     latc = get(_LATHOLE, hz, nothing)
     accg = top64 ? [_top64_begin!(g) for g in ps.rhog] : nothing
-    (latc !== nothing && ps.qdep === nothing) && _ps_qdep!(hz, ps, latc)
+    if latc !== nothing
+        # a dynamic (baryon) frame moves the expansion centre to c_b: the ψ = 0 image follows it (as `_lattice_parts`), so the cache is keyed by the shift
+        sq = ntuple(c -> Float64(cb[c] * L) / hz.L - 0.5, 3)
+        (ps.qdep === nothing || get(_PS_QSHIFT, ps, (0.0, 0.0, 0.0)) != sq) && _ps_qdep!(hz, ps, latc, sq)
+    end
     # ── pass A: deferred ops (K2 of the previous step, K1, drift, shift) + Rmax + topgrid / tier / level deposits ──
     L_, S_ = _ps_pend_classes(ps)
     loads = unique(vcat(L_, collect(_PS_X), [ps.massk], (isempty(dlev) && !gmode) ? Symbol[] : [:mass]))

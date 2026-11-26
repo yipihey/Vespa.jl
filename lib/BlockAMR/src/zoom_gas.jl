@@ -896,7 +896,9 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
         update_jeans_region!(gs)
         jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
+        trig !== nothing && trig.verify && get(ENV, "GAS_RGWHERE", "0") == "1" && (empty!(trig.born); for l in 0:length(hier.levels)-1; trig.born[l] = Set{Any}(hier.levels[l + 1].meta[s].origin for s in hier.levels[l + 1].live); end)
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
+        (trig === nothing || get(ENV, "GAS_RGCASCADE", "1") == "0") || _regrid_cascade!(gs, trig, a, jc)       # GAS_RGCASCADE=0: pre-fix behaviour (diagnostic baseline)
         hz.acc_valid = false
         hybrid_compute_accel!(hz, a)
         trig === nothing || _regrid_done!(gs, trig)
@@ -1075,12 +1077,13 @@ end
 # The checks are device reductions (flag kernel + coverage mask), nothing but one count per level goes to the host.
 mutable struct RegridTrigger
     margin::Float64; build_margin::Float64; growth::Float64; maxint::Int; verify::Bool
+    born::Dict{Int,Set{Any}}
     vlog::Vector{Any}
     fullevery::Int; since_full::Int; streak::Int; go::Bool
     last::Int; dref::Vector{Float64}
     nchk::Int; nreg::Int; reasons::Dict{Symbol,Int}; tchk::Float64; nviol_skipped::Int
 end
-RegridTrigger(; margin = 0.05, build_margin = 0.25, growth = 1.5, maxint = 16, verify = false, fullevery = 1, backoff = true) = RegridTrigger(margin, build_margin, growth, maxint, verify, Any[], fullevery, 0, backoff ? 0 : -(10^9), false, -1, Float64[], 0, 0, Dict{Symbol,Int}(), 0.0, 0)
+RegridTrigger(; margin = 0.05, build_margin = 0.25, growth = 1.5, maxint = 16, verify = false, fullevery = 1, backoff = true) = RegridTrigger(margin, build_margin, growth, maxint, verify, Dict{Int,Set{Any}}(), Any[], fullevery, 0, backoff ? 0 : -(10^9), false, -1, Float64[], 0, 0, Dict{Symbol,Int}(), 0.0, 0)
 const _RGTRIG = IdDict{Any,RegridTrigger}()
 set_adaptive_regrid!(gs; kw...) = (_RGTRIG[gs] = RegridTrigger(; kw...))
 clear_adaptive_regrid!(gs) = delete!(_RGTRIG, gs)
@@ -1092,32 +1095,51 @@ function _scaled_policy(pol::BlockRefinementPolicy, m::Real)
     return BlockRefinementPolicy(; kw...)
 end
 
-"device UInt8 per slot of level l: 1 if a child tile of this block can survive the regrid's zoom-sphere filters (conservative: block centre within the child-level keep radius + the block's half diagonal)"
-function _zoom_slot_mask(hier::AMRHierarchy, pol::BlockRefinementPolicy, l::Int)
-    lev = hier.levels[l + 1]; lc = l + 1
-    (pol.zoom_r > 0 && lc >= pol.zoom_lmin) || (pol.zoom_r2 > 0 && lc >= pol.zoom_lmin2) || return device_ones(lev.be, UInt8, (lev.cap,))
+"""
+Exact refinability of each (octant, slot) of level l: device UInt8 (9 x cap; row 9 = 0 = non-interior cell).  A flagged cell of octant o of block s can only be refined if the regrid keeps the child block
+that holds it: its centre inside the depth-shrunk zoom spheres of child level l+1 (the very filter of `regrid!`, same arithmetic), and the new-level rate limit (`newlev_delay`) is not closed.  Cells whose child
+block is dropped by these filters are LEGITIMATELY unrefinable: the check excludes them explicitly (they are not lag).  (The cap `Lcap`/`lmax` is excluded by the level loop; the Jeans region by the flags.)
+"""
+function _zoom_octant_mask(hier::AMRHierarchy, pol::BlockRefinementPolicy, l::Int)
+    lev = hier.levels[l + 1]; lc = l + 1; B = hier.B; Bh = B ÷ 2
+    h = zeros(UInt8, 9, lev.cap)
+    Pc = level_period(hier.nbase, lc)
     function reff(zr, zl)
         mg = 0.0
-        for k in (zl + 1):lc; mg += sqrt(3.0) * (hier.B + hier.ng + pol.nbuf) / (hier.nbase[1] * 2.0^(k - 1)); end
+        for k in (zl + 1):lc; mg += sqrt(3.0) * (B + hier.ng + pol.nbuf) / (hier.nbase[1] * 2.0^(k - 1)); end
         max(zr - mg, 0.0)
     end
-    r1 = (pol.zoom_r > 0 && lc >= pol.zoom_lmin) ? reff(pol.zoom_r, pol.zoom_lmin) : Inf
-    r2 = (pol.zoom_r2 > 0 && lc >= pol.zoom_lmin2) ? reff(pol.zoom_r2, pol.zoom_lmin2) : Inf
-    half = sqrt(3.0) * (hier.B / 2) / (hier.nbase[1] * 2.0^l)
-    h = zeros(UInt8, lev.cap); P = ntuple(d -> hier.nbase[d] * 2^l, 3)
+    s1 = (pol.zoom_r > 0 && lc >= pol.zoom_lmin) ? reff(pol.zoom_r, pol.zoom_lmin)^2 : Inf
+    s2 = (pol.zoom_r2 > 0 && lc >= pol.zoom_lmin2) ? reff(pol.zoom_r2, pol.zoom_lmin2)^2 : Inf
+    newlev = lc + 1 > length(hier.levels) || isempty(hier.levels[lc + 1].live)
+    delayed = pol.newlev_delay > 0 && newlev && Int(hier.nstep[1]) - get(_LEV_BORN, l, typemin(Int) ÷ 2) < pol.newlev_delay
     for s in lev.live
-        o = lev.meta[s].origin; d2 = 0.0
-        for d in 1:3
-            δ = abs((Float64(o[d]) + lev.B / 2) / P[d] - pol.zoom_center[d]); δ = min(δ, 1 - δ); d2 += δ * δ
+        delayed && continue
+        for o in 0:7
+            off = ntuple(d -> Int16(((o >> (d - 1)) & 1) * Bh), 3)
+            org = child_origin(lev.meta[s].origin, off, Pc); d2 = 0.0
+            for d in 1:3
+                x = (Float64(org[d]) + B / 2) / Float64(Pc[d]); δ = abs(x - pol.zoom_center[d]); δ = min(δ, 1.0 - δ); d2 += δ * δ
+            end
+            h[o + 1, s] = (d2 <= s1 && d2 <= s2) ? 0x01 : 0x00
         end
-        d = sqrt(d2)
-        h[s] = (d <= r1 + half && d <= r2 + half) ? 0x01 : 0x00
     end
     return to_device(lev.be, h, UInt8)
 end
+const _OCTPAT = IdDict{Any,Any}()
+"device Int32 per local cell: octant 1..8 of an interior cell, 9 for ghost cells"
+function _octant_pattern(lev)
+    get!(_OCTPAT, (lev.be, lev.B, lev.ng, lev.stride)) do
+        B = lev.B; ng = lev.ng; nd = lev.nd; Bh = B ÷ 2; v = fill(Int32(9), lev.stride)
+        for k in 0:B-1, j in 0:B-1, i in 0:B-1
+            v[((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1] = Int32(1 + (i >= Bh) + 2 * (j >= Bh) + 4 * (k >= Bh))
+        end
+        to_device(lev.be, v, Int32)
+    end
+end
 
 "number of flagged leaf cells (margin-tightened criteria) over the refinable levels; `nothing` if the hierarchy has streamed levels / a particle stream (caller regrids)"
-function _criterion_violations(gs, margin::Real, a::Real)
+function _criterion_violations(gs, margin::Real, a::Real; report = nothing)
     hz = gs.hz; hier = gs.hier; pol0 = hz.policy
     get(_PSTREAM, hz, nothing) === nothing || return nothing
     any(l -> _isstreamed(l), hier.levels) && return nothing
@@ -1132,15 +1154,22 @@ function _criterion_violations(gs, margin::Real, a::Real)
         ix = hz.fine_idx; pt = hz.parts
         kw = merge(kw, (parts = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix]), mass_code = hz.mass[ix]))
     end
+    return _flag_violations(hier, pol0, pol, kw; report)
+end
+
+"flagged LEAF cells (criterion flags of `pol`, refinable child block, not covered by a finer level) on the levels `regrid!` refines from; the core of `_criterion_violations`, usable on a bare hierarchy"
+function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::BlockRefinementPolicy, kw; report = nothing)
     ltop = min(min(pol.lmax, hier.Lcap) - 1, length(hier.levels) - 1)
     nv = 0
     for l in 0:ltop
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
         F, cnt = _criterion_flags(hier, l, pol; kw...)
         sum(cnt) == 0 && continue
-        cm = _cov_mask!(hier, l); sm = _zoom_slot_mask(hier, pol0, l)
+        cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
         Fm = reshape(F, lev.stride, :); Cm = reshape(cm, lev.stride, :)
-        nv += Int(count((Fm .!= 0x00) .& (Cm .== 0x00) .& (reshape(sm, 1, :) .!= 0x00)))
+        V = (Fm .!= 0x00) .& (Cm .== 0x00) .& (om[_octant_pattern(lev), :] .!= 0x00)
+        nv += Int(count(V))
+        report === nothing || !any(V) || report(l, Array(V), pol0)
     end
     return nv
 end
@@ -1188,13 +1217,66 @@ function _regrid_due!(gs, trig::RegridTrigger, a)
     trig.reasons[reason] = get(trig.reasons, reason, 0) + 1
     return reason !== :none
 end
+"""
+Cascade closure.  One regrid refines a level only below the cells flagged on the mesh it STARTED from: a block it creates at level l+1 cannot be flagged (-> level l+2 children) before it exists, so the
+criteria can lag one level per regrid there (measured: 1-6 flagged cells in the freshly born L5 blocks, 5 of 50 early steps, zoom spheres NOT involved).  After every regrid the trigger's own check (margin) is
+repeated and the regrid re-run (build margin, new blocks inherit their data from the parent as in any regrid) until it passes: at most `Lcap` rounds (each round can only add one level), stops early when a round
+changes no block (then the remaining flagged cells are legitimately unrefinable: child block outside the zoom spheres / new-level rate limit, which `_criterion_violations` already excludes exactly).
+"""
+function _regrid_cascade!(gs, trig::RegridTrigger, a, jc)
+    hz = gs.hz; hier = gs.hier
+    for it in 1:max(hier.Lcap, 1)
+        nv = _criterion_violations(gs, trig.margin, a)
+        (nv === nothing || nv == 0) && return it - 1
+        nb0 = [length(l.live) for l in hier.levels]; sig0 = [hash(sort!(Origin[l.meta[s].origin for s in l.live])) for l in hier.levels]
+        _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig.go, margin = trig.build_margin)
+        nb1 = [length(l.live) for l in hier.levels]; sig1 = [hash(sort!(Origin[l.meta[s].origin for s in l.live])) for l in hier.levels]
+        trig.reasons[:cascade] = get(trig.reasons, :cascade, 0) + 1
+        nb0 == nb1 && sig0 == sig1 && (trig.reasons[:cascade_stuck] = get(trig.reasons, :cascade_stuck, 0) + 1; return it)
+    end
+    return hier.Lcap
+end
 function _regrid_done!(gs, trig::RegridTrigger)
     trig.last = gs.hz.nstep; trig.nreg += 1; trig.dref = _level_rhomax(gs.hier)
+end
+"""
+Where are the residual flagged leaf cells?  (GAS_RGWHERE diagnostic.)  One line per violating cell (up to 12 per level): global cell, distance to the zoom centre vs the regrid's depth-shrunk keep
+radius for the child level (sphere 1 / 2), and `born` = the cell's block did not exist before this step's regrid (its flag could only be evaluated once the regrid created it: cascade lag).
+"""
+function _violation_where(gs, l::Int, V, pol, born)
+    hier = gs.hier; lev = hier.levels[l + 1]; lc = l + 1; B = hier.B; ng = lev.ng; nd = lev.nd
+    function reff(zr, zl)
+        mg = 0.0
+        for k in (zl + 1):lc; mg += sqrt(3.0) * (B + hier.ng + pol.nbuf) / (hier.nbase[1] * 2.0^(k - 1)); end
+        max(zr - mg, 0.0)
+    end
+    r1 = (pol.zoom_r > 0 && lc >= pol.zoom_lmin) ? reff(pol.zoom_r, pol.zoom_lmin) : Inf
+    r2 = (pol.zoom_r2 > 0 && lc >= pol.zoom_lmin2) ? reff(pol.zoom_r2, pol.zoom_lmin2) : Inf
+    Pc = ntuple(d -> hier.nbase[d] * 2^lc, 3); P = ntuple(d -> hier.nbase[d] * 2^l, 3)
+    n = 0
+    for ci in findall(V)
+        n += 1; n > 12 && break
+        li, slot = Tuple(ci); r = li - 1; i = r % nd; j = (r ÷ nd) % nd; k = r ÷ (nd * nd)
+        o = lev.meta[slot].origin
+        g = (Int(o[1]) + i - ng, Int(o[2]) + j - ng, Int(o[3]) + k - ng)                      # global level-l cell
+        # child block (level lc, B cells) that must hold the cell's refinement
+        co = ntuple(d -> fld(2 * g[d], B) * B, 3)
+        d2 = 0.0
+        for d in 1:3; x = (co[d] + B / 2) / Pc[d]; δ = abs(x - pol.zoom_center[d]); δ = min(δ, 1 - δ); d2 += δ * δ; end
+        dd = sqrt(d2)
+        xc = ntuple(d -> (g[d] + 0.5) / P[d], 3)
+        println("   RGWHERE L", l, " cell ", g, " x=", round.(xc; digits = 5), " childblk-centre d=", round(dd; sigdigits = 4), " keep r1=", round(r1; sigdigits = 4), " r2=", round(r2; sigdigits = 4),
+                " in1=", dd <= r1, " in2=", dd <= r2, " born=", !(o in get(born, l, Set{Any}())), " Lcap=", hier.Lcap, " lmax=", pol.lmax)
+    end
 end
 "verification (GAS verify mode): strict (margin 0) violation count on the mesh the step starts with; must be 0"
 function _regrid_verify!(gs, trig::RegridTrigger, a)
     nv = _criterion_violations(gs, 0.0, a)
     nv === nothing && return nothing
+    if nv > 0 && get(ENV, "GAS_RGWHERE", "0") == "1"
+        println("   RGWHERE step ", gs.hz.nstep, ": ", nv, " flagged leaf cells; regrid this step: ", trig.last == gs.hz.nstep)
+        _criterion_violations(gs, 0.0, a; report = (l, V, pol) -> _violation_where(gs, l, V, pol, trig.born))
+    end
     push!(trig.vlog, (gs.hz.nstep, :post, nv))
     nv > 0 && (trig.nviol_skipped += 1)
     trig.reasons[nv > 0 ? :verify_violation : :verify_ok] = get(trig.reasons, nv > 0 ? :verify_violation : :verify_ok, 0) + 1
