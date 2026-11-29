@@ -221,6 +221,7 @@ include("particle_lean.jl")    # l29-run: lean streamed store (virtual mass clas
 include("particle_bins.jl")    # ADR-0009 S9: hierarchical (block) particle time steps
 include("levelstep_census.jl") # ADR-0009 S10: per-level time-step census (measurement)
 include("particle_stream_grid.jl") # ADR-0009 S8: streamed particles + streamed grid levels (host bucket sort, chunk ranges, overflow)
+include("memaudit.jl")         # opt-in device-memory inventory of a live object graph
 
 # (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)
 __init__() = (_overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1";

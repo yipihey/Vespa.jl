@@ -477,7 +477,7 @@ const limstep = Ref(-1); const tdiag = zeros(4); const tsec = zeros(6)     # tse
 DIAGX = parse(Int, get(ENV, "GAS_DIAGX", "4")); ndiagp = Ref(0)
 LIMNH = parse(Float64, get(ENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(ENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(ENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(ENV, "GAS_PROBEN", "5"))
 NHSTOP = parse(Float64, get(ENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(ENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
-function fail_save(err); (@isdefined(snap_flush)) && snap_flush(); say("FAILED at step $step a=$a: ", sprint(showerror, err)); end
+function fail_save(err); (@isdefined(snap_flush)) && snap_flush(); say("FAILED at step $step a=$a: ", sprint(showerror, err)); get(ENV, "GAS_MEMAUDIT", "0") != "0" && try; let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM(fail) ", l); end; end; let io = IOBuffer(); BA.memaudit_all("hz" => hz, "gs" => gs; io, top = 70, mods = (BA, CK)); for l in split(String(take!(io)), '\n'); isempty(l) || say("   AUDIT(fail) ", l); end; end; catch e2; say("audit failed: ", e2); end; end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
 SNAPNH = [parse(Float64, s) for s in split(get(ENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH)); RS !== nothing && length(RS.snapdone) == length(SNAPNH) && (snapdone .= RS.snapdone)
 CKPT_MIN = parse(Float64, get(ENV, "GAS_CKPT_MIN", "0")); SNAPR = parse(Float64, get(ENV, "GAS_SNAPR", "0.01")); tlastck = Ref(time()); CKPT_STEP = parse(Int, get(ENV, "GAS_CKPT_STEP", "-1"))
@@ -660,6 +660,11 @@ try
                 say("   SUBSTEPS per level since last print (L0..): ", join(d[1:min(length(d), Lf + 1)], ","))
             end
             GBE === :cuda && say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+            if get(ENV, "GAS_MEMAUDIT", "0") != "0" && step % parse(Int, ENV["GAS_MEMAUDIT"]) == 0       # device-memory inventory of the whole object graph (memaudit.jl) + the CUDA pool
+                let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end
+                let io = IOBuffer(); BA.memaudit_all("hz" => hz, "gs" => gs; io, top = 70, mods = (BA, CK)); for l in split(String(take!(io)), '\n'); isempty(l) || say("   AUDIT ", l); end; end
+                GBE === :cuda && (CUDA.reclaim(); say(@sprintf("   AUDIT after reclaim: pool in use %.2f GiB, total used %.2f GiB", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30)))
+            end
             if get(ENV, "GAS_MEMREP", "0") == "1" && step % 40 == 0
                 let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end
             end
