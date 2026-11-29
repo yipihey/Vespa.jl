@@ -333,6 +333,17 @@ end
 # A parent that has stepped holds the NEW state in R (O = dead RK stage).  The child ghost prolongation reads (1-θ)·R + θ·O of the parent,
 # so after the parent's step we put the OLD state (stashed before the hydro stage) in R and the new state in O, run the children, and swap back.
 const PFCACHE = Dict{Any,Any}()      # per-level scratch of the parent-first scheme (kept out of lev.tabs: pool.jl walks those)
+"""
+    free_pf_cache!()
+
+Free the parent-first scratch (start-of-step stash of every level with children, φ ring).  It is rewritten at every use and dead between root steps, so a
+regrid or a memory-hungry diagnostic may drop it (the stash is ~20 % of the gas pools: 6-9 GiB at 60 k blocks).  Never call inside a level step.
+"""
+function free_pf_cache!()
+    for st in values(PFCACHE); _pf_free!(st); end
+    empty!(PFCACHE)
+    return nothing
+end
 function _pf_stash!(lev::Level)
     eltype(lev.D) === Float32 || error("parent-first level steps need Float32 gas pools (per-block scales would differ between the old and new state)")
     st = get!(PFCACHE, (objectid(lev), :stash)) do

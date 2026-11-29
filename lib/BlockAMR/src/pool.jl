@@ -21,8 +21,8 @@ _slot_stride(nd::Int) = ((nd^3 + 63) ÷ 64) * 64
 # live count after a regrid compaction.  Requires the RK2 scheme with parent-first level steps (checked at the step).
 const SLIM_POOLS = Ref(get(ENV, "BAM_SLIM", "0") == "1")
 slim_pools!(on::Bool = true) = (SLIM_POOLS[] = on)
-"Bit mask of the slim features (debugging switch `BAM_SLIM_PARTS`): 1 shared O twins, 2 pool trimming after regrid, 4 shared tier-shift scratch, 8 shared chemistry scratch."
-const SLIM_PARTS = Ref(15)
+"Bit mask of the slim features (debugging switch `BAM_SLIM_PARTS`): 1 shared O twins, 2 pool trimming after regrid, 4 shared tier-shift scratch, 8 shared chemistry scratch, 16 regrid memory gentleness (pre-sized level creation, parent-first stash freed at regrid, level-by-level cascade)."
+const SLIM_PARTS = Ref(31)
 _slim_on(bit::Int) = SLIM_POOLS[] && (SLIM_PARTS[] & bit) != 0
 mutable struct SharedO; gas::Vector{Any}; sp::Vector{Any}; levs::Vector{WeakRef}; end
 const _SHARED_O = Dict{Any,SharedO}()
@@ -197,12 +197,20 @@ end
 function _slim_ensure!(so::SharedO, lev::Level, n::Int)
     length(so.gas[1]) >= n && return nothing
     be = lev.be; T = eltype(so.gas[1]); nn = max(n, cld(21 * length(so.gas[1]), 20))
-    old = (so.gas..., so.sp...)
-    so.gas = Any[device_zeros(be, T, (nn,)) for _ in 1:6]
-    so.sp  = Any[device_zeros(be, UInt16, (nn,)) for _ in 1:length(so.sp)]
+    # the O twins are dead scratch (zero-filled on growth, never copied): replace them ONE ARRAY AT A TIME and
+    # free each old array before allocating the next, so the grow costs one extra array (≈ 0.4 GiB at 46 k blocks)
+    # instead of a full second set of 9 (3.5 GiB), the transient that tipped the cap-19 regrid into OOM.  The levels
+    # are re-pointed afterwards; nothing reads the set in between.
+    for i in eachindex(so.gas)
+        old = so.gas[i]; so.gas[i] = nothing; finalize(old)
+        so.gas[i] = device_zeros(be, T, (nn,))
+    end
+    for i in eachindex(so.sp)
+        old = so.sp[i]; so.sp[i] = nothing; finalize(old)
+        so.sp[i] = device_zeros(be, UInt16, (nn,))
+    end
     filter!(w -> w.value !== nothing, so.levs)
     for w in so.levs; _slim_point!(w.value, so); end
-    for a in old; finalize(a); end
     return nothing
 end
 "Current element count of the shared O set of backend `be` (0 if none)."

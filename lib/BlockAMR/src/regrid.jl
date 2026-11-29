@@ -119,6 +119,15 @@ Base.@kwdef struct BlockRefinementPolicy
     newlev_delay :: Int = 0
 end
 
+# Gas-density term of the criterion on a level where the DM term is NOT evaluated.  In DM-REPLACE mode (dm_criterion, dm_thresh = 0) the gas term is
+# off by construction (`gthr = Inf` on every level l ≤ particle_lmax).  Deeper than `particle_lmax` (L18 and beyond at nbase = 112, B = 8) the DM term
+# cannot be evaluated and the branch fell through to the GAS-ONLY threshold `dthresh·lfac^l`, where `dthresh` is the DM threshold in tier-0 particle
+# masses per cell (7.8e-4 x mean density here): EVERY gas cell was flagged, so a level-19 cap turned all of L18 (and, through the nesting margin,
+# one more ring per cascade round) into L19: 45.7 k transient blocks against the ~6 k the Jeans criterion needs, the cap-19 OOM of collapse_convergence.md §7.
+# Keep the gas term off there too (Jeans / floor terms are unaffected).  BAM_DEEP_GAS_TERM=1 restores the old behaviour.
+const DEEP_GAS_TERM = Ref(get(ENV, "BAM_DEEP_GAS_TERM", "0") == "1")
+_gas_density_thr(pol, l, dparts) = (!DEEP_GAS_TERM[] && pol.dm_criterion && dparts !== nothing && pol.dm_thresh == 0) ? Inf32 : Float32(pol.dthresh * pol.lfac^l)
+
 @kernel function _flag_k!(flags, count, @Const(D), @Const(dm), @Const(live_d), @Const(Dsc),
                           @Const(Ge), @Const(Gsc), thresh::Float32, gthresh::Float32,
                           dmmul::Float32, gmul::Float32,
@@ -299,7 +308,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     else
         dmarr = lev.D; dmmul = 0.0f0                                 # gas-only (dummy)
         thr = Inf32
-        gthr = Float32(pol.dthresh * pol.lfac^l)
+        gthr = _gas_density_thr(pol, l, dparts)
     end
     # Jeans: enabled only for a gas run (Ge allocated) with a positive coefficient
     # and cell target.  jdx2 = (N_J·dx_l)²; the a-dependent physics is in jeans_coef.
@@ -437,6 +446,9 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false)
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
+    if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a regrid
+        free_pf_cache!()
+    end
     SLIM_POOLS[] && device_reclaim!(hier.be)   # slim pools: start the cascade with every dead array finalized and the cache returned
     # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
     stold = Dict{Int,Any}()
@@ -569,6 +581,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                 end
             end
         end
+        _n_oct = length(want)
         if haskey(T, lc)                   # projection boxes → parent lattice tiles
             g = R + nbuf                   # painted boxes were dilated by nbuf too
             Pp = level_period(hier.nbase, lc - 1)
@@ -585,6 +598,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                 end
             end
         end
+        _n_T = length(want)
         if pol.zoom_r > 0 && lc >= pol.zoom_lmin
             # drop wants outside the zoom sphere; their descendants drop
             # automatically next level (parent vanished → byorigin miss).
@@ -672,6 +686,8 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             born = get(_LEV_BORN, lc - 1, typemin(Int) ÷ 2)
             Int(hier.nstep[1]) - born < pol.newlev_delay && empty!(want)
         end
+        _rgstat !== nothing && (_n_oct > 0 || length(want) > 0) && println("RGWANT L", lc, " nlive_before ", (lc + 1 <= length(hier.levels) ? length(hier.levels[lc + 1].live) : 0), " want_oct ", _n_oct, " want_after_T ", _n_T, " want_final ", length(want),
+            " flagged_cells_parent ", (haskey(cnt, lc - 1) ? sum(cnt[lc - 1]) : 0))
         nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only)
         changed[lc + 1] = nch_ > 0; _rgstat !== nothing && (_rgstat[lc] = (nch_, length(hier.levels[lc + 1].live)))
         if !isempty(hier.levels[lc + 1].live)
@@ -906,6 +922,11 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
     if nremoved > 0
         filter!(s -> isalive(lev.meta[s]), lev.live)   # one O(nlive) pass drops the freed slots
         nchg += nremoved
+    end
+    if _slim_on(16) && !pl                    # pre-size: ONE exact pool allocation for all new blocks instead of ~log_1.25 incremental grows
+        nnew = count(org -> !haskey(lev.byorigin, org), keys(want))
+        need = length(lev.live) + max(nnew, length(lev.freelist))
+        need > lev.cap && reserve!(lev, need)
     end
     news = Int32[]
     for (org, (p, off)) in want

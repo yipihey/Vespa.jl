@@ -317,7 +317,12 @@ function leaf_sums(lev, cmd, Dsc, vol)
     Dm = reshape(lev.D, lev.stride, :); cmr = reshape(cmd, lev.stride, :)
     leaf = pat .& (cmr .== 0x00)
     ns = Array(vec(sum(leaf; dims = 1, init = 0)))
-    sm = Array(vec(sum(ifelse.(leaf, Float64.(Dm), 0.0); dims = 1)))
+    # chunked over blocks: the full-pool Float64 temporary (8 B x stride x cap = 0.5-2 GiB on the finest levels) OOMed the J64 / cap-19 runs at the diagnostic steps
+    sm = zeros(size(Dm, 2)); CH = 2048
+    for c0 in 1:CH:size(Dm, 2)
+        c1 = min(c0 + CH - 1, size(Dm, 2))
+        sm[c0:c1] .= Array(vec(sum(ifelse.(view(leaf, :, c0:c1), Float64.(view(Dm, :, c0:c1)), 0.0); dims = 1)))
+    end
     dsc = Array(Dsc)
     nleaf = 0; mass = 0.0
     for s in live; nleaf += Int(ns[Int(s)]); mass += sm[Int(s)] * Float64(dsc[Int(s)]) * vol; end
@@ -637,6 +642,7 @@ try
         if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
         step % 4 == 0 && (tm0 = time(); global st = core_state(hz); tgt_c[] = st.c; tdiag[4] += time() - tm0)
         if step % DIAGN == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
+            BA.free_pf_cache!(); BA.device_reclaim!(be)     # the parent-first stash is dead between steps: the diagnostics' temporaries get the memory
             tmd = time(); ndiagp[] += 1; xdiag = (ndiagp[] % DIAGX == 1 || step <= 3 || step == maxsteps)
             ts0 = time(); bud = gas_budget(hier); z = 1 / a - 1; tsec[1] += time() - ts0
             ts0 = time(); Mg, rows = gas_diag(hier, gc, a); tsec[2] += time() - ts0; rm = argmax([r.ρmax for r in rows]); Lf = maximum(r.l for r in rows)

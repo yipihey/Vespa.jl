@@ -30,7 +30,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         thr = is_mustref ? Float32(pol.must_refine_thr) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l)
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32
     else
-        dmmul = 0.0f0; thr = Inf32; gthr = Float32(pol.dthresh * pol.lfac^l)
+        dmmul = 0.0f0; thr = Inf32; gthr = _gas_density_thr(pol, l, dparts)
     end
     usejeans = pol.jeans_ncells > 0 && jeans_coef > 0 && !ss.gravity_only
     jcoef = usejeans ? Float32(jeans_coef) : 0.0f0

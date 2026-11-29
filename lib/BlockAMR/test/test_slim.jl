@@ -88,3 +88,17 @@ end
     end
 end
 end # for BE
+
+@testset "regrid: gas-density term is off beyond particle_lmax in DM-replace mode (cap-19 transient)" begin
+    # Regression (collapse_convergence.md §7): deeper than particle_lmax the DM term is not evaluated and the gas-only branch used the DM
+    # threshold dthresh·lfac^l (7.8e-4 x mean) as a gas density threshold, flagging every cell: L19 = all children of L18, +1 ring per cascade round.
+    parts = (px = Float32[0.5], py = Float32[0.5], pz = Float32[0.5], vx = Float32[0], vy = Float32[0], vz = Float32[0])
+    replace_pol = BlockRefinementPolicy(; dthresh = 7.8e-4, dm_criterion = true, lmax = 19)
+    @test BA._gas_density_thr(replace_pol, 18, parts) == Inf32                     # DM-replace mode: gas term stays off at every level
+    @test BA._gas_density_thr(replace_pol, 3, parts) == Inf32
+    gas_pol = BlockRefinementPolicy(; dthresh = 7.8e-4, lmax = 19)                  # gas-only run: unchanged
+    @test BA._gas_density_thr(gas_pol, 18, nothing) == Float32(7.8e-4)
+    @test BA._gas_density_thr(replace_pol, 18, nothing) == Float32(7.8e-4)           # no particles passed: gas-only branch, unchanged
+    additive_pol = BlockRefinementPolicy(; dthresh = 7.8e-4, dm_thresh = 2.0, dm_criterion = true, lmax = 19)
+    @test BA._gas_density_thr(additive_pol, 18, parts) == Float32(7.8e-4)           # additive mode keeps its gas ladder
+end

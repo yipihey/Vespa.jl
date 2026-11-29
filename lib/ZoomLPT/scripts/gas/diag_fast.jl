@@ -5,7 +5,15 @@
 
 const _selt = zeros(4); const _dct = zeros(4)
 "device-selected leaf cells of level l in the candidate `slots` with rho = D*Dsc > thr: slot, (i,j,k) and the requested field values, in the old visiting order"
-function sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
+# chunked over the candidate slots (same visiting order, identical result): the full gather + Float64 product + findall/cumsum temporaries are ~8 B x stride x nslots each
+# (2-3 GiB at 35 k candidate blocks) and OOMed J64 runs on the 44 GiB limit.
+function sel_cells(hier, l, slots, cmd, Dsc, thr, fields; chunk::Int = 4096)
+    length(slots) <= chunk && return _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
+    parts = [_sel_cells(hier, l, view(slots, c0:min(c0 + chunk - 1, length(slots))), cmd, Dsc, thr, fields) for c0 in 1:chunk:length(slots)]
+    return (; slot = reduce(vcat, [p.slot for p in parts]), i = reduce(vcat, [p.i for p in parts]), j = reduce(vcat, [p.j for p in parts]),
+            k = reduce(vcat, [p.k for p in parts]), vals = ntuple(q -> reduce(vcat, [p.vals[q] for p in parts]), length(fields)))
+end
+function _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     lev = hier.levels[l+1]; stride = lev.stride; ng = lev.ng; nd = lev.nd; _t0 = time()
     csd = BA.to_device(be, Int32.(slots), Int32)
     pat = interior_pat(lev)
