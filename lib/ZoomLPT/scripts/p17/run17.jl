@@ -422,11 +422,22 @@ msum(h) = sum(Float64, h.rho) / NB^3
 const HH = parse(Float64, get(ENV, "P16_H", "0.6766")); LASTM = 0.0; CROSSED = false; MAXWALL = parse(Float64, get(ENV, "P16_MAXWALL", "1e9"))
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize(); m0 = msum(hz)
 function core_state(hz)
-    if PSTR; hx, hy, hz_ = pos_host(hz); px = Float64.(hx[coreidx]); py = Float64.(hy[coreidx]); pz = Float64.(hz_[coreidx])
+    # P20: threaded gather + O(n) selection (quickselect medians, two order statistics) instead of three 3.7e7-element gathers + a full sort
+    # (3.5 s per call at level 28); the values are the same order statistics as the sorted array's
+    if PSTR; hx, hy, hz_ = pos_host(hz); n = length(coreidx); px = Vector{Float64}(undef, n); py = similar(px); pz = similar(px)
+        nt = Threads.nthreads(); ch = cld(n, nt)
+        Threads.@threads :static for t in 1:nt
+            @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); j = coreidx[i]; px[i] = Float64(hx[j]); py[i] = Float64(hy[j]); pz[i] = Float64(hz_[j]); end
+        end
     else; px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev])); end
-    cx, cy, cz = median(px), median(py), median(pz)
-    r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
-    rh = r[max(2, length(r) ÷ 2)]; r10 = r[max(2, length(r) ÷ 10)]
+    tk = [Threads.@spawn(Statistics.median!(v)) for v in (copy(px), copy(py), copy(pz))]
+    cx, cy, cz = fetch.(tk)
+    n = length(px); r = Vector{Float64}(undef, n); nt = Threads.nthreads(); ch = cld(n, nt)
+    Threads.@threads :static for t in 1:nt
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); r[i] = sqrt((px[i] - cx)^2 + (py[i] - cy)^2 + (pz[i] - cz)^2) * L; end
+    end
+    k10 = max(2, n ÷ 10); kh = max(2, n ÷ 2)
+    r10 = partialsort!(r, k10); rh = partialsort!(r, kh)
     return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3, ρh = 0.5 * (RCORE / rh)^3)
 end
 STEPRULE = get(ENV, "P14_STEPRULE", "rho10")      # rho10 (P13c: density at the radius enclosing 10 % of the core, ~2-3 finest cells late: unresolved) | rhoh (density at the core half-mass radius)
@@ -584,7 +595,7 @@ end
 say(@sprintf("P20: regrids skipped (static fixed point) %d of %d scheduled", BA.RGSKIPPED[], (step - step0) ÷ 4))
 say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
 say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))
-if lmax > 0
+if lmax > 0 && get(ENV, "P20_FASTEXIT", "0") != "1"      # P20_FASTEXIT=1: skip the ~2.5 min host scan (profile / benchmark segments)
     v = BA.tier_refine_violations(hz); say(@sprintf("tier-in-too-fine-tile at the end (reported): frac per tier %s", string(round.(v.frac, digits = 3))))
 end
 open(joinpath(out, "summary.toml"), "w") do io

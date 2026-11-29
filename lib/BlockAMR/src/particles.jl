@@ -224,31 +224,45 @@ end
 @kernel function _pdeposit_mm_run_k!(dm, @Const(px), @Const(py), @Const(pz), @Const(pm),
                                      @Const(pkey), @Const(pslot), nkey::Int32,
                                      invdx3::Float32, invmb::Float32, N::Float32,
-                                     B::Int32, ng::Int32, nd::Int32, stride::Int32, R::Int32, n::Int32)
-    t = @index(Global)
-    lo = (Int32(t) - Int32(1)) * R + Int32(1)
-    hi = min(lo + R - Int32(1), n)
+                                     B::Int32, ng::Int32, nd::Int32, stride::Int32, n::Int32, ::Val{T}, ::Val{R}) where {T,R}
+    # workgroup of T work items = T*R consecutive particles staged coalesced in shared memory (R odd), each work item sums its R particles
+    lid = @index(Local, Linear); grp = @index(Group, Linear)
+    sx = @localmem Float32 (T * R); sy = @localmem Float32 (T * R); sz = @localmem Float32 (T * R); sm = @localmem Float32 (T * R)
+    base = (Int32(grp) - Int32(1)) * Int32(T * R)
+    for j in Int32(0):Int32(R - 1)
+        idx = base + j * Int32(T) + Int32(lid); s = j * Int32(T) + Int32(lid)
+        @inbounds if idx <= n
+            sx[s] = px[idx]; sy[s] = py[idx]; sz[s] = pz[idx]; sm[s] = pm[idx]
+        else
+            sx[s] = 0.0f0; sy[s] = 0.0f0; sz[s] = 0.0f0; sm[s] = 0.0f0
+        end
+    end
+    @synchronize
+    lid = @index(Local, Linear); base = (Int32(@index(Group, Linear)) - Int32(1)) * Int32(T * R)      # re-derived: the CPU backend splits the kernel at the barrier
     curkey = Int64(-1); slot = Int32(0)
     cur = Int32(-1)
     a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
-    @inbounds for p in lo:hi
-        gx = px[p] * N; gy = py[p] * N; gz = pz[p] * N
+    @inbounds for i in Int32(1):Int32(R)
+      sidx = (Int32(lid) - Int32(1)) * Int32(R) + i
+      if base + sidx <= n
+        gx = sx[sidx] * N; gy = sy[sidx] * N; gz = sz[sidx] * N
+        pmp = sm[sidx]
         cx = unsafe_trunc(Int32, gx); cy = unsafe_trunc(Int32, gy); cz = unsafe_trunc(Int32, gz)
         key = Int64(cx ÷ B) | (Int64(cy ÷ B) << 21) | (Int64(cz ÷ B) << 42)
         if key != curkey
             curkey = key; slot = _lookup_slot(pkey, pslot, nkey, key)
         end
         if slot != Int32(0)
-            m = pm[p] * invdx3
-            base = (slot - Int32(1)) * stride
-            wcl = invmb > 0.0f0 ? cbrt(max(pm[p] * invmb, 1.0f-30)) * N : 1.0f0
+            m = pmp * invdx3
+            bslot = (slot - Int32(1)) * stride
+            wcl = invmb > 0.0f0 ? cbrt(max(pmp * invmb, 1.0f-30)) * N : 1.0f0
             if wcl <= 1.0f0
                 hx = gx - 0.5f0; hy = gy - 0.5f0; hz = gz - 0.5f0
                 i0 = unsafe_trunc(Int32, floor(hx)); fx = hx - Float32(i0)
                 j0 = unsafe_trunc(Int32, floor(hy)); fy = hy - Float32(j0)
                 k0 = unsafe_trunc(Int32, floor(hz)); fz = hz - Float32(k0)
                 li = i0 - (cx ÷ B) * B + ng; lj = j0 - (cy ÷ B) * B + ng; lk = k0 - (cz ÷ B) * B + ng
-                idx0 = base + _lidx(li, lj, lk, nd)
+                idx0 = bslot + _lidx(li, lj, lk, nd)
                 if idx0 != cur
                     cur >= Int32(0) && _pd_flush!(dm, cur, nd, a0, a1, a2, a3, a4, a5, a6, a7)
                     cur = idx0
@@ -275,13 +289,14 @@ end
                         for c1 in Int32(0):Int32(3)
                             wx = (min(xlo + w, Float32(i0 + c1 + 1)) - max(xlo, Float32(i0 + c1))) * invw
                             wx <= 0.0f0 && continue
-                            idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
+                            idx = bslot + _lidx(li + c1, lj + c2, lk + c3, nd)
                             KA.@atomic dm[idx] += m * wx * wy * wz
                         end
                     end
                 end
             end
         end
+      end
     end
     cur >= Int32(0) && _pd_flush!(dm, cur, nd, a0, a1, a2, a3, a4, a5, a6, a7)
 end
@@ -358,13 +373,13 @@ function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; m
             _RHODM[] == 0.0 && (_RHODM[] = Float64(sum(mass_all)))
             invmb = Float32(_RHODM[] > 0 ? 1.0 / _RHODM[] : 0.0)
         end
-        Rrun = DEPRUN[]
-        if Rrun > 1
-            _pdeposit_mm_run_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
-                                        lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
-                                        invmb, N,
-                                        Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                                        Int32(lev.stride), Int32(Rrun), Int32(cnt); ndrange = cld(cnt, Rrun))
+        if DEPRUN[] > 1
+            T = DEPRUN_T
+            _pdeposit_mm_run_k!(lev.be, T)(lev.dm, pxr, pyr, pzr, mass_r,
+                                           lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
+                                           invmb, N,
+                                           Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
+                                           Int32(lev.stride), Int32(cnt), Val(T), Val(15); ndrange = cld(cnt, T * 15) * T)
         else
             _pdeposit_mm_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
                                     lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
