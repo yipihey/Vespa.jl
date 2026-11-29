@@ -320,6 +320,15 @@ end
 # walk without threading another kwarg through every call site.
 const GROWREGRID = Ref{Any}(nothing)
 
+"Slim pools (shared O twins) are valid only for the RK2 scheme with parent-first per-level steps."
+function _slim_check(hier::AMRHierarchy)
+    any(_slim_is, hier.levels) || return nothing
+    p = LEVELSTEP[]
+    (hier.scheme === :rk2 && p !== nothing && p.pf) ||
+        error("slim pools (BAM_SLIM / slim_pools!) share the O twins across levels: they need scheme = :rk2 and set_levelstep!(...; parent_first = true)")
+    return nothing
+end
+
 # ── parent-first support (ADR-0009 S10): old-state stash, R/O re-arrangement, time-interpolated φ ring ──
 # A parent that has stepped holds the NEW state in R (O = dead RK stage).  The child ghost prolongation reads (1-θ)·R + θ·O of the parent,
 # so after the parent's step we put the OLD state (stashed before the hydro stage) in R and the new state in O, run the children, and swap back.
@@ -434,6 +443,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
                           th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
     lev = hier.levels[l + 1]
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
+    l == 0 && SLIM_POOLS[] && _slim_check(hier)
     isempty(lev.live) && return nothing
     _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav)   # ADR-0009 S3 (stream.jl)
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent

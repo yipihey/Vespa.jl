@@ -14,6 +14,28 @@
 "Aligned slot stride (elements): (B+2ng)³ rounded up to a multiple of 64."
 _slot_stride(nd::Int) = ((nd^3 + 63) ÷ 64) * 64
 
+# ── slim pools (opt-in: BAM_SLIM=1 / `slim_pools!(true)`) ───────────────────────────────────────────────────────────────
+# Memory-neutral physics: (1) the O ping-pong twins (6 gas + nsp species pools) become ONE set shared by every level
+# (they are dead outside a level's own two-stage RK2 hydro step, and the parent-first scheme keeps the NEW state in the
+# R-sized arrays during the children's steps), (2) the chemistry scratch is shared, (3) a level's pools are trimmed to its
+# live count after a regrid compaction.  Requires the RK2 scheme with parent-first level steps (checked at the step).
+const SLIM_POOLS = Ref(get(ENV, "BAM_SLIM", "0") == "1")
+slim_pools!(on::Bool = true) = (SLIM_POOLS[] = on)
+mutable struct SharedO; gas::Vector{Any}; sp::Vector{Any}; levs::Vector{WeakRef}; end
+const _SHARED_O = Dict{Any,SharedO}()
+const _SHARED_SCRATCH = Dict{Any,Any}()
+"A device scratch array of ≥ n elements shared by every level of backend `be` (contents are transient)."
+function shared_scratch(be, tag::Symbol, ::Type{T}, n::Integer) where {T}
+    k = (be, tag, T)
+    a = get(_SHARED_SCRATCH, k, nothing)
+    if a === nothing || length(a) < n
+        a === nothing || finalize(a)
+        delete!(_SHARED_SCRATCH, k)
+        a = device_zeros(be, T, (Int(n),)); _SHARED_SCRATCH[k] = a
+    end
+    return a
+end
+
 mutable struct Level{V<:AbstractVector,U<:AbstractVector{UInt16},
                      F<:AbstractVector{Float32},I<:AbstractVector{Int32}}
     l        :: Int
@@ -74,6 +96,7 @@ classes(lev::Level)     = (lev.Dsc, lev.Ssc, lev.Ssc, lev.Ssc, lev.Esc, lev.Gsc)
 "Swap the R and O gas/species buffers (after a level substep)."
 function swap_buffers!(lev::Level)
     _isstreamed(lev) && _st_unsupported("swap_buffers!")
+    _slim_is(lev) && error("swap_buffers!: the O twins of a slim-pool level are the shared scratch (slim pools support only the RK2 scheme)")
     isempty(lev.Do) && return nothing        # gravity_only: no O-twins → nothing to swap
     lev.D, lev.Do = lev.Do, lev.D;   lev.S1, lev.S1o = lev.S1o, lev.S1
     lev.S2, lev.S2o = lev.S2o, lev.S2; lev.S3, lev.S3o = lev.S3o, lev.S3
@@ -121,6 +144,7 @@ function Level(; l::Int, B::Int, ng::Int = 2, nbase::NTuple{3,Int}, be,
     # restore land in host RAM (not device) — prefetch_level! pulls the working
     # set to the GPU per advance.  No-op unless memory_mode() === :managed.
     advise_level_host!(lev)
+    _slim_adopt!(lev)
     return lev
 end
 
@@ -142,6 +166,43 @@ function defer_pools(f)
     end
 end
 
+_slim_is(lev::Level) = get(lev.tabs, :slimO, false) === true
+
+"Make `lev` use the backend-wide shared O twins (no-op unless `SLIM_POOLS[]`, and for gravity-only / pool-less levels)."
+function _slim_adopt!(lev::Level)
+    (SLIM_POOLS[] && !_slim_is(lev) && !isempty(lev.Do) && !haskey(lev.tabs, :deferred)) || return false
+    be = lev.be; T = eltype(lev.Do)
+    so = get!(() -> SharedO(Any[], Any[], WeakRef[]), _SHARED_O, be)
+    n = lev.cap * lev.stride
+    if isempty(so.gas)
+        so.gas = Any[device_zeros(be, T, (n,)) for _ in 1:6]
+        so.sp  = Any[device_zeros(be, UInt16, (n,)) for _ in 1:lev.nsp]
+    end
+    push!(so.levs, WeakRef(lev)); lev.tabs[:slimO] = true
+    _slim_ensure!(so, lev, n)
+    _slim_point!(lev, so)
+    return true
+end
+function _slim_point!(lev::Level, so::SharedO)
+    lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo = so.gas
+    lev.spo = typeof(lev.spo)(so.sp)
+    return nothing
+end
+"Grow the shared O set to ≥ n elements and re-point every level that uses it (finalizing the old arrays)."
+function _slim_ensure!(so::SharedO, lev::Level, n::Int)
+    length(so.gas[1]) >= n && return nothing
+    be = lev.be; T = eltype(so.gas[1]); nn = max(n, cld(21 * length(so.gas[1]), 20))
+    old = (so.gas..., so.sp...)
+    so.gas = Any[device_zeros(be, T, (nn,)) for _ in 1:6]
+    so.sp  = Any[device_zeros(be, UInt16, (nn,)) for _ in 1:length(so.sp)]
+    filter!(w -> w.value !== nothing, so.levs)
+    for w in so.levs; _slim_point!(w.value, so); end
+    for a in old; finalize(a); end
+    return nothing
+end
+"Current element count of the shared O set of backend `be` (0 if none)."
+slim_shared_elems(be) = (so = get(_SHARED_O, be, nothing); so === nothing || isempty(so.gas) ? 0 : length(so.gas[1]))
+
 # ── slot management ───────────────────────────────────────────────────────────
 "Grow every device array of `lev` to `newcap` slots, preserving existing data."
 function _grow!(lev::Level, newcap::Int)
@@ -155,12 +216,17 @@ function _grow!(lev::Level, newcap::Int)
     grow(a) = length(a) == 0 ? a :
               (b = device_zeros(lev.be, eltype(a), (n_new,)); advise_host!(b);
                copyto!(view(b, 1:n_old), view(a, 1:n_old)); finalize(a); b)
+    sh = _slim_is(lev)
     lev.D  = grow(lev.D);  lev.S1 = grow(lev.S1); lev.S2 = grow(lev.S2)
     lev.S3 = grow(lev.S3); lev.Tau = grow(lev.Tau); lev.Ge = grow(lev.Ge)
-    lev.Do = grow(lev.Do); lev.S1o = grow(lev.S1o); lev.S2o = grow(lev.S2o)
-    lev.S3o = grow(lev.S3o); lev.Tauo = grow(lev.Tauo); lev.Geo = grow(lev.Geo)
+    if sh            # slim: the O twins are the shared set (grown below), never this level's private arrays
+        _slim_ensure!(_SHARED_O[lev.be], lev, n_new)
+    else
+        lev.Do = grow(lev.Do); lev.S1o = grow(lev.S1o); lev.S2o = grow(lev.S2o)
+        lev.S3o = grow(lev.S3o); lev.Tauo = grow(lev.Tauo); lev.Geo = grow(lev.Geo)
+    end
     lev.sp  = [grow(a) for a in lev.sp]
-    lev.spo = [grow(a) for a in lev.spo]
+    sh || (lev.spo = [grow(a) for a in lev.spo])
     lev.spr = [grow(a) for a in lev.spr]
     growsc(a) = (b = to_device(lev.be, ones(Float32, newcap), Float32);
                  copyto!(view(b, 1:lev.cap), view(a, 1:lev.cap)); b)
@@ -183,6 +249,41 @@ copies thrash the pager to a standstill. Pre-sizing to the known final count
 makes the restore a single clean allocation per level.
 """
 reserve!(lev::Level, cap::Int) = (cap > lev.cap && _grow!(lev, cap); lev)
+
+"""
+    shrink_pools!(lev; slack = 1.10) -> Bool
+
+Trim a level's pools to `ceil(slack · nlive)` slots after a compaction (live = 1:n, empty freelist), returning the
+slot slack that regrid churn left behind (each regrid creates the new blocks before the old are freed, and `cap` only
+ever grew).  Pure storage: slot contents/order are untouched; device tables hold slot ids < n.  A no-op unless
+slim pools are on and the level is dense.
+"""
+function shrink_pools!(lev::Level; slack::Real = 1.10)
+    SLIM_POOLS[] || return false
+    n = length(lev.live); newcap = max(Int(cld(round(Int, slack * 1000 * n), 1000)), n + 8, 8)
+    (newcap < lev.cap && isempty(lev.freelist) && (n == 0 || Int(maximum(lev.live)) == n)) || return false
+    (haskey(lev.tabs, :deferred) || _isstreamed(lev)) && return false
+    n_new = newcap * lev.stride
+    shr(a) = length(a) == 0 ? a : (b = device_zeros(lev.be, eltype(a), (n_new,)); copyto!(b, 1, a, 1, n_new); finalize(a); b)
+    lev.D = shr(lev.D); lev.S1 = shr(lev.S1); lev.S2 = shr(lev.S2); lev.S3 = shr(lev.S3); lev.Tau = shr(lev.Tau); lev.Ge = shr(lev.Ge)
+    if !_slim_is(lev)
+        lev.Do = shr(lev.Do); lev.S1o = shr(lev.S1o); lev.S2o = shr(lev.S2o); lev.S3o = shr(lev.S3o); lev.Tauo = shr(lev.Tauo); lev.Geo = shr(lev.Geo)
+        lev.spo = [shr(a) for a in lev.spo]
+    end
+    lev.sp = [shr(a) for a in lev.sp]; lev.spr = [shr(a) for a in lev.spr]
+    lev.phi = shr(lev.phi); lev.rhs = shr(lev.rhs)
+    length(lev.dm) > 0 && (lev.dm = shr(lev.dm))
+    shrsc(a) = (b = to_device(lev.be, ones(Float32, newcap), Float32); copyto!(b, 1, a, 1, newcap); finalize(a); b)
+    lev.Dsc = shrsc(lev.Dsc); lev.Ssc = shrsc(lev.Ssc); lev.Esc = shrsc(lev.Esc); lev.Gsc = shrsc(lev.Gsc)
+    resize!(lev.meta, newcap)
+    for k in (:chembuf, :chembufhd, :chembuf32); haskey(lev.tabs, k) && delete!(lev.tabs, k); end
+    for k in (:stash, :phi0, 1, 2); st = pop!(PFCACHE, (objectid(lev), k), nothing); st === nothing || _pf_free!(st); end
+    lev.cap = newcap
+    return true
+end
+_pf_free!(a::AbstractArray) = (finalize(a); nothing)
+_pf_free!(st::NamedTuple) = (foreach(_pf_free!, st.f); foreach(_pf_free!, st.sp); nothing)
+_pf_free!(x) = nothing
 
 function alloc_slot!(lev::Level)::Int32
     isempty(lev.freelist) || return pop!(lev.freelist)
@@ -491,8 +592,9 @@ end
 "Resident bytes of one level's field pools, broken out by class."
 function level_bytes(lev::Level)
     b(a) = length(a) * sizeof(eltype(a))
-    gas  = sum(b, gasfields(lev)) + sum(b, gasfields_o(lev))     # 12 f16 pools
-    spb  = sum(b, lev.sp; init = 0) + sum(b, lev.spo; init = 0) +  # 2·nsp u16 pools
+    sh   = _slim_is(lev)                                        # slim: the O twins are one backend-wide shared set (reported once)
+    gas  = sum(b, gasfields(lev)) + (sh ? 0 : sum(b, gasfields_o(lev)))     # 12 f16 pools
+    spb  = sum(b, lev.sp; init = 0) + (sh ? 0 : sum(b, lev.spo; init = 0)) +  # 2·nsp u16 pools
            sum(b, lev.spr; init = 0)                               # + nsp f32 σΔ residuals
     grav = b(lev.phi) + b(lev.rhs) + b(lev.dm)                   # f32 phi/rhs/dm
     sc   = b(lev.Dsc) + b(lev.Ssc) + b(lev.Esc) + b(lev.Gsc) + b(lev.live_d)  # per-block, tiny
@@ -528,6 +630,12 @@ function memory_report(hier::AMRHierarchy; io = stdout)
     @printf(io, "%3s %8s %8s | %7.2fG %7.2fG %7.2fG %7.2fG | %9.3f\n",
             "Σ", "", "", tot.gas * GB, tot.species * GB, tot.gravity * GB,
             tot.tables * GB, tot.total * GB)
+    so = get(_SHARED_O, hier.be, nothing)
+    if so !== nothing && !isempty(so.gas)
+        shb = sum(a -> length(a) * sizeof(eltype(a)), so.gas) + sum(a -> length(a) * sizeof(eltype(a)), so.sp; init = 0)
+        @printf(io, "  slim pools: shared O twins %.3f GB (one set for all levels)\n", shb * GB)
+        tot = merge(tot, (; total = tot.total + shb))
+    end
     _stream_report(io, hier)
     flush(io)
     return tot.total

@@ -32,8 +32,8 @@ function set_ic!(hier, l, prof)
 end
 
 # static center refinement: 8 level-1 children covering parent cells [B/2,3B/2)³
-function center_refined(; nbase = (32, 32, 32), B = 16, backend = :cpu, T = Float32)
-    hier = AMRHierarchy(; nbase, B, backend, T)
+function center_refined(; nbase = (32, 32, 32), B = 16, backend = :cpu, T = Float32, nsp = 0)
+    hier = AMRHierarchy(; nbase, B, backend, T, nsp)
     lev0 = init_base_level!(hier)
     Bh = B ÷ 2
     for cz in 0:1, cy in 0:1, cx in 0:1

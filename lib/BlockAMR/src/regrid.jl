@@ -350,12 +350,20 @@ function compact_level!(hier::AMRHierarchy, l::Int)
         for (r, o) in zip(lev.sp, lev.spo)
             _permute_slots!(lev.be, o, r, perm_d, n, lev.stride)
         end
+        if _slim_is(lev)
+            # slim pools: the O twins are the shared scratch (no per-level frames to keep consistent): copy the permuted
+            # slots back into R; R is bit-identical to the swap path's result.
+            nn = n * lev.stride
+            for (r, o) in zip(gasfields(lev), gasfields_o(lev)); copyto!(r, 1, o, 1, nn); end
+            for (r, o) in zip(lev.sp, lev.spo); copyto!(r, 1, o, 1, nn); end
+        else
         swap_buffers!(lev)                         # permuted O twins become R
         # ADR-0009 S7 fix: the O twins now hold the UNPERMUTED old R — block frames of other blocks.  Children read
         # their parent's ghost frames (prolongation slope taps), and after the parent's next swap those come from O:
         # make O the permuted R, so every slot's frames belong to its own block (R itself is unchanged).
         for (r, o) in zip(gasfields(lev), gasfields_o(lev)); copyto!(o, r); end
         for (r, o) in zip(lev.sp, lev.spo); copyto!(o, r); end
+        end
         # species σΔ residuals follow their cells (permute through the rhs
         # scratch; leaving them behind would inject wrong-cell remainders)
         for q in eachindex(lev.spr)
@@ -681,6 +689,9 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     tCP = @elapsed if compact
         for lc in 1:Ltarget
             changed[lc + 1] && compact_level!(hier, lc)
+        end
+        SLIM_POOLS[] && for lc in 1:Ltarget            # slim pools: return the churn slack of the compacted levels
+            changed[lc + 1] && shrink_pools!(hier.levels[lc + 1])
         end
     end
     # gravity_only (DMO): the base level's O-twins are zero-size and there is no

@@ -8,8 +8,8 @@ const BA = BlockAMR
 
 # 3-level static tower: level 1 over parent cells [8,24)³ (as center_refined),
 # level 2 over level-1 cells [24,40)³ (strictly nested).
-function tower3(; backend = :cpu)
-    hier = center_refined(; backend)
+function tower3(; backend = :cpu, nsp = 0)
+    hier = center_refined(; backend, nsp)
     lev1 = hier.levels[2]
     for s in lev1.live
         m = lev1.meta[s]

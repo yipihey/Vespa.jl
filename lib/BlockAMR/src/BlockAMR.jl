@@ -89,7 +89,7 @@ export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!
 export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_particle
 export psort_particles!, enable_psort!, disable_psort!, psort!, psort_state
 export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
-export memory_mode, set_memory_mode!, memory_report
+export memory_mode, set_memory_mode!, memory_report, slim_pools!, shrink_pools!
 export stream_predict, stream_predict_counts, stream_set_measured!, stream_autotune, calibrate_stream!, STREAM_CAL
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, defer_level!, set_time_bins!, clear_time_bins!
@@ -224,7 +224,7 @@ include("particle_stream_grid.jl") # ADR-0009 S8: streamed particles + streamed 
 include("memaudit.jl")         # opt-in device-memory inventory of a live object graph
 
 # (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)
-__init__() = (_overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1";
+__init__() = (_overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1"; SLIM_POOLS[] = get(ENV, "BAM_SLIM", "0") == "1";
               TOPDEP64_CHUNK[] = parse(Int, get(ENV, "BAM_TOPDEP64_CHUNK", string(1 << 20))); nothing)
 
 end # module BlockAMR

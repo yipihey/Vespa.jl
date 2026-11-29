@@ -125,6 +125,8 @@ Advance the fast analytic H+H₂ chemistry over every active cell of level `l`
 # growth — the previous 4×device_zeros per call was per-substep alloc churn)
 function _chembufs(lev::Level{V,U,F,I}) where {V,U,F,I}
     nb = lev.cap * lev.B^3
+    SLIM_POOLS[] && return (shared_scratch(lev.be, :chem_a, Float32, nb), shared_scratch(lev.be, :chem_b, Float32, nb),
+                            shared_scratch(lev.be, :chem_c, UInt16, nb), shared_scratch(lev.be, :chem_d, UInt16, nb))::Tuple{F,F,U,U}
     cb = get(lev.tabs, :chembuf, nothing)
     if cb === nothing || length((cb::Tuple{F,F,U,U})[1]) < nb
         cb = (device_zeros(lev.be, Float32, (nb,)),
@@ -139,6 +141,7 @@ end
 # HDI u16 code scratch (nsp = 3); a 1-element dummy when HD is off
 function _chembuf_hd(lev::Level{V,U,F,I}, usehd::Bool) where {V,U,F,I}
     nb = usehd ? lev.cap * lev.B^3 : 1
+    SLIM_POOLS[] && return shared_scratch(lev.be, :chem_e, UInt16, nb)::U
     cb = get(lev.tabs, :chembufhd, nothing)
     if cb === nothing || length(cb::U) < nb
         cb = device_zeros(lev.be, UInt16, (nb,))
@@ -152,6 +155,8 @@ end
 function _chembufs_f32(lev::Level{V,U,F,I}, usehd::Bool = false) where {V,U,F,I}
     nb = lev.cap * lev.B^3
     nh = usehd ? nb : 1
+    SLIM_POOLS[] && return (shared_scratch(lev.be, :chem_f, Float32, nb), shared_scratch(lev.be, :chem_g, Float32, nb),
+                            shared_scratch(lev.be, :chem_h, Float32, nh))::Tuple{F,F,F}
     cb = get(lev.tabs, :chembuf32, nothing)
     if cb === nothing || length((cb::Tuple{F,F,F})[1]) < nb || length((cb::Tuple{F,F,F})[3]) < nh
         cb = (device_zeros(lev.be, Float32, (nb,)), device_zeros(lev.be, Float32, (nb,)),
