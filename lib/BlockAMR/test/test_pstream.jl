@@ -3,7 +3,7 @@
 # (dynamic frame / zero-mean) is re-associated over tiles; otherwise (and on the GPU, device atomics) within the
 # reference's own run-to-run spread (floored at 1e-5, as the other HybridZoom gates).
 
-function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = false, lathole = false, tref = false, n = 6000)
+function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = false, lathole = false, tref = false, n = 6000, plmax = 2, pmr = 1, bad_ok = false)
     hz = _make_hz(BE; dyn = false, n)
     np = length(hz.parts.px)
     tier = [mod(i, 3) for i in 1:np]
@@ -17,11 +17,12 @@ function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = fa
     end
     if tref
         htop = hz.L / hz.N
-        hz.policy = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = 2, dm_criterion = true,
-                                          must_refine_lmax = 1)
+        hz.policy = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = plmax, dm_criterion = true,
+                                          must_refine_lmax = pmr)
         BA.set_tier_refinement!(hz, [htop / 1.5, 2htop, 4htop]; rtier = Int8.(tier))
         BA.tier_regrid!(hz); BA.tier_regrid!(hz)
     end
+    bad_ok && (BA._ALLOW_BAD_EXT[hz] = true)
     dyn && BA.set_dynamic_frame!(hz; source = :gathered)
     zero_mean && BA.set_zero_mean_accel!(hz)
     return hz
@@ -203,6 +204,33 @@ for BE in BACKENDS
             d <= max(10sp, 1e-5) || @info "host-built vs device" BE cfg d sp
             @test d <= max(10sp, 1e-5)
         end
+    end
+end
+end
+
+for BE in BACKENDS
+@testset "P20 streamed: fused static deposit, no pass-A acceleration write-back, static regrid skip are exact [$BE]" begin
+    old = (BA.FUSE_STATIC[], BA.ASTORE_SKIP[], BA.RGSKIP[])
+    try
+        # lmax = must_refine_lmax = 2: every flagged level is static -> a no-change regrid is a fixed point and later regrids are skipped
+        BA.FUSE_STATIC[] = false; BA.ASTORE_SKIP[] = false; BA.RGSKIP[] = false
+        r0 = _pst_run(BE, true; tref = true, lathole = true, plmax = 2, pmr = 2, bad_ok = true, nsteps = 9)
+        BA.FUSE_STATIC[] = true; BA.ASTORE_SKIP[] = true; BA.RGSKIP[] = true
+        sk0 = BA.RGSKIPPED[]
+        r1 = _pst_run(BE, true; tref = true, lathole = true, plmax = 2, pmr = 2, bad_ok = true, nsteps = 9)
+        @test BA.RGSKIPPED[] > sk0                                  # regrids were skipped
+        @test r1.live == r0.live
+        if _deterministic(BE)
+            @test r1.x == r0.x && r1.p == r0.p
+        else
+            @test max(maximum(abs, r1.x .- r0.x), maximum(abs, r1.p .- r0.p)) <= 1e-5
+        end
+        # a dynamic level (lmax = 2 > must_refine_lmax = 1) is never skipped
+        sk1 = BA.RGSKIPPED[]
+        _pst_run(BE, true; tref = true, lathole = true, plmax = 2, pmr = 1, nsteps = 9)
+        @test BA.RGSKIPPED[] == sk1
+    finally
+        BA.FUSE_STATIC[], BA.ASTORE_SKIP[], BA.RGSKIP[] = old
     end
 end
 end

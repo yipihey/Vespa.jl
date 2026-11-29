@@ -476,6 +476,7 @@ MASSIO = open(joinpath(out, "mass.csv"), "a"); isempty(restart) && println(MASSI
 say(@sprintf("top-grid deposit: %s (BAM_TOPDEP64, chunk %d)", BA.TOPDEP64[] ? "Float32 partial grids + Float64 accumulation" : "Float32 atomics", BA.TOPDEP64_CHUNK[]))
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
 PSTR && BA.particle_stream_reset_stats!(hz)      # P18: count the loop's particle traffic only
+get(ENV, "P20_TIMERS", "0") == "1" && (BA.enable_timers!(); BA.reset_timers!())      # P20: sync-accurate phase timers (perturb overlap; profile runs only)
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
 try
     while a < a_end * (1 - 1e-12) && (maxsteps == 0 || step - step0 < maxsteps) && time() - T0 < MAXWALL
@@ -486,6 +487,10 @@ try
         an = min(an, a_end)
         ts = time(); BA.hybrid_step!(hz, an); CUDA.synchronize(); dt = time() - ts; push!(tws, dt)
         global a = hz.a; global step += 1
+        if get(ENV, "P20_NSYS", "0") == "1"      # P20: nsys capture window (cudaProfilerApi): steps 4-6 of the segment
+            step - step0 == 3 && CUDA.Profile.start()
+            step - step0 == 6 && CUDA.Profile.stop()
+        end
         push!(mass, msum(hz) / m0)
         MASSIO === nothing || (println(MASSIO, step, ",", a, ",", mass[end] - 1); flush(MASSIO))      # P18: grid mass per step
         (step % 4 == 0 || step == 1 || LASTM >= 0.7e6) && (global st = @diag :core core_state(hz))     # the P16 step-rule cadence (unchanged)
@@ -561,6 +566,12 @@ dfs = BA.dynamic_frame_state(hz); dfs === nothing || say(@sprintf("dynamic frame
 PSTR && let s_ = BA.particle_stream_stats(hz), ns_ = max(step - step0, 1)      # P18: PCIe traffic of the particle stream in the loop
     say(@sprintf("particle stream: H2D %.1f GB, D2H %.1f GB, %d passes over %d steps (%.1f / %.1f GB per step), pinned host %.1f GB", s_.h2d / 1e9, s_.d2h / 1e9, s_.passes, ns_, s_.h2d / 1e9 / ns_, s_.d2h / 1e9 / ns_, s_.host_bytes / 1e9))
 end
+if get(ENV, "P20_TIMERS", "0") == "1"
+    open(joinpath(out, "timers_$(TAG).txt"), "w") do io
+        ns_ = max(step - step0, 1); println(io, "steps ", ns_); BA.timer_report(; io)
+        if PSTR; for (k, v) in sort(collect(BA._PSTREAM[hz].stats); by = x -> string(x[1])); endswith(string(k), "_h2d") || endswith(string(k), "_d2h") || continue; @printf(io, "pcie %-14s %8.2f GB/step\n", k, v / 1e9 / ns_); end; end
+    end
+end
 let rp = BA.particle_bins_report(hz)      # P19: occupancy history
     if rp !== nothing
         open(joinpath(out, "bins.csv"), "w") do io
@@ -570,6 +581,7 @@ let rp = BA.particle_bins_report(hz)      # P19: occupancy history
         say(@sprintf("P19 bins: %d rebins, mean active-particle fraction per step %.4f, mean gathered-tile fraction %.4f", rp.nrebin, rp.mean_active, rp.mean_gathered_tiles))
     end
 end
+say(@sprintf("P20: regrids skipped (static fixed point) %d of %d scheduled", BA.RGSKIPPED[], (step - step0) ÷ 4))
 say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
 say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))
 if lmax > 0

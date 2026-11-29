@@ -241,7 +241,7 @@ end
 function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
                           parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
                           jeans_efix = 0.0,
-                          static_parts = nothing, static_mass_code = 0.0)
+                          static_parts = nothing, static_mass_code = 0.0, predone::Bool = false)
     lev = hier.levels[l + 1]
     flags = device_zeros(lev.be, UInt8, (lev.cap * lev.stride,))
     count = device_zeros(lev.be, Int32, (lev.cap,))
@@ -285,7 +285,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     usedm = pol.dm_criterion && dparts !== nothing && l <= particle_lmax(hier)
     additive = usedm && pol.dm_thresh > 0
     if usedm
-        deposit_particles_level!(hier, l, dparts; mass_code = dmcode)  # fills lev.dm
+        predone || deposit_particles_level!(hier, l, dparts; mass_code = dmcode)  # fills lev.dm (predone: the fused static pass of regrid! already did)
         dmarr = lev.dm; dmmul = 1.0f0
         # Static zoom mesh: below the IC finest level, flag by PRESENCE (fine-
         # region density > must_refine_thr·mean) so the whole zoom region is
@@ -414,6 +414,8 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     return true
 end
 
+const FUSE_STATIC = Ref(get(ENV, "P20_FUSE_STATIC", "1") != "0")      # P20: one fused pass for the static-level selection deposits
+const LAST_REGRID_CHANGED = Ref(true)                                   # P20: did the last regrid! change any block (a no-change regrid is a fixed point)
 """
     regrid!(hier, pol; compact = true) -> nothing
 
@@ -447,6 +449,22 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     Fd  = Dict{Int,Any}()
     cnt = Dict{Int,Vector{Int32}}()
     octS = Dict{Int,Any}()
+    # P20: the frozen static selections of ALL static levels are deposited in ONE pass over the particle store (the lean selections
+    # share their classes: one H2D of fx,fy,fz,mcls,rtier instead of one per level); `_criterion_flags` then skips its own deposit
+    predone = Set{Int}()
+    if static_parts isa Function && FUSE_STATIC[] && pol.dm_criterion && pol.must_refine_lmax > 0
+        fl = Int[]; fs = Any[]
+        for l in 0:ltop
+            lev = hier.levels[l + 1]
+            (isempty(lev.live) || haskey(stold, l) || l >= pol.must_refine_lmax || l > particle_lmax(hier)) && continue
+            sp = static_parts(l)
+            (sp isa PSel && sp.pos == (:fx, :fy, :fz) && sp.st === sp.ps.main) || continue
+            push!(fl, l); push!(fs, sp)
+        end
+        if length(fl) > 1 && all(x -> x.ps === fs[1].ps, fs)
+            _ps_deposit_levels!(hier, fl, fs); union!(predone, fl)
+        end
+    end
     for l in 0:ltop
         lev = hier.levels[l + 1]
         isempty(lev.live) && continue
@@ -456,7 +474,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             continue
         end
         Fd[l], cnt[l] = _criterion_flags(hier, l, pol; parts, mass_code, jeans_coef,
-                                         jeans_efix, static_parts, static_mass_code)
+                                         jeans_efix, static_parts, static_mass_code, predone = l in predone)
     end
     # 2) tile cascade fine→coarse: T[lf] = forced level-lf child footprints as
     #    level-(lf−1)-cell tile origins (multiples of Bh; every block spans
@@ -713,6 +731,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         end
     end
     _toc(hier.be, :rg_phi, 0, _tt)
+    LAST_REGRID_CHANGED[] = any(changed)
     _prof && (println("  regrid phases: flag=$(round(tFLAG,digits=2)) rebuild=$(round(tRB,digits=2)) compact=$(round(tCP,digits=2)) tables=$(round(tTB,digits=2)) phi=$(round(tPH,digits=2)) s"); flush(stdout))
     return nothing
 end

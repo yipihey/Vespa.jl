@@ -25,6 +25,10 @@
 # Not covered yet (errors): sorted particles (`enable_psort!`) together with streamed particles; BAM_PSPREAD=1.
 
 const _PSTREAM = IdDict{Any,Any}()
+const ASTORE_SKIP = Ref(get(ENV, "P20_ASTORE_SKIP", "1") != "0")       # P20: no dead write-back of the acceleration in pass A
+const RGSKIP = Ref(get(ENV, "P20_REGRID_SKIP", "1") != "0")            # P20: skip regrids that are provably no-ops (all levels static, previous regrid a fixed point)
+const RGSKIPPED = Ref(0)                                               # regrids skipped (count)
+const _RGFIX = IdDict{Any,Int}()                                       # HybridZoom -> consecutive no-change regrids
 
 mutable struct PStore
     n    :: Int
@@ -126,6 +130,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
                 haskey(st.host, key) || error("missing host class $key in pass $tag"); h = st.host[key]
                 _st_h2d!(eng, t[key], 1, h, first(r), n)
                 ps.stats[:h2d] += n * sizeof(eltype(h)); ps.stats[:h2d_n] += 1
+                _ps_tagstat!(ps, tag, :_h2d, n * sizeof(eltype(h)))
                 _h2d!(t[key], n * sizeof(eltype(h)))
             end
             _st_h2d_end!(eng, s)
@@ -146,6 +151,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
                 h = st.host[key]
                 _st_d2h!(eng, h, first(r), t[key], 1, n)
                 ps.stats[:d2h] += n * sizeof(eltype(h)); ps.stats[:d2h_n] += 1
+                _ps_tagstat!(ps, tag, :_d2h, n * sizeof(eltype(h)))
             end
             _st_d2h_end!(eng, s)
         end
@@ -156,6 +162,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     (ps.poison && !nested) && _ps_check_poison(ps)
     return nothing
 end
+@inline _ps_tagstat!(ps::PStream, tag::Symbol, kind::Symbol, nb) = (k = Symbol(tag, kind); ps.stats[k] = get(ps.stats, k, 0.0) + nb; nothing)   # per-pass PCIe bytes (P20 profile)
 _ps_ranges_in(rng::UnitRange{Int}, tile::Int) = [i:min(i + tile - 1, last(rng)) for i in first(rng):tile:last(rng)]
 
 function _ps_check_poison(ps::PStream)
@@ -450,7 +457,9 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
     sh = maximum(abs, s) < 1e-12 ? nothing : s
     shf(v, c) = sh === nothing ? v : Float32.(Float64.(v) .+ sh[c])      # = `_lattice_parts`: shifted in Float64, Float32-rounded
     _ps_pass!(ps, ps.main, [:qx, :qy, :qz, ps.massk], Symbol[]; tag = :ps_lathole) do t, r, k
+        _ta = _tic(be)
         t = sh === nothing ? t : merge(t, Dict{Symbol,Any}(:qx => shf(t[:qx], 1), :qy => shf(t[:qy], 2), :qz => shf(t[:qz], 3)))
+        _toc(be, :pl_shift, 0, _ta); _ta = _tic(be)
         if top64
             _top64_add!(acc64, qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], N, bad0; i0 = first(r))
         else
@@ -461,6 +470,7 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
             spt, msub = _ps_group_points(tq, g)
             _ps_sub_add!(be, top64, accg, rg[g.gi], g.gi, spt, msub, N, bad0, first(r), length(g.offx))
         end
+        _toc(be, :pl_dep, 0, _ta)
     end
     top64 && _top64_finish!(qdep, acc64)
     top64 && for i in eachindex(rg); _top64_finish!(rg[i], accg[i]); end
@@ -588,13 +598,33 @@ function _ps_deposit_level!(hier::AMRHierarchy, l::Int, sel::PSel)
     _isstreamed(lev) && return _stream_deposit_ps!(hier, l, sel)
     isempty(lev.live) && return nothing
     binned = sel.ps.pb !== nothing && sel.ps.pb.active
-    (sel.st === sel.ps.main && !binned) && _ps_flush!(sel.ps; positions = true)
+    # P20: a selection over the FROZEN positions (lean static selections: fx, fy, fz) does not need the pending drift applied
+    (sel.st === sel.ps.main && !binned && sel.pos[1] === :px) && _ps_flush!(sel.ps; positions = true)
     _dm_prepare!(hier, l)
     p1, p2, p3 = sel.pos
     _ps_pass!(sel.ps, sel.st, [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_deposit, fresh = binned) do t, r, k
         _dm_deposit_views!(hier, l, t[p1], t[p2], t[p3], t[sel.mass])
     end
     _dm_fold!(hier, l)
+    return nothing
+end
+
+"""
+    _ps_deposit_levels!(hier, ls, sels)
+
+P20: the deposits of several lean static selections (frozen positions `fx, fy, fz`, virtual masses `selm_l`) in ONE pass over the main
+store: the classes are loaded once (≈ 14 B/particle) instead of once per level.  The same kernels per level as `_ps_deposit_level!`, tile by tile.
+"""
+function _ps_deposit_levels!(hier::AMRHierarchy, ls::Vector{Int}, sels)
+    ps = sels[1].ps
+    for l in ls; _dm_prepare!(hier, l); end
+    loads = unique(vcat([:fx, :fy, :fz], Symbol[s.mass for s in sels]))
+    _ps_pass!(ps, ps.main, loads, Symbol[]; tag = :ps_deposit_fused) do t, r, k
+        for (l, s) in zip(ls, sels)
+            _dm_deposit_views!(hier, l, t[:fx], t[:fy], t[:fz], t[s.mass])
+        end
+    end
+    for l in ls; _dm_fold!(hier, l); end
     return nothing
 end
 
@@ -680,22 +710,30 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         S_ = unique(vcat(collect(_PS_V), collect(_PS_X), ps.comp ? collect(_PS_C) : Symbol[], collect(_PS_A)))
         planA = k -> _pb_plan(ps, pbA, k, baseA, false)
     end
+    # P20: pass B overwrites the acceleration of EVERY particle before anything reads it again, so the pending ops' write-back of :ax:ay:az
+    # (the `:sub` op) is dead (bit-identical; host readers see the raw gather, as after pass B)
+    (pbA === nothing && ASTORE_SKIP[]) && (S_ = Symbol[k for k in S_ if !(k in _PS_A)])
     _ps_pass!(ps, ps.main, loads, S_; tag = :ps_passA, plan = planA) do t, r, k
         n = length(r)
+        _ta = _tic(be)
         pbA === nothing ? _ps_apply_pending!(ps, t, n) : _pb_tile_apply!(ps, pbA, t, n, k; materialize = false)
+        _toc(be, :pa_apply, 0, _ta); _ta = _tic(be)
         if useR
             px_, py_, pz_ = t[:px], t[:py], t[:pz]
             _devreduce!(view(ps.tmax, k:k), identity, max, (px_ .- c1) .^ 2 .+ (py_ .- c2) .^ 2 .+ (pz_ .- c3) .^ 2)
         end
+        _toc(be, :pa_rmax, 0, _ta); _ta = _tic(be)
         if top64
             _top64_add!(acc64, hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], N, hz.bad; i0 = first(r))
         else
             _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad; ndrange = n)
         end
+        _toc(be, :pa_top, 0, _ta); _ta = _tic(be)
         for g in ps.groups[k]
             spt, msub = _ps_group_points(t, g)
             _ps_sub_add!(be, top64, accg, ps.rhog[g.gi], g.gi, spt, msub, N, hz.bad, first(r), length(g.offx))
         end
+        _toc(be, :pa_groups, 0, _ta)
         for l in dlev
             _dm_deposit_views!(hier, l, t[:px], t[:py], t[:pz], t[:mass])
         end
@@ -926,15 +964,35 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     return nothing
 end
 
+"""
+    _regrid_all_static(hz) -> Bool
+
+True when EVERY level `regrid!` flags (0 … min(lmax, Lcap) − 1) is a must-refine level, flagged by presence of the FROZEN static selection (tier
+refinement set, no live-particle / gas / Jeans criterion): then the flags are a function of the frozen selection and the mesh alone, and a regrid
+that changed no block is a fixed point (newlev_delay = 0), so the next regrid is exactly a no-op.
+"""
+function _regrid_all_static(hz)
+    pol = hz.policy; pol === nothing && return false
+    get(_TIERREF, hz, nothing) === nothing && return false
+    ltop = min(pol.lmax, hz.hier.Lcap) - 1
+    return pol.dm_criterion && pol.must_refine_lmax > 0 && ltop < pol.must_refine_lmax && pol.jeans_ncells == 0 && pol.dm_thresh == 0 &&
+           pol.newlev_delay == 0 && length(hz.hier.levels) - 1 <= pol.lmax
+end
+
 function _hz_step_streamed!(hz::HybridZoom, a_next::Real, ps::PStream)
     a = hz.a; sp = hz.spec
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
     be = hz.hier.be
     if hz.policy !== nothing && hz.nstep % hz.regrid_every == 0
-        _t = _tic(be)
-        _do_regrid!(hz, get(_TIERREF, hz, nothing))
-        _toc(be, :hz_regrid, 0, _t)
+        if RGSKIP[] && get(_RGFIX, hz, 0) >= 1 && _regrid_all_static(hz)
+            RGSKIPPED[] += 1
+        else
+            _t = _tic(be)
+            _do_regrid!(hz, get(_TIERREF, hz, nothing))
+            _RGFIX[hz] = LAST_REGRID_CHANGED[] ? 0 : get(_RGFIX, hz, 0) + 1
+            _toc(be, :hz_regrid, 0, _t)
+        end
     end
     pb = ps.pb
     pb === nothing || (pb.dl = log(a_next / a); _pb_rebin_maybe!(hz, pb, a, a_next))
