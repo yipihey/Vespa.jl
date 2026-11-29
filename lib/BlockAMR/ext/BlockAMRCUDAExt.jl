@@ -42,6 +42,8 @@ function BlockAMR.disable_kernel_prefetch!()
     return nothing
 end
 
+BlockAMR.device_reclaim!(::CUDABackend) = (GC.gc(true); CUDA.reclaim(); nothing)
+
 function BlockAMR.device_zeros(::CUDABackend, ::Type{T}, dims::Dims) where {T}
     if BlockAMR.memory_mode() === :managed
         a = CuArray{T,length(dims),CUDA.UnifiedMemory}(undef, dims)

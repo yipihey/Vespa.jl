@@ -27,6 +27,8 @@ _slim_on(bit::Int) = SLIM_POOLS[] && (SLIM_PARTS[] & bit) != 0
 mutable struct SharedO; gas::Vector{Any}; sp::Vector{Any}; levs::Vector{WeakRef}; end
 const _SHARED_O = Dict{Any,SharedO}()
 const _SHARED_SCRATCH = Dict{Any,Any}()
+"Finalize unreachable device arrays and return the allocator's cached blocks (CUDA: GC + reclaim; CPU: no-op)."
+device_reclaim!(be) = nothing
 "A device scratch array of ≥ n elements shared by every level of backend `be` (contents are transient)."
 function shared_scratch(be, tag::Symbol, ::Type{T}, n::Integer) where {T}
     k = (be, tag, T)

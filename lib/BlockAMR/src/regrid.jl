@@ -437,6 +437,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false)
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
+    SLIM_POOLS[] && device_reclaim!(hier.be)   # slim pools: start the cascade with every dead array finalized and the cache returned
     # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
     stold = Dict{Int,Any}()
     for l in 0:length(hier.levels)-1
