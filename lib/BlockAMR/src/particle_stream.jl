@@ -444,12 +444,20 @@ end
 
 # the lattice hole's particle part: the deposit of the fixed Lagrangian positions (main mass + softened sub-points),
 # exactly `_lattice_hole!`'s `tmp` (its own bad counter: an error, as the reference's at the first evaluation)
+const _PS_QBUF = IdDict{Any,Any}()        # PStream -> the persistent lattice-hole deposit buffers (qdep, per-group rg)
 const _PS_QSHIFT = IdDict{Any,Any}()      # PStream -> the lattice shift (c_b - 1/2 in box units) the cached qdep was built for
 function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
     be = ps.be; N = hz.N
     bad0 = device_zeros(be, Int32, (1,))
-    qdep = device_zeros(be, Float32, (N^3,))
-    rg = [device_zeros(be, Float32, (N^3,)) for _ in ps.rhog]
+    # P20: the deposit buffers persist (the frame shift makes this run every step; fresh arrays leaked their Float64/Float32 `_TOP64BUF`
+    # accumulators into the IdDict at ~0.3 GB per step: OOM at step 70 of the level-28 run)
+    qb = get(_PS_QBUF, ps, nothing)
+    if qb === nothing || length(qb.qdep) != N^3 || length(qb.rg) != length(ps.rhog)
+        qb = (qdep = device_zeros(be, Float32, (N^3,)), rg = [device_zeros(be, Float32, (N^3,)) for _ in ps.rhog])
+        _PS_QBUF[ps] = qb
+    end
+    qdep = qb.qdep; rg = qb.rg
+    fill!(qdep, 0.0f0); for g in rg; fill!(g, 0.0f0); end
     # the ψ = 0 image must be accumulated EXACTLY like the particles' own deposit (P18 TOPDEP64): a plain Float32-atomic sum of ~1e6-1e7 equal-mass
     # tier-0 particles per top cell drifts (diag28 §5: unmatched drift = a uniform source offset in the core, grows 8x per level)
     top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(qdep) : nothing
