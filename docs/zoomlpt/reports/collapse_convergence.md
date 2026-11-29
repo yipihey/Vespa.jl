@@ -46,3 +46,31 @@ All runs restart at z = 22 from a J32/cap-18 state; the full-run (from z = 200) 
 
 ## 6. Outputs
 Slices of the converged-frame collapse in proper pc (n_H,max = 1.2e7, z = 21.6155, M200m = 1.78e6 Msun, R200 = 2.56 ckpc/h; and n_H,max = 1.0e6, z = 21.667; zoom widths 20, 2, 0.2, 0.02 ckpc/h; rows n_H, T, x_H2, x_HD, |v|): `deepzoom/gas/deep/n3/n3_hf_nH1e7_proper_zoom*.jpg`, `n3_hf_nH1e6_proper_zoom*.jpg` (JPEG <= 1280 px), h5 + logs in `n3/slices/`.
+
+## 7. Gas memory (stage 2): what filled the 44 GiB, what was fixed, rerun of the OOM cases (merged code, 29 Nov)
+**Measured** (`BlockAMR.memaudit_all`, `GAS_MEMAUDIT=<n>` in run_gas.jl: walks hz/gs, closures and every module cache; groups by class, GC + `CUDA.reclaim()` before reading the pool; plus `memory_report` and an audit at failure).  J32 restart state (63 k blocks, 19 levels, parent-first level steps, f32 gas, nsp = 3), audited 36.4 GiB (pool in use 38.5 GiB after GC; the ~2 GiB difference is context / cuFFT):
+
+| class | GiB | note |
+|---|---|---|
+| R gas pools (6 f32 x cap x 1728) | 6.4 | stride 1728 for 512 active cells (B = 8, ng = 2) |
+| O ping-pong twins (6 gas + 3 u16) | 8.0 | dead outside a level's own RK2 step |
+| species sp / spo / spr (u16, u16, f32 sigma-Delta) | 2.3 / 2.3 / 4.6 | |
+| phi, rhs, dm (f32) | 4.6 | |
+| parent-first stash (start-of-step state of every level with children) | 6.8 (J32), 10.9 (J64 f450 -> 2.2 + 8.7) | |
+| frozen tier selections (`_TIERREF`: sel.cache 4 x 1.1 GiB) + their shifted copies (3 x 1.1 GiB, dynamic frame) | up to 7.7 (cap 19) | |
+| MG scratch, tables, particles, covmask, regrid scratch | < 2 | |
+
+**Root cause of the earlier OOMs.** The "J64 / J48 / cap 19 OOM at n_H ~ 1-2e5" were mostly the per-step lattice-hole accumulator leak fixed by the l29-run merge (c0b80b05): the same J64 (JFLOOR 450, JRAD 20) restart that died at n_H = 1.3e5 / step 301 with 41 GiB now runs to n_H = 1.15e6 in 475 s at 38-40 GiB (J64 steady state: 31 GiB audited).  What remains is the true capacity: J64 with the default region (JRAD 45) needs > 44 GiB at the very first regrid (L9 alone has 33.6 k blocks, 20.7 GB of pools audited + 11 GB stash), and cap 19 hits a transient (below).
+
+**Slimming implemented** (`BAM_SLIM=1` / `BlockAMR.slim_pools!`; physics bit-identical; tests `test_slim.jl`: 36 checks on CPU + CUDA; 40-step gas restart identical to 4-5 digits, 258.8 vs 260.8 s): (1) the O twins of all levels are ONE shared set (the RK2 stage 1 -> stage 2 hand-over is the only time they live; parent-first keeps the NEW state in the R-sized arrays during the children; `compact_level!` permutes through the shared set and copies back); (2) the chemistry gather/scatter scratch is shared; (3) the dynamic-frame shifted tier selections use one scratch; (4) after a regrid compaction each level is trimmed to 1.1 x live slots (the churn slack: cap sum was 1.9 x live in the J64 f450 run); (5) allocation retry with GC + allocator reclaim, and a GC + reclaim at the start of every regrid.  Saving at the same J32 state: audited 36.4 -> 26.3 GiB (-10.1; -28 %), at step 300: 38.4 -> 27.7 GiB; cap-19 run: pool in use 40.8 -> 30.8 GiB at step 300-320.  Not done (next levers): stash only for the C/F-boundary parent blocks (-6..-9 GiB), one nested tier-selection array instead of one copy per level (-4 GiB), sharing rhs/dm (-1.5 GiB), extending `:stream` to the RK2 + level-step path (large change; `:stream` is CTU-only by construction).
+
+**Cap 19 still stops at n_H ~ 3e5** (step 326), with or without slimming: at rest the slim run holds 30 GiB, but the regrid at that step creates a transient L19 of 45.7 k blocks (the next regrid trims it to 6.2 k; cap-18 meshes never see it) and the 600 MiB allocation hits the 44 GiB limit with 41.9 GiB in use.  So the blocking quantity is the cascade's intermediate mesh, not the steady state; it needs a gentler cascade (or the -10..-15 GiB above), not more slimming of the resident classes.
+
+**Converged-collapse numbers (J64, JFLOOR 450, JRAD 20, following frame; same clump definition; to n_H = 1e6 for the first time):**
+
+| run | z(1e4) | z(1e5) | z(1e6) | T_core 1e5 / 1e6 [K] | x_H2 1e6 | M_gas(clump) 1e6 [Msun] | M/M_BE 1e6 | lamJ/dx 1e6 |
+|---|---|---|---|---|---|---|---|---|
+| J32 (JFLOOR 450) | 21.7013 | 21.6878 | 21.6514 | 583 / 713 | 2.05e-3 | 219 | 0.65 | 40 |
+| **J64 (JFLOOR 450)** | 21.7821 | 21.7713 | **21.7456** | 688 / 574 | 2.56e-3 | **82** | **0.23** | 50 |
+
+Doubling the Jeans resolution moves the collapse earlier by Dz = 0.081 / 0.084 / **0.095** at n_H = 1e4 / 1e5 / 1e6 (the 1e4, 1e5 values reproduce the pre-merge J64 run to 0.001, so the merge changed nothing physical) and cuts the clump mass 2.7x (M_BE-relative 0.65 -> 0.23).  T, x_H2, x_HD at matched n_H are unchanged within the 10-20 % scatter (x_HD 1e6: 2.7e-7 -> 3.3e-7).  Not converged yet: J32 -> J48 -> J64 earlier gave 0.07 and ~0.03 more; J64 is the largest that fits, so the best estimate for the collapse redshift at n_H = 1e6 is z = 21.75 +- 0.03 (frame: following) and the clump mass 80-100 Msun (J64) with a possible further decrease at higher resolution.  Cap 19 vs 18 (J32, JRAD 20): z 21.6824 vs 21.6825 (1e4), 21.6705 vs 21.6703 (1e5), clump M 123 = 123 Msun at 1e5 (to 3e5 only; the earlier statement stands that the cap does not bind below n_H ~ 1.4e6).
