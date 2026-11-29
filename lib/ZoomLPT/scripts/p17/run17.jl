@@ -353,7 +353,7 @@ function halo_track(hz, st, step)
     fL = Float32(L); r2 = Float32((RSEL / L)^2)
     if PSTR      # P18: seed + RSEL selection on the host store (threaded, order-preserving), only the selection is uploaded (was: all positions, 9.9 GB at level 28)
         hx, hy, hz_ = pos_host(hz)
-        cgx = Float32(median(Float64.(hx[coreidx]))); cgy = Float32(median(Float64.(hy[coreidx]))); cgz = Float32(median(Float64.(hz_[coreidx])))
+        cgx, cgy, cgz = Float32.(_core_medians(_gather3(hx, hy, hz_, coreidx)...))      # P20: threaded gather + quickselect (same medians)
         idh = _host_sel(hx, hy, hz_, cgx, cgy, cgz, r2); nsel = length(idh)
         nsel < 300 && return nothing
         x = CuArray((hx[idh] .- cgx) .* fL); y = CuArray((hy[idh] .- cgy) .* fL); z = CuArray((hz_[idh] .- cgz) .* fL)     # (Float32 ops: = the device path)
@@ -421,23 +421,37 @@ TRKH = Tuple{Float64,Float64}[]; BRACKET = false      # (ln a, ln M200) of the v
 msum(h) = sum(Float64, h.rho) / NB^3
 const HH = parse(Float64, get(ENV, "P16_H", "0.6766")); LASTM = 0.0; CROSSED = false; MAXWALL = parse(Float64, get(ENV, "P16_MAXWALL", "1e9"))
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize(); m0 = msum(hz)
-function core_state(hz)
-    # P20: threaded gather + O(n) selection (quickselect medians, two order statistics) instead of three 3.7e7-element gathers + a full sort
-    # (3.5 s per call at level 28); the values are the same order statistics as the sorted array's
-    if PSTR; hx, hy, hz_ = pos_host(hz); n = length(coreidx); px = Vector{Float64}(undef, n); py = similar(px); pz = similar(px)
-        nt = Threads.nthreads(); ch = cld(n, nt)
-        Threads.@threads :static for t in 1:nt
-            @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); j = coreidx[i]; px[i] = Float64(hx[j]); py[i] = Float64(hy[j]); pz[i] = Float64(hz_[j]); end
-        end
-    else; px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev])); end
-    tk = [Threads.@spawn(Statistics.median!(v)) for v in (copy(px), copy(py), copy(pz))]
-    cx, cy, cz = fetch.(tk)
+# P20: threaded, type-stable helpers (function barriers: the script's globals are untyped)
+function _gather3(hx::AbstractVector{Float32}, hy::AbstractVector{Float32}, hz::AbstractVector{Float32}, idx::AbstractVector{<:Integer})
+    n = length(idx); px = Vector{Float64}(undef, n); py = similar(px); pz = similar(px); nt = Threads.nthreads(); ch = cld(n, nt)
+    Threads.@threads :static for t in 1:nt
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); j = idx[i]; px[i] = Float64(hx[j]); py[i] = Float64(hy[j]); pz[i] = Float64(hz[j]); end
+    end
+    return px, py, pz
+end
+function _radii(px::Vector{Float64}, py::Vector{Float64}, pz::Vector{Float64}, cx::Float64, cy::Float64, cz::Float64, Lf::Float64)
     n = length(px); r = Vector{Float64}(undef, n); nt = Threads.nthreads(); ch = cld(n, nt)
     Threads.@threads :static for t in 1:nt
-        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); r[i] = sqrt((px[i] - cx)^2 + (py[i] - cy)^2 + (pz[i] - cz)^2) * L; end
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); r[i] = sqrt((px[i] - cx)^2 + (py[i] - cy)^2 + (pz[i] - cz)^2) * Lf; end
     end
-    k10 = max(2, n ÷ 10); kh = max(2, n ÷ 2)
-    r10 = partialsort!(r, k10); rh = partialsort!(r, kh)
+    return r
+end
+function _core_medians(px::Vector{Float64}, py::Vector{Float64}, pz::Vector{Float64})
+    tk = [Threads.@spawn(Statistics.median!(v)) for v in (px, py, pz)]
+    return fetch(tk[1])::Float64, fetch(tk[2])::Float64, fetch(tk[3])::Float64
+end
+function _core_stats(px::Vector{Float64}, py::Vector{Float64}, pz::Vector{Float64}, Lf::Float64)
+    # quickselect medians (the same values as `median`) and two order statistics of the radii (the same values as the sorted array's)
+    tk = [Threads.@spawn(Statistics.median!(copy(v))) for v in (px, py, pz)]
+    cx = fetch(tk[1])::Float64; cy = fetch(tk[2])::Float64; cz = fetch(tk[3])::Float64
+    r = _radii(px, py, pz, cx, cy, cz, Lf); n = length(r)
+    r10 = partialsort!(r, max(2, n ÷ 10)); rh = partialsort!(r, max(2, n ÷ 2))
+    return rh, r10
+end
+function core_state(hz)
+    if PSTR; hx, hy, hz_ = pos_host(hz); px, py, pz = _gather3(hx, hy, hz_, coreidx)
+    else; px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev])); end
+    rh, r10 = _core_stats(px, py, pz, Float64(L))
     return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3, ρh = 0.5 * (RCORE / rh)^3)
 end
 STEPRULE = get(ENV, "P14_STEPRULE", "rho10")      # rho10 (P13c: density at the radius enclosing 10 % of the core, ~2-3 finest cells late: unresolved) | rhoh (density at the core half-mass radius)
