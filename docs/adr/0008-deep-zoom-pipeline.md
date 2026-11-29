@@ -955,6 +955,20 @@ These isolated microhalos are a biased population. Typical microhalos need the m
 **Exactness:** cell properties bit-identical to the Fortran on both backends (exact integer RNG; Fortran operation order with non-contractable `__nv_d*_rn`; Box-Muller via correctly rounded double-double + Ziv fast path + a table of the 6.39e6 inputs where glibc 2.28 is not correctly rounded, all verified exhaustively over 2^31 uniforms); per-level noise = MUSIC to 2.6-6.4e-14 (FFT round-off); level-26 ICs vs the MUSIC path: ics_tiers bit-identical, xrel 1.2e-8, p 5.3e-8, prel 2.5e-7.
 **Result:** level 28 noise 698 s / 184 GB (MUSIC) -> 345 s on the device inside the GPU process (no extra peak: 319 GB, the convolution's own); noise + convolution 570 s; level 26 prep wall 431 -> 258 s. Planner: level-29 PANPHASIA term 1.45 TB -> 0.73 TB (0.48 TB with the two-spectra mode); level 29 stays refused by the convolution / DeepDisp terms. Next: fuse the noise spectrum into the convolution (no inverse/forward FFT pair, no noise array).
 
+### IC pipeline, round 5: towards level 29 (2026-11-18, `docs/zoomlpt/reports/IC_fast5.md`; Vespa `ic-l29`)
+**Decisions:** PANPHASIA spectra are stored in Float32 (device arithmetic Float64; T. Abel: "F32 is plenty for noise"; `P17_PAN_TS`); PANPHASIA's spectrum
+N(k) is handed straight to the convolution (`music_conv(...; noise_spec)`, `P17_PAN_FUSED = 1`): in-core levels take the device spectrum, out-of-core
+levels run StreamFFT Path B from a device fill callback over blocked host spectra whose blocks are overwritten by the output spectra (no noise array, no
+forward FFT, no Path B input spectrum / output pool); the splice keeps only the Meyer-weighted corner of the coarse spectrum; the tier geometry drops qm;
+Path B may hold one output per group (`DEEPDISP_OOC_GROUP`); particles can be written as produced in `deepzoom-ics/2` (31 B/particle, `P17_ICS_FORMAT = 2`;
+lean readers in run17); the DeepDisp device routing counts cuFFT's work areas (outside the pool: P18's CUFFT_INTERNAL_ERROR).
+**Exactness:** hand-off == noise-array path to 1e-15 (in-core and out-of-core, Float64 spectra); Float32 spectra / noise change the densities at 4-5e-8;
+cropped splice, no-qm geometry, Path B grouping: identical values.
+**Level 29:** not generated.  With every round-5 term the calibrated planner needs ~4-5 TB host / 0.5-0.7 TB pinned / 297 GiB device; the census shows the
+present data flow cannot fit 1.4 TB at level 29 (finest level 3098^3: 1.5 TB of Float32 fields; 1.5e10 source elements: 1.2-1.7 TB of per-element
+arrays; densities 1 TB).  Next: a level-streamed, disk-backed pipeline (noise -> convolution -> DeepDisp per level, per-level outputs to NVMe, the table
+accumulated per level, the finest level's T / psi2 on NVMe), estimated ~1.1-1.3 TB peak and ~4.5-5 GPU-hours per attempt.
+
 ## Constraints (standing)
 - Simulations run on the GPU in Float32, one job at a time, with a 20 GiB limit on the shared A6000. For P10 the full card (~44 GiB) is approved.
 - CPU is for compilation, IC generation (one MUSIC run at a time) and analysis. No CPU simulation campaigns.

@@ -25,6 +25,10 @@
 # Not covered yet (errors): sorted particles (`enable_psort!`) together with streamed particles; BAM_PSPREAD=1.
 
 const _PSTREAM = IdDict{Any,Any}()
+const ASTORE_SKIP = Ref(get(ENV, "P20_ASTORE_SKIP", "1") != "0")       # P20: no dead write-back of the acceleration in pass A
+const RGSKIP = Ref(get(ENV, "P20_REGRID_SKIP", "1") != "0")            # P20: skip regrids that are provably no-ops (all levels static, previous regrid a fixed point)
+const RGSKIPPED = Ref(0)                                               # regrids skipped (count)
+const _RGFIX = IdDict{Any,Int}()                                       # HybridZoom -> consecutive no-change regrids
 
 mutable struct PStore
     n    :: Int
@@ -80,11 +84,19 @@ must fill completely (poisoned in the residency-debug mode).
 function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_pass, plan = nothing, fresh::Bool = false,
                    rng::UnitRange{Int} = 1:st.n, nested::Bool = false, wait_last::Bool = true)
     eng = ps.eng; K = ps.K; be = ps.be
+    st === ps.main && _ps_lean_prepare!(ps)
+    virt = st === ps.main ? get(_PSVIRT, ps, nothing) : nothing
+    (virt !== nothing && isempty(virt)) && (virt = nothing)
+    vk_all = Symbol[]
+    if virt !== nothing
+        plan === nothing || error("lean particle store: per-tile plans (S9 particle bins) are not supported (BAM_PLEAN=0)")
+        loads, vk_all = _virt_split(virt, loads)
+    end
     _t = nested ? 0.0 : _tic(be)                 # (a nested pass is timed by its grid pass: no synchronisation inside)
     pbf = (fresh && st === ps.main && ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing    # ADR-0009 S9: positions of inactive tiles are PREDICTED
     (nested && (plan !== nothing || pbf !== nothing)) && error("particle bins (S9) are unsupported with streamed grid levels (S8)")
     pbf === nothing || (loads = unique(vcat(collect(Symbol, loads), collect(_PS_V), ps.comp ? collect(_PS_C) : Symbol[])))
-    keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores)))
+    keys_ = unique(vcat(collect(Symbol, loads), collect(Symbol, stores), vk_all))
     # tile buffers are created BEFORE the pass begins: their zero fill runs on the compute stream, which the copy
     # streams only wait for at `_st_pass_begin!` (a buffer born inside the pass raced its own first H2D)
     newbuf = false
@@ -118,6 +130,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
                 haskey(st.host, key) || error("missing host class $key in pass $tag"); h = st.host[key]
                 _st_h2d!(eng, t[key], 1, h, first(r), n)
                 ps.stats[:h2d] += n * sizeof(eltype(h)); ps.stats[:h2d_n] += 1
+                _ps_tagstat!(ps, tag, :_h2d, n * sizeof(eltype(h)))
                 _h2d!(t[key], n * sizeof(eltype(h)))
             end
             _st_h2d_end!(eng, s)
@@ -129,6 +142,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
             end
         end
         pred != 0.0 && _pb_predict!(ps, t, n, pred)
+        for key in vk_all; _virt_gen!(ps, virt[key], t[key], t, n); end
         f(t, r, k)
         _st_comp_end!(eng, s, !isempty(sto))
         if !isempty(sto)
@@ -137,6 +151,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
                 h = st.host[key]
                 _st_d2h!(eng, h, first(r), t[key], 1, n)
                 ps.stats[:d2h] += n * sizeof(eltype(h)); ps.stats[:d2h_n] += 1
+                _ps_tagstat!(ps, tag, :_d2h, n * sizeof(eltype(h)))
             end
             _st_d2h_end!(eng, s)
         end
@@ -147,6 +162,7 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     (ps.poison && !nested) && _ps_check_poison(ps)
     return nothing
 end
+@inline _ps_tagstat!(ps::PStream, tag::Symbol, kind::Symbol, nb) = (k = Symbol(tag, kind); ps.stats[k] = get(ps.stats, k, 0.0) + nb; nothing)   # per-pass PCIe bytes (P20 profile)
 _ps_ranges_in(rng::UnitRange{Int}, tile::Int) = [i:min(i + tile - 1, last(rng)) for i in first(rng):tile:last(rng)]
 
 function _ps_check_poison(ps::PStream)
@@ -428,12 +444,20 @@ end
 
 # the lattice hole's particle part: the deposit of the fixed Lagrangian positions (main mass + softened sub-points),
 # exactly `_lattice_hole!`'s `tmp` (its own bad counter: an error, as the reference's at the first evaluation)
+const _PS_QBUF = IdDict{Any,Any}()        # PStream -> the persistent lattice-hole deposit buffers (qdep, per-group rg)
 const _PS_QSHIFT = IdDict{Any,Any}()      # PStream -> the lattice shift (c_b - 1/2 in box units) the cached qdep was built for
 function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
     be = ps.be; N = hz.N
     bad0 = device_zeros(be, Int32, (1,))
-    qdep = device_zeros(be, Float32, (N^3,))
-    rg = [device_zeros(be, Float32, (N^3,)) for _ in ps.rhog]
+    # P20: the deposit buffers persist (the frame shift makes this run every step; fresh arrays leaked their Float64/Float32 `_TOP64BUF`
+    # accumulators into the IdDict at ~0.3 GB per step: OOM at step 70 of the level-28 run)
+    qb = get(_PS_QBUF, ps, nothing)
+    if qb === nothing || length(qb.qdep) != N^3 || length(qb.rg) != length(ps.rhog)
+        qb = (qdep = device_zeros(be, Float32, (N^3,)), rg = [device_zeros(be, Float32, (N^3,)) for _ in ps.rhog])
+        _PS_QBUF[ps] = qb
+    end
+    qdep = qb.qdep; rg = qb.rg
+    fill!(qdep, 0.0f0); for g in rg; fill!(g, 0.0f0); end
     # the ψ = 0 image must be accumulated EXACTLY like the particles' own deposit (P18 TOPDEP64): a plain Float32-atomic sum of ~1e6-1e7 equal-mass
     # tier-0 particles per top cell drifts (diag28 §5: unmatched drift = a uniform source offset in the core, grows 8x per level)
     top64 = TOPDEP64[]; acc64 = top64 ? _top64_begin!(qdep) : nothing
@@ -441,7 +465,9 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
     sh = maximum(abs, s) < 1e-12 ? nothing : s
     shf(v, c) = sh === nothing ? v : Float32.(Float64.(v) .+ sh[c])      # = `_lattice_parts`: shifted in Float64, Float32-rounded
     _ps_pass!(ps, ps.main, [:qx, :qy, :qz, ps.massk], Symbol[]; tag = :ps_lathole) do t, r, k
+        _ta = _tic(be)
         t = sh === nothing ? t : merge(t, Dict{Symbol,Any}(:qx => shf(t[:qx], 1), :qy => shf(t[:qy], 2), :qz => shf(t[:qz], 3)))
+        _toc(be, :pl_shift, 0, _ta); _ta = _tic(be)
         if top64
             _top64_add!(acc64, qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], N, bad0; i0 = first(r))
         else
@@ -452,6 +478,7 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
             spt, msub = _ps_group_points(tq, g)
             _ps_sub_add!(be, top64, accg, rg[g.gi], g.gi, spt, msub, N, bad0, first(r), length(g.offx))
         end
+        _toc(be, :pl_dep, 0, _ta)
     end
     top64 && _top64_finish!(qdep, acc64)
     top64 && for i in eachindex(rg); _top64_finish!(rg[i], accg[i]); end
@@ -499,8 +526,12 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
     end
     _ps_flush!(ps; positions = true); _ps_sync!(ps); _psg_unsort!(ps)
     H = ps.main.host
-    pxh = copy(H[:px]); pyh = copy(H[:py]); pzh = copy(H[:pz])
+    _ps_lean_prepare!(ps)
+    lean = LEAN[] && H[:mass] isa VirtVec && _psg(ps) === nothing
+    lean && _ps_lean_freeze!(ps, rt)
+    pxh = lean ? nothing : copy(H[:px]); pyh = lean ? nothing : copy(H[:py]); pzh = lean ? nothing : copy(H[:pz])
     function sel(l)
+        lean && return _ps_lean_sel!(ps, hz, l, lj, rt, r_out, nbuf, marg_fac)
         haskey(ps.subs, l) && return PSel(ps, ps.subs[l], _PS_X, :mass)
         # P18: threaded and order-preserving (the same ids, in the same order, as the serial findall / mask of the reference; level 28's
         # 8.3e8 particles took minutes per static level single-threaded)
@@ -539,7 +570,7 @@ end
 function particle_stream_stats(hz)
     ps = _PSTREAM[hz]
     db = sum((length(b) * sizeof(eltype(b)) for set in ps.bufs for b in values(set)); init = 0)
-    hb = sum((length(h) * sizeof(eltype(h)) for st in vcat([ps.main], collect(values(ps.subs))) for h in values(st.host)); init = 0)
+    hb = sum((length(h) * sizeof(eltype(h)) for st in vcat([ps.main], collect(values(ps.subs))) for h in values(st.host) if !(h isa VirtVec)); init = 0)
     return (; h2d = ps.stats[:h2d], d2h = ps.stats[:d2h], passes = ps.stats[:passes], tiles = cld(ps.main.n, ps.tile),
             tile = ps.tile, K = ps.K, device_bytes = db, host_bytes = hb)
 end
@@ -575,13 +606,33 @@ function _ps_deposit_level!(hier::AMRHierarchy, l::Int, sel::PSel)
     _isstreamed(lev) && return _stream_deposit_ps!(hier, l, sel)
     isempty(lev.live) && return nothing
     binned = sel.ps.pb !== nothing && sel.ps.pb.active
-    (sel.st === sel.ps.main && !binned) && _ps_flush!(sel.ps; positions = true)
+    # P20: a selection over the FROZEN positions (lean static selections: fx, fy, fz) does not need the pending drift applied
+    (sel.st === sel.ps.main && !binned && sel.pos[1] === :px) && _ps_flush!(sel.ps; positions = true)
     _dm_prepare!(hier, l)
     p1, p2, p3 = sel.pos
     _ps_pass!(sel.ps, sel.st, [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_deposit, fresh = binned) do t, r, k
         _dm_deposit_views!(hier, l, t[p1], t[p2], t[p3], t[sel.mass])
     end
     _dm_fold!(hier, l)
+    return nothing
+end
+
+"""
+    _ps_deposit_levels!(hier, ls, sels)
+
+P20: the deposits of several lean static selections (frozen positions `fx, fy, fz`, virtual masses `selm_l`) in ONE pass over the main
+store: the classes are loaded once (≈ 14 B/particle) instead of once per level.  The same kernels per level as `_ps_deposit_level!`, tile by tile.
+"""
+function _ps_deposit_levels!(hier::AMRHierarchy, ls::Vector{Int}, sels)
+    ps = sels[1].ps
+    for l in ls; _dm_prepare!(hier, l); end
+    loads = unique(vcat([:fx, :fy, :fz], Symbol[s.mass for s in sels]))
+    _ps_pass!(ps, ps.main, loads, Symbol[]; tag = :ps_deposit_fused) do t, r, k
+        for (l, s) in zip(ls, sels)
+            _dm_deposit_views!(hier, l, t[:fx], t[:fy], t[:fz], t[s.mass])
+        end
+    end
+    for l in ls; _dm_fold!(hier, l); end
     return nothing
 end
 
@@ -667,22 +718,30 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         S_ = unique(vcat(collect(_PS_V), collect(_PS_X), ps.comp ? collect(_PS_C) : Symbol[], collect(_PS_A)))
         planA = k -> _pb_plan(ps, pbA, k, baseA, false)
     end
+    # P20: pass B overwrites the acceleration of EVERY particle before anything reads it again, so the pending ops' write-back of :ax:ay:az
+    # (the `:sub` op) is dead (bit-identical; host readers see the raw gather, as after pass B)
+    (pbA === nothing && ASTORE_SKIP[]) && (S_ = Symbol[k for k in S_ if !(k in _PS_A)])
     _ps_pass!(ps, ps.main, loads, S_; tag = :ps_passA, plan = planA) do t, r, k
         n = length(r)
+        _ta = _tic(be)
         pbA === nothing ? _ps_apply_pending!(ps, t, n) : _pb_tile_apply!(ps, pbA, t, n, k; materialize = false)
+        _toc(be, :pa_apply, 0, _ta); _ta = _tic(be)
         if useR
             px_, py_, pz_ = t[:px], t[:py], t[:pz]
             _devreduce!(view(ps.tmax, k:k), identity, max, (px_ .- c1) .^ 2 .+ (py_ .- c2) .^ 2 .+ (pz_ .- c3) .^ 2)
         end
+        _toc(be, :pa_rmax, 0, _ta); _ta = _tic(be)
         if top64
             _top64_add!(acc64, hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], N, hz.bad; i0 = first(r))
         else
             _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad; ndrange = n)
         end
+        _toc(be, :pa_top, 0, _ta); _ta = _tic(be)
         for g in ps.groups[k]
             spt, msub = _ps_group_points(t, g)
             _ps_sub_add!(be, top64, accg, ps.rhog[g.gi], g.gi, spt, msub, N, hz.bad, first(r), length(g.offx))
         end
+        _toc(be, :pa_groups, 0, _ta)
         for l in dlev
             _dm_deposit_views!(hier, l, t[:px], t[:py], t[:pz], t[:mass])
         end
@@ -913,15 +972,35 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     return nothing
 end
 
+"""
+    _regrid_all_static(hz) -> Bool
+
+True when EVERY level `regrid!` flags (0 … min(lmax, Lcap) − 1) is a must-refine level, flagged by presence of the FROZEN static selection (tier
+refinement set, no live-particle / gas / Jeans criterion): then the flags are a function of the frozen selection and the mesh alone, and a regrid
+that changed no block is a fixed point (newlev_delay = 0), so the next regrid is exactly a no-op.
+"""
+function _regrid_all_static(hz)
+    pol = hz.policy; pol === nothing && return false
+    get(_TIERREF, hz, nothing) === nothing && return false
+    ltop = min(pol.lmax, hz.hier.Lcap) - 1
+    return pol.dm_criterion && pol.must_refine_lmax > 0 && ltop < pol.must_refine_lmax && pol.jeans_ncells == 0 && pol.dm_thresh == 0 &&
+           pol.newlev_delay == 0 && length(hz.hier.levels) - 1 <= pol.lmax
+end
+
 function _hz_step_streamed!(hz::HybridZoom, a_next::Real, ps::PStream)
     a = hz.a; sp = hz.spec
     a_next > a || error("hybrid_step!: a_next must exceed a")
     hz.acc_valid || hybrid_compute_accel!(hz, a)
     be = hz.hier.be
     if hz.policy !== nothing && hz.nstep % hz.regrid_every == 0
-        _t = _tic(be)
-        _do_regrid!(hz, get(_TIERREF, hz, nothing))
-        _toc(be, :hz_regrid, 0, _t)
+        if RGSKIP[] && get(_RGFIX, hz, 0) >= 1 && _regrid_all_static(hz)
+            RGSKIPPED[] += 1
+        else
+            _t = _tic(be)
+            _do_regrid!(hz, get(_TIERREF, hz, nothing))
+            _RGFIX[hz] = LAST_REGRID_CHANGED[] ? 0 : get(_RGFIX, hz, 0) + 1
+            _toc(be, :hz_regrid, 0, _t)
+        end
     end
     pb = ps.pb
     pb === nothing || (pb.dl = log(a_next / a); _pb_rebin_maybe!(hz, pb, a, a_next))

@@ -418,7 +418,9 @@ Write the hybrid IC file (`format = deepzoom-ics/1`): positions `xrel` and momen
 lattice origin of q_ref (`origin = lattice_origin(...)`, stored as strings `q_ref_idx2`) and the legacy absolute `p`; readable by `read_deep_zoom_ics` (and, via its `x`, by the old
 `HybridZoom(x = ...)` path).
 """
-function write_deep_zoom_ics(path::AbstractString, ic; attrs=Dict{String,Any}(), origin=nothing)
+function write_deep_zoom_ics(path::AbstractString, ic; attrs=Dict{String,Any}(), origin=nothing, format::Int=1, boxlength=nothing)
+    format == 2 && return _write_deep_zoom_ics2(path, ic; attrs, origin, boxlength).path      # deepzoom-ics/2 (deepzoom_ics2.jl): 31 B/particle
+    format == 1 || error("write_deep_zoom_ics: format must be 1 or 2")
     HDF5.h5open(path, "w") do h
         a = HDF5.attributes(h)
         a["format"] = "deepzoom-ics/1"; a["a_start"] = ic.a_start; a["R_T"] = ic.R_T; a["q_ref"] = ic.q_ref; a["x_c0"] = ic.x_c0
@@ -437,23 +439,38 @@ function write_deep_zoom_ics(path::AbstractString, ic; attrs=Dict{String,Any}(),
 end
 
 """
-    read_deep_zoom_ics(path) -> NamedTuple
+    read_deep_zoom_ics(path; lean = false) -> NamedTuple
+
+Reads deepzoom-ics/1 and /2 (the compact format of `deepzoom_ics2.jl`) with the same fields (+ `format`, `mean_psi`).  `lean = true` keeps the run-side
+memory small: for /2 `xrel`, `x`, `q`, `p`, `V` are exact lazy views (no Float64 per-particle copies; `prel` Float32, `level` UInt8); for /1 `x` and `p` are `nothing`.
 
 The MUSIC2-nested IC reader for `BlockAMR.HybridZoom`: fields `x` (3×n Float64 WORLD = x_c0 + xrel; legacy), `p`, `V`, `level`, `q` (= qrel), `RT`, `a_start`, `q_c` (= q_ref),
 plus the FRAME-RELATIVE exact `xrel`, `prel` (`nothing` in files written before P6a), `x_c0_rel` (`nothing` in old files) and `origin` (`lattice_origin` NamedTuple, or `nothing`).
 Use `HybridZoom(...; x_rel = ic.xrel, p_rel = ic.prel)` for deep zooms: the world `x` is a Float64 sum, exact only to ~1e-14 h⁻¹Mpc (level ≲ 35).
 """
-function read_deep_zoom_ics(path::AbstractString)
+function read_deep_zoom_ics(path::AbstractString; lean::Bool=false)
     HDF5.h5open(path, "r") do h
         a = HDF5.attributes(h)
-        read(a["format"]) == "deepzoom-ics/1" || error("read_deep_zoom_ics($path): not a deepzoom-ics/1 file")
+        fmt = read(a["format"])
+        fmt == "deepzoom-ics/2" && return _read_deep_zoom_ics2(h; lean)
+        fmt == "deepzoom-ics/1" || error("read_deep_zoom_ics($path): not a deepzoom-ics/1 or /2 file")
+        if lean          # v1, lean: the stored arrays only (no world x, no second p copy)
+            xc0 = read(a["x_c0"])
+            origin = haskey(a, "q_ref_idx2") ?
+                     (; level=Int(read(a["q_ref_level"])), idx2=Tuple(parse.(Int128, split(read(a["q_ref_idx2"]), ','))), boxlength=Float64(read(a["boxlength"]))) : nothing
+            return (; x=nothing, xrel=read(h["xrel"]), prel=haskey(h, "prel") ? read(h["prel"]) : nothing, x_c0=xc0, x_c0_rel=haskey(a, "x_c0_rel") ? read(a["x_c0_rel"]) : nothing,
+                    p_f0=haskey(a, "p_f0") ? read(a["p_f0"]) : nothing, origin, p=nothing, V=read(h["V"]), level=Int.(read(h["level"])), q=read(h["qrel"]), RT=read(a["R_T"]),
+                    RN=haskey(a, "R_N") ? read(a["R_N"]) : NaN, a_start=read(a["a_start"]), q_c=read(a["q_ref"]), target="deepzoom", format=fmt,
+                    mean_psi=haskey(h, "mean_psi") ? read(h["mean_psi"]) : nothing)
+        end
         xrel = read(h["xrel"]); xc0 = read(a["x_c0"])
         origin = haskey(a, "q_ref_idx2") ?
                  (; level=Int(read(a["q_ref_level"])), idx2=Tuple(parse.(Int128, split(read(a["q_ref_idx2"]), ','))), boxlength=Float64(read(a["boxlength"]))) : nothing
         (; x=xrel .+ xc0, xrel, prel=haskey(h, "prel") ? read(h["prel"]) : nothing, x_c0=xc0, x_c0_rel=haskey(a, "x_c0_rel") ? read(a["x_c0_rel"]) : nothing,
            p_f0=haskey(a, "p_f0") ? read(a["p_f0"]) : nothing, origin,
            p=read(h["p"]), V=read(h["V"]), level=Int.(read(h["level"])), q=read(h["qrel"]), RT=read(a["R_T"]),
-           RN=haskey(a, "R_N") ? read(a["R_N"]) : NaN, a_start=read(a["a_start"]), q_c=read(a["q_ref"]), target="deepzoom")
+           RN=haskey(a, "R_N") ? read(a["R_N"]) : NaN, a_start=read(a["a_start"]), q_c=read(a["q_ref"]), target="deepzoom", format=fmt,
+           mean_psi=haskey(h, "mean_psi") ? read(h["mean_psi"]) : nothing)
     end
 end
 
@@ -672,9 +689,9 @@ IC-fast 2: the density hierarchies of a MUSIC noise dump (`[setup] noise_only = 
 coarsening / patch cut / normalisation on the host), one MusicFields per transfer function (tf1 = the run's transfer_file, tf2 = density_tf2_file), in the
 layout `read_music_generic` returns (Poisson grids, `:delta` only).
 """
-function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0), noise=nothing, tabs=nothing)
+function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0), noise=nothing, noise_spec=nothing, tabs=nothing)
     t0 = time()
-    r = DeepDisp.music_conv(dir; backend, T, wait, noise, tabs)
+    r = DeepDisp.music_conv(dir; backend, T, wait, noise, noise_spec, tabs)
     t1 = time(); out = MusicFields[]; meta = r.meta
     for t in 1:r.ntf
         g = DeepDisp.music_conv_finish(meta, r.data[t])          # (consumes r.data[t]; levels are deleted as they are converted)

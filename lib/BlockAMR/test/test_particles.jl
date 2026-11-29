@@ -153,6 +153,17 @@ for BE in BACKENDS
     @test ref[3][1] == tl[3][1] && ref[3][2] == tl[3][2] && ref[3][3] == tl[3][3]
     @test ref[4] == tl[4]                                  # velocities after kick — exact
     @test ref[5] == tl[5]                                  # positions after drift — exact
+    # P20: the run-aggregated level deposit (BAM_DEPRUN) = the per-particle deposit up to the Float32 summation order
+    oldR = BA.DEPRUN[]
+    try
+        BA.DEPRUN[] = 0; r0 = runit(0); BA.DEPRUN[] = 5; r5 = runit(0); BA.DEPRUN[] = 32; r32 = runit(7)
+        for r in (r5, r32), k in 1:2
+            @test maximum(abs.(r0[k] .- r[k])) <= 1e-5 * maximum(abs.(r0[k])) + 1f-8
+            @test abs(sum(Float64, r[k]) / sum(Float64, r0[k]) - 1) < 1e-5
+        end
+    finally
+        BA.DEPRUN[] = oldR
+    end
     set_particle_tile!(0)
 end
 end # for BE

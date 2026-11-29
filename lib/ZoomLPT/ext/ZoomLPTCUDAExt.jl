@@ -28,6 +28,36 @@ const FFTW = ZL.FFTW
 
 const CuF3 = CuArray{Float32,3}
 
+# IC-fast 5: cuFFT work-area sizes of DeepDisp's resident solve plans (DeepDisp.CUFFT_WORK; see deepdisp_ka.jl _iso_card_ok), from cufftEstimateMany
+# with the layouts CUDA.jl uses: pruned = 2-D R2C / C2R over dims (1, 2) of the (P1, P2, n3) data planes (batch n3) + the 1-D C2C along dim 3 of the
+# (P1/2+1, P2, P3) half spectrum (stride (P1/2+1) P2, batch (P1/2+1) P2), forward and inverse; full = the 3-D R2C and C2R.  Cached per (T, P, n3, pruned).
+const _WORK_CACHE = Dict{Any,Float64}()
+function _cufft_est(rank, n::Vector{Cint}, istride, idist, ostride, odist, typ, batch)
+    ws = Ref{Csize_t}(0)
+    CUDA.CUFFT.cufftEstimateMany(Cint(rank), n, C_NULL, Cint(istride), Cint(idist), C_NULL, Cint(ostride), Cint(odist), typ, Cint(batch), ws)
+    return Float64(ws[])
+end
+function cufft_work(T, P, n3, pruned)
+    get!(_WORK_CACHE, (T, P, n3, pruned)) do
+        C = CUDA.CUFFT
+        r2c = T == Float32 ? C.CUFFT_R2C : C.CUFFT_D2Z; c2r = T == Float32 ? C.CUFFT_C2R : C.CUFFT_Z2D; c2c = T == Float32 ? C.CUFFT_C2C : C.CUFFT_Z2Z
+        hP = P[1] ÷ 2 + 1
+        if pruned
+            n2 = Cint[P[2], P[1]]
+            w = _cufft_est(2, n2, 1, P[1] * P[2], 1, hP * P[2], r2c, n3) + _cufft_est(2, n2, 1, hP * P[2], 1, P[1] * P[2], c2r, n3)
+            n1 = Cint[P[3]]
+            return w + 2 * _cufft_est(1, n1, hP * P[2], 1, hP * P[2], 1, c2c, hP * P[2])
+        else
+            n3d = Cint[P[3], P[2], P[1]]
+            return _cufft_est(3, n3d, 1, 0, 1, 0, r2c, 1) + _cufft_est(3, n3d, 1, 0, 1, 0, c2r, 1)      # (batch 1: the dists are unused)
+        end
+    end
+end
+function __init__()
+    ZL.DeepDisp.CUFFT_WORK[] = (T, P, n3, pruned) -> (CUDA.functional() ? cufft_work(T, Tuple(P), n3, pruned) : 0.0)
+    ZL.DeepDisp.KA_CARD[] = () -> (CUDA.functional() ? Float64(CUDA.total_memory()) : Inf)
+end
+
 @inline li(l, m) = l * l + l + m + 1
 
 # ================================================================================================

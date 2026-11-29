@@ -32,8 +32,17 @@ out = joinpath(wd, TAG); mkpath(out)
 logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
 cfg = TOML.parsefile(joinpath(wd, get(ENV, "P13C_RUNTOML", "run.toml"))); be = BA.backend(:cuda)
 CUDA.zeros(Float32, 1); CUDA.synchronize()     # P18: claim the GPU (a context visible to nvidia-smi) BEFORE the minute-long IC read: the shared-GPU check of other jobs saw an idle card
-tread_ = time(); tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"]); say(@sprintf("read table + ics: %.1f s", time() - tread_))
-tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+tread_ = time(); tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"]; lean = get(ENV, "P17_ICS_LEAN", "1") == "1")
+say(@sprintf("read table + ics: %.1f s (%s, %s: xrel %s)", time() - tread_, ic.format, get(ENV, "P17_ICS_LEAN", "1") == "1" ? "lean" : "eager", string(typeof(ic.xrel).name.name)))
+# round 5: a lean deepzoom-ics/2 read gives exact LAZY views (xrel, q, V: AbstractArray{Float64}, no Float64 per-particle copies; prel Float32); HDF5 writes of
+# such views go through _h5vec! (chunked, no full Float64 copy)
+function _h5vec!(h, name, v::AbstractVector)
+    v isa Array && return (h[name] = v)
+    d = HDF5.create_dataset(h, name, HDF5.datatype(eltype(v)), HDF5.dataspace((length(v),)); chunk = (min(length(v), 1 << 22),))
+    for lo in 1:(1 << 24):length(v); r = lo:min(lo + (1 << 24) - 1, length(v)); d[r] = v[r]; end
+    close(d); return nothing
+end
+tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int8.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
 LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
 a0 = cfg["a_start"]; a_end = cfg["a_end"]; a_end_tol = cfg["a_end"] * (1 + 1e-6)
@@ -41,6 +50,36 @@ zout = parse.(Float64, split(get(ENV, "P15_ZOUT", "30,25,20,18,17,16.5,16,15.5")
 zout = [z for z in zout if 1 / (1 + z) <= a_end * (1 + ATOL)]; aout = [1 / (1 + z) for z in zout]
 get(ENV, "P16_STOP_AT_LAST_OUTPUT", "0") == "1" && !isempty(aout) && (a_end = aout[end]; a_end_tol = a_end * (1 + 1e-6))
 if !isempty(aout) && abs(aout[end] / a_end - 1) < ATOL; a_end = aout[end]; end   # a_end snaps to the last output
+# l29-run: O(chunk) helpers (no n-sized Float64 temporaries: at level 29 each is 50 GB)
+function vwmean(f::AbstractVector, V::AbstractVector)         # sum_i f[i] V[i] / sum_i V[i] (Float64, threaded chunks)
+    n = length(V); nt = Threads.nthreads(); ch = cld(n, nt); sf = zeros(nt); sv = zeros(nt)
+    Threads.@threads :static for t in 1:nt
+        a = 0.0; b = 0.0
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); v = Float64(V[i]); a += Float64(f[i]) * v; b += v; end
+        sf[t] = a; sv[t] = b
+    end
+    return sum(sf) / sum(sv)
+end
+rowwmean(M::AbstractMatrix, V::AbstractVector) = [vwmean(view(M, c, :), V) for c in 1:size(M, 1)]
+function _tfind_eq(a::AbstractVector, x)                     # findall(==(x), a), order-preserving, threaded
+    n = length(a); nt = Threads.nthreads(); ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
+    Threads.@threads :static for t in 1:nt
+        v = Int[]; @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); a[i] == x && push!(v, i); end; parts[t] = v
+    end
+    return reduce(vcat, parts)
+end
+function _core_find(mt::AbstractVector{Int8}, q::AbstractMatrix, rc::Float64)   # tier 0 and |q| < rc
+    n = length(mt); nt = Threads.nthreads(); ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
+    Threads.@threads :static for t in 1:nt
+        v = Int[]
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch)
+            mt[i] == 0 || continue
+            sqrt(Float64(q[1, i])^2 + Float64(q[2, i])^2 + Float64(q[3, i])^2) < rc && push!(v, i)
+        end
+        parts[t] = v
+    end
+    return reduce(vcat, parts)
+end
 # P19 / ADR-0009 S9: P19_SORT=1 orders the particles by Lagrangian radius |q| (the final halo's particles are the innermost ones), so that the streamed tiles are nearly bin-pure
 PERM = nothing
 if get(ENV, "P19_SORT", "0") == "1"
@@ -50,7 +89,7 @@ if get(ENV, "P19_SORT", "0") == "1"
     global tier_h5 = merge(tier_h5, (; tier = tier_h5.tier[PERM]))
     say(@sprintf("P19_SORT: particles ordered by Lagrangian radius (%.1f s)", time() - tsort_))
 end
-n = length(ic.V); mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier)
+n = length(ic.V); mtier = tier_h5.tier; tier0 = _tfind_eq(mtier, Int8(0))
 d_tier = tier_h5.d
 # P18: P18_LSTAT_MAX=<l> caps the static tier levels at l (the tiers finer than h_top/2^l refine only to l): level-28 ICs with the finest cell of P16 A / P17b
 # (0.122 kpc/h = level 7 at h_top 15.6 kpc/h) instead of the tier-0 spacing (level 8).  NREF keeps its meaning (tier-0 masses per cell at the finest static level).
@@ -120,18 +159,18 @@ lmax > 0 && for k_ in 1:lmax+1
     tsay("tier_regrid! $k_")
 end
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-w0 = ic.V ./ sum(ic.V)
 D_, xcq_, pf_, gf_, dq_ = BA._frame(spec, astart)
-A_ = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
-ID_PP = norm(prel0 * w0) / norm(collect(pf_)); ID_GG = norm(A_ * w0) / norm(collect(gf_))
-isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(A_ * w0)))
+wmacc() = L .* [vwmean(acc_host(hz, c), ic.V) for c in (:ax, :ay, :az)]         # = (A' .* L) * w0 without the 3 x n Float64 matrix
+Aw_ = wmacc()
+ID_PP = norm(rowwmean(prel0, ic.V)) / norm(collect(pf_)); ID_GG = norm(Aw_) / norm(collect(gf_))
+isempty(restart) && say(@sprintf("S1 IDENTITY a_start: <p'>/|p_f| = %.3e  <g'>/|g_f| = %.3e  (|p_f| = %.4e |g_f| = %.4e |<g'>| = %.3e)", ID_PP, ID_GG, norm(collect(pf_)), norm(collect(gf_)), norm(Aw_)))
 if get(ENV, "P13C_DECOMP", "0") == "1"      # mean acceleration at a_start by component (P6c/P10d method)
     gfv = collect(gf_)
     function meanacc(; ext, hole, shell, frame)
         hz.use_ext = ext; hz.use_hole = hole; hz.use_shell = shell
         BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-        A = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
-        frame || (A .-= gfv); return A * w0
+        A = wmacc()
+        frame || (A = A .- gfv); return A
     end
     lat = BA._LATHOLE[hz]
     T = Dict("self" => meanacc(ext = false, hole = false, shell = false, frame = false), "shell" => meanacc(ext = false, hole = false, shell = true, frame = false),
@@ -147,14 +186,13 @@ FRAME = get(ENV, "P14_FRAME", "table")
 if FRAME in ("dyn", "dynl1")
     xd0 = nothing; pd0 = nothing
     if !isempty(restart)      # particles carry the old frame's CoM offset: start the dynamic frame at the set's mean position / momentum (the library re-expresses the window and the coordinates)
-        wq = ic.V ./ sum(ic.V); xd0 = collect(hz.xcq) .+ xrel0 * wq; pd0 = collect(hz.pf) .+ prel0 * wq
-        say(@sprintf("restart: dynamic frame initial offset from the table frame %.3e h^-1Mpc (%.2e R_T), momentum offset %.3e (|p_f| %.3e)", norm(xrel0 * wq), norm(xrel0 * wq) / R_T, norm(prel0 * wq), norm(collect(hz.pf))))
+        xw_ = rowwmean(xrel0, ic.V); pw_ = rowwmean(prel0, ic.V); xd0 = collect(hz.xcq) .+ xw_; pd0 = collect(hz.pf) .+ pw_
+        say(@sprintf("restart: dynamic frame initial offset from the table frame %.3e h^-1Mpc (%.2e R_T), momentum offset %.3e (|p_f| %.3e)", norm(xw_), norm(xw_) / R_T, norm(pw_), norm(collect(hz.pf))))
     end
     BA.set_dynamic_frame!(hz; source = FRAME == "dyn" ? :gathered : :l1, xd0, pd0)
     say("P14 dynamic frame ON (source ", FRAME == "dyn" ? ":gathered" : ":l1", "): the frame is kicked with the external force on the particle set; <p'> = 0 by construction")
     BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize()
-    A2 = hcat(Float64.(acc_host(hz, :ax)), Float64.(acc_host(hz, :ay)), Float64.(acc_host(hz, :az)))' .* L
-    global ID_GG = norm(A2 * w0) / norm(collect(gf_))
+    global ID_GG = norm(wmacc()) / norm(collect(gf_))
     say(@sprintf("S1 IDENTITY a_start with the dynamic frame: <g'>/|g_f(table)| = %.3e ; frame accel (dyn) %s vs table %s", ID_GG, string(round.(BA.dynamic_frame_state(hz).g, sigdigits = 5)), string(round.(-collect(gf_), sigdigits = 5))))
 elseif FRAME == "g0"
     BA.set_zero_mean_accel!(hz); say("P14 post-hoc zero-mean-acceleration option ON")
@@ -210,7 +248,7 @@ let pl = mem_report("start")
     say(@sprintf("P16 memory: stream_plan fits = %s (grid %.2f GiB incl. 1.5 GiB reserve), CUDA used %.2f GiB -> memory mode %s", string(pl.fits), pl.total / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, string(BA.memory_mode())))
 end
 RCORE = 1.0RL     # P13c: 25.9 particles per R_L: the core = tier-0 particles with Lagrangian s < R_L (~7e4)
-coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE))
+coreidx = _core_find(mtier, ic.q, RCORE)
 # P18: with streamed particles the tracker selects on the host (below), so no O(N_part) script arrays live on the device (6.6 GB at level 28)
 coredev = PSTR ? nothing : BA.to_device(be, Int32.(coreidx), Int32); t0dev = PSTR ? nothing : BA.to_device(be, Int32.(tier0), Int32)
 say("core (tier 0, Lagrangian s < R_L): $(length(coreidx)) particles; tier 0: $(length(tier0))")
@@ -315,7 +353,7 @@ function halo_track(hz, st, step)
     fL = Float32(L); r2 = Float32((RSEL / L)^2)
     if PSTR      # P18: seed + RSEL selection on the host store (threaded, order-preserving), only the selection is uploaded (was: all positions, 9.9 GB at level 28)
         hx, hy, hz_ = pos_host(hz)
-        cgx = Float32(median(Float64.(hx[coreidx]))); cgy = Float32(median(Float64.(hy[coreidx]))); cgz = Float32(median(Float64.(hz_[coreidx])))
+        cgx, cgy, cgz = Float32.(_core_medians(_gather3(hx, hy, hz_, coreidx)...))      # P20: threaded gather + quickselect (same medians)
         idh = _host_sel(hx, hy, hz_, cgx, cgy, cgz, r2); nsel = length(idh)
         nsel < 300 && return nothing
         x = CuArray((hx[idh] .- cgx) .* fL); y = CuArray((hy[idh] .- cgy) .* fL); z = CuArray((hz_[idh] .- cgz) .* fL)     # (Float32 ops: = the device path)
@@ -383,12 +421,37 @@ TRKH = Tuple{Float64,Float64}[]; BRACKET = false      # (ln a, ln M200) of the v
 msum(h) = sum(Float64, h.rho) / NB^3
 const HH = parse(Float64, get(ENV, "P16_H", "0.6766")); LASTM = 0.0; CROSSED = false; MAXWALL = parse(Float64, get(ENV, "P16_MAXWALL", "1e9"))
 BA.hybrid_compute_accel!(hz, astart); CUDA.synchronize(); m0 = msum(hz)
+# P20: threaded, type-stable helpers (function barriers: the script's globals are untyped)
+function _gather3(hx::AbstractVector{Float32}, hy::AbstractVector{Float32}, hz::AbstractVector{Float32}, idx::AbstractVector{<:Integer})
+    n = length(idx); px = Vector{Float64}(undef, n); py = similar(px); pz = similar(px); nt = Threads.nthreads(); ch = cld(n, nt)
+    Threads.@threads :static for t in 1:nt
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); j = idx[i]; px[i] = Float64(hx[j]); py[i] = Float64(hy[j]); pz[i] = Float64(hz[j]); end
+    end
+    return px, py, pz
+end
+function _radii(px::Vector{Float64}, py::Vector{Float64}, pz::Vector{Float64}, cx::Float64, cy::Float64, cz::Float64, Lf::Float64)
+    n = length(px); r = Vector{Float64}(undef, n); nt = Threads.nthreads(); ch = cld(n, nt)
+    Threads.@threads :static for t in 1:nt
+        @inbounds for i in (t - 1) * ch + 1:min(n, t * ch); r[i] = sqrt((px[i] - cx)^2 + (py[i] - cy)^2 + (pz[i] - cz)^2) * Lf; end
+    end
+    return r
+end
+function _core_medians(px::Vector{Float64}, py::Vector{Float64}, pz::Vector{Float64})
+    tk = [Threads.@spawn(Statistics.median!(v)) for v in (px, py, pz)]
+    return fetch(tk[1])::Float64, fetch(tk[2])::Float64, fetch(tk[3])::Float64
+end
+function _core_stats(px::Vector{Float64}, py::Vector{Float64}, pz::Vector{Float64}, Lf::Float64)
+    # quickselect medians (the same values as `median`) and two order statistics of the radii (the same values as the sorted array's)
+    tk = [Threads.@spawn(Statistics.median!(copy(v))) for v in (px, py, pz)]
+    cx = fetch(tk[1])::Float64; cy = fetch(tk[2])::Float64; cz = fetch(tk[3])::Float64
+    r = _radii(px, py, pz, cx, cy, cz, Lf); n = length(r)
+    r10 = partialsort!(r, max(2, n ÷ 10)); rh = partialsort!(r, max(2, n ÷ 2))
+    return rh, r10
+end
 function core_state(hz)
-    if PSTR; hx, hy, hz_ = pos_host(hz); px = Float64.(hx[coreidx]); py = Float64.(hy[coreidx]); pz = Float64.(hz_[coreidx])
+    if PSTR; hx, hy, hz_ = pos_host(hz); px, py, pz = _gather3(hx, hy, hz_, coreidx)
     else; px = Float64.(Array(hz.parts.px[coredev])); py = Float64.(Array(hz.parts.py[coredev])); pz = Float64.(Array(hz.parts.pz[coredev])); end
-    cx, cy, cz = median(px), median(py), median(pz)
-    r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
-    rh = r[max(2, length(r) ÷ 2)]; r10 = r[max(2, length(r) ÷ 10)]
+    rh, r10 = _core_stats(px, py, pz, Float64(L))
     return (; rh, r10, ρ10 = 0.1 * (RCORE / r10)^3, ρh = 0.5 * (RCORE / rh)^3)
 end
 STEPRULE = get(ENV, "P14_STEPRULE", "rho10")      # rho10 (P13c: density at the radius enclosing 10 % of the core, ~2-3 finest cells late: unresolved) | rhoh (density at the core half-mass radius)
@@ -400,7 +463,7 @@ function snapshot_full(hz, name)      # P17: the device->host copy is synchronou
     x = Float32.(hybrid_positions_rel(hz; to = :frame)); p = Float32.(hybrid_momenta_rel(hz)); aa = hz.a; xc = collect(hz.xc)
     SNAPTASK[] = Threads.@spawn begin
         h5open(joinpath(out, name * ".tmp"), "w") do h
-            h["xrel"] = x; h["prel"] = p; h["V"] = ic.V; h["tier"] = tier_h5.tier; h["qrel"] = QREL32; h["ids"] = IDS32
+            h["xrel"] = x; h["prel"] = p; _h5vec!(h, "V", ic.V); h["tier"] = tier_h5.tier; h["qrel"] = QREL32; h["ids"] = IDS32
             a = HDF5.attributes(h); a["a"] = aa; a["z"] = 1 / aa - 1; a["R_L"] = RL; a["R_T"] = R_T; a["x_c"] = xc; a["frame"] = "xrel = x - x_c(a) [h^-1 Mpc]; prel = p - p_f (canonical)"
         end
         mv(joinpath(out, name * ".tmp"), joinpath(out, name); force = true)
@@ -438,6 +501,7 @@ MASSIO = open(joinpath(out, "mass.csv"), "a"); isempty(restart) && println(MASSI
 say(@sprintf("top-grid deposit: %s (BAM_TOPDEP64, chunk %d)", BA.TOPDEP64[] ? "Float32 partial grids + Float64 accumulation" : "Float32 atomics", BA.TOPDEP64_CHUNK[]))
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f), outputs z = %s, ETA %.3f dlna in [%.1e, %.1e], dynamic dthresh %.3e (%g tier-0 particle masses per cell)", astart, a_end, 1 / astart - 1, 1 / a_end - 1, string(zout), ETA, DMIN, DMAX, NREF / 8.0^lstat, NREF))
 PSTR && BA.particle_stream_reset_stats!(hz)      # P18: count the loop's particle traffic only
+get(ENV, "P20_TIMERS", "0") == "1" && (BA.enable_timers!(); BA.reset_timers!())      # P20: sync-accurate phase timers (perturb overlap; profile runs only)
 function fail_save(err); say("FAILED at step $step a=$a: ", sprint(showerror, err)); try; checkpoint(hz, step); catch; end; end
 try
     while a < a_end * (1 - 1e-12) && (maxsteps == 0 || step - step0 < maxsteps) && time() - T0 < MAXWALL
@@ -448,6 +512,10 @@ try
         an = min(an, a_end)
         ts = time(); BA.hybrid_step!(hz, an); CUDA.synchronize(); dt = time() - ts; push!(tws, dt)
         global a = hz.a; global step += 1
+        if get(ENV, "P20_NSYS", "0") == "1"      # P20: nsys capture window (cudaProfilerApi): steps 4-6 of the segment
+            step - step0 == 3 && CUDA.Profile.start()
+            step - step0 == 6 && CUDA.Profile.stop()
+        end
         push!(mass, msum(hz) / m0)
         MASSIO === nothing || (println(MASSIO, step, ",", a, ",", mass[end] - 1); flush(MASSIO))      # P18: grid mass per step
         (step % 4 == 0 || step == 1 || LASTM >= 0.7e6) && (global st = @diag :core core_state(hz))     # the P16 step-rule cadence (unchanged)
@@ -506,7 +574,7 @@ mem_report("end"); close(iomg); close(iomem)
 if MW !== nothing; zoommovie_hybrid_detach!(); flush(MW); say(@sprintf("MOVIE: %d taps, %.1f s in taps (%.2f %% of the loop wall), %d records, payload %.1f MiB compressed (%.1f raw), per level records %s", TAPS.ntap, TAPS.secs, 100 * TAPS.secs / (time() - T0), MW.nrec, MW.cbytes / 2^20, sum(MW.nbytes) / 2^20, string(MW.nwritten))); close(MW); end
 if get(ENV, "P14_DUMP", "0") == "1"       # positions (target-relative, true) and momenta of the particles after the (few) steps, for old-vs-new frame comparisons
     h5open(joinpath(out, "dump.h5"), "w") do h
-        h["xtarget"] = Float32.(hybrid_positions_rel(hz; to = :target)); h["prel"] = Float32.(hybrid_momenta_rel(hz)); h["V"] = ic.V
+        h["xtarget"] = Float32.(hybrid_positions_rel(hz; to = :target)); h["prel"] = Float32.(hybrid_momenta_rel(hz)); _h5vec!(h, "V", ic.V)
         d = BA.dynamic_frame_state(hz); a_ = HDF5.attributes(h); a_["a"] = hz.a; a_["frame"] = FRAME; a_["xcq"] = collect(hz.xcq); a_["pf"] = collect(hz.pf)
         a_["xtab"] = collect(BA._frame(spec, hz.a)[2])
     end
@@ -523,6 +591,12 @@ dfs = BA.dynamic_frame_state(hz); dfs === nothing || say(@sprintf("dynamic frame
 PSTR && let s_ = BA.particle_stream_stats(hz), ns_ = max(step - step0, 1)      # P18: PCIe traffic of the particle stream in the loop
     say(@sprintf("particle stream: H2D %.1f GB, D2H %.1f GB, %d passes over %d steps (%.1f / %.1f GB per step), pinned host %.1f GB", s_.h2d / 1e9, s_.d2h / 1e9, s_.passes, ns_, s_.h2d / 1e9 / ns_, s_.d2h / 1e9 / ns_, s_.host_bytes / 1e9))
 end
+if get(ENV, "P20_TIMERS", "0") == "1"
+    open(joinpath(out, "timers_$(TAG).txt"), "w") do io
+        ns_ = max(step - step0, 1); println(io, "steps ", ns_); BA.timer_report(; io)
+        if PSTR; for (k, v) in sort(collect(BA._PSTREAM[hz].stats); by = x -> string(x[1])); endswith(string(k), "_h2d") || endswith(string(k), "_d2h") || continue; @printf(io, "pcie %-14s %8.2f GB/step\n", k, v / 1e9 / ns_); end; end
+    end
+end
 let rp = BA.particle_bins_report(hz)      # P19: occupancy history
     if rp !== nothing
         open(joinpath(out, "bins.csv"), "w") do io
@@ -532,9 +606,10 @@ let rp = BA.particle_bins_report(hz)      # P19: occupancy history
         say(@sprintf("P19 bins: %d rebins, mean active-particle fraction per step %.4f, mean gathered-tile fraction %.4f", rp.nrebin, rp.mean_active, rp.mean_gathered_tiles))
     end
 end
+say(@sprintf("P20: regrids skipped (static fixed point) %d of %d scheduled", BA.RGSKIPPED[], (step - step0) ÷ 4))
 say(@sprintf("RUN steps=%d (this run %d), wall %.1f s, mean %.3f s/step (median %.3f, last 20 mean %.3f), last a=%.5f z=%.3f, GPU mem %.2f GiB", step, step - step0, wall, mean(tws), median(tws), mean(tws[max(1, end-19):end]), a, 1 / a - 1, (CUDA.total_memory() - CUDA.free_memory()) / 2^30))
 say(@sprintf("S2(b) grid mass drift max |M/M0-1| = %.2e (gate 1e-4) ; S3 u range [%.4f, %.4f], non-finite %d ; frame |x_c(hz) - table| = %.2e", maximum(abs.(mass .- 1)), minimum(u), maximum(u), bad, fr))
-if lmax > 0
+if lmax > 0 && get(ENV, "P20_FASTEXIT", "0") != "1"      # P20_FASTEXIT=1: skip the ~2.5 min host scan (profile / benchmark segments)
     v = BA.tier_refine_violations(hz); say(@sprintf("tier-in-too-fine-tile at the end (reported): frac per tier %s", string(round.(v.frac, digits = 3))))
 end
 open(joinpath(out, "summary.toml"), "w") do io

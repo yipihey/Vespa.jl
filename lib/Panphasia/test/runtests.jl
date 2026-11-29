@@ -81,6 +81,27 @@ readcells(f, n) = reshape(reinterpret(Float64, read(datafile(f))), 9, n[3], n[2]
         R3 = P.level_noise(e, g; storage=:host, sx=6, nb=7, nspec=2)   # two-spectra mode: same bits as three
         @test R3 == R2
     end
+    @testset "IC-fast 5: Float32 spectra, spectrum hand-off, blocked layout (CPU)" begin
+        g = P.LevelGeom(9, 21, (40, 40, 40), (424, 58, 490), (Int64(3668) << 9, Int64(1732) << 9, Int64(3177) << 9), Int64(512))
+        R = P.level_noise(e, g; storage=:device)
+        for (st, ns) in ((:device, 3), (:host, 3), (:host, 2))
+            R32 = P.level_noise(e, g; storage=st, nspec=ns, sx=6, nb=7, Ts=Float32)
+            @test maximum(abs.(R32 .- R)) / maximum(abs.(R)) < 3e-7
+            @test maximum(abs.(R32 .- R)) > 0
+        end
+        N = P.level_spectrum(e, g)
+        X = P.FFTW.rfft(R)
+        @test maximum(abs.(N .- X)) / maximum(abs.(X)) < 1e-13              # rfft(noise) == N up to round-off
+        @test maximum(abs.(P.FFTW.brfft(N, 40) ./ 40^3 .- R)) < 1e-13
+        @test P.level_spectrum(e, g; nspec=2) == N
+        for (ns, Ts, c) in ((3, Float64, 7), (2, Float64, 5), (2, Float32, 7), (3, Float32, 21), (2, Float64, 1))
+            bs = P.level_spectrum_blocked(e, g; c, Ts, nspec=ns, sx=6)
+            @test length(bs.As[1]) == c * cld(21, c) * 40 * 40
+            Nb = P.spectrum_from_blocked(bs)
+            tol = Ts == Float64 ? 1e-13 : 3e-7
+            @test maximum(abs.(Nb .- N)) / maximum(abs.(N)) < tol
+        end
+    end
     dump = get(ENV, "PANPHASIA_TEST_DUMP", "/zpool/nvme/data/tabel_scratch/icfast/panphasia/small/noise")
     @testset "== MUSIC noise dump (CPU)" begin
         if isfile(joinpath(dump, "meta.txt"))
@@ -111,6 +132,16 @@ readcells(f, n) = reshape(reinterpret(Float64, read(datafile(f))), 9, n[3], n[2]
             @test maximum(abs.(Rg .- Rc)) < 1e-13
             @test maximum(abs.(Rh .- Rc)) < 1e-13
             @test P.level_noise(eg, g; storage=:host, sx=10, nb=9, nspec=2) == Rh
+            # IC-fast 5 on the device: Float32 storage, the hand-off spectrum, the blocked layout (== CPU to round-off)
+            @test maximum(abs.(P.level_noise(eg, g; storage=:host, sx=10, nb=9, Ts=Float32) .- Rc)) / maximum(abs.(Rc)) < 3e-7
+            @test maximum(abs.(P.level_noise(eg, g; storage=:device, Ts=Float32) .- Rc)) / maximum(abs.(Rc)) < 3e-7
+            Nc = P.level_spectrum(e, g); Ng = Array(P.level_spectrum(eg, g))
+            @test maximum(abs.(Ng .- Nc)) / maximum(abs.(Nc)) < 1e-13
+            for (ns, Ts) in ((2, Float32), (3, Float64))
+                Nb = P.spectrum_from_blocked(P.level_spectrum_blocked(eg, g; c=6, Ts, nspec=ns, sx=10))
+                @test maximum(abs.(Nb .- Nc)) / maximum(abs.(Nc)) < (Ts == Float32 ? 3e-7 : 1e-13)
+            end
+
             if isfile(joinpath(dump, "meta.txt"))
                 meta = P.music_meta(dump)
                 for l in meta.levelmin:meta.levelmax
