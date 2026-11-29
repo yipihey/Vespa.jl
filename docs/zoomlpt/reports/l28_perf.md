@@ -46,3 +46,7 @@ Early steps (z > 70) cost 4.8 s, late steps 3.7-4.4 s.
 
 ## 6. GPU budget
 About 4.7 GPU-h of 5 (profiling/benchmark segments ~3.4 h, full run 0.9 h, CUDA suite ~0.4 h).
+
+## Merge into `blockamr-stream` (gas runs): speed check
+`l29-run` (lean store, run-aggregated CIC deposits `BAM_DEPRUN=32` default, regrid no-op skip, threaded `core_state`, hole-buffer leak fix) merged into `blockamr-stream` without conflicts; the gas driver `run_gas.jl` takes the aggregated deposits by default (resident particles; the lean store is for streamed particles only). Suites after the merge: BlockAMR 2806/2806 (CPU + CUDA), ZoomLPT 1301/1301, ChemistryKernels 1267/1267.
+Gas restart from `n2/ckpt_z22.jls` (J32, JRAD 45, baryon frame, adaptive regrid, level-step parent-first), 40 steps (269 -> 309), pre-merge tree vs merged tree, same GPU/node: wall 262.9 s vs 262.5 s (mean 5.742 vs 5.721 s/step; hydro 230 s vs 229 s). **No gas-step speedup**: the step is gas-hydro dominated (230 of 263 s), the particle deposit is a few percent; the l28/l29 gains apply to the DM-only deep-zoom runs. Physics unchanged (dM, Eth identical to 4 digits).
