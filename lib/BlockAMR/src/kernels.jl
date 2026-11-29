@@ -105,27 +105,33 @@ end
 end
 
 "HLLC flux + contact speed at a face; identical to the euler_nested reference."
-@inline function _hllc(WL::NTuple{5,Float32}, WR::NTuple{5,Float32},
-                       γ::Float32, ax::Int32)
+@inline _hllc(WL::NTuple{5,Float32}, WR::NTuple{5,Float32}, γ::Float32, ax::Int32) = _hllc2(WL, WR, γ, γ, ax)
+
+"""
+HLLC with an ideal-gas index per side (γL, γR): each side's E, flux and sound speed use its own γ (the jump conditions
+behind the HLLC star state do not involve γ).  With γL == γR this is exactly the single-γ solver.
+"""
+@inline function _hllc2(WL::NTuple{5,Float32}, WR::NTuple{5,Float32},
+                        γL::Float32, γR::Float32, ax::Int32)
     ρL = WL[1]; ρR = WR[1]; PL = WL[5]; PR = WR[5]
     uL = ax == Int32(1) ? WL[2] : (ax == Int32(2) ? WL[3] : WL[4])
     uR = ax == Int32(1) ? WR[2] : (ax == Int32(2) ? WR[3] : WR[4])
     # DIAG(bisect): throw-free sqrt — if the deep-collapse DomainError vanishes
     # with this clamp, _hllc is the thrower (upstream negative P or ρ).
-    cL = sqrt(ifelse(γ * PL / ρL < 0.0f0, 0.0f0, γ * PL / ρL))
-    cR = sqrt(ifelse(γ * PR / ρR < 0.0f0, 0.0f0, γ * PR / ρR))
+    cL = sqrt(ifelse(γL * PL / ρL < 0.0f0, 0.0f0, γL * PL / ρL))
+    cR = sqrt(ifelse(γR * PR / ρR < 0.0f0, 0.0f0, γR * PR / ρR))
     SL = @fastmath min(uL - cL, uR - cR)
     SR = @fastmath max(uL + cL, uR + cR)
     Ss = (PR - PL + ρL * uL * (SL - uL) - ρR * uR * (SR - uR)) /
          (ρL * (SL - uL) - ρR * (SR - uR))
     if SL >= 0.0f0
-        return _euler_flux(WL, γ, ax), Ss
+        return _euler_flux(WL, γL, ax), Ss
     elseif SR <= 0.0f0
-        return _euler_flux(WR, γ, ax), Ss
+        return _euler_flux(WR, γR, ax), Ss
     elseif Ss >= 0.0f0
-        return _hllc_star(WL, _prim2cons(WL, γ), _euler_flux(WL, γ, ax), SL, Ss, ax), Ss
+        return _hllc_star(WL, _prim2cons(WL, γL), _euler_flux(WL, γL, ax), SL, Ss, ax), Ss
     else
-        return _hllc_star(WR, _prim2cons(WR, γ), _euler_flux(WR, γ, ax), SR, Ss, ax), Ss
+        return _hllc_star(WR, _prim2cons(WR, γR), _euler_flux(WR, γR, ax), SR, Ss, ax), Ss
     end
 end
 
@@ -134,14 +140,16 @@ PLM+HLLC flux at the face between stencil cells 2 and 3 of a 4-cell window
 (W1 W2 | W3 W4 along `ax`).  Called by BOTH adjacent cells (and the reflux
 recompute) with identical arguments → bit-identical flux.
 """
-@inline function _face_flux(W1::NTuple{5,Float32}, W2::NTuple{5,Float32},
-                            W3::NTuple{5,Float32}, W4::NTuple{5,Float32},
-                            γ::Float32, ax::Int32)
+@inline _face_flux(W1::NTuple{5,Float32}, W2::NTuple{5,Float32}, W3::NTuple{5,Float32}, W4::NTuple{5,Float32},
+                   γ::Float32, ax::Int32) = _face_flux2(W1, W2, W3, W4, γ, γ, ax)
+@inline function _face_flux2(W1::NTuple{5,Float32}, W2::NTuple{5,Float32},
+                             W3::NTuple{5,Float32}, W4::NTuple{5,Float32},
+                             γL::Float32, γR::Float32, ax::Int32)
     sL = _slopes(W1, W2, W3)
     sR = _slopes(W2, W3, W4)
     WLf = ntuple(q -> W2[q] + 0.5f0 * sL[q], 5)
     WRf = ntuple(q -> W3[q] - 0.5f0 * sR[q], 5)
-    return _hllc(WLf, WRf, γ, ax)
+    return _hllc2(WLf, WRf, γL, γR, ax)
 end
 
 # both fluxes of a cell along one axis, from the 5-cell stencil c−2..c+2, plus
@@ -150,7 +158,8 @@ end
 @inline function _axis_update(D, S1, S2, S3, Tau, Ge, base::Int32,
                               i::Int32, j::Int32, k::Int32, nd::Int32,
                               γ::Float32, ax::Int32,
-                              dsc::Float32, ssc::Float32, esc::Float32, gsc::Float32)
+                              dsc::Float32, ssc::Float32, esc::Float32, gsc::Float32,
+                              gm = nothing, vg::Val{VG} = Val(false)) where {VG}
     di = ax == Int32(1) ? Int32(1) : Int32(0)
     dj = ax == Int32(2) ? Int32(1) : Int32(0)
     dk = ax == Int32(3) ? Int32(1) : Int32(0)
@@ -160,10 +169,12 @@ end
     Uc  = _loadU(D, S1, S2, S3, Tau, Ge, idx(Int32(0)), dsc, ssc, esc, gsc)
     Up1 = _loadU(D, S1, S2, S3, Tau, Ge, idx(Int32(1)), dsc, ssc, esc, gsc)
     Up2 = _loadU(D, S1, S2, S3, Tau, Ge, idx(Int32(2)), dsc, ssc, esc, gsc)
-    Wm2 = _prim_de(Um2, γ); Wm1 = _prim_de(Um1, γ); Wc = _prim_de(Uc, γ)
-    Wp1 = _prim_de(Up1, γ); Wp2 = _prim_de(Up2, γ)
-    Flo, Sslo = _face_flux(Wm2, Wm1, Wc, Wp1, γ, ax)
-    Fhi, Sshi = _face_flux(Wm1, Wc, Wp1, Wp2, γ, ax)
+    γm2 = _gof(γ, gm, vg, idx(Int32(-2))); γm1 = _gof(γ, gm, vg, idx(Int32(-1))); γc = _gof(γ, gm, vg, idx(Int32(0)))
+    γp1 = _gof(γ, gm, vg, idx(Int32(1)));  γp2 = _gof(γ, gm, vg, idx(Int32(2)))
+    Wm2 = _prim_de(Um2, γm2); Wm1 = _prim_de(Um1, γm1); Wc = _prim_de(Uc, γc)
+    Wp1 = _prim_de(Up1, γp1); Wp2 = _prim_de(Up2, γp2)
+    Flo, Sslo = _face_flux2(Wm2, Wm1, Wc, Wp1, γm1, γc, ax)
+    Fhi, Sshi = _face_flux2(Wm1, Wc, Wp1, Wp2, γc, γp1, ax)
     # CMA: Ge rides the mass flux with the upwind cell's specific internal energy
     gelo = Flo[1] >= 0.0f0 ? Um1[6] / max(Um1[1], 1.0f-30) : Uc[6]  / max(Uc[1], 1.0f-30)
     gehi = Fhi[1] >= 0.0f0 ? Uc[6]  / max(Uc[1], 1.0f-30) : Up1[6] / max(Up1[1], 1.0f-30)
@@ -183,7 +194,7 @@ end
                               @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc),
                               λ::Float32, γ::Float32, η::Float32, scap::Float32,
                               B::Int32, ng::Int32, nd::Int32, stride::Int32,
-                              ::Val{NS}) where {NS}
+                              gm, ::Val{VG}, ::Val{NS}) where {NS,VG}
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
     B3 = B * B * B
@@ -193,10 +204,11 @@ end
         base = (slot - Int32(1)) * stride
         dsc = Dsc[slot]; ssc = Ssc[slot]; esc = Esc[slot]; gsc = Gsc[slot]
         i = c % B + ng; j = (c ÷ B) % B + ng; k = c ÷ (B * B) + ng
-        Fx0, Fx1, dgex, dux, Uc = _axis_update(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, Int32(1), dsc, ssc, esc, gsc)
-        Fy0, Fy1, dgey, duy, _  = _axis_update(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, Int32(2), dsc, ssc, esc, gsc)
-        Fz0, Fz1, dgez, duz, _  = _axis_update(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, Int32(3), dsc, ssc, esc, gsc)
-        P_c = (γ - 1.0f0) * max(Uc[6], 1.0f-30)
+        Fx0, Fx1, dgex, dux, Uc = _axis_update(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, Int32(1), dsc, ssc, esc, gsc, gm, Val(VG))
+        Fy0, Fy1, dgey, duy, _  = _axis_update(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, Int32(2), dsc, ssc, esc, gsc, gm, Val(VG))
+        Fz0, Fz1, dgez, duz, _  = _axis_update(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, Int32(3), dsc, ssc, esc, gsc, gm, Val(VG))
+        γc = _gof(γ, gm, Val(VG), base + _lidx(i, j, k, nd))
+        P_c = (γc - 1.0f0) * max(Uc[6], 1.0f-30)
         dU1 = (Fx1[1] - Fx0[1]) + (Fy1[1] - Fy0[1]) + (Fz1[1] - Fz0[1])
         dU2 = (Fx1[2] - Fx0[2]) + (Fy1[2] - Fy0[2]) + (Fz1[2] - Fz0[2])
         dU3 = (Fx1[3] - Fx0[3]) + (Fy1[3] - Fy0[3]) + (Fz1[3] - Fz0[3])
@@ -243,7 +255,7 @@ end
              isfinite(nT) & isfinite(nG) & (nD > 1.0f-30) & (nT > 0.0f0)
         invD = 1.0f0 / max(nD, 1.0f-30)
         vm = max(abs(nS1), max(abs(nS2), abs(nS3))) * invD
-        cn = sqrt(γ * (γ - 1.0f0) * max(nG, 1.0f-30) * invD)
+        cn = sqrt(γc * (γc - 1.0f0) * max(nG, 1.0f-30) * invD)
         ok &= (vm + cn) * λ < 1.0f0
         ok &= (scap <= 0.0f0) | (vm + cn < scap)
         if !ok
@@ -311,7 +323,7 @@ end
 @kernel function _max_signal_k!(out, @Const(D), @Const(S1), @Const(S2), @Const(S3),
                                 @Const(Ge), @Const(live_d),
                                 @Const(Dsc), @Const(Ssc), @Const(Gsc), γ::Float32,
-                                B::Int32, ng::Int32, nd::Int32, stride::Int32)
+                                B::Int32, ng::Int32, nd::Int32, stride::Int32, gm, ::Val{VG}) where {VG}
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
     B3 = B * B * B
@@ -328,7 +340,8 @@ end
         inv = ifelse(ρraw > 0.0f0, 1.0f0 / max(ρraw, 1.0f-30), 0.0f0)
         vx = Float32(S1[idx]) * ssc * inv; vy = Float32(S2[idx]) * ssc * inv
         vz = Float32(S3[idx]) * ssc * inv
-        cs = sqrt(γ * (γ - 1.0f0) * max(Float32(Ge[idx]) * gsc, 1.0f-30) * inv)
+        γc = _gof(γ, gm, Val(VG), idx)
+        cs = sqrt(γc * (γc - 1.0f0) * max(Float32(Ge[idx]) * gsc, 1.0f-30) * inv)
         out[Int32(t)] = max(abs(vx), max(abs(vy), abs(vz))) + cs
     end
 end
@@ -338,6 +351,7 @@ end
 const _MXCHUNK = 1 << 24
 const _MXBUF = Dict{Any,Any}()
 function _max_signal_blocked(lev::Level, γ::Real)
+    gamma_eff_active() && error("per-cell gamma_eff is not supported with memory mode :stream")
     B3 = lev.B^3; nbk = _MXCHUNK ÷ B3; nb = length(lev.live)
     out = get!(() -> device_zeros(lev.be, Float32, (_MXCHUNK,)), _MXBUF, (lev.be, :out))
     acc = get!(() -> device_zeros(lev.be, Float32, (1024,)), _MXBUF, (lev.be, :acc))
@@ -346,7 +360,7 @@ function _max_signal_blocked(lev::Level, γ::Real)
         b0 = (r - 1) * nbk + 1; b1 = min(r * nbk, nb); nn = (b1 - b0 + 1) * B3
         _max_signal_k!(lev.be)(view(out, 1:nn), lev.D, lev.S1, lev.S2, lev.S3, lev.Ge, view(lev.live_d, b0:b1),
                                lev.Dsc, lev.Ssc, lev.Gsc, Float32(γ), Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
-                               Int32(lev.stride); ndrange = nn)
+                               Int32(lev.stride), _gm_dummy(lev.be), Val(false); ndrange = nn)
         _devreduce!(view(acc, r:r), identity, max, view(out, 1:nn))
     end
     _hwa!(:max_signal, acc, 4)
@@ -360,10 +374,11 @@ function max_signal(lev::Level, γ::Real)
     n == 0 && return 0.0f0
     memory_mode() === :stream && n > _MXCHUNK && return _max_signal_blocked(lev, γ)
     out = device_zeros(lev.be, Float32, (n,))
+    gm, vg = _gm_fill!(lev, :R)            # per-cell Γ₁ (Val(false) + dummy when off)
     _max_signal_k!(lev.be)(out, lev.D, lev.S1, lev.S2, lev.S3, lev.Ge, lev.live_d,
                            lev.Dsc, lev.Ssc, lev.Gsc,
                            Float32(γ), Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
-                           Int32(lev.stride); ndrange = n)
+                           Int32(lev.stride), gm, vg; ndrange = n)
     _hwa!(:max_signal, out, 4)
     return maximum(out)                       # device reduction
 end
@@ -396,9 +411,10 @@ function stage_level!(hier::AMRHierarchy, l::Int, λ::Float32;
     if get(ENV, "BAM_NO_SPSD", "0") == "1"    # diag: plain encode (pre-σΔ behavior)
         sd = Int32(0); ew = 0.0f0
     end
+    gm, vg = _gm_fill!(lev, IN)               # per-cell Γ₁ of the stage input (ghosts included); Val(false) = constant γ
     _rk_stage_k!(lev.be)(fout..., sout_, fin..., sin_, fold..., sold_, sres_, sd, ew, w, lev.live_d,
                          lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, λ,
                          Float32(hier.gamma), η, scap, Int32(lev.B), Int32(lev.ng),
-                         Int32(lev.nd), Int32(lev.stride), Val(NS); ndrange = n)
+                         Int32(lev.nd), Int32(lev.stride), gm, vg, Val(NS); ndrange = n)
     return nothing
 end

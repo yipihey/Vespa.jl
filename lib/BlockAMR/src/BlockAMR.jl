@@ -89,7 +89,7 @@ export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!
 export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_particle
 export psort_particles!, enable_psort!, disable_psort!, psort!, psort_state
 export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
-export memory_mode, set_memory_mode!, memory_report, slim_pools!, shrink_pools!
+export memory_mode, set_memory_mode!, memory_report, slim_pools!, shrink_pools!, set_gamma_eff!, clear_gamma_eff!, set_gamma_eff_units!
 export stream_predict, stream_predict_counts, stream_set_measured!, stream_autotune, calibrate_stream!, STREAM_CAL
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, defer_level!, set_time_bins!, clear_time_bins!
@@ -200,6 +200,7 @@ include("regrid_async.jl") # ADR-0009 S1: regrid host table builds on CPU thread
 include("gravity.jl")      # KDK half-kicks from the topgrid potential
 include("gravity_bsmg.jl") # ADR-0009 S5: block-sparse masked multigrid (the default level-MG solver)
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
+include("gamma_eff.jl")    # per-cell effective gamma(x_H2, T) for the RK2 hydro (opt-in)
 include("particles.jl")    # DM particles: per-level deposit + finest-level accel gather
 include("checkpoint.jl")   # root-boundary save/restore (topology+fields+scales+phi)
 include("isolated_topgrid.jl") # OPT-IN (ADR-0008 P3): isolated Hockney topgrid solve

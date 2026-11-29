@@ -1022,7 +1022,7 @@ function _st_maxsig!(ss::StreamLevel, ch::StChunk, cl, γ::Float32)
     nn = ch.n * cl.B^3
     out = view(ss.shared[:mx], 1:nn)
     _max_signal_k!(cl.be)(out, cl.D, cl.S1, cl.S2, cl.S3, cl.Ge, cl.live_d, cl.Dsc, cl.Ssc, cl.Gsc, γ, Int32(cl.B),
-                          Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = nn)
+                          Int32(cl.ng), Int32(cl.nd), Int32(cl.stride), _gm_dummy(cl.be), Val(false); ndrange = nn)
     _devreduce!(view(ss.smax, ch.c:ch.c), identity, max, out)
     return nothing
 end

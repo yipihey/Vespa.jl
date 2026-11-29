@@ -115,7 +115,8 @@ end
 @inline function _face6(D, S1, S2, S3, Tau, Ge, base::Int32,
                         i::Int32, j::Int32, k::Int32, nd::Int32,
                         γ::Float32, ax::Int32,
-                        dsc::Float32, ssc::Float32, esc::Float32, gsc::Float32)
+                        dsc::Float32, ssc::Float32, esc::Float32, gsc::Float32,
+                        gm = nothing, vg::Val{VG} = Val(false)) where {VG}
     di = ax == Int32(1) ? Int32(1) : Int32(0)
     dj = ax == Int32(2) ? Int32(1) : Int32(0)
     dk = ax == Int32(3) ? Int32(1) : Int32(0)
@@ -124,8 +125,10 @@ end
     U2 = _loadU(D, S1, S2, S3, Tau, Ge, idx(Int32(0)), dsc, ssc, esc, gsc)
     U3 = _loadU(D, S1, S2, S3, Tau, Ge, idx(Int32(1)), dsc, ssc, esc, gsc)
     U4 = _loadU(D, S1, S2, S3, Tau, Ge, idx(Int32(2)), dsc, ssc, esc, gsc)
-    F, _ = _face_flux(_prim_de(U1, γ), _prim_de(U2, γ), _prim_de(U3, γ),
-                      _prim_de(U4, γ), γ, ax)
+    g1 = _gof(γ, gm, vg, idx(Int32(-1))); g2 = _gof(γ, gm, vg, idx(Int32(0)))
+    g3 = _gof(γ, gm, vg, idx(Int32(1)));  g4 = _gof(γ, gm, vg, idx(Int32(2)))
+    F, _ = _face_flux2(_prim_de(U1, g1), _prim_de(U2, g2), _prim_de(U3, g3),
+                       _prim_de(U4, g4), g2, g3, ax)
     gf = _geflux(F[1], U2[6], U2[1], U3[6], U3[1])
     return F, gf
 end
@@ -139,7 +142,7 @@ end
                                     @Const(Tau), @Const(Ge), spin,
                                     @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc),
                                     wc::Float32, γ::Float32, nd::Int32, stride::Int32,
-                                    ::Val{NS}) where {NS}
+                                    gm, ::Val{VG}, ::Val{NS}) where {NS,VG}
     e = @index(Global)
     b = (Int32(e) - Int32(1)) * Int32(16)
     @inbounds begin
@@ -153,7 +156,7 @@ end
         i = ci + (ax == Int32(1) ? sh : Int32(0))
         j = cj + (ax == Int32(2) ? sh : Int32(0))
         k = ck + (ax == Int32(3) ? sh : Int32(0))
-        F, gf = _face6(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, ax, dsc, ssc, esc, gsc)
+        F, gf = _face6(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, ax, dsc, ssc, esc, gsc, gm, Val(VG))
         # a degenerate Riemann solve (f16-vacuum extremes) yields a nonfinite
         # flux; the hydro epilogue kept the old state there, so the matching
         # register contribution is ZERO — never let NaN into the register.
@@ -272,7 +275,7 @@ end
                                   @Const(Tau), @Const(Ge), spin,
                                   @Const(Dsc), @Const(Ssc), @Const(Esc), @Const(Gsc),
                                   wf::Float32, γ::Float32, nd::Int32, stride::Int32,
-                                  ::Val{NS}) where {NS}
+                                  gm, ::Val{VG}, ::Val{NS}) where {NS,VG}
     e = @index(Global)
     b = (Int32(e) - Int32(1)) * Int32(16)
     @inbounds begin
@@ -298,7 +301,7 @@ end
             i = fi + (ax == Int32(1) ? sh : Int32(0)) + s1 * t1i + s2 * t2i
             j = fj + (ax == Int32(2) ? sh : Int32(0)) + s1 * t1j + s2 * t2j
             k = fk + (ax == Int32(3) ? sh : Int32(0)) + s1 * t1k + s2 * t2k
-            F, gf = _face6(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, ax, dsc, ssc, esc, gsc)
+            F, gf = _face6(D, S1, S2, S3, Tau, Ge, base, i, j, k, nd, γ, ax, dsc, ssc, esc, gsc, gm, Val(VG))
             ok = isfinite(F[1]) & isfinite(F[2]) & isfinite(F[3]) &
                  isfinite(F[4]) & isfinite(F[5]) & isfinite(gf)
             a1 += ifelse(ok, F[1], 0.0f0); a2 += ifelse(ok, F[2], 0.0f0)
@@ -335,7 +338,7 @@ end
                                   λc::Float32, γ::Float32, scap::Float32, geref::Float32,
                                   spref::Float32,
                                   taurecon::Float32, nd::Int32, stride::Int32,
-                                  ::Val{NS}) where {NS}
+                                  gm, ::Val{VG}, ::Val{NS}) where {NS,VG}
     g = @index(Global)
     @inbounds begin
         a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0
@@ -377,7 +380,8 @@ end
              (nD > 0.0f0) & (nT > 0.0f0)
         invD = 1.0f0 / max(nD, 1.0f-30)
         vm = max(abs(nS1), max(abs(nS2), abs(nS3))) * invD
-        cn = sqrt(γ * (γ - 1.0f0) * max(nG, 1.0f-30) * invD)
+        γc = _gof(γ, gm, Val(VG), idx)
+        cn = sqrt(γc * (γc - 1.0f0) * max(nG, 1.0f-30) * invD)
         ok &= (vm + cn) * λc < 1.0f0
         # absolute signal cap (BAM_SMAXCAP) — see the CTU epilogue twin: the
         # λ-relative bound alone ratchets under a hot-cell/shrinking-λ feedback
@@ -442,10 +446,11 @@ function capture_fine!(hier::AMRHierarchy, l::Int, buf::Symbol, w::Float32;
                                      Float32(hier.gamma), Int32(lev.nd),
                                      Int32(lev.stride), Int32(NS); ndrange = n)
     else
+        gm, vg = _gm_ensure!(lev, buf)
         _capture_fine_k!(lev.be)(_tabf(lev, :cfreg), _tabi(lev, :cf), ff..., sf,
                                  lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, w,
                                  Float32(hier.gamma), Int32(lev.nd),
-                                 Int32(lev.stride), Val(NS); ndrange = n)
+                                 Int32(lev.stride), gm, vg, Val(NS); ndrange = n)
     end
     return nothing
 end
@@ -471,10 +476,11 @@ function capture_coarse!(hier::AMRHierarchy, l::Int, buf::Symbol, w::Float32;
                                        Float32(hier.gamma), Int32(plev.nd),
                                        Int32(plev.stride), Int32(NS); ndrange = n)
     else
+        gm, vg = _gm_ensure!(plev, buf)
         _capture_coarse_k!(lev.be)(_tabf(lev, :cfreg), _tabi(lev, :cf), fc..., sc,
                                    plev.Dsc, plev.Ssc, plev.Esc, plev.Gsc, w,
                                    Float32(hier.gamma), Int32(plev.nd),
-                                   Int32(plev.stride), Val(NS); ndrange = n)
+                                   Int32(plev.stride), gm, vg, Val(NS); ndrange = n)
     end
     return nothing
 end
@@ -504,12 +510,13 @@ function reflux_apply!(hier::AMRHierarchy, l::Int, λc::Float32)
     taurecon = get(ENV, "BAM_TAU_RECON", "0") == "1" ? 1.0f0 : 0.0f0  # re-derive Tau=KE+Ge post-reflux (opt-in; breaks shock conservation)
     NS = lev.nsp
     spc = ntuple(q -> plev.sp[q], NS)
+    gm, vg = _gm_fill!(plev, :R)              # the coarse state now (restricted + refluxed-to-be): per-cell Γ₁ for the CFL sanity gate
     _reflux_apply_k!(lev.be)(gasfields(plev)..., spc, _tabf(lev, :cfres),
                              plev.Dsc, plev.Ssc, plev.Esc, plev.Gsc,
                              _tabi(lev, :cf), _tabf(lev, :cfreg),
                              _tabi(lev, :cfperm), _tabi(lev, :cfgs), λc,
                              Float32(hier.gamma), scap, geref, spref, taurecon,
-                             Int32(plev.nd), Int32(plev.stride), Val(NS); ndrange = ng_)
+                             Int32(plev.nd), Int32(plev.stride), gm, vg, Val(NS); ndrange = ng_)
     fill!(_tabf(lev, :cfreg), 0.0f0)
     return nothing
 end
