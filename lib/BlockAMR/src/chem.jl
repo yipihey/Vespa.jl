@@ -264,7 +264,7 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
                      dtfrac::Real = 0.1, itcap::Int = 5000, rho_switch::Real = 0.0,
                      tmax::Real = 0.0, rate_tables = nothing, cool_tables = nothing,
                      mode::Symbol = :full_f32, deuterium::Bool = lev_nsp(hier) >= 3,
-                     highdens = nothing)
+                     highdens = nothing, solver::Symbol = :subcycle, unified_rtol::Real = 1.0e-3)
     lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
     _isstreamed(lev) && _st_unsupported("chem_level! (the stream W-cycle runs chem per chunk)")
@@ -328,6 +328,16 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
     if highdens !== nothing
         mode === :full_f32 || error("chem_level!: highdens needs mode = :full_f32")
         ckw = merge(ckw, (; highdens, dense = true))
+    end
+    # solver = :unified: the gate-free implicit Rosenbrock solver of ChemistryKernels (unified.jl): all physics
+    # always on (three-body H2, opacity, CIE, He, chemical heating, gamma_eff), no dense/highdens/closure
+    # switches; accuracy knob `unified_rtol`.  f32 path only (u16 storage + sigma-Delta carry untouched).
+    if solver === :unified
+        mode === :full_f32 || error("chem_level!: solver = :unified needs mode = :full_f32")
+        ckw = merge(ckw, (; solver = :unified, rtol = unified_rtol,
+                          highdens = highdens === nothing ? ChemistryKernels.HighDensity() : highdens))
+    elseif solver !== :subcycle
+        error("chem_level!: solver must be :subcycle or :unified")
     end
     local hf32, mf32, df32
     if mode === :full_f32
