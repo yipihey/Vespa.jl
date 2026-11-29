@@ -444,6 +444,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     lev = hier.levels[l + 1]
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
+    l == 0 && gamma_eff_active() && hier.scheme !== :rk2 && error("per-cell gamma_eff (set_gamma_eff!) supports the RK2 scheme only")
     isempty(lev.live) && return nothing
     _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav)   # ADR-0009 S3 (stream.jl)
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent

@@ -850,8 +850,16 @@ gas_jeans_envelope(gs::GasZoom) = get(_GASJENV, gs, nothing)
 
 Step size: the smaller of the expansion limit (Δln a ≤ `dlnamax`) and the hydro CFL (`compute_lambda!`) / particle CFL (0.3 dx0).
 """
+# per-cell gamma_eff (gamma_eff.jl): keep its code -> cgs conversions at the gas units of scale factor `a` (no-op when off)
+function _gm_units!(gs::GasZoom, a::Real)
+    gamma_eff_active() || return nothing
+    u = gas_units(gs.gc, a)
+    set_gamma_eff_units!(; du = u.d, vu2 = (u.l / u.t)^2, fh = gas_fh(gs.gc))
+end
+
 function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
     gc = gs.gc; hier = gs.hier; a = gs.a
+    _gm_units!(gs, a)
     dx0 = level_dx(hier, 0)
     # ADR-0009 S10: with per-level steps the root is limited by level 0's OWN CFL (the finer levels take more substeps), not by the global max signal
     λ = LEVELSTEP[] === nothing ? compute_lambda!(hier) : levelstep_root_λ(hier)
@@ -927,6 +935,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         particles_drift!(hier, hz.parts, gc.drift(a, a_next))
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
     end
+    _gm_units!(gs, am)
     advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
     outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(something(gs.chem, (;)), :itcap, 5000), dtfrac = get(something(gs.chem, (;)), :dtfrac, 0.1))
     if hz !== nothing

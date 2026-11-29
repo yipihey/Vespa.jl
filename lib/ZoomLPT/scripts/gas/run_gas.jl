@@ -113,6 +113,8 @@ gs = GasZoom(; gc, hier, hz, outside = outs, vbc = vbc_fun, vtarget = a -> (0.0,
 get(ENV, "GAS_LEVELSTEP", "0") == "1" && (BA.set_levelstep!(hier; nmax = parse(Int, get(ENV, "GAS_LSNMAX", "64")), parent_first = get(ENV, "GAS_LSPF", "1") == "1"); println("LEVELSTEP: per-level adaptive gas steps ON (ADR-0009 S10)"))
 set_gas_bc!(hier; rho = fb, v = vb0, e = e0, sp = sp0)
 BA.set_gas_jeans_confine!(gs; fac = JCONF)
+# GAS_GAMMAEFF=1|exact: per-cell effective gamma(x_H2, T) in the hydro (docs/zoomlpt/reports/highdens_chem.md); default off = constant 5/3 (bit-identical)
+get(ENV, "GAS_GAMMAEFF", "0") != "0" && (BA.set_gamma_eff!(; fh, mode = ENV["GAS_GAMMAEFF"] == "exact" ? :exact : :onepass); println("GAMMAEFF: per-cell effective gamma ON (", ENV["GAS_GAMMAEFF"] == "exact" ? "exact" : "one-pass", " inversion)"))
 JRAD = parse(Float64, get(ENV, "GAS_JRAD", "0"))
 jreg = Ref((; center = (0.5, 0.5, 0.5), radius = Inf, r_env = Inf))      # tier-0 region for diagnostics / limiters (refreshed every step)
 function refresh_region!()
