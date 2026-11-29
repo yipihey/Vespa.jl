@@ -18,6 +18,13 @@ function _pb_run(BE, mode; nsteps = 24, tile = 1000, K = 2, cap = 0.1, qref = 0.
 end
 _pbd(a, b) = max(maximum(abs, a.x .- b.x), maximum(abs, a.p .- b.p))
 
+@testset "S9 particle bins are rejected by the lean particle store (explicit)" begin
+    if BlockAMR.LEAN[]
+        @test_throws Exception _pb_run(:cpu, :stream)
+    end
+end
+_lean_prev = BlockAMR.LEAN[]
+BlockAMR.LEAN[] = false          # S9 plans need the legacy (frozen sub-store) particle layout
 for BE in BACKENDS
 @testset "S9 particle bins: bmax = 0 is bit-identical; bins change only at synchronisations; streamed ≡ in-core [$BE]" begin
     r0 = _pb_run(BE, :global)

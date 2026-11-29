@@ -35,7 +35,12 @@ const BA = BlockAMR
 end
 
 # diag28 §7: every top-grid deposit that enters the Poisson source (main, softened sub-points non-streamed + streamed, lattice-hole image) is
-# Float64-accumulated: total deposited mass = particle mass sum to <= 1e-9 with many particles per cell.
+# Float64-accumulated: total deposited mass = particle mass sum with many particles per cell.
+# Tolerance: the final per-cell rounding of the Float64 accumulator to Float32 (13824 cells, half-ulp 6e-8 each, random sign) sums to
+# sigma ~ 3e-10 of the total, and the Float32 partial-grid atomics (order-dependent) move cells across rounding boundaries run to run.
+# Measured over 40 repeated 8-thread CPU runs of this exact deposit: mean 1.7e-10, sigma ~ 5e-10, extremes -5.8e-10 / +1.14e-9
+# (so the old 1e-9 gate was ~2 sigma and flaked).  Gate = 5e-9 (~10 sigma; still 20x below the plain Float32 deposit's drift ~1e-7..1e-6).
+const _TD64_TOL = 5e-9
 @testset "TOPDEP64: all deposit paths conserve mass (many per cell)" begin
     rng = MersenneTwister(28); N = 24; n = 3_000_000; ns3 = 8
     px = Float32.(0.2 .+ 0.6 .* rand(rng, n)); py = Float32.(0.2 .+ 0.6 .* rand(rng, n)); pz = Float32.(0.2 .+ 0.6 .* rand(rng, n))
@@ -47,7 +52,7 @@ end
         # (1) deposit_topgrid! (main particles, sub-points in _tier_deposit!, lattice-hole tmp: same call, default top64)
         rho = zeros(Float32, N^3); bad = zeros(Int32, 1)
         BA.deposit_topgrid!(rho, (px = px, py = py, pz = pz), m, N, bad)
-        @test abs(sum(Float64, rho) / (Mref * N^3) - 1) < 1e-9
+        @test abs(sum(Float64, rho) / (Mref * N^3) - 1) < _TD64_TOL
         # (2) streamed softened sub-points: 6 tiles, ns3 offsets per parent, helper _ps_sub_add!, two groups sharing a tile loop
         grho = zeros(Float32, N^3); acc = [BA._top64_begin!(grho)]
         tiles = [(i - 1) * (n ÷ 6) + 1 : i * (n ÷ 6) for i in 1:6]
@@ -57,7 +62,7 @@ end
             BA._ps_sub_add!(be, true, acc, grho, 1, (px = spx, py = spy, pz = spz), ms, N, bad, first(r), ns3)
         end
         BA._top64_finish!(grho, acc[1])
-        @test abs(sum(Float64, grho) / (Mref * N^3) - 1) < 1e-9
+        @test abs(sum(Float64, grho) / (Mref * N^3) - 1) < _TD64_TOL
         @test bad[1] == 0
     finally
         BA.TOPDEP64[] = old; BA.TOPDEP64_CHUNK[] = oldc

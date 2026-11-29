@@ -27,6 +27,7 @@ const BACKENDS = (:cpu,
     include("test_f16.jl")
     include("test_gravity.jl")
     include("test_chem.jl")
+    include("test_chem_highdens.jl")  # chem_level!(highdens = ...) vs a direct ChemistryKernels solve (needs ChemistryKernels@high-density)
     include("test_gravsolve.jl")
     include("test_collapse.jl")
     include("test_particles.jl")
