@@ -206,6 +206,86 @@ end
     end
 end
 
+# P20: RUN-AGGREGATED level deposit (see `_cic_top_run_k!`): R consecutive particles per work item; the block slot of the previous particle is
+# reused while its block key is unchanged (saves the binary search) and the 8 CIC corner weights are summed in registers while the cell is the
+# same.  Same per-particle weights / spreading rule as `_pdeposit_mm_k!`; only the Float32 summation order changes.  BAM_DEPRUN = R.
+@inline function _pd_flush!(dm, idx0::Int32, nd::Int32, a0::Float32, a1::Float32, a2::Float32, a3::Float32, a4::Float32, a5::Float32, a6::Float32, a7::Float32)
+    nn = nd * nd
+    KA.@atomic dm[idx0] += a0
+    KA.@atomic dm[idx0 + Int32(1)] += a1
+    KA.@atomic dm[idx0 + nd] += a2
+    KA.@atomic dm[idx0 + nd + Int32(1)] += a3
+    KA.@atomic dm[idx0 + nn] += a4
+    KA.@atomic dm[idx0 + nn + Int32(1)] += a5
+    KA.@atomic dm[idx0 + nn + nd] += a6
+    KA.@atomic dm[idx0 + nn + nd + Int32(1)] += a7
+    return nothing
+end
+@kernel function _pdeposit_mm_run_k!(dm, @Const(px), @Const(py), @Const(pz), @Const(pm),
+                                     @Const(pkey), @Const(pslot), nkey::Int32,
+                                     invdx3::Float32, invmb::Float32, N::Float32,
+                                     B::Int32, ng::Int32, nd::Int32, stride::Int32, R::Int32, n::Int32)
+    t = @index(Global)
+    lo = (Int32(t) - Int32(1)) * R + Int32(1)
+    hi = min(lo + R - Int32(1), n)
+    curkey = Int64(-1); slot = Int32(0)
+    cur = Int32(-1)
+    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+    @inbounds for p in lo:hi
+        gx = px[p] * N; gy = py[p] * N; gz = pz[p] * N
+        cx = unsafe_trunc(Int32, gx); cy = unsafe_trunc(Int32, gy); cz = unsafe_trunc(Int32, gz)
+        key = Int64(cx ÷ B) | (Int64(cy ÷ B) << 21) | (Int64(cz ÷ B) << 42)
+        if key != curkey
+            curkey = key; slot = _lookup_slot(pkey, pslot, nkey, key)
+        end
+        if slot != Int32(0)
+            m = pm[p] * invdx3
+            base = (slot - Int32(1)) * stride
+            wcl = invmb > 0.0f0 ? cbrt(max(pm[p] * invmb, 1.0f-30)) * N : 1.0f0
+            if wcl <= 1.0f0
+                hx = gx - 0.5f0; hy = gy - 0.5f0; hz = gz - 0.5f0
+                i0 = unsafe_trunc(Int32, floor(hx)); fx = hx - Float32(i0)
+                j0 = unsafe_trunc(Int32, floor(hy)); fy = hy - Float32(j0)
+                k0 = unsafe_trunc(Int32, floor(hz)); fz = hz - Float32(k0)
+                li = i0 - (cx ÷ B) * B + ng; lj = j0 - (cy ÷ B) * B + ng; lk = k0 - (cz ÷ B) * B + ng
+                idx0 = base + _lidx(li, lj, lk, nd)
+                if idx0 != cur
+                    cur >= Int32(0) && _pd_flush!(dm, cur, nd, a0, a1, a2, a3, a4, a5, a6, a7)
+                    cur = idx0
+                    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+                end
+                gx0 = 1.0f0 - fx; gy0 = 1.0f0 - fy; gz0 = 1.0f0 - fz
+                a0 += m * (gx0 * gy0 * gz0); a1 += m * (fx * gy0 * gz0)
+                a2 += m * (gx0 * fy * gz0);  a3 += m * (fx * fy * gz0)
+                a4 += m * (gx0 * gy0 * fz);  a5 += m * (fx * gy0 * fz)
+                a6 += m * (gx0 * fy * fz);   a7 += m * (fx * fy * fz)
+            else
+                w = min(wcl, 3.0f0); invw = 1.0f0 / w
+                xlo = gx - 0.5f0 * w; ylo = gy - 0.5f0 * w; zlo = gz - 0.5f0 * w
+                i0 = unsafe_trunc(Int32, floor(xlo))
+                j0 = unsafe_trunc(Int32, floor(ylo))
+                k0 = unsafe_trunc(Int32, floor(zlo))
+                li = i0 - (cx ÷ B) * B + ng; lj = j0 - (cy ÷ B) * B + ng; lk = k0 - (cz ÷ B) * B + ng
+                for c3 in Int32(0):Int32(3)
+                    wz = (min(zlo + w, Float32(k0 + c3 + 1)) - max(zlo, Float32(k0 + c3))) * invw
+                    wz <= 0.0f0 && continue
+                    for c2 in Int32(0):Int32(3)
+                        wy = (min(ylo + w, Float32(j0 + c2 + 1)) - max(ylo, Float32(j0 + c2))) * invw
+                        wy <= 0.0f0 && continue
+                        for c1 in Int32(0):Int32(3)
+                            wx = (min(xlo + w, Float32(i0 + c1 + 1)) - max(xlo, Float32(i0 + c1))) * invw
+                            wx <= 0.0f0 && continue
+                            idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
+                            KA.@atomic dm[idx] += m * wx * wy * wz
+                        end
+                    end
+                end
+            end
+        end
+    end
+    cur >= Int32(0) && _pd_flush!(dm, cur, nd, a0, a1, a2, a3, a4, a5, a6, a7)
+end
+
 # fold ghost-ring deposits into the sibling owners (REVERSE of the ghost fill:
 # read my ghost cells, atomically add into the neighbour's active cells)
 @kernel function _rect_accum_rev_k!(F, @Const(jobs), @Const(cellstart),
@@ -278,11 +358,20 @@ function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; m
             _RHODM[] == 0.0 && (_RHODM[] = Float64(sum(mass_all)))
             invmb = Float32(_RHODM[] > 0 ? 1.0 / _RHODM[] : 0.0)
         end
-        _pdeposit_mm_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
-                                lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
-                                invmb, N,
-                                Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                                Int32(lev.stride); ndrange = cnt)
+        Rrun = DEPRUN[]
+        if Rrun > 1
+            _pdeposit_mm_run_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
+                                        lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
+                                        invmb, N,
+                                        Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
+                                        Int32(lev.stride), Int32(Rrun), Int32(cnt); ndrange = cld(cnt, Rrun))
+        else
+            _pdeposit_mm_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
+                                    lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
+                                    invmb, N,
+                                    Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
+                                    Int32(lev.stride); ndrange = cnt)
+        end
     else
         ρ1 = Float32(mass_r / level_dx(hier, l)^3)
         _pdeposit_k!(lev.be)(lev.dm, pxr, pyr, pzr,

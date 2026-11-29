@@ -36,6 +36,65 @@ end
     @inbounds _cic_add!(rho, px[p], py[p], pz[p], m[p] * fac, N, bad)
 end
 
+# P20: RUN-AGGREGATED CIC deposit.  One work item handles `R` consecutive particles (the streamed store is in Lagrangian order, so consecutive
+# particles hit the same cell: at level 28 thousands of consecutive tier-0 particles share one top cell) and sums their 8 corner weights in
+# registers while the cell stays the same, flushing with 8 atomics when it changes: the atomics (same-address serialisation in L2) drop by the
+# run length.  The same per-particle weights as `_cic_add!`; only the Float32 summation order changes (the atomic order was already arbitrary).
+# `BAM_DEPRUN` = R (default 32; 0/1 = the per-particle kernel).
+const DEPRUN = Ref(parse(Int, get(ENV, "BAM_DEPRUN", "32")))
+@inline function _cic_flush!(rho, lin::Int32, N::Int32, a0::Float32, a1::Float32, a2::Float32, a3::Float32, a4::Float32, a5::Float32, a6::Float32, a7::Float32)
+    NN = N * N
+    KA.@atomic rho[lin + Int32(1)] += a0
+    KA.@atomic rho[lin + Int32(2)] += a1
+    KA.@atomic rho[lin + N + Int32(1)] += a2
+    KA.@atomic rho[lin + N + Int32(2)] += a3
+    KA.@atomic rho[lin + NN + Int32(1)] += a4
+    KA.@atomic rho[lin + NN + Int32(2)] += a5
+    KA.@atomic rho[lin + NN + N + Int32(1)] += a6
+    KA.@atomic rho[lin + NN + N + Int32(2)] += a7
+    return nothing
+end
+@kernel function _cic_top_run_k!(rho, @Const(px), @Const(py), @Const(pz), @Const(m), fac::Float32, N::Int32, bad, R::Int32, n::Int32)
+    t = @index(Global)
+    lo = (Int32(t) - Int32(1)) * R + Int32(1)
+    hi = min(lo + R - Int32(1), n)
+    cell = Int32(-1)
+    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+    @inbounds for p in lo:hi
+        w = m[p] * fac
+        gx = px[p] * N - 0.5f0; gy = py[p] * N - 0.5f0; gz = pz[p] * N - 0.5f0
+        i0 = unsafe_trunc(Int32, floor(gx)); j0 = unsafe_trunc(Int32, floor(gy)); k0 = unsafe_trunc(Int32, floor(gz))
+        if i0 < Int32(2) || j0 < Int32(2) || k0 < Int32(2) || i0 > N - Int32(4) || j0 > N - Int32(4) || k0 > N - Int32(4) ||
+           !(isfinite(gx) & isfinite(gy) & isfinite(gz))
+            KA.@atomic bad[1] += Int32(1)
+        else
+            lin = i0 + N * (j0 + N * k0)
+            if lin != cell
+                cell >= Int32(0) && _cic_flush!(rho, cell, N, a0, a1, a2, a3, a4, a5, a6, a7)
+                cell = lin
+                a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+            end
+            fx = gx - Float32(i0); fy = gy - Float32(j0); fz = gz - Float32(k0)
+            gx0 = 1.0f0 - fx; gy0 = 1.0f0 - fy; gz0 = 1.0f0 - fz
+            a0 += w * gx0 * gy0 * gz0; a1 += w * fx * gy0 * gz0
+            a2 += w * gx0 * fy * gz0;  a3 += w * fx * fy * gz0
+            a4 += w * gx0 * gy0 * fz;  a5 += w * fx * gy0 * fz
+            a6 += w * gx0 * fy * fz;   a7 += w * fx * fy * fz
+        end
+    end
+    cell >= Int32(0) && _cic_flush!(rho, cell, N, a0, a1, a2, a3, a4, a5, a6, a7)
+end
+"""the top-grid CIC deposit of one tile (run-aggregated unless `BAM_DEPRUN` ≤ 1)"""
+function _cic_top_tile!(be, rho, px, py, pz, m, fac::Float32, N::Int32, bad, n::Int)
+    R = DEPRUN[]
+    if R <= 1
+        _cic_top_k!(be)(rho, px, py, pz, m, fac, N, bad; ndrange = n)
+    else
+        _cic_top_run_k!(be)(rho, px, py, pz, m, fac, N, bad, Int32(R), Int32(n); ndrange = cld(n, R))
+    end
+    return nothing
+end
+
 """
     deposit_topgrid!(rho, parts, mass_code, N, bad) -> rho
 
@@ -97,7 +156,7 @@ function _top64_add!(acc, rho, px, py, pz, m, N::Int, bad; i0::Int = 1)
             b.cur >= 0 && (acc .+= b.part; fill!(b.part, 0.0f0))
             b.cur = c
         end
-        _cic_top_k!(be)(b.part, view(px, lo:hi), view(py, lo:hi), view(pz, lo:hi), view(m, lo:hi), Float32(N)^3, Int32(N), bad; ndrange = hi - lo + 1)
+        _cic_top_tile!(be, b.part, view(px, lo:hi), view(py, lo:hi), view(pz, lo:hi), view(m, lo:hi), Float32(N)^3, Int32(N), bad, hi - lo + 1)
         lo = hi + 1
     end
     return acc
