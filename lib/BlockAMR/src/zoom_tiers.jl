@@ -297,7 +297,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
         cb = _expansion_cb(hz); s = ntuple(c -> Float64(cb[c]) - 0.5, 3)
         maximum(abs, s) < 1e-12 && return sp
         n = length(sp.px)
-        sc = if SLIM_POOLS[]       # one scratch for every static level (consumed by the caller before the next level's call)
+        sc = if _slim_on(4)       # one scratch for every static level (consumed by the caller before the next level's call)
             (px = view(shared_scratch(be, :tier_px, Float32, n), 1:n), py = view(shared_scratch(be, :tier_py, Float32, n), 1:n),
              pz = view(shared_scratch(be, :tier_pz, Float32, n), 1:n))
         else

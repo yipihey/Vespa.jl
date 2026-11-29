@@ -48,7 +48,15 @@ function BlockAMR.device_zeros(::CUDABackend, ::Type{T}, dims::Dims) where {T}
         fill!(a, zero(T))
         return a
     end
-    return CUDA.zeros(T, dims)
+    try
+        return CUDA.zeros(T, dims)
+    catch e
+        # Fragmentation of the (hard-limited) pool: free cached blocks cannot satisfy a larger request while the limit counts
+        # them.  Collect garbage, hand every cached block back to the driver, retry once.  No-op unless the first try failed.
+        e isa CUDA.OutOfGPUMemoryError || rethrow()
+        GC.gc(true); CUDA.reclaim()
+        return CUDA.zeros(T, dims)
+    end
 end
 
 # unwrap a unified CuArray to its UnifiedMemory buffer (nothing otherwise)

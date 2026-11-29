@@ -21,6 +21,9 @@ _slot_stride(nd::Int) = ((nd^3 + 63) ÷ 64) * 64
 # live count after a regrid compaction.  Requires the RK2 scheme with parent-first level steps (checked at the step).
 const SLIM_POOLS = Ref(get(ENV, "BAM_SLIM", "0") == "1")
 slim_pools!(on::Bool = true) = (SLIM_POOLS[] = on)
+"Bit mask of the slim features (debugging switch `BAM_SLIM_PARTS`): 1 shared O twins, 2 pool trimming after regrid, 4 shared tier-shift scratch, 8 shared chemistry scratch."
+const SLIM_PARTS = Ref(15)
+_slim_on(bit::Int) = SLIM_POOLS[] && (SLIM_PARTS[] & bit) != 0
 mutable struct SharedO; gas::Vector{Any}; sp::Vector{Any}; levs::Vector{WeakRef}; end
 const _SHARED_O = Dict{Any,SharedO}()
 const _SHARED_SCRATCH = Dict{Any,Any}()
@@ -170,7 +173,7 @@ _slim_is(lev::Level) = get(lev.tabs, :slimO, false) === true
 
 "Make `lev` use the backend-wide shared O twins (no-op unless `SLIM_POOLS[]`, and for gravity-only / pool-less levels)."
 function _slim_adopt!(lev::Level)
-    (SLIM_POOLS[] && !_slim_is(lev) && !isempty(lev.Do) && !haskey(lev.tabs, :deferred)) || return false
+    (_slim_on(1) && !_slim_is(lev) && !isempty(lev.Do) && !haskey(lev.tabs, :deferred)) || return false
     be = lev.be; T = eltype(lev.Do)
     so = get!(() -> SharedO(Any[], Any[], WeakRef[]), _SHARED_O, be)
     n = lev.cap * lev.stride
@@ -259,7 +262,7 @@ ever grew).  Pure storage: slot contents/order are untouched; device tables hold
 slim pools are on and the level is dense.
 """
 function shrink_pools!(lev::Level; slack::Real = 1.10)
-    SLIM_POOLS[] || return false
+    _slim_on(2) || return false
     n = length(lev.live); newcap = max(Int(cld(round(Int, slack * 1000 * n), 1000)), n + 8, 8)
     (newcap < lev.cap && isempty(lev.freelist) && (n == 0 || Int(maximum(lev.live)) == n)) || return false
     (haskey(lev.tabs, :deferred) || _isstreamed(lev)) && return false

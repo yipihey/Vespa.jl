@@ -663,7 +663,7 @@ try
             if get(ENV, "GAS_MEMAUDIT", "0") != "0" && step % parse(Int, ENV["GAS_MEMAUDIT"]) == 0       # device-memory inventory of the whole object graph (memaudit.jl) + the CUDA pool
                 let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end
                 let io = IOBuffer(); BA.memaudit_all("hz" => hz, "gs" => gs; io, top = 70, mods = (BA, CK)); for l in split(String(take!(io)), '\n'); isempty(l) || say("   AUDIT ", l); end; end
-                GBE === :cuda && (CUDA.reclaim(); say(@sprintf("   AUDIT after reclaim: pool in use %.2f GiB, total used %.2f GiB", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30)))
+                GBE === :cuda && (GC.gc(); CUDA.reclaim(); say(@sprintf("   AUDIT after GC+reclaim: pool in use %.2f GiB, total used %.2f GiB", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, (CUDA.total_memory() - CUDA.free_memory()) / 2^30)))
             end
             if get(ENV, "GAS_MEMREP", "0") == "1" && step % 40 == 0
                 let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end

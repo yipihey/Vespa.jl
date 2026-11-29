@@ -690,7 +690,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         for lc in 1:Ltarget
             changed[lc + 1] && compact_level!(hier, lc)
         end
-        SLIM_POOLS[] && for lc in 1:Ltarget            # slim pools: return the churn slack of the compacted levels
+        _slim_on(2) && for lc in 1:Ltarget            # slim pools: return the churn slack of the compacted levels
             changed[lc + 1] && shrink_pools!(hier.levels[lc + 1])
         end
     end
