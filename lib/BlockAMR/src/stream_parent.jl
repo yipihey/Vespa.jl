@@ -358,7 +358,7 @@ function _stream_restrict_reflux!(hier::AMRHierarchy, l::Int, λc::Float32)
             resv = NS > 0 ? view(cfres, ((r.g0 - 1) * NS + 1):((r.g0 - 1 + r.ng) * NS)) : cfres
             _reflux_apply_k!(be)(gasfields(cl)..., ntuple(q -> cl.sp[q], NS), resv, cl.Dsc, cl.Ssc, cl.Esc, cl.Gsc,
                                  r.ent, cf.reg, r.perm, r.gs, λc, Float32(hier.gamma), scap, geref, spref, 0.0f0,
-                                 Int32(cl.nd), Int32(cl.stride), Val(NS); ndrange = r.ng)
+                                 Int32(cl.nd), Int32(cl.stride), _gm_dummy(cl.be), Val(false), Val(NS); ndrange = r.ng)
         end
         gfx && _st_export_gas!(ss, ch, cl, gk, 2)               # gravity-free hydro: the next stage C imports these
     end
