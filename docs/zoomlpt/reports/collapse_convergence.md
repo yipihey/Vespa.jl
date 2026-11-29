@@ -100,3 +100,32 @@ Doubling the Jeans resolution moves the collapse earlier by Dz = 0.081 / 0.084 /
 * **Level cap +1 (J32, default, JRAD 20, to 1.2e7), first clean comparison above the binding density:** at matched n_H = 1e6 cap 19 vs 18: z 21.6664 vs 21.6565 (Dz = 0.0099), T 586 vs 529 K, M 131 vs 155 Msun (cap 18 already has lamJ/dx 28 < 32 at 1e6); at n_H = 1.18e7 (snapshots 1.179e7 / 1.183e7): z 21.6468 vs 21.6155 (Dz = 0.031), T_core 731 vs 725 K, x_H2 3.24e-3 vs 3.67e-3, M 175 vs 274 Msun, M/M_BE 2.29 vs 2.96, lamJ/dx 32.7 vs 16.3.  The cap-18 run has Jeans-unresolved cells above ~1.4e6 and reaches 1e7 0.03 in z too late (z = 21.6155 vs 21.6468) with a 55 % too massive clump; cap 19 is needed from n_H ~ 1e6 on and still sits at lamJ/dx 33 at 1.2e7 (at J32).
 * **Conclusion for the collapse redshift:** z(1e6) = 21.80 +- 0.01 at Jeans-converged resolution (J128 -> infinity), frame: following; the cap effect (+0.01 at 1e6) is included in the J128 number (cap 19) but not in J32/J64 (cap 18).
 
+
+## 9. Resolution-robust core measures from spherical profiles (29 Nov)
+Scripts: `lib/ZoomLPT/scripts/gas/core_profiles.jl` (per-snapshot profiles, CPU, ~1 min each) and `core_measures.py` (measures, table, figure); profiles/tables in `/zpool/nvme/data/tabel_scratch/deepzoom/gas/deep/n3/core_profiles/`.  Snapshots: J32 f450, J64 f450 (s2), J128 (s3, cap 19), J32 default cap 18 / cap 19 at nominal n_H,max = 1e4, 1e5, 1e6 (1e7 only for the two J32 default runs: no J64/J128 snapshot reaches 1e7).  Shells: 12 per decade in proper pc, cell-centre binning, bins thinner than 2 finest cells masked; n_H = shell gas mass / shell volume; v_r relative to the gas bulk velocity within 0.5 pc; v_rot = |<r_hat x v>| (coherent); c_s isothermal, mu = 1.22; M_BE(r) = 1.18 c_s^3 / (G^1.5 sqrt(rho(r))) with c_s from the shell T and rho(r) the shell density; Mdot = 4 pi r^2 rho |v_r| (median over [r/3, 3r]).  Centres: densest cell, gas COM within 0.1 pc (offset 0.01-0.05 pc) and within 1 pc (iterated; drifts 0.3-0.5 pc off the peak in clumpy cores, and then loses the central 1e5-1e6 gas).  Figure (n_H,max ~ 1e6, peak centre, proper pc): `docs/zoomlpt/reports/core_profiles.jpg`.
+
+Peak centre (COM-0.1 pc agrees to <= 5 % except where noted below; full tables for all three centres in `core_profiles/measures.md`).  Mt_k = gas mass inside the outermost radius where the shell-mean n_H is > 10^k.
+
+
+
+**Which measures converge (J32 -> J64 -> J128 at n_H,max ~ 1.3e6; J32 default c18/c19 agree within 5-10 % with J32 f450):**
+
+| measure | J32 / J64 / J128 | verdict |
+|---|---|---|
+| halo-scale gas mass M(<r1), r1 where M_gas/M_BE first > 1 | 3.28e5 / 3.12e5 / 3.06e5 Msun; r1 = 324 / 318 / 316 pc | converged, 2 %; but this is the minihalo (~300 pc), not a core |
+| M(<100 pc) | 7.88e4 / 7.54e4 / 7.43e4 | converged (1.5 % J64 -> J128) |
+| M(<10 pc) | 4.35e3 / 3.02e3 / 2.45e3 | converging (step ratio 0.43): 2.0-2.5e3 |
+| M(<1 pc), M(<0.1 pc) | 220, 123, 61 ; 11.8, 3.6, 2.4 | NOT converged (~J^-1) |
+| Mt3 (n_H > 1e3) | 162 / 71 / 16 | NOT converged (same as the section 7 clump mass) |
+| Mt4 (n_H > 1e4) | 66 / 3.8 / 2.9 | converged for J >= 64 (+-25 %), J32 off x20 |
+| Mt5 (n_H > 1e5) | 4.1 / 1.06 / 0.97 | converged for J >= 64 (+-10 %), J32 off x4 |
+| max M_gas/M_BE inside 30 pc | 0.080 / 0.065 / 0.062 (at r = 12 / 18 / 22 pc) | converged, 0.06 +- 0.005 |
+| density slope, shells with n_H 10-1e3 | -1.41 / -1.32 / -1.29 | converged, -1.3 +- 0.03 |
+| density slope, shells 0.01-0.2 n_max | -1.2 / -2.0 / -3.5 | not meaningful (sub-pc, clumpy: shell profile has dips) |
+| v_r (n_H 10-1e3), median | -1.7 / -1.5 / -0.45 km/s | not converged (shell-mean v_r noisy, +-factor 2 in r) |
+| Mdot(r1 ~ 300 pc) | 8.8e-3 / 8.4e-3 / 7.9e-3 Msun/yr | converged, 5 % |
+| Mdot(10 pc), Mdot(1 pc) | 1.2e-3, 2.9e-4 / 9.3e-4, 1.6e-4 / 2.8e-4, 2.3e-5 | NOT converged (drops with J; J128 uses JRAD 10 and is 0.13 in z later, so its envelope is at a different stage) |
+
+**Findings.**  (1) With the shell-density boundary M_BE(r), no gravitationally unstable core exists at any resolution or n_H,max up to 1e7 (cap-19 J32): M_gas/M_BE stays <= 0.08 for r < 30 pc and first exceeds 1 only at the halo scale (r ~ 320 pc, 3e5 Msun).  The earlier M/M_BE = 1.2-2.3 at n_H >= 4.6e6 (section 8) used rho_edge = 0.1 rho_max of the clump, a far denser boundary; it is definition-dependent and should not be quoted as an instability onset.  The cap-18 J32 run at 1e7 gives 0.15 (spurious, cap-limited; cap 19: 0.077).  (2) The resolution dependence of the clump mass is a statement about the 1e3 isodensity surface: shell-mean quantities at fixed n_H >= 1e4 (Mt4, Mt5) are converged from J64 on, so the star-forming core mass is the dense-core mass, ~1 Msun at n_H > 1e5 and ~3 Msun at > 1e4, not the 27-219 Msun of the 1e3 clump.  (3) The slope is -1.3, shallower than Larson-Penston -2.2; the profile is shell-averaged over a clumpy, rotating (v_rot ~ 1-3 km/s, comparable to |v_r| and c_s ~ 1.5-2 km/s) core, so no LP self-similar regime is seen, and v_r is subsonic-to-sonic (|v_r| ~ 0.5-1.7 km/s vs c_s ~ 1.7).  (4) Centre sensitivity: peak and COM(0.1 pc) agree to <=5 % in M(<r) for r >= 1 pc and in thresholds above Mt4; COM(1 pc) loses the dense centre (Mt5, Mdot(0.1 pc) unusable) because it drifts 0.3-0.5 pc off the peak.
+
+**Converged numbers at n_H,max = 1e6 (J64/J128 spread as uncertainty; J32 excluded as unresolved):** dense core mass M(n_H > 1e5) = 1.0 +- 0.1 Msun, M(n_H > 1e4) = 3.3 +- 0.5 Msun, M(<10 pc) = 2.2 +- 0.3e3 Msun, M(<100 pc) = 7.5e4 +- 1e3 Msun; BE-unstable mass: none inside 30 pc (max ratio 0.06 +- 0.005); halo-scale infall Mdot(300 pc) = 8.0e-3 +- 0.3e-3 Msun/yr.  The accretion rate onto the core itself (r <~ 10 pc) is NOT converged (Mdot(10 pc) = 2.8e-4 to 9.3e-4 Msun/yr between J128 and J64, ~3.3x down) and I give no converged value; the best bracket is Mdot(10 pc) = (0.3-1) e-3, Mdot(1 pc) <~ 2e-4 Msun/yr (J128 upper bound 2.3e-5 is an outlier of a noisy shell v_r).  At n_H,max = 1e7 only J32 exists (M(n_H>1e5) = 8.3 Msun, Mt4 = 19, i.e. J32 overestimates Mt5 by ~4x as at 1e6; scaled estimate M(>1e5) ~ 2-3 Msun, unverified); a converged 1e7 value needs a J64 run past 1e6 (does not fit with the default region, section 8).
