@@ -61,3 +61,23 @@ steps at rtol 1e-3, the subcycler ~5-10 substeps of ~0.5-1 us each.  Cheap lever
 `solve_chem_device!(...; solver = :unified, rtol = 1e-3)`; BlockAMR `chem_level!(...; mode = :full_f32, solver = :unified)`.  Float32: rtol <= 1e-3.  Tests: ChemistryKernels `test/test_unified.jl`
 (in runtests), `test_unified_cuda.jl` (GPU lock); BlockAMR `test/test_chem_unified.jl` (standalone).  Nothing pushed; ChemistryKernels commit on `high-density`, BlockAMR `chem.jl` change on `blockamr-stream` (only that file + the new test).
 Open: f32 D-nuclei drift in the LTE-stiff core; HI is carried (not eliminated) so ionised-gas HI keeps relative precision; hybrid (`rho_switch`) and `:analytic_u16` modes of `chem_level!` remain for speed-critical IGM use.
+
+## Speed pass 2 (29 Nov 2026) -- ChemistryKernels `high-density` @ commits after b4efcd4 (Float32, rtol 1e-3, same accuracy)
+Changes in `unified.jl` (none is a gate or a clamp; the discrete solution is unchanged to the tolerance):
+* **Invariant-eliminated Rosenbrock solve.**  H nuclei (HI+HII+H2+HD/3) and D nuclei (DI/2+HD/3) are exact linear invariants of the RHS; the ROS2 increments are taken in the subspace k = P z with l.k = 0 by construction (eliminated species = largest H-bearing one / larger of DI/2, HD/3, a pivot choice that never cancels).  5x5 instead of 7x7 system; Jacobian by one forward pass with 5 partials.  **D-nuclei drift in the f32 LTE core: 27 % -> 3e-7** (f64 1e-15); H f32 1e-6.  Float32 step counts at n_H 1e13 fall 430 -> 166 (the old f32 solve was round-off-limited).
+* **Rosenbrock-W Jacobian reuse** (ROS2 is a W-method: order 2 for any J): J re-evaluated after a rejection or every 8 accepted steps; W re-formed every step; one pivoted LU per step (was 2), non-throwing (a zero pivot gives Inf -> rejected step).  Step counts unchanged.
+* **Lagged n_e closure** (the ROS2 branch's one-Gauss-Seidel-lag idea): T from the previous n_e, ONE rate build and one warm-started n_e Newton per RHS instead of two passes (exact two-pass closure kept for the first step and when `p` has no `ne_aux`).  Same fixed points; FD J.v gate holds for the lagged F.  n_e Newton: early exit + accepts a root at a bracket end (it was bisecting away from it: 24 iterations in the IGM).
+* Found on the way: `EmissionKernels._two_level_cooling` returned a NaN under AD in Float32 at T ~ 10 K (subnormal `lte` passes `> 0`, lte/low overflows); guard raised to 1e-32 (working-tree edit in EmissionKernels.jl, uncommitted).
+
+| class (32 768 cells, A6000 f32) | old default | ROS2 branch (CPU, no high-density terms) | unified before | unified now | now, cells sorted by rho |
+|---|---|---|---|---|---|
+| IGM  | 0.54 ms | -- | 242 ms | **81.6 ms** | 54.9 ms |
+| halo | 6.1 ms | -- | 949 ms | **387 ms** | 277 ms |
+| dense core | 56 ms (wrong) | -- | 332 ms | **130 ms** | 103 ms |
+| CPU us/cell: IGM / halo / core | 5.0 / 32.8 / 266 | 58 / 558 / 858 (core wrong: 0.1 error) | 368 / 2235 / 884 | **94 / 652 / 243** | |
+
+**The target (<= 2 ms IGM, <= 20 ms halo) is NOT met; `:unified` stays opt-in, the default is unchanged, no gas-zoom run.**  Why:
+* The ROS2 branch is not faster: at rtol 1e-3 it costs 12x (IGM) and 17x (halo) the old default on CPU, on the same cells and without the high-density physics, i.e. the unified solver is now within 1.6x of it (IGM) and slightly slower (halo) while carrying the extra terms.  The "1.6-7x" of that branch's header is for rtol 1e-2 on another mix (at 1e-2 it is 4x / 5.5x here).  The old default is cheap because it takes ~10 explicit-ish sub-steps of ~0.5 us; an accuracy-controlled 2nd-order implicit method needs 17 (IGM) / 110 (halo) steps at 1e-3 of >= 5 us each (RHS ~2.3 us: rate build 1.1, cooling 1.5, n_e 0.2).
+* GPU: 255 registers + 4.9 kB local memory per thread (occupancy 8 warps/SM) and warp divergence in the step count (random cells: warp-max/mean steps = 3.9 IGM, 2.9 halo; sorting by the oracle step count gives IGM 38 ms, halo 243 ms).  Real AMR levels are spatially coherent, so the sorted column is the fairer one; still 100x / 45x from the target.
+* Left on the table: an analytic Jacobian (removes the Dual path that drives the register count), a 3rd-order W-method (ROS34PW2: ~2x fewer steps, 1.5x cost/step), a cost-sorted launch.  None is a regime gate.
+Validation of this pass: J.v FD gate (exact and lagged closure) 24+6 pass; D/H conservation f32/f64 8/8; one-zone 1 -> 1e16 vs subcycler/R02 and f32 vs f64 10/10, 4/4; IGM z=200 -> 20 vs RECFAST: T +1.4 %, x_e +5 % (unchanged), f32 == f64; CPU == CUDA (igm 4e-7, halo 1.3e-4, core max 2.9e-3, was 5.8e-3); ChemistryKernels suite 1364/1364; BlockAMR test_chem / test_chem_highdens / test_chem_unified on cpu + cuda all pass.  Logs: /zpool/nvme/data/tabel_scratch/chem_unified/hs/.
