@@ -9,9 +9,11 @@ V = f["V"][:]; Vmin = V.min(); tier0 = V < 2 * Vmin
 mDM = Vmin * Mu                                                          # V already x f_c (CDM carries f_c of the matter)
 print(f"z={z:.4f} nHmax={A['nHmax']:.3e} PC={PC:.4g} pc per box unit; R200={R200:.1f} pc M200m={host[6]:.3e}; N tier0={tier0.sum()}")
 print(f"m_DM(tier0, CDM) = {mDM:.3f} Msun   (= matter-weighted {mDM/A['fc']:.3f} Msun incl. baryon share); tier-0 spacing {Vmin**(1/3)*1e3:.3f} ckpc/h")
-lstat = 5; NREF = 32; fc = A["fc"]; dx0 = L / 112                          # level-0 cell, Mpc/h
+import os
+lstat = 5; NREF = float(os.environ.get('AUDIT_NREF', 32)); MEXP = float(os.environ.get('AUDIT_MASSEXP', 0.0));   # run's GAS_NREF / GAS_MASSEXP (Enzo convention 2^(e (l-lstat)) for l>lstat)
+fc = A["fc"]; dx0 = L / 112                          # level-0 cell, Mpc/h
 cellthr = NREF * (dx0 / 2**lstat) ** 3 / Vmin                            # threshold [tier-0 masses per cell] = NREF * (mean CDM mass in a level-lstat cell)/m_DM
-print(f"DM refinement threshold: {cellthr:.1f} tier-0 masses per cell (NREF={NREF} x (dx_lstat^3 / V_p0)), constant for all l > {lstat}")
+print(f"DM refinement threshold: {cellthr:.1f} tier-0 masses per cell (NREF={NREF} x (dx_lstat^3 / V_p0)), constant for all l > {lstat}" if MEXP == 0 else f"DM refinement threshold at l=lstat: {cellthr:.1f} tier-0 masses per cell, x 2^({MEXP}(l-{lstat})) at deeper levels (GAS_MASSEXP)")
 px = np.c_[f["px"][:], f["py"][:], f["pz"][:]][tier0]; tr = cKDTree(px)
 gx = np.c_[f["g_x"][:], f["g_y"][:], f["g_z"][:]]; gl = f["g_l"][:].astype(int); gdx = f["g_dx"][:]; rho = f["g_rho"][:]; nH = A["nHm"] * rho; T = f["g_T"][:]
 def dxl(l): return dx0 / 2**l * 1e6 / h / (1 + z)                        # proper pc
@@ -61,7 +63,7 @@ for a, b in zip(edges[:-1], edges[1:]):
     if len(idx) == 0: continue
     idx = rng.choice(idx, min(3000, len(idx)), replace=False); d, _ = tr.query(gx[idx], k=32); rk = d[:, -1]
     dcdm = 32 / (4 * np.pi / 3 * rk**3) * Vmin                           # rho_c / mean rho_c  (tier-0 particle volume = Vmin)
-    thr = lambda l: fc * NREF * 8.0 ** (l - lstat)                       # level-l test density in units of mean total matter; flag at level l -> creates level l+1
+    thr = lambda l: fc * NREF * 8.0 ** (l - lstat) * 2.0 ** (MEXP * max(l - lstat, 0))                       # level-l test density in units of mean total matter; flag at level l -> creates level l+1
     udm = fc * dcdm                                                      # CDM density in units of mean total matter
     lpred = np.full(len(idx), lstat, int)
     for l in range(lstat, 18): lpred[udm > thr(l)] = l + 1

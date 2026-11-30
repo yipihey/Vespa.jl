@@ -65,11 +65,12 @@ for w in widths:
                 x_, y_, z_ = dcen(c["pos"])
                 if abs(x_) < w / 2 and abs(y_) < w / 2 and abs(z_) < w / 2:
                     ax.plot([x_], [y_], "o", mfc="none", mec="cyan" if r == 0 else "w", ms=7, mew=1)
-                    ax.text(x_ + 0.02 * w, y_ + 0.02 * w, str(i), color="cyan", fontsize=9, fontweight="bold", bbox=dict(fc="k", ec="none", alpha=0.5, pad=0.5))
+                    ax.text(x_ + 0.02 * w, y_ + 0.02 * w, str(i) if w > 5 else f"{i}: {c['nHpk']:.1e}/{c['T']:.0f}K/{c['M']:.2g}", color="cyan", fontsize=9 if w > 5 else 6.5, fontweight="bold", bbox=dict(fc="k", ec="none", alpha=0.5, pad=0.5))   # narrow views: n_H,peak [cm-3] / T [K] / M [Msun]
             ax.set_xlim(-w / 2, w / 2); ax.set_ylim(-w / 2, w / 2); ax.set_xticks([]); ax.set_yticks([])
             Lb = nice(0.3 * w); ax.plot([-0.42 * w, -0.42 * w + Lb], [-0.42 * w] * 2, "w-", lw=3); ax.text(-0.42 * w, -0.40 * w, f"{Lb:g} pc", color="w", fontsize=8, va="bottom", bbox=dict(fc="k", ec="none", alpha=0.5, pad=1))
             if r == 0: ax.set_title(f"along {anames[ax_i]} (axes {anames[a1]},{anames[a2]})", fontsize=9)
             if ax_i == 2: cb = fig.colorbar(im, ax=axs[r, :], fraction=0.015, pad=0.01); cb.set_label(lab_ + f" [{rng[0]:g}..{rng[1]:g}]", fontsize=8)
-    cl = "; ".join(f"{i}: n={c['nHpk']:.1e}, T={c['T']:.0f}, M={c['M']:.2g}" for i, c in enumerate(clumps[:4], 1))
-    fig.suptitle(f"{tag} z={A['z']:.3f} n_H,max={A['nHmax']:.2e}: rho^2-weighted projections, width = depth = {w:g} pc proper, centred on the {'host halo' if w >= 131.0 else 'densest gas cell (16 pc from host)'}\nwhite + / dashed = host centre / R200 = {Rh:.0f} pc (M200m {Mh:.2e} Msun); cyan numbers = clumps (n_H>1e4 FoF), top 4 by gas mass:\n{cl}", fontsize=6.5, y=0.998)
+    cname = 'host halo' if w >= 131.0 else 'most massive n_H>1e4 clump (%.0f pc from the host centre)' % clumps[0]['d']
+    cl = "; ".join(f"{i}: n={c['nHpk']:.1e}, T={c['T']:.0f}, M={c['M']:.2g}" for i, c in enumerate(clumps[:3], 1)) + "\n" + "; ".join(f"{i}: n={c['nHpk']:.1e}, T={c['T']:.0f}, M={c['M']:.2g}" for i, c in enumerate(clumps[3:6], 4))
+    fig.suptitle(f"{tag} z={A['z']:.3f} n_H,max={A['nHmax']:.2e}: rho^2-weighted projections, width = depth = {w:g} pc proper, centred on the {cname}\nwhite + / dashed = host centre / R200 = {Rh:.0f} pc (M200m {Mh:.2e} Msun); cyan numbers = clumps (n_H>1e4 FoF), top 6 by gas mass (n_H,peak cm-3, T K, M Msun):\n{cl}", fontsize=6.5, y=0.998)
     fn = f"{out}/{tag}_rho2proj_w{w:g}pc"; fig.savefig(fn + ".png", dpi=100); plt.close(fig); Image.open(fn + ".png").convert("RGB").save(fn + ".jpg", quality=88); os.remove(fn + ".png"); print("wrote", fn + ".jpg")
