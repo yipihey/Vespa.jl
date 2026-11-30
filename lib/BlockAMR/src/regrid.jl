@@ -118,7 +118,7 @@ Base.@kwdef struct BlockRefinementPolicy
     # (the N_J=256 constant-patch pathology).  0 = off.
     newlev_delay :: Int = 0
     # SUPER-/SUB-LAGRANGIAN DM refinement (Enzo MinimumMassForRefinementLevelExponent): the DM / total-matter mass-per-cell threshold at level l > l0 = must_refine_lmax is
-    # dthresh·RefineBy^(e·(l-l0)) in cell MASS, i.e. dthresh·8^l · 2^(3 e (l-l0)) in the (level-mean-relative) density the kernel tests.  e < 0: less mass per cell at deeper
+    # dthresh·RefineBy^(e·(l-l0)) = dthresh·2^(e (l-l0)) in cell MASS, i.e. dthresh·8^l · 2^(e (l-l0)) in the (level-mean-relative) density the kernel tests.  e < 0: less mass per cell at deeper
     # levels (super-Lagrangian, the halo refines further than the Lagrangian rule).  0 = the constant-cell-mass rule, bit-identical to the pre-exponent code.
     mass_exponent :: Float64 = 0.0
 end
@@ -126,10 +126,10 @@ end
 """
     dm_mass_factor(pol, l) -> Float64
 
-Multiplier on the DM / total-matter per-level threshold `dthresh·8^l` (or `dm_thresh·8^l`): `2^(3·mass_exponent·(l - l0))` for `l > l0 = must_refine_lmax`, else exactly 1.0.
+Multiplier on the DM / total-matter per-level threshold `dthresh·8^l` (or `dm_thresh·8^l`): `2^(mass_exponent·(l - l0))` (Enzo: MinimumMass·RefineBy^(level·exponent), RefineBy = 2) for `l > l0 = must_refine_lmax`, else exactly 1.0.
 """
 dm_mass_factor(pol::BlockRefinementPolicy, l::Integer) =
-    (pol.mass_exponent == 0.0 || l <= pol.must_refine_lmax) ? 1.0 : exp2(3.0 * pol.mass_exponent * (l - pol.must_refine_lmax))
+    (pol.mass_exponent == 0.0 || l <= pol.must_refine_lmax) ? 1.0 : exp2(pol.mass_exponent * (l - pol.must_refine_lmax))
 
 # Gas-density term of the criterion on a level where the DM term is NOT evaluated.  In DM-REPLACE mode (dm_criterion, dm_thresh = 0) the gas term is
 # off by construction (`gthr = Inf` on every level l ≤ particle_lmax).  Deeper than `particle_lmax` (L18 and beyond at nbase = 112, B = 8) the DM term
