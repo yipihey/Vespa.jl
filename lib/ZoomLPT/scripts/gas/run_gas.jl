@@ -333,6 +333,17 @@ CONTAM = get(ENV, "GAS_CONTAM", "0") == "1"; const CONTAM_PEAK = Ref((0.5, 0.5, 
 const CONTAM_HI = findall(>(0), mtier)
 function contam_monitor(hz, z)
     isempty(CONTAM_HI) && return say("   CONTAM: no tier >= 1 particles")
+    # densest leaf cell inside the tier-0 region, found exactly as write_snapshot's pass 1 does (BA.leaf_cell_densest over all levels, first maximum); the gas_diag_ref
+    # cell (CONTAM_PEAK) is only a fallback (it was the only source before and stayed at (0.5,0.5,0.5) on the default fast gas_diag path)
+    let
+        cs, r2s = _intgt_params(); bρ = 0.0
+        for l in 0:length(hier.levels)-1
+            lev = hier.levels[l+1]; isempty(lev.live) && continue
+            r = BA.leaf_cell_densest(hier, l, N, cs, r2s, true); r === nothing && continue
+            r.rho > bρ || continue; bρ = r.rho; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); b0 = 3 * (r.slot - 1)
+            CONTAM_PEAK[] = ((gi0[b0+1] + gfr[b0+1] + (r.i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (r.j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (r.k + 0.5) * hl) / N)
+        end
+    end
     ux, uy, uz = BA._upos(hz); c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); dd = zeros(length(CONTAM_HI)); mu = Ωm * 2.775366e11 / hlittle
     for (n, i) in enumerate(CONTAM_HI)
         dx_ = ux[i] - c[1]; dy_ = uy[i] - c[2]; dz_ = uz[i] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); dd[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
