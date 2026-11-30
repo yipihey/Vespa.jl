@@ -42,7 +42,7 @@ hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = GBE, T
 init_base_level!(hier); build_level_tables!(hier, 0)
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
-pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")),
+pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(ENV, "GAS_MASSEXP", "0")),
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(ENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
                             jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb)
@@ -328,9 +328,21 @@ function leaf_sums(lev, cmd, Dsc, vol)
     for s in live; nleaf += Int(ns[Int(s)]); mass += sm[Int(s)] * Float64(dsc[Int(s)]) * vol; end
     return nleaf, mass
 end
+# GAS_CONTAM=1 (opt-in, log only): at every diagnostic step, distance from the densest gas cell (inside the Jeans-floor set of gas_diag) to the nearest tier >= 1 particle and the tier >= 1 mass within 300 pc proper.
+CONTAM = get(ENV, "GAS_CONTAM", "0") == "1"; const CONTAM_PEAK = Ref((0.5, 0.5, 0.5))
+const CONTAM_HI = findall(>(0), mtier)
+function contam_monitor(hz, z)
+    isempty(CONTAM_HI) && return say("   CONTAM: no tier >= 1 particles")
+    ux, uy, uz = BA._upos(hz); c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); dd = zeros(length(CONTAM_HI)); mu = Ωm * 2.775366e11 / hlittle
+    for (n, i) in enumerate(CONTAM_HI)
+        dx_ = ux[i] - c[1]; dy_ = uy[i] - c[2]; dz_ = uz[i] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); dd[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
+    end
+    m300 = sum(Vp[CONTAM_HI[dd .< 300.0]]) * mu; nn = argmin(dd)
+    say(@sprintf("   CONTAM: densest gas cell at (%.6f %.6f %.6f); nearest tier>=1 particle (tier %d) %.1f pc proper; tier>=1 mass within 300 pc = %.4e Msun (%d particles)", c..., mtier[CONTAM_HI[nn]], dd[nn], m300, count(<(300.0), dd)))
+end
 function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
     cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
-    u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
+    u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); cpk_ρ = 0.0; cpk_c = (0.5, 0.5, 0.5); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l); vol = dx^3
@@ -358,6 +370,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
                     ljmin = min(ljmin, sqrt(jcoef_a * e / ρ) / dx)          # lambda_J / dx (the Jeans criterion's own formula: lambda_J^2 = jcoef e / rho)
                     ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe; hdmax = hd)
+                    CONTAM && ρ > cpk_ρ && (cpk_ρ = ρ; cpk_c = ((gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N))   # GAS_CONTAM monitor only
                 end
             end
         end
@@ -365,6 +378,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
                      h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin))
     end
+    CONTAM && (CONTAM_PEAK[] = cpk_c)
     return Mtot, rows
 end
 rmap_box = [sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) for i in 1:N, j in 1:N, k in 1:N]
@@ -667,6 +681,7 @@ try
             let ns = copy(hier.nstep); d = global_nsprev[] === nothing ? ns : ns .- global_nsprev[]; global_nsprev[] = ns
                 say("   SUBSTEPS per level since last print (L0..): ", join(d[1:min(length(d), Lf + 1)], ","))
             end
+            CONTAM && contam_monitor(hz, z)
             GBE === :cuda && say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
             if get(ENV, "GAS_MEMAUDIT", "0") != "0" && step % parse(Int, ENV["GAS_MEMAUDIT"]) == 0       # device-memory inventory of the whole object graph (memaudit.jl) + the CUDA pool
                 let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM ", l); end; end

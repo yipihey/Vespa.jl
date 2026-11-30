@@ -117,7 +117,19 @@ Base.@kwdef struct BlockRefinementPolicy
     # otherwise nests un-evolved prolongation of coarse data level after level
     # (the N_J=256 constant-patch pathology).  0 = off.
     newlev_delay :: Int = 0
+    # SUPER-/SUB-LAGRANGIAN DM refinement (Enzo MinimumMassForRefinementLevelExponent): the DM / total-matter mass-per-cell threshold at level l > l0 = must_refine_lmax is
+    # dthresh·RefineBy^(e·(l-l0)) in cell MASS, i.e. dthresh·8^l · 2^(3 e (l-l0)) in the (level-mean-relative) density the kernel tests.  e < 0: less mass per cell at deeper
+    # levels (super-Lagrangian, the halo refines further than the Lagrangian rule).  0 = the constant-cell-mass rule, bit-identical to the pre-exponent code.
+    mass_exponent :: Float64 = 0.0
 end
+
+"""
+    dm_mass_factor(pol, l) -> Float64
+
+Multiplier on the DM / total-matter per-level threshold `dthresh·8^l` (or `dm_thresh·8^l`): `2^(3·mass_exponent·(l - l0))` for `l > l0 = must_refine_lmax`, else exactly 1.0.
+"""
+dm_mass_factor(pol::BlockRefinementPolicy, l::Integer) =
+    (pol.mass_exponent == 0.0 || l <= pol.must_refine_lmax) ? 1.0 : exp2(3.0 * pol.mass_exponent * (l - pol.must_refine_lmax))
 
 # Gas-density term of the criterion on a level where the DM term is NOT evaluated.  In DM-REPLACE mode (dm_criterion, dm_thresh = 0) the gas term is
 # off by construction (`gthr = Inf` on every level l ≤ particle_lmax).  Deeper than `particle_lmax` (L18 and beyond at nbase = 112, B = 8) the DM term
@@ -301,7 +313,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
         # kept refined to must_refine_lmax and never de-refines (Enzo/RAMSES
         # must-refine).  At/above it, the adaptive overdensity threshold.
         thr = is_mustref ? Float32(pol.must_refine_thr) :
-              Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l)  # 8 = RefineBy^ndim
+              Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))  # 8 = RefineBy^ndim
         # additive mode: the gas criterion runs alongside the DM one; replace
         # mode (dm_thresh=0, historical): gas term disabled.
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32

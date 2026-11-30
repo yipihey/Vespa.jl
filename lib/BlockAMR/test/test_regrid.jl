@@ -265,3 +265,19 @@ end
     @test all(==(0x00), Array(BA._zoom_octant_mask(hier, pol, 1))[9, :])
 end
 end
+
+@testset "mass_exponent: DM threshold factor (Enzo MinimumMassForRefinementLevelExponent)" begin
+    p0 = BlockRefinementPolicy(; dthresh = 3.0, lmax = 18, dm_criterion = true, must_refine_lmax = 5)
+    @test p0.mass_exponent === 0.0
+    @test all(BA.dm_mass_factor(p0, l) === 1.0 for l in 0:18)                       # default: exactly 1 (bit-identical)
+    @test Float32(p0.dthresh * 8.0^12) === Float32(p0.dthresh * 8.0^12 * BA.dm_mass_factor(p0, 12))
+    pe = BlockRefinementPolicy(; dthresh = 3.0, lmax = 18, dm_criterion = true, must_refine_lmax = 5, mass_exponent = -0.3)
+    @test all(BA.dm_mass_factor(pe, l) === 1.0 for l in 0:5)                         # l <= l0 untouched
+    @test BA.dm_mass_factor(pe, 6) ≈ 2.0^(-0.9)
+    @test BA.dm_mass_factor(pe, 18) ≈ 2.0^(3 * -0.3 * 13)
+    # cell MASS threshold = dthresh * 8^l * factor / 8^l (cell volume) = dthresh * 8^(e (l-l0)): -0.3 => each level the mass per cell drops by 8^-0.3
+    m(pol, l) = pol.dthresh * 8.0^l * BA.dm_mass_factor(pol, l) / 8.0^l
+    @test m(pe, 9) / m(pe, 8) ≈ 8.0^(-0.3)
+    @test m(pe, 5) == pe.dthresh
+    @test BA.dm_mass_factor(BlockRefinementPolicy(; dthresh = 1.0, must_refine_lmax = 2, mass_exponent = 0.2), 4) ≈ 2.0^(3 * 0.2 * 2)   # positive exponent: sub-Lagrangian
+end
