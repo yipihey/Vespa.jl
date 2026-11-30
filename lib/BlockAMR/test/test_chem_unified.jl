@@ -37,12 +37,14 @@ for BE in BACKENDS_HD
     ge, h2 = run_level(hdopt)
     ge0, h20 = run_level(nothing)
     # direct reference (same quantized initial state the gather sees)
-    hq = Float32(CKh.decode_log2sp(Float64, CKh.encode_log2sp(Float32(xe * FH))))
-    mq = Float32(CKh.decode_log2sp(Float64, CKh.encode_log2sp(Float32(fh2 * FH))))
-    r = [Float32(rho)]; e = [Float32(eint)]; H = [hq * Float32(rho)]; M = [mq * Float32(rho)]
+    hq = CKh.decode_log2sp(Float64, CKh.encode_log2sp(Float32(xe * FH)))
+    mq = CKh.decode_log2sp(Float64, CKh.encode_log2sp(Float32(fh2 * FH)))
+    r = [Float64(rho)]; e = [Float64(eint)]; H = [hq * rho]; M = [mq * rho]
     CKh.solve_chem_device!(r, e, H, M; a_value = 1/20, dt = dt, density_units = 1.0, length_units = 1.0,
-        time_units = 1.0, fh = FH, solver = :unified, highdens = hdopt, backend = :cpu, precision = Float32)
-    @test isapprox(ge, Float64(e[1]); rtol = 6e-3)             # f16 quantization of Ge
+        time_units = 1.0, fh = FH, solver = :unified, rtol = 1e-6, itcap = 10^7, highdens = hdopt, backend = :cpu, precision = Float64)   # reference: f64 :unified oracle, not the code under test
+    @info "chem vs f64 unified" dev_e = ge / Float64(e[1]) - 1 dev_H2 = h2 / (Float64(M[1]) / rho) - 1
+    # measured vs the f64 unified oracle (rtol 1e-6): e -1.0e-3 (f16 Ge + unified rtol 1e-3 f32)
+    @test isapprox(ge, Float64(e[1]); rtol = 3e-3)             # f16 quantization of Ge
     @test isapprox(h2, Float64(M[1]) / rho; rtol = 2e-2)       # u16 codec (σΔ) quantization
     @test abs(h2 / h20 - 1) > 5e-3 || abs(ge / ge0 - 1) > 5e-3 # option is live (vs the subcycler default)
     @test_throws ErrorException chem_level!(AMRHierarchy(; nbase = (32, 32, 32), B = 16, backend = BE,
