@@ -58,6 +58,9 @@ for fn in sorted(glob.glob(pdir + "/*.csv")):
     nom = re.search(r"nH(\de\+\d\d)", snap).group(1); runs[(run, nom, cen)] = m
 LAB = {"hf_j32f450": "J32 f450 c18", "s2_j64f450": "J64 f450 c18", "s3_j128": "J128 c19", "hf_c18_nh1e7": "J32 default c18", "s3_c19_j32": "J32 default c19"}
 ORDER = ["hf_j32f450", "s2_j64f450", "s3_j128", "hf_c18_nh1e7", "s3_c19_j32"]
+if os.environ.get("CM_RUNS"):       # "run:label,run:label": restrict to / add runs (e.g. the chemistry-fix comparison, collapse_convergence.md section 10)
+    ORDER = []
+    for kv in os.environ["CM_RUNS"].split(","): k, v = kv.split(":", 1); LAB[k] = v; ORDER.append(k)
 f = lambda x, p="%.3g": ("-" if not np.isfinite(x) else p % x)
 L = []
 CEN = [("peak", "peak"), ("com0.1", "gas COM within 0.1 pc"), ("com1", "gas COM within 1 pc")]
@@ -73,6 +76,7 @@ for cen, cname in CEN:
 open(outmd, "w").write("\n".join(L) + "\n"); print("\n".join(L))
 # figure: nH,max ~ 1e6 snapshots, all resolutions (centre = peak), proper pc
 cols = {"hf_j32f450": "#1f77b4", "s2_j64f450": "#ff7f0e", "s3_j128": "#2ca02c", "hf_c18_nh1e7": "#9467bd", "s3_c19_j32": "#d62728"}
+for _i, _r in enumerate(ORDER): cols.setdefault(_r, ["#ff7f0e", "#d62728", "#1f77b4"][_i % 3])
 fig, ax = plt.subplots(2, 4, figsize=(12.8, 6.6), dpi=100)
 keys = [("nH", r"$n_H$ [cm$^{-3}$]", True), ("T", "T [K]", True), ("xH2", r"$x_{H_2}$", True), ("M", r"$M_{gas}(<r)$ [M$_\odot$]", True), ("vr", r"$v_r$ [km/s]", False), ("vrot", r"$v_{rot}$ [km/s]", False), ("cs", r"$c_s$ [km/s]", True), ("ratio", r"$M_{gas}/M_{BE}$", True)]
 for k, (key, yl, lg) in enumerate(keys):
