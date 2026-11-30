@@ -41,7 +41,7 @@ for BE in BACKENDS_HD
     mq = Float32(CKh.decode_log2sp(Float64, CKh.encode_log2sp(Float32(fh2 * FH))))
     r = [Float32(rho)]; e = [Float32(eint)]; H = [hq * Float32(rho)]; M = [mq * Float32(rho)]
     CKh.solve_chem_device!(r, e, H, M; a_value = 1/20, dt = dt, density_units = 1.0, length_units = 1.0,
-        time_units = 1.0, fh = FH, dense = true, highdens = hdopt, backend = :cpu, precision = Float32)
+        time_units = 1.0, fh = FH, highdens = hdopt, backend = :cpu, precision = Float32)   # default solver: high-density physics always on, `highdens` only picks parametrisations
     @test isapprox(ge, Float64(e[1]); rtol = 6e-3)             # f16 quantization of Ge
     @test isapprox(h2, Float64(M[1]) / rho; rtol = 2e-2)       # u16 codec (σΔ) quantization
     @test abs(h2 / h20 - 1) > 5e-3 || abs(ge / ge0 - 1) > 5e-3 # option is live

@@ -327,7 +327,9 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
     # only (u16 storage + σΔ carry are untouched: the physics lives inside the f32 update).
     if highdens !== nothing
         mode === :full_f32 || error("chem_level!: highdens needs mode = :full_f32")
-        ckw = merge(ckw, (; highdens, dense = true))
+        # the default solver (ChemistryKernels subcycle_full.jl) always has the high-density physics on and only takes the
+        # parametrisation; the legacy dense closure is kept for solver = :legacy
+        ckw = solver === :legacy ? merge(ckw, (; highdens, dense = true)) : merge(ckw, (; highdens))
     end
     # solver = :unified: the gate-free implicit Rosenbrock solver of ChemistryKernels (unified.jl): all physics
     # always on (three-body H2, opacity, CIE, He, chemical heating, gamma_eff), no dense/highdens/closure
@@ -336,8 +338,10 @@ function chem_level!(hier::AMRHierarchy, l::Int, dt::Real;
         mode === :full_f32 || error("chem_level!: solver = :unified needs mode = :full_f32")
         ckw = merge(ckw, (; solver = :unified, rtol = unified_rtol,
                           highdens = highdens === nothing ? ChemistryKernels.HighDensity() : highdens))
+    elseif solver === :legacy
+        ckw = merge(ckw, (; solver = :legacy))        # the pre-2026-11-29 default (explicit sub-cycler + closures; no opacity / chemical heating unless highdens)
     elseif solver !== :subcycle
-        error("chem_level!: solver must be :subcycle or :unified")
+        error("chem_level!: solver must be :subcycle, :legacy or :unified")
     end
     local hf32, mf32, df32
     if mode === :full_f32

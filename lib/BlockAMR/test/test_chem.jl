@@ -76,14 +76,17 @@ for BE in BACKENDS
     dt = 3e12       # ~0.1 Myr
     kw = (; a_value = 1/(1+z), density_units = 1.0, length_units = 1.0, time_units = 1.0, fh = FH)
     chem_level!(hier, 0, dt; kw...)
+    # direct reference: the default f32 solver (chem_level!'s :full_f32 path) on the same quantised initial state.  (The u16 direct
+    # solver runs the legacy sub-cycler, whose HD source had the D + H- -> HD channel a factor 2 too large.)
+    dq(x) = Float32(CKm.decode_log2sp(Float64, CKm.encode_log2sp(Float32(x))))
     r = [Float32(rho)]; e = [Float32(eint)]
-    h = [CKm.encode_log2sp(Float32(xe * FH))]; m = [CKm.encode_log2sp(Float32(2 * xh2 * FH))]; d = [CKm.encode_log2sp(Float32(xhd))]
-    CKm.solve_chem_device_u16!(r, e, h, m, d; dt = dt, deuterium = true, backend = :cpu, precision = Float32, kw...)
+    H = [dq(xe * FH) * Float32(rho)]; M = [dq(2 * xh2 * FH) * Float32(rho)]; D = [dq(xhd) * Float32(rho)]
+    CKm.solve_chem_device!(r, e, H, M, D; dt = dt, deuterium = true, backend = :cpu, precision = Float32, kw...)
     s = lev.live[1]; idx = (Int(s)-1)*lev.stride + (lev.ng*lev.nd + lev.ng)*lev.nd + lev.ng + 1
     hd1 = CKm.decode_log2sp(Float64, Array(lev.sp[3])[idx])
     @test hd1 != xhd                                                      # HD evolved
-    @test isapprox(hd1, CKm.decode_log2sp(Float64, d[1]); rtol = 3e-2)
-    @test isapprox(CKm.decode_log2sp(Float64, Array(lev.sp[2])[idx]), CKm.decode_log2sp(Float64, m[1]); rtol = 2e-2)
+    @test isapprox(hd1, Float64(D[1] / r[1]); rtol = 3e-2)
+    @test isapprox(CKm.decode_log2sp(Float64, Array(lev.sp[2])[idx]), Float64(M[1] / r[1]); rtol = 2e-2)
     ge = Float64(Array(lev.Ge)[idx]) * Array(lev.Esc)[s]
     @test isapprox(ge / rho, Float64(e[1]); rtol = 2e-2)
     # nsp = 2 hierarchies are untouched: no deuterium path, HD species absent
