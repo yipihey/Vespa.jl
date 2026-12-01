@@ -257,16 +257,16 @@ end
 `d_tier[j+1]` = block side of tier j (h⁻¹Mpc).  Requires `set_tiers!` first.  Returns `lj` and `lstatic`; build the policy with
 `BlockRefinementPolicy(...; dm_criterion = true, must_refine_lmax = lstatic, lmax = lstatic + ndyn)` and `hz.amr_levels = lmax`.  The existing dynamic refinement on tier 0 acts at l ≥ lstatic (via `hz.fine_idx`).
 """
-function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0, rim = nothing, lcap::Int = typemax(Int))
+function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0, rim = nothing, lcap::Int = typemax(Int), shell_slack::Real = 0.0)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("set_tier_refinement!: call set_tiers! first")
-    haskey(_PSTREAM, hz) && return _ps_set_tier_refinement!(hz, d_tier; rtier, r_out, nbuf, marg_fac, rim, lcap)    # ADR-0009 S7
+    haskey(_PSTREAM, hz) && return _ps_set_tier_refinement!(hz, d_tier; rtier, r_out, nbuf, marg_fac, rim, lcap, shell_slack)    # ADR-0009 S7
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))      # refinement tier: the radial shell a particle sits in (skin singles carry the tier of their shell)
     be = hz.hier.be; htop = hz.L / hz.N
     lj = [min(lcap, max(0, ceil(Int, log2(htop / d) - 1e-9))) for d in d_tier]      # ic-l29: lcap = the finest STATIC level (tier-0 regions of 1e8 particles cannot be refined to the particle spacing on the card)
     lst = maximum(lj)
     if r_out !== nothing      # P10c HARD rule: tier shells >= (2B+1) finest cells (see ZoomLPT.tier_shell_check); the trim margin `marg_fac` (default 3) assumes it
         hfin = htop / 2.0^lst; req = (2 * hz.hier.B + 1) * hfin
-        ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]; bad = findall(<(req * (1 - 1e-12)), ws)
+        ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]; bad = findall(<(req * (1 - max(1e-12, shell_slack))), ws)
         isempty(bad) || error("set_tier_refinement!: tier shell(s) $bad are $(round.(ws[bad] ./ hfin, digits = 1)) finest cells wide; the rule needs >= 2B+1 = $(2 * hz.hier.B + 1) (B = $(hz.hier.B)): refined tiles would reach into coarser tiers (ADR-0008 P10c)")
     end
     p0 = hz.parts; m0 = hz.mass

@@ -10,7 +10,7 @@
 #   * GAS_SPEC = the L28 species file (block-sparse crops)
 W=/zpool/nvme/data/tabel_scratch/deepzoom/gas; P=$W/maskic/l28; TAG=$1; MS=${2:-0}; shift 2 2>/dev/null; D=$W/deep/n3/chemfix/$TAG; mkdir -p $D; cd $(dirname $0)/../gas
 PROJ=/zpool/nvme/data/tabel_scratch/chem_unified/env_gas_l29; SCR=run_gas_newchem.jl; cp run_gas.jl $SCR
-COMMON="GAS_SPEC=$P/species/species.jls GAS_LEVELSTEP=1 GAS_TCMBFLOOR=0 GAS_XH2_0=5e-7 GAS_NDYN=10 GAS_LSTATCAP=8 GAS_REGRID=1 GAS_TFF=0.2 GAS_TFFMODE=jeans GAS_TFFSTABLE=0.4 GAS_B=8 GAS_TGTR=1.0 GAS_DIAGN=20 GAS_DIAGX=4 GAS_LIMNH=30 GAS_LIMEV=5 GAS_PROBEN=5 GAS_BARYONFRAME=1"
+COMMON="GAS_SPEC=$P/species/species.jls GAS_LEVELSTEP=1 GAS_TCMBFLOOR=0 GAS_XH2_0=5e-7 GAS_NDYN=10 GAS_LSTATCAP=8 GAS_SHELL_SLACK=0.1 GAS_REGRID=1 GAS_TFF=0.2 GAS_TFFMODE=jeans GAS_TFFSTABLE=0.4 GAS_B=8 GAS_TGTR=1.0 GAS_DIAGN=20 GAS_DIAGX=4 GAS_LIMNH=30 GAS_LIMEV=5 GAS_PROBEN=5 GAS_BARYONFRAME=1"
 XTRA="GAS_RGMODE=adaptive GAS_JEANS=64 GAS_JFLOOR=450 GAS_JCONF=0.3 GAS_JRAD=20 GAS_HF=1 GAS_HFMON=1 GAS_NREF=1448 GAS_MASSEXP=-0.5 GAS_CONTAM=1 GAS_ZSTOP=10 GAS_NHSTOP=${GAS_NHSTOP:-1e7} GAS_SNAPNH=${GAS_SNAPNH:-1e3,1e4,1e5,3e5,1e6,3e6,1e7} GAS_CKPT_MIN=0 GAS_CKPT_Z=22 GAS_FINALSNAP=0 GAS_MAXWALL=${GAS_MAXWALL:-9000} BAM_SLIM=1 BAM_PLEAN=0"
 env $COMMON $XTRA JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB OPENBLAS_NUM_THREADS=2 RUN_TAG=chemfix_$TAG "$@" flock /zpool/nvme/data/tabel_scratch/gpu.lock numactl --cpunodebind=6 --preferred=6 $HOME/.juliaup/bin/julia -t 8 --project=$PROJ $SCR $P $D $MS $TAG > $D/$TAG.out 2>&1
 echo "===== EXIT $? =====" >> $D/$TAG.out

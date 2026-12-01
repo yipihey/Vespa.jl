@@ -79,7 +79,7 @@ hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out; Lbox = (hasproperty(ic, :origin) && ic.origin !== nothing ? ic.origin.boxlength : 16384.0))
-BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM, lcap = lstat)
+BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM, lcap = lstat, shell_slack = parse(Float64, get(ENV, "GAS_SHELL_SLACK", "0")))      # slack: with GAS_LSTATCAP the P10c shell rule (2B+1 finest cells) is measured in the capped cells; the L28 shells are 16 of 17
 if pol.conf_lmin < typemax(Int)
     MASKM === nothing || error("GAS_CONFMASK indexes the level-24 particle set; mask-tier ICs are already confined (tier 0 = the mask): unset GAS_CONFMASK / GAS_CONFL")
     cidx = h5open(f -> Int.(read(f, "idx")), ENV["GAS_CONFMASK"], "r") .+ 1                # 0-based (numpy) -> 1-based indices into the particle arrays
