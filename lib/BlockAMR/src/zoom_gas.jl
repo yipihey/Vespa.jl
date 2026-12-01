@@ -328,10 +328,23 @@ function gas_reset_field!(hier::AMRHierarchy, rfrac::Real, Dt, S1t, S2t, S3t)
     for (l, lev) in enumerate(hier.levels)
         isempty(lev.live) && continue
         # LEVEL-l cell index of each block origin (`:gi0` is origin >> l, the level-0 cell, not the cell index of level l)
+        usehd = lev.nsp >= 3 && bc.nsp >= 3
+        if _isstreamed(lev)                                     # gaszoom-stream G4: chunk pass over R + species, face buffers re-exported
+            ss = _stream(lev); gk = vcat(collect(_ST_GAS), _st_spkeys(ss))
+            _st_pass!(ss, gk, gk; tag = :st_resetfield) do ch, cl
+                org = zeros(Int32, 3 * cl.cap); for sl in cl.live, d in 1:3; org[3 * (Int(sl) - 1) + d] = Int32(cl.meta[sl].origin[d]); end
+                orgd = to_device(cl.be, org, Int32); fc = gasfields(cl); Nc = cl.P
+                _gasreset_field_k!(cl.be)(fc[1], fc[2], fc[3], fc[4], fc[5], fc[6], cl.sp[1], cl.sp[2], usehd ? cl.sp[3] : cl.sp[1], Dt, S1t, S2t, S3t, cl.live_d, orgd,
+                                          cl.Dsc, cl.Ssc, cl.Esc, cl.Gsc, bc.v, bc.sp, Int32(Nc[1]), Int32(Nc[2]), Int32(Nc[3]), Int32(N0), Int32(l - 1), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride),
+                                          Float32(rfrac^2), usehd; ndrange = ch.n * cl.nd^3)
+                _st_export_gas!(ss, ch, cl, gk, 1)
+            end
+            ss.smax_ok = false
+            continue
+        end
         org = zeros(Int32, 3 * lev.cap); for sl in lev.live, d in 1:3; org[3 * (Int(sl) - 1) + d] = Int32(lev.meta[sl].origin[d]); end
         orgd = to_device(lev.be, org, Int32)
         f = gasfields(lev); N = lev.P; n = length(lev.live) * lev.nd^3
-        usehd = lev.nsp >= 3 && bc.nsp >= 3
         _gasreset_field_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], lev.sp[1], lev.sp[2], usehd ? lev.sp[3] : lev.sp[1], Dt, S1t, S2t, S3t, lev.live_d, orgd,
                                    lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(N0), Int32(l - 1), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride),
                                    Float32(rfrac^2), usehd; ndrange = n)
@@ -658,6 +671,16 @@ function gas_uniform_kick!(hier::AMRHierarchy, g)
     (g[1] == 0 && g[2] == 0 && g[3] == 0) && return nothing
     for lev in hier.levels
         isempty(lev.live) && continue
+        if _isstreamed(lev)                                     # gaszoom-stream G4: one chunk pass, the kicked R re-exported to the face buffers
+            ss = _stream(lev)
+            _st_pass!(ss, Symbol[:D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_ukick) do ch, cl
+                _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
+                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                _st_export_gas!(ss, ch, cl, _ST_KICK, 1)
+            end
+            ss.smax_ok = false
+            continue
+        end
         n = length(lev.live) * lev.B^3
         _uniform_kick_k!(lev.be)(lev.S1, lev.S2, lev.S3, lev.Tau, lev.D, lev.live_d, lev.Dsc, lev.Ssc, lev.Esc,
                                  Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
@@ -1205,7 +1228,7 @@ function _level_rhomax(hier)
     r = zeros(length(hier.levels))
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
-        mx = Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); ds = Array(lev.Dsc)
+        mx = _isstreamed(lev) ? vec(maximum(reshape(hostpool(hier, lev, :D), lev.stride, :); dims = 1)) : Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); ds = Array(lev.Dsc)
         r[l + 1] = maximum(Float64(mx[Int(s)]) * Float64(ds[Int(s)]) for s in lev.live)
     end
     return r

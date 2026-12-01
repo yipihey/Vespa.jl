@@ -65,14 +65,15 @@ First (in the host loops' visiting order) leaf interior cell of level `l` with t
 """
 function leaf_cell_densest(hier::AMRHierarchy, l::Int, Nn::Real, c, r2::Real, inside::Bool; chunk::Int = 2048)
     lev = hier.levels[l + 1]; stride = lev.stride; live = lev.live
-    cm = reshape(_cov_mask!(hier, l), stride, :); Dm = reshape(lev.D, stride, :); Dsc = Array(lev.Dsc)
+    cm = reshape(_cov_mask!(hier, l), stride, :); Dsc = Array(lev.Dsc)
+    Dm = _isstreamed(lev) ? reshape(hostpool(hier, lev, :D), stride, :) : reshape(lev.D, stride, :)    # streamed: host store, chunks uploaded below
     gi0 = Array(_tabi(lev, :gi0)); gfr = Array(_tabf(lev, :gfr)); hl = 2.0^(-l); P = _ls_interior(lev)
     best = nothing; bv = 0.0
     for a in 1:chunk:length(live)
         slots = live[a:min(a + chunk - 1, length(live))]
         sd = to_device(lev.be, Int32.(slots), Int32)
         X = _ls_pos(lev, hl, Nn, gi0, gfr, slots, P)
-        ρ = Float64.(Dm[:, sd]) .* reshape(to_device(lev.be, Float64.(Dsc[slots]), Float64), 1, :)
+        ρ = Float64.(_isstreamed(lev) ? to_device(lev.be, Dm[:, Int.(slots)], eltype(Dm)) : Dm[:, sd]) .* reshape(to_device(lev.be, Float64.(Dsc[slots]), Float64), 1, :)
         ins = ((X[1] .- Float64(c[1])) .^ 2 .+ (X[2] .- Float64(c[2])) .^ 2 .+ (X[3] .- Float64(c[3])) .^ 2) .<= Float64(r2)
         v = ifelse.(P.pat .& (cm[:, sd] .== 0x00) .& (ρ .> 0.0) .& (ins .== inside), ρ, -1.0)
         m = maximum(v); m > bv || continue

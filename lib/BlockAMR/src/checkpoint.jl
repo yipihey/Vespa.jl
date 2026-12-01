@@ -30,9 +30,9 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
         gf = ntuple(_ -> Array{T}(undef, B^3, nl), 6)
         fsp = [Array{UInt16}(undef, B^3, nl) for _ in 1:lev.nsp]
         fphi = Array{Float32}(undef, B^3, nl)
-        hostf = map(Array, gasfields(lev))
-        hsp = map(Array, lev.sp)
-        hphi = Array(lev.phi)
+        hostf = ntuple(i -> hostpool(hier, lev, _ST_GAS[i]), 6)           # streamed levels: the pinned host stores (gaszoom-stream G4)
+        hsp = [hostpool(hier, lev, _spk(q)) for q in 1:lev.nsp]
+        hphi = hostpool(hier, lev, :phi)
         live = lev.live
         # per-block gather into compacted [B³,nl] columns — disjoint output columns
         # per block ⇒ parallel over blocks (bounded by -t auto; serial otherwise).

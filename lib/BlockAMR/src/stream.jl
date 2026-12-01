@@ -1342,6 +1342,27 @@ function stream_field(hier::AMRHierarchy, l::Int, k::Symbol)
     return h
 end
 
+"""
+    hostpool(hier, lev, k) -> Array
+
+Host copy of pool `k` (:D :S1 :S2 :S3 :Tau :Ge :phi :dm, :sp1.., frame layout, ghosts zero) of a level: `Array(pool)` for a resident
+level, the pinned host store (unpacked, residency-aware) for a streamed one.  The accessor for diagnostics and checkpoints
+(gaszoom-stream G4); a full-level copy, so call it per diagnostic, not per step.
+"""
+function hostpool(hier::AMRHierarchy, lev::Level, k::Symbol)
+    _isstreamed(lev) || return Array(_st_arr(lev, k))
+    ss = _stream(lev); h = stream_field(hier, lev.l, k)
+    (ss.shared[:pack]::Bool && _st_packed(k)) || return h
+    nb = ss.nb; B = lev.B; out = zeros(eltype(h), nb * ss.stride)
+    Threads.@threads :static for i in 1:nb
+        _st_pk2frame!(out, i, h, i, B, lev.ng, lev.nd, ss.stride)
+    end
+    return out
+end
+
+"Device array of pool `k` of a level: the pool itself, or (streamed level) an uploaded copy of its host store (transient full-level allocation: diagnostics only)."
+devpool(hier::AMRHierarchy, lev::Level, k::Symbol) = _isstreamed(lev) ? to_device(lev.be, hostpool(hier, lev, k), eltype(_st_arr(_stream(lev).chunks[1].cl, k))) : _st_arr(lev, k)
+
 # ── S4: residency policy ────────────────────────────────────────────────────────────────────────────────────────
 """
     stream_plan(hier; budget, chunk_bytes = 1 GiB, K = 3, touches = :wcycle, mgvec = 4) -> NamedTuple

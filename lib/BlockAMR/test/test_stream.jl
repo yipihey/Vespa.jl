@@ -411,3 +411,67 @@ for BE in BACKENDS
         end
     end
 end
+
+# gaszoom-stream G4: checkpoint + leaf-selection diagnostics read the host stores of streamed levels
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: checkpoint_state + leaf_cell_densest/leaf_cells_in_box on streamed levels ≡ device [$BE]" begin
+        function snap(mode, levels, scheme)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme, nsp = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 4, K = 2); end
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                ck = BA.checkpoint_state(hier)
+                dens = [BA.leaf_cell_densest(hier, l, 32 * 2^l, (0.5, 0.5, 0.5), 0.05, true) for l in 0:2]
+                box = [BA.leaf_cells_in_box(hier, l, (0.5, 0.5, 0.5), 0.2, 32 * 2^l) for l in 0:2]
+                return ck, dens, box
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        for scheme in (:ctu, :rk2)
+            ref = snap(:device, Int[], scheme)
+            for levels in ([2], [1, 2])
+                str = snap(:stream, levels, scheme)
+                for l in 1:3, f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi)
+                    @test getfield(ref[1].levels[l], f) == getfield(str[1].levels[l], f)
+                end
+                @test ref[1].levels[3].sp == str[1].levels[3].sp
+                @test ref[2] == str[2]
+                @test ref[3] == str[3]
+            end
+        end
+    end
+end
+
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: hostpool / devpool accessors, gas_uniform_kick! on streamed levels ≡ device [$BE]" begin
+        function go(mode, levels)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2, nsp = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 4, K = 2); end
+                BA.gas_uniform_kick!(hier, (0.01, -0.02, 0.005))
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                BA.gas_uniform_kick!(hier, (0.01, 0.0, 0.0))
+                out = Dict{Any,Any}()
+                for l in 0:2, k in (:D, :S1, :Tau, :sp1, :phi)
+                    lev = hier.levels[l + 1]
+                    h = BA.hostpool(hier, lev, k); d = Array(BA.devpool(hier, lev, k))
+                    @test h == d
+                    out[(l, k)] = [h[(Int(s) - 1) * lev.stride + ((kk + 2) * lev.nd + (j + 2)) * lev.nd + i + 3] for s in lev.live for kk in 0:7 for j in 0:7 for i in 0:7]
+                end
+                return out
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = go(:device, Int[])
+        for levels in ([2], [1, 2])
+            str = go(:stream, levels)
+            @test all(k -> ref[k] == str[k], keys(ref))
+        end
+    end
+end

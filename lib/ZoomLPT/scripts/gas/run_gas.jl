@@ -205,7 +205,7 @@ if species_fs !== nothing && RESTART == ""
     say("species gas set on levels 1..: cells ", join(nset, "/"), " (live blocks ", join((length(l.live) for l in hier.levels), "/"), ")")
     for l in 1:min(lstat, length(hier.levels) - 1)
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); xg = Float64[]
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = BA.hostpool(hier, lev, :D); Dsc_ = Array(lev.Dsc); xg = Float64[]
         for sl in Array(lev.live), k in 0:lev.B-1, j in 0:lev.B-1, i in 0:lev.B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1; cm_[idx] != 0x00 && continue
             push!(xg, Float64(Dh[idx]) * Float64(Dsc_[sl]) / fb - 1)
@@ -243,7 +243,7 @@ RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.
     say(@sprintf("   rms of cell-to-cell deposit: total %.4f, B-equivalent %.4f (noisy; 2LPT-free ICs); corr(total, B-equiv) = %.5f; whole-box sums: dm %.6e gas %.6e (expect %.6e = f_c*sum rho_dm_B ...)", std(tot), std(dmB), cor(tot, dmB), sum(rho_dm), sum(gasD), sum(rho_dm) + sum(gasD)))
     for l in 1:min(lstat, length(hier.levels) - 1)      # per-level gas vs DM density in the leaf cells (does the gas IC carry the sub-top-grid structure of the particles?)
         lev = hier.levels[l+1]; isempty(lev.live) && continue; isempty(lev.dm) && continue
-        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); dmh = Array(lev.dm); B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = BA.hostpool(hier, lev, :D); Dsc_ = Array(lev.Dsc); dmh = BA.hostpool(hier, lev, :dm); B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd
         xg = Float64[]; xd = Float64[]
         for sl in Array(lev.live), k in 0:B_-1, j in 0:B_-1, i in 0:B_-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng_) * nd_ + (j + ng_)) * nd_ + (i + ng_) + 1; cm_[idx] != 0x00 && continue
@@ -270,7 +270,7 @@ function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r1
     Mg = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for (n, sl) in enumerate(Array(lev.live)), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
@@ -285,7 +285,7 @@ function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fa
     mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for sl in Array(lev.live), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
@@ -302,7 +302,7 @@ cmax_out = Any[0.0, -1, 0.0, 0.0, 0.0]; cm_out = [0.0, 0.0]
 # n1: device prefilter -- live block slots whose (ghost-inclusive) max density exceeds the Jeans floor (a superset of the slots with a dense leaf cell), so the host loop skips the other ~99 % of the blocks
 function dense_slots(lev, Dsc)
     live = Array(lev.live); isempty(live) && return live
-    mx = Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); dsc = Array(Dsc)
+    mx = Array(vec(maximum(reshape(BA.devpool(hier, lev, :D), lev.stride, :); dims = 1))); dsc = Array(Dsc)
     return [s for s in live if Float64(mx[Int(s)]) * Float64(dsc[Int(s)]) > JFL * fb]
 end
 # n1: device-side leaf-cell count and mass of one level (interior cells of the live slots not covered by a finer level)
@@ -314,7 +314,7 @@ function leaf_sums(lev, cmd, Dsc, vol)
         BA.to_device(be, v, Bool)
     end
     live = Array(lev.live); isempty(live) && return 0, 0.0
-    Dm = reshape(lev.D, lev.stride, :); cmr = reshape(cmd, lev.stride, :)
+    Dm = reshape(BA.devpool(hier, lev, :D), lev.stride, :); cmr = reshape(cmd, lev.stride, :)
     leaf = pat .& (cmr .== 0x00)
     ns = Array(vec(sum(leaf; dims = 1, init = 0)))
     # chunked over blocks: the full-pool Float64 temporary (8 B x stride x cap = 0.5-2 GiB on the finest levels) OOMed the J64 / cap-19 runs at the diagnostic steps
@@ -361,8 +361,8 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         # n1: leaf-cell count and gas mass on the DEVICE (the host loop below visits only the blocks with a cell above the Jeans floor)
         nleaf, mass = leaf_sums(lev, cmd, Dsc, vol)
         slots = dense_slots(lev, Dsc)
-        cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : Array(lev.D); Ge = isempty(slots) ? Float32[] : Array(lev.Ge); Gsc = Array(lev.Gsc)
-        s2 = isempty(slots) ? Float32[] : Array(lev.sp[2]); s1 = isempty(slots) ? Float32[] : Array(lev.sp[1]); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? Array(lev.sp[3]) : s2)
+        cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :D); Ge = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :Ge); Gsc = Array(lev.Gsc)
+        s2 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp2); s1 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp1); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2)
         gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         ljmin = Inf; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in slots
@@ -480,7 +480,7 @@ function dense_cells_ref(hier, gc, a)      # leaf cells above the Jeans floor: n
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); isempty(slots) && continue
         csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = Array(reshape(x, lev.stride, :)[:, csd])
-        cm = gat(BA._cov_mask!(hier, l)); D = gat(lev.D); Ge = gat(lev.Ge); s1 = gat(lev.sp[1]); Gsc = Array(lev.Gsc)
+        cm = gat(BA._cov_mask!(hier, l)); D = gat(BA.devpool(hier, lev, :D)); Ge = gat(BA.devpool(hier, lev, :Ge)); s1 = gat(BA.devpool(hier, lev, :sp1)); Gsc = Array(lev.Gsc)
         B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         for (n, s) in enumerate(slots)
             ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
@@ -521,8 +521,8 @@ function write_snapshot_ref(tag; fn_override = nothing)
         c0 = best.c
         for l in 0:length(hier.levels)-1
             lev = hier.levels[l+1]; isempty(lev.live) && continue
-            cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); S = (Array(lev.S1), Array(lev.S2), Array(lev.S3)); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc)
-            s1 = Array(lev.sp[1]); s2 = Array(lev.sp[2]); s3 = NSP >= 3 ? Array(lev.sp[3]) : s2; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+            cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); S = (BA.hostpool(hier, lev, :S1), BA.hostpool(hier, lev, :S2), BA.hostpool(hier, lev, :S3)); Ge = BA.hostpool(hier, lev, :Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc)
+            s1 = BA.hostpool(hier, lev, :sp1); s2 = BA.hostpool(hier, lev, :sp2); s3 = NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
             hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l)
             X = Float64[]; Y = Float64[]; Z = Float64[]; R = Float32[]; Tv = Float32[]; H2 = Float32[]; HD = Float32[]; V1 = Float32[]; V2 = Float32[]; V3 = Float32[]
             for sl in Array(lev.live)
@@ -595,8 +595,8 @@ function write_snapshot(tag)
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         sel = BA.leaf_cells_in_box(hier, l, c0, SNAPR, N); isempty(sel.idx) && continue
         id = BA.to_device(lev.be, Int32.(sel.idx), Int32)
-        Dv = _gather(lev.D, id); S1v = _gather(lev.S1, id); S2v = _gather(lev.S2, id); S3v = _gather(lev.S3, id); Gev = _gather(lev.Ge, id)
-        s1 = _gather(lev.sp[1], id); s2 = _gather(lev.sp[2], id); s3 = NSP >= 3 ? _gather(lev.sp[3], id) : s2
+        Dv = _gather(BA.devpool(hier, lev, :D), id); S1v = _gather(BA.devpool(hier, lev, :S1), id); S2v = _gather(BA.devpool(hier, lev, :S2), id); S3v = _gather(BA.devpool(hier, lev, :S3), id); Gev = _gather(BA.devpool(hier, lev, :Ge), id)
+        s1 = _gather(BA.devpool(hier, lev, :sp1), id); s2 = _gather(BA.devpool(hier, lev, :sp2), id); s3 = NSP >= 3 ? _gather(BA.devpool(hier, lev, :sp3), id) : s2
         Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
         keep = Int[]; X = Float64[]; Y = Float64[]; Z = Float64[]
         for q in eachindex(sel.idx)               # exact host box test (cheap, sequential: same order)
