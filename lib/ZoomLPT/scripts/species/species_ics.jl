@@ -184,7 +184,7 @@ chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = D
 Vw = ic.V ./ sum(ic.V)
 for s in (:dm, :dc, :db, :Gm, :Gc, :Gb)
     length(chains) >= parse(Int, get(ENV, "SPEC_STOP_AFTER", "6")) && (phase("STOP (SPEC_STOP_AFTER chains done: profiling run)"); exit(0))
-    chains[s] = run_chain(M[s], string(s)); part[s] = chains[s].part; M[s] = nothing; GC.gc(false); phase("$s chain + lookup done")
+    chains[s] = run_chain(M[s], string(s)); part[s] = chains[s].part; delete!(M, s); GC.gc(false); phase("$s chain + lookup done")
     mean_abs[s] = chains[s].Vfin .+ [sum(Vw .* part[s][a, :]) for a in 1:3]
     lg(@sprintf("  %s: <psi> over the %d particles (absolute, finest frame) = (%.6e, %.6e, %.6e) ; rms local psi' = %.4e", s, length(Vw), mean_abs[s]..., sqrt(mean(abs2, part[s] .- mean(part[s]; dims=2)))))
 end
