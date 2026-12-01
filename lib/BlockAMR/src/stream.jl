@@ -1482,6 +1482,10 @@ function hostpool(hier::AMRHierarchy, lev::Level, k::Symbol)
     return out
 end
 
+"The pool `k` of a level for the diagnostics: the device array, or the SYMBOL `k` for a streamed level (the caller reads `hostpool`)."
+poolref(hier::AMRHierarchy, lev::Level, k::Symbol) = _isstreamed(lev) ? k : _st_arr(lev, k)
+"True for an array living on the device backend (not a plain host `Array`)."
+is_device_array(a) = !(a isa Array)
 "Device array of pool `k` of a level: the pool itself, or (streamed level) an uploaded copy of its host store (transient full-level allocation: diagnostics only)."
 devpool(hier::AMRHierarchy, lev::Level, k::Symbol) = _isstreamed(lev) ? to_device(lev.be, hostpool(hier, lev, k), eltype(_st_arr(_stream(lev).chunks[1].cl, k))) : _st_arr(lev, k)
 

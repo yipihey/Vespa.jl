@@ -455,8 +455,17 @@ function hf_step!(an)       # called before every root step a -> an
 end
 TIMERS = get(ENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
 RS = nothing
+# gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
+# (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
+# GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
+SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
+if !isempty(SLEV)
+    BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
+    PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
+end
 if RESTART != ""
-    ex = BA.restore_checkpoint!(hier, RESTART)
+    ex = BA.restore_checkpoint!(hier, RESTART; stream = isempty(SLEV) ? nothing :
+        Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
@@ -473,14 +482,6 @@ while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.
 st = RS === nothing ? core_state(hz) : RS.st; tgt_c[] = st.c; step = RS === nothing ? 0 : RS.step; a = RS === nothing ? a0 : RS.a; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
-# gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
-# (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
-# GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
-SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
-if !isempty(SLEV)
-    BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
-    PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
-end
 function stream_new_levels!()
     isempty(SLEV) && return nothing
     BA._ensure_all_tables!(hier)
@@ -758,6 +759,7 @@ end
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
 snap_flush()
 say("RGSTATS ", rg_report())
+isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 if TIMERS && length(tl) > 1
     nb = length(tl) - 1; tw = time() - TBENCH0 - TCK

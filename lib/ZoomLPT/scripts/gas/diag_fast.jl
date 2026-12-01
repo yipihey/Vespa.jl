@@ -8,6 +8,7 @@ const _selt = zeros(4); const _dct = zeros(4)
 # chunked over the candidate slots (same visiting order, identical result): the full gather + Float64 product + findall/cumsum temporaries are ~8 B x stride x nslots each
 # (2-3 GiB at 35 k candidate blocks) and OOMed J64 runs on the 44 GiB limit.
 function sel_cells(hier, l, slots, cmd, Dsc, thr, fields; chunk::Int = 4096)
+    fields = map(f -> f isa Symbol ? BA.hostpool(hier, hier.levels[l+1], f) : f, fields)      # streamed level: host stores (one copy per call), gathered on the host
     length(slots) <= chunk && return _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     parts = [_sel_cells(hier, l, view(slots, c0:min(c0 + chunk - 1, length(slots))), cmd, Dsc, thr, fields) for c0 in 1:chunk:length(slots)]
     return (; slot = reduce(vcat, [p.slot for p in parts]), i = reduce(vcat, [p.i for p in parts]), j = reduce(vcat, [p.j for p in parts]),
@@ -18,7 +19,7 @@ function _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     csd = BA.to_device(be, Int32.(slots), Int32)
     pat = interior_pat(lev)
     dsc = BA.to_device(be, Float64.(Dsc[slots]), Float64)
-    Dm = reshape(BA.devpool(hier, lev, :D), stride, :)[:, csd]; cmm = reshape(cmd, stride, :)[:, csd]
+    Dm = fields[1] isa Array ? BA.to_device(be, reshape(fields[1], stride, :)[:, Int.(slots)], eltype(fields[1])) : reshape(fields[1], stride, :)[:, csd]; cmm = reshape(cmd, stride, :)[:, csd]
     sel = pat .& (cmm .== 0x00) .& ((Float64.(Dm) .* reshape(dsc, 1, :)) .> thr)
     ix = Array(findall(vec(sel))); n = length(ix); _selt[1] += time() - _t0; _t0 = time()
     slot = Vector{Int}(undef, n); ci = Vector{Int}(undef, n); cj = similar(ci); ck = similar(ci); orig = Vector{Int}(undef, n)
@@ -26,7 +27,7 @@ function _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     _selt[3] += time() - _t0; _t0 = time()
     od = BA.to_device(be, Int32.(orig), Int32)     # linear cell indices < 2^31 (cap*stride)
     _selt[4] += time() - _t0; _t0 = time()
-    vals = map(f -> Array(vec(f)[od]), fields); _selt[2] += time() - _t0
+    vals = map(f -> (BA.is_device_array(f) ? Array(vec(f)[od]) : vec(f)[Array(od)]), fields); _selt[2] += time() - _t0
     return (; slot, i = ci, j = cj, k = ck, vals)
 end
 function _sel_decode!(slot, ci, cj, ck, orig, ix, slots, stride, ng, nd)
@@ -88,7 +89,7 @@ function dense_cells(hier, gc, a)      # == dense_cells_ref
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         _t0 = time(); Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); _dct[1] += time() - _t0; isempty(slots) && continue
-        _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (BA.devpool(hier, lev, :D), BA.devpool(hier, lev, :Ge), BA.devpool(hier, lev, :sp1))); _dct[2] += time() - _t0; _t0 = time()
+        _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1))); _dct[2] += time() - _t0; _t0 = time()
         Gsc = Array(lev.Gsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); vol = BA.level_dx(hier, l)^3
         pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, false); _dct[3] += time() - _t0; _t0 = time()
         _append_dense!(nHv, Tv, mv, pr, JCONF > 0, nHm, fb, vol, Mu)
@@ -126,7 +127,7 @@ function gas_diag(hier, gc, a)      # == gas_diag_ref
         ljmin = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         if !isempty(slots)
             Gsc = Array(lev.Gsc)
-            sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (BA.devpool(hier, lev, :D), BA.devpool(hier, lev, :Ge), BA.devpool(hier, lev, :sp1), BA.devpool(hier, lev, :sp2), NSP >= 3 ? BA.devpool(hier, lev, :sp3) : BA.devpool(hier, lev, :sp2)))
+            sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1), BA.poolref(hier, lev, :sp2), NSP >= 3 ? BA.poolref(hier, lev, :sp3) : BA.poolref(hier, lev, :sp2)))
             pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, true)
             cmo = Float64[cmax_out[1], cmax_out[2], cmax_out[3], cmax_out[4], cmax_out[5]]; cmm = Float64[cm_out[1], cm_out[2]]
             ljmin, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N)
