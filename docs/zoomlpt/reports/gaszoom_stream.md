@@ -37,3 +37,9 @@ New in `test_stream.jl` / `test_stream_parent.jl`: RK2 hydro/gravity/chem leaf+p
 
 ## GPU acceptance (pending: GPU lock was held by another job)
 Queue script `/zpool/nvme/data/tabel_scratch/gaszoom_stream/queue_equiv.sh` (log `queue_equiv.log`; waits on `gpu.lock`): C5 ckpt, 20 steps, `gzdev1`, `gzdev2` (device spread), `gzstr` (`GAS_STREAM=4..8`, chunk 1024), all with `BAM_SLIM=0 GAS_LSPF=0`.  Outputs under `deepzoom/gas/deep/n3/chemfix/gz*/`.  The out-of-core (1.5-2x device) run has not been done.
+
+## GPU equivalence gate (production class: RK2, GAS_LSPF=1, BAM_SLIM=1), status 1 Dec
+Setup: C5 checkpoint (step 294, z = 22.0), run to step 314 (`MAXSTEPS` is the absolute step count, 314 = 294 + 20; the first queues used 20 and exited at once), `chemfix_run.sh B`, project `gaszoom_stream/env_gas`.
+First queues failed for my bugs, both fixed: (1) `tier0_envelope` streamed branch redefined a local function (broke precompilation, all three runs died), (2) a stale `BAM_SLIM must be 0` guard in `run_gas.jl`.
+Device spread (`gzr_dev1` vs `gzr_dev2`, same binary, same config): step 314: blocks 65088 / 65088, per-level blocks identical (2744, 711, 1031, ..., 95), Eth 5.8550e-4 / 5.8551e-4, Ek 3.5883e-1 / 3.5884e-1, dM 3.04e-4 both, nH,max 2081 / 2062 cm^-3 (0.9 %), T(rhomax) 356.8 / 355.8 K, wall 200.9 / 201.2 s (2.52 s/step in the last print; 8.06 s/step mean incl. the first regrid steps), CUDA pool 23.47 / 23.56 GiB.  Leaf fields (snapshot at nH = 1e3, `cmp_snap.jl`): relative L2 spread 1e-8 (L5) rising to ~3e-5 (L13), 6e-5 (L14) in rho, T, vx; xH2 up to 1e-3 max|d|/max.  This is the acceptance band.
+Stream run (`gzs_str`, GAS_STREAM=4,5,6,7,8, chunk 1024, same config): queued behind other jobs on `gpu.lock`; result and `cmp_snap.jl gzr_dev1 gzr_dev2 gzs_str` comparison PENDING.  Out-of-core run (1.5-2x device memory) not run.
