@@ -270,7 +270,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
         isempty(bad) || error("set_tier_refinement!: tier shell(s) $bad are $(round.(ws[bad] ./ hfin, digits = 1)) finest cells wide; the rule needs >= 2B+1 = $(2 * hz.hier.B + 1) (B = $(hz.hier.B)): refined tiles would reach into coarser tiers (ADR-0008 P10c)")
     end
     p0 = hz.parts; m0 = hz.mass
-    cache = Dict{Int,Any}()
+    cache = Dict{Int,Any}(); shared = Dict{Tuple{Int,UInt},Any}()
     pxh = _orig_host(hz, p0.px); pyh = _orig_host(hz, p0.py); pzh = _orig_host(hz, p0.pz)
     function sel(l)                       # particles driving the refinement of level l -> l+1: tiers with lj >= l+1
         get!(cache, l) do
@@ -287,11 +287,16 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
                 keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
                 any(keep) && (ids = ids[keep])
             end
-            ix = to_device(be, Int32.(_slots_of(hz, ids)), Int32)
-            # P18: positions + mass only — the frozen selection feeds only the refinement deposit (deposit_particles_level!: px, py, pz, mass);
-            # the velocities were 3 of the 7 cached arrays per static level (~6 GiB of P17b's ~15 GiB at level 27)
-            sp = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix]); ms = m0[ix]; ix = nothing
-            (parts = sp, mass = ms)
+            # ic-l29: levels whose driving set is IDENTICAL share one frozen copy (all tiers with lj >= l + 1 are the same for l below the first level change and the rim trim
+            # drops nothing there: 7 copies of 1.7e8 particles x 16 B = 20 GB at L28 otherwise)
+            skey = (length(ids), hash(ids))
+            get!(shared, skey) do
+                ix = to_device(be, Int32.(_slots_of(hz, ids)), Int32)
+                # P18: positions + mass only — the frozen selection feeds only the refinement deposit (deposit_particles_level!: px, py, pz, mass);
+                # the velocities were 3 of the 7 cached arrays per static level (~6 GiB of P17b's ~15 GiB at level 27)
+                sp = (px = p0.px[ix], py = p0.py[ix], pz = p0.pz[ix]); ms = m0[ix]; ix = nothing
+                (parts = sp, mass = ms)
+            end
         end
     end
     # dynamic (baryon) frame: the frozen IC selection must follow the particles through the window, i.e. shift by -(x_d - x_c,table)/L = c_b - 1/2 (Float64 shift of the frozen Float32 positions, per-level scratch copy)
