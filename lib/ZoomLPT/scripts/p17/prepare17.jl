@@ -131,6 +131,18 @@ write_timing() = (open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.pr
                       for r in DD.LEDGER; @printf(io, "%.1f,%s,%s,%s,%s,%.3f,%s,%s\n", r.t - T0, r.tag, r.name, r.type, r.shape, r.bytes / 1e9, r.where, r.ev); end; end)
 LEV = parse(Int, get(ENV, "P16_LEVEL", "26")); L = BOX13; a0 = 1 / (1 + ZSTART13); a_end = 1 / (1 + z_end); RL = tgt["R_L_hMpc"]; qc0 = Float64.(tgt["q_hMpc"])
 Din = ZL.lcdm_growth_ratio(ZSTART13; Om=COSMO13.Omega_m)
+# ic-l29: mask-shaped finest tiers (P17_MASK = HDF5 with `cells` (3 x N global level-`lvl` indices), see scripts/mask/make_mask.jl; P17_MASK_DIL / P17_MASK_BUF in mask cells).
+# The K = LEV - lvl finest tiers are the nested mask regions; the spherical tiers (P13_NTIERS of them, the level-`lvl` run's tiers, R_f = P13_RF_KPC) are unchanged;
+# the target / MUSIC refinement centre moves to the centre of the mask's bounding box.
+const MASK = (mf = get(ENV, "P17_MASK", ""); isempty(mf) ? nothing :
+              (h5open(mf, "r") do h; cc = Int.(read(h["cells"])); lv = Int(read(HDF5.attributes(h)["lvl"]));
+                  ZL.build_tier_mask(cc, lv; lmax=LEV, K=LEV - lv, dil=parse(Int, get(ENV, "P17_MASK_DIL", "2")), buf=(bs = get(ENV, "P17_MASK_BUF", "auto"); bs == "auto" ? max(1, ceil(Int, 17 * (L / 2.0^LEV) / (L / 2.0^lv) - 1e-9)) : parse(Int, bs))); end))
+const MASKLVL = MASK === nothing ? 1000 : MASK.lvl      # (levels above it: cube-shaped mask tiers, L-infinity extent vs the inscribed half-width)
+const KMASK = MASK === nothing ? 0 : ZL.ntiers(MASK)
+MASK === nothing || (qc0 = collect(Float64.(ZL.mask_centre(MASK, L))))
+finish_rin(rin) = MASK === nothing ? rin : ZL.mask_rin!(Dict{Int,Any}(rin), MASK)
+LAYF(; R_f, R_T, dx_f, L, R_L, levelmin, w_factor, n_tiers) = MASK === nothing ? ZL.many_level_layout(; R_f, R_T, dx_f, L, R_L, levelmin, w_factor, n_tiers) :
+    ZL.mask_layout(MASK; R_f, R_T, L, n_tiers_sph=n_tiers - KMASK, levelmin, R_L, w_factor)
 lg("== prepare13 ", wd, " target q = ", qc0, " nu = ", tgt["nu_sigma"], " R_L = ", RL, " z_end = ", z_end)
 # ---- transfer: CLASS delta_m(z=200) as a camb_file, outside = inside x supergaussian (as P12)
 tic("setup_law"); bg, lt = load_lin13(); kt = exp.(lt.lnk[:m]); nsg = 6.0
@@ -149,10 +161,10 @@ lg(@sprintf("law (all-matter ODE, rank 2): D_eff(kref=%.0f): a0 %.5e -> z=%g %.5
 R_f = haskey(ENV, "P13_RF_KPC") ? parse(Float64, ENV["P13_RF_KPC"]) * 1e-3 : RF_RL * RL
 RT_RL = parse(Float64, get(ENV, "P13_RT_RL", string(RTF * get(tgt, "rtau_RL_est", 100.0))))
 R_T0 = RT_RL * RL
-lay0 = ZL.many_level_layout(; R_f, R_T=R_T0, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=isempty(NT) ? nothing : parse(Int, NT))
+lay0 = LAYF(; R_f, R_T=R_T0, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=isempty(NT) ? nothing : parse(Int, NT) + KMASK)
 lmax = lay0.lmax; dxf = lay0.dx_f; J = lay0.J; h_top = lay0.h_top
 R_S0 = R_T0 * (1 + w_factor); t_ = 4h_top; Rcov0 = R_S0 + t_ / 2 + h_top
-E_f = (R_f + 3.5 * dxf * 2) / USED + dxf
+E_f = (lay0.tiers[1].r_out + 3.5 * dxf * 2) / USED + dxf
 pad = 16
 okpad(G, lay, Rcov) = all(t -> (t.j == J - 1 ? Rcov : t.r_out) + 3.5 * t.d <= USED * G[lmax-t.j-levelmin+1] * (1 + 1e-9), lay.tiers)
 G = ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
@@ -376,7 +388,7 @@ for (il, lev) in enumerate(in1.levels)
     cl = [Float64(origin.idx2[a]) / 2.0^(origin.level - lev.level + 1) for a in 1:3]
     Gact[il] = minimum(min(cl[a] - st[a], st[a] + lev.n[a] - cl[a]) for a in 1:3) * dxl
 end
-toc("gact"); rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED)
+toc("gact"); rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED); rin0 = finish_rin(rin0)
 dummy = ld -> (zeros(ld.n..., 3), nothing, zeros(3), zeros(3))
 tic("rtau")
 if GEO        # the rtau profile needs only qrel, delta, V of the selection: no provider, no zero psi arrays
@@ -408,14 +420,14 @@ toc("rtau_profile"); stage == "rtau" && (lg("stage rtau done"); exit(0))
 isnan(rt) && error("r_tau not found")
 rt <= R_T0 * 1.0001 || error(@sprintf("r_tau %.1f R_L exceeds the layout design R_T %.1f R_L: rerun with P13_RT_RL >= %.0f", rt / RL, RT_RL, rt / RL))
 R_T = floor(rt / (0.1RL)) * 0.1RL
-lay = ZL.many_level_layout(; R_f, R_T, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=J)
+lay = LAYF(; R_f, R_T, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=J)
 lay.J == J && lay.lmax == lmax || error("tier count changed with R_T")
 R_S = lay.R_S; h_top = lay.h_top; t_ = 4h_top; Rcov = R_S + t_ / 2 + h_top
 okpad(G, lay, Rcov) || error("the final layout violates the used-fraction rule for the MUSIC patches")
-rin, rout = tier_rin(lay, Rcov; lmax, levelmin, G, L, used_frac=USED)
+rin, rout = tier_rin(lay, Rcov; lmax, levelmin, G, L, used_frac=USED); rin = finish_rin(rin)
 lg(@sprintf("FINAL R_T = r_tau = %.2f R_L (%.4e h^-1Mpc); R_S = %.4e (%.1f R_L), taper t = %.3e, Rcov = %.1f R_L, NB %d, L_dom %.4e (%.0f R_L); tier boundaries [R_L]: %s",
             R_T / RL, R_T, R_S, R_S / RL, t_, Rcov / RL, lay.NB, lay.L_dom, lay.L_dom / RL, join([@sprintf("%.1f", t.r_out / RL) for t in lay.tiers], " ")))
-lg("level  rin[R_L]  rout[R_L]  : " * join([@sprintf("%d:%.1f/%.1f", l, rin[l] / RL, get(rout, l, NaN) / RL) for l in sort(collect(keys(rin)); rev=true)], "  "))
+lg("level  rin[R_L]  rout[R_L]  : " * join([@sprintf("%d:%.1f/%.1f", l, rin[l] isa Real ? rin[l] / RL : NaN, get(rout, l, NaN) / RL) for l in sort(collect(keys(rin)); rev=true)], "  "))
 for (nm, ch) in (("rules: tier_shell_check", () -> ZL.tier_shell_check(; r_out=[t.r_out for t in lay.tiers], dx_f=dxf, B=8)),
                  ("rules: coarse_tile_check", () -> ZL.coarse_tile_check(; R_f, h_top, B=8, R_S, t=t_, nbuf=1)),
                  ("rules: ext_validity_check", () -> ZL.ext_validity_check(; h_top, R_S, t=t_, n_amr=J - 1)))
@@ -543,7 +555,7 @@ let mx = 0.0, bad = String[]
         pm = zeros(Threads.nthreads() * 4)
         Threads.@threads for ch in 1:length(pm)
             lo = o + div((ch - 1) * n, length(pm)) + 1; hi = o + div(ch * n, length(pm)); m_ = 0.0
-            @inbounds for e in lo:hi; m_ = max(m_, qq[1, e]^2 + qq[2, e]^2 + qq[3, e]^2); end
+            @inbounds for e in lo:hi; m_ = max(m_, (l > MASKLVL ? max(qq[1, e]^2, qq[2, e]^2, qq[3, e]^2) : qq[1, e]^2 + qq[2, e]^2 + qq[3, e]^2)); end
             pm[ch] = m_
         end
         used = (sqrt(maximum(pm)) + 0.866 * dxl) / Gact[il]; mx = max(mx, used); used > 0.76 && push!(bad, @sprintf("level %d used/inscribed %.3f", l, used))
@@ -615,6 +627,7 @@ function make_ics()
     lg("particles per tier: ", join([@sprintf("t%d:%d", j, count(==(j), tier_of)) for j in 0:J-1], " "), @sprintf(" ; total %d ; |p_f0| %.3e", n_, norm(pf0)))
     h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
         h["tier"] = tier_of; h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
+        MASK === nothing || (ZL.write_tier_mask(h, MASK); h["mask_centre"] = collect(qc0); h["n_mask_tiers"] = KMASK)
     end
     return (; n=n_, th, tw=time() - t1)
 end
@@ -650,7 +663,7 @@ tic("write")
 a_run = min(ZL.lt_a(LT, D_run), a_run_t)
 cfg = Dict{String,Any}("name" => (FAST ? "zoom_P17fast" : "zoom_P17"), "table" => tp, "ics" => ip, "tiers" => joinpath(wd, "ics_tiers.h5"), "Omega_m" => LT.bg.Ωc + LT.bg.Ωb, "NB" => lay.NB, "L" => lay.L_dom, "h_top" => h_top,
                        "levelmax" => lmax, "dx_fine" => dxf, "J" => J, "a_start" => a0, "a_end" => a_run, "z_end_requested" => z_run, "z_end_valid" => 1 / a_run - 1,
-                       "R_f" => R_f, "R_N" => R_T, "R_T" => R_T, "R_S" => R_S, "t" => t_, "R_L" => RL, "target_centre" => qc0, "target_nu" => tgt["nu_sigma"],
+                       "R_f" => R_f, "mask_tiers" => KMASK, "R_N" => R_T, "R_T" => R_T, "R_S" => R_S, "t" => t_, "R_L" => RL, "target_centre" => qc0, "target_nu" => tgt["nu_sigma"],
                        "n_particles" => ics_res.n, "tier_d" => [t.d for t in lay.tiers], "tier_rout" => [t.r_out for t in lay.tiers], "tier_eps" => [t.eps for t in lay.tiers], "source_mode" => "all")
 open(joinpath(wd, "run.toml"), "w") do io; TOML.print(io, cfg); end
 toc("write"); write_timing()

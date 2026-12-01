@@ -513,7 +513,7 @@ function _ps_tgather!(h, src, ids; nt::Int = Threads.nthreads())
     return h
 end
 function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2,
-                                  marg_fac::Real = 3.0)
+                                  marg_fac::Real = 3.0, rim = nothing)
     ps = _PSTREAM[hz]; tr = _TIERS[hz]
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))
     be = hz.hier.be; htop = hz.L / hz.N
@@ -528,6 +528,7 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
     H = ps.main.host
     _ps_lean_prepare!(ps)
     lean = LEAN[] && H[:mass] isa VirtVec && _psg(ps) === nothing
+    lean && rim !== nothing && error("set_tier_refinement!: mask-shaped tiers (rim) need the non-lean particle store: set BAM_PLEAN=0 (the lean device predicate is spherical)")
     lean && _ps_lean_freeze!(ps, rt)
     pxh = lean ? nothing : copy(H[:px]); pyh = lean ? nothing : copy(H[:py]); pzh = lean ? nothing : copy(H[:pz])
     function sel(l)
@@ -537,7 +538,12 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
         # 8.3e8 particles took minutes per static level single-threaded)
         ids = _ps_tfind(i -> lj[Int(rt[i])+1] >= l + 1, length(rt))
         isempty(ids) && (ids = _ps_tfind(i -> rt[i] == 0, length(rt)))
-        if r_out !== nothing
+        if rim !== nothing
+            jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+            kp = rim(Int(jm), Float64(marg), Float64[pxh[i] for i in ids], Float64[pyh[i] for i in ids], Float64[pzh[i] for i in ids])
+            kept = findall(a -> kp[a] || rt[ids[a]] != jm, eachindex(ids))
+            isempty(kept) || (ids = ids[kept])
+        elseif r_out !== nothing
             jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
             kept = _ps_trim(ids, rt, jm, pxh, pyh, pzh, Float64(hz.L), r_out[Int(jm)+1] - marg)
             isempty(kept) || (ids = ids[kept])

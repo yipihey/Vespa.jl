@@ -77,9 +77,29 @@ end
 get(ENV, "SPECIES_ONLY_VALIDATE", "0") == "1" && (lg("validation only"); exit(0))
 # ---- nested DeepDisp of every species field, crops on levels lamr0 .. lmax and lookups at the particles ----------------------------------------------------------
 tiers_d = tier_h5.d; rout = tier_h5.r_out
+# ic-l29: mask-shaped finest tiers (ics_tiers.h5 carries /tiermask): the crop of a mask level is the bounding box of the tier's outer region R_j (CDM) united with the same box
+# shifted by -d_b (the baryon pattern is sampled at q = x - d_b; d_b estimated from the species run of SPEC_DB_FROM = a species.jls of the same target, default the level-24 one),
+# + 48 cells of the level.  Crops of the coarser levels are the spherical ones as before.
+maskm = h5open(h -> haskey(h, "tiermask") ? ZL.read_tier_mask(h) : nothing, cfg["tiers"], "r")
+db_est = if maskm === nothing; zeros(3); else
+    f = get(ENV, "SPEC_DB_FROM", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L24n1/species.jls"); isfile(f) ? Float64.(deserialize(f).db_shift) : error("SPEC_DB_FROM=$f missing")
+end
+maskm === nothing || lg("mask tiers: K = ", ZL.ntiers(maskm), " lvl ", maskm.lvl, " ; d_b estimate (from the L24 species) = ", db_est)
+function level_range(l, a, hw)          # (lo, hi) of the crop on axis a, relative to q_ref
+    if maskm !== nothing && l > maskm.lvl
+        R = maskm.regions[lmax-l+1]; blo, bhi = ZL.region_bbox(R); dm = Lbox / 2.0^maskm.lvl; dxl = Lbox / 2.0^l
+        lo = blo[a] * dm - q_ref[a]; hi = (bhi[a] + 1) * dm - q_ref[a]
+        pad = 48dxl + 2dm * 0 + (l == lamr0 ? 4 * dxl : 0.0)
+        return (min(lo, lo - db_est[a]) - pad - 2dm, max(hi, hi - db_est[a]) + pad + 2dm)      # db_est: baryon pattern shifted by -d_b, +2 coarse cells for the estimate
+    end
+    return (-hw, hw)
+end
 function level_halfwidth(l)           # crop half-width [h^-1 Mpc] of MUSIC level l: its tier's outer radius + 48 cells (blocks, ghost, regrid margin); level lamr0 (AMR 0): the whole R_T disc
     dxl = Lbox / 2.0^l; it = findfirst(d -> abs(d / dxl - 1) < 1e-6, tiers_d)
     ro = it === nothing ? RT : min(RT, rout[it]); return min(RT, ro) + 48dxl + (l == lamr0 ? 4 * dxl : 0.0) + 0.12          # + 0.12 h^-1 Mpc: the baryon pattern is sampled at q = x - d_b (d_b ~ 0.056 at this target)
+end
+function crop_rg(axa, l, a, hw)
+    lo_, hi_ = level_range(l, a, hw); ii = findall(x -> lo_ <= x <= hi_, axa); isempty(ii) && error("empty crop"); return first(ii):last(ii)
 end
 function run_chain(m, name)
     lays = music_layouts(m); w = DD.KAWork(CUDABackend(), Float32)
@@ -91,7 +111,7 @@ function run_chain(m, name)
         res = prov(ld); Vs[l] = Float64.(res[3])
         if l >= lamr0
             st = Int64.(ZL.music_true_start(m, l)); ax = [_axis_rel(origin, a, q_ref[a], l, dx, st[a] .+ (0:lev.n[a]-1)) for a in 1:3]
-            hw = level_halfwidth(l); rg = ntuple(a -> (ii = findall(x -> abs(x) <= hw, ax[a]); isempty(ii) ? error("empty crop") : first(ii):last(ii)), 3)
+            hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3)
             psi = Array{Float32,4}(res[1][rg..., :])
             crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=Array{Float32,3}(lev.fields[:delta][rg...]), V=Vs[l])
         end

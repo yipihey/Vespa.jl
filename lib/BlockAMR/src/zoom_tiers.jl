@@ -257,9 +257,9 @@ end
 `d_tier[j+1]` = block side of tier j (h⁻¹Mpc).  Requires `set_tiers!` first.  Returns `lj` and `lstatic`; build the policy with
 `BlockRefinementPolicy(...; dm_criterion = true, must_refine_lmax = lstatic, lmax = lstatic + ndyn)` and `hz.amr_levels = lmax`.  The existing dynamic refinement on tier 0 acts at l ≥ lstatic (via `hz.fine_idx`).
 """
-function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0)
+function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0, rim = nothing)
     tr = get(_TIERS, hz, nothing); tr === nothing && error("set_tier_refinement!: call set_tiers! first")
-    haskey(_PSTREAM, hz) && return _ps_set_tier_refinement!(hz, d_tier; rtier, r_out, nbuf, marg_fac)    # ADR-0009 S7
+    haskey(_PSTREAM, hz) && return _ps_set_tier_refinement!(hz, d_tier; rtier, r_out, nbuf, marg_fac, rim)    # ADR-0009 S7
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))      # refinement tier: the radial shell a particle sits in (skin singles carry the tier of their shell)
     be = hz.hier.be; htop = hz.L / hz.N
     lj = [max(0, ceil(Int, log2(htop / d) - 1e-9)) for d in d_tier]
@@ -276,7 +276,12 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
         get!(cache, l) do
             ids = findall(t -> lj[Int(t)+1] >= l + 1, rt)
             isempty(ids) && (ids = findall(==(0), rt))
-            if r_out !== nothing                  # trim the outer rim of the outermost driving tier by the footprint spill (tile of level l + dilation), so the refined union stops at the tier boundary
+            if rim !== nothing                    # ic-l29: mask-shaped tiers: `rim(jm, marg, x, y, z) -> keep::Vector{Bool}` (positions in box units, marg in length units) replaces the radial trim
+                jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+                keep = rim(Int(jm), Float64(marg), Float64[pxh[i] for i in ids], Float64[pyh[i] for i in ids], Float64[pzh[i] for i in ids])
+                kk = [keep[a] || rt[i] != jm for (a, i) in enumerate(ids)]
+                any(kk) && (ids = ids[kk])
+            elseif r_out !== nothing                  # trim the outer rim of the outermost driving tier by the footprint spill (tile of level l + dilation), so the refined union stops at the tier boundary
                 jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
                 rad = [sqrt((Float64(pxh[i]) - 0.5)^2 + (Float64(pyh[i]) - 0.5)^2 + (Float64(pzh[i]) - 0.5)^2) * hz.L for i in ids]
                 keep = [!(rt[i] == jm && rad[a] > r_out[Int(jm)+1] - marg) for (a, i) in enumerate(ids)]
