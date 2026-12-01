@@ -11,6 +11,7 @@ NT=${P17_NTIERS:-6}; LMIN=9      # ic-l29: NT = number of SPHERICAL tiers (the l
 NT=${P17_NTIERS:-$NT}; LMIN=${P13_LEVELMIN:-$LMIN}
 # Panphasia GPU (docs/zoomlpt/reports/Panphasia_GPU.md): the white noise on the device (lib/Panphasia) by default for fresh runs; P17_NOISE_GEN=music = MUSIC's dump
 export P17_NOISE_GEN=${P17_NOISE_GEN:-gpu}
+export DEEPDISP_OOC_GROUP=${DEEPDISP_OOC_GROUP:-1}      # ic-l29: pinned Path-B pools halved at the host-resident levels (IC_fast5 option, measured on the L28 species chain)
 export P13_LEVELMIN=${LMIN:-9} P16_LEVEL=$LEV P13_ZEND=${P13_ZEND:-10} P13_RF_KPC=${P13_RF_KPC:-150} P13_NTIERS=$NT P13_RT_RL=${P13_RT_RL:-16.5} P14_ZRUN=${P14_ZRUN:-10} P14_ZLAW=8 FFTW_NUM_THREADS=1 OMP_NUM_THREADS=16 IC_FAST=1 P17_MUSIC_COMBINED=1
 TGT=/zpool/nvme/data/tabel_scratch/deepzoom/gas/deep/n1/target.toml
 pgrep -u tabel -x 'MUSIC|music_capi|class' > /dev/null && { echo "a MUSIC/class job is running"; exit 1; }

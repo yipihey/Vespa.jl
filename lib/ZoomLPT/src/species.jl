@@ -230,8 +230,9 @@ brms(A::BlockArr) = (s = 0.0; n = 0; for b in A.grid; b === nothing && continue;
 function to_blockarr(A::AbstractArray{T,N}, B::Int, keep::AbstractArray{Bool,3}) where {T,N}
     sz = size(A); nb = cld.(sz[1:3], B); size(keep) == nb || error("to_blockarr: keep $(size(keep)) != $nb")
     grid = Array{Union{Nothing,Array{T,N}},3}(nothing, nb...)
-    for bk in 1:nb[3], bj in 1:nb[2], bi in 1:nb[1]
-        keep[bi, bj, bk] || continue
+    todo = findall(keep)                                              # ic-l29: threaded over the stored blocks (the serial copy was ~100 s at L28)
+    Threads.@threads for t in eachindex(todo)
+        bi, bj, bk = Tuple(todo[t])
         r = ntuple(a -> ((a == 1 ? bi : a == 2 ? bj : bk) - 1) * B + 1:min(sz[a], (a == 1 ? bi : a == 2 ? bj : bk) * B), 3)
         blk = fill(T(NaN), B, B, B, (N == 4 ? (sz[4],) : ())...)
         N == 4 ? (blk[1:length(r[1]), 1:length(r[2]), 1:length(r[3]), :] .= view(A, r..., :)) : (blk[1:length(r[1]), 1:length(r[2]), 1:length(r[3])] .= view(A, r...))
