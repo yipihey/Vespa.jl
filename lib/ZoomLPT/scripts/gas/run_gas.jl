@@ -468,6 +468,25 @@ while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.
 st = RS === nothing ? core_state(hz) : RS.st; tgt_c[] = st.c; step = RS === nothing ? 0 : RS.step; a = RS === nothing ? a0 : RS.a; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
+# gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
+# (GAS_LSPF=0; parent-first is not available for streamed levels), BAM_SLIM=0, the block-sparse MG, resident particles.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
+# GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
+SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
+if !isempty(SLEV)
+    BA.SLIM_POOLS[] && error("GAS_STREAM: BAM_SLIM must be 0 (slim pools share the O twins; streamed levels keep their own)")
+    BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
+end
+function stream_new_levels!()
+    isempty(SLEV) && return nothing
+    BA._ensure_all_tables!(hier)
+    for l in SLEV
+        (l >= 1 && l < length(hier.levels) && !isempty(hier.levels[l+1].live) && !BA.is_streamed(hier, l)) || continue
+        BA.stream_level!(hier, l; chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0")))
+        say("stream_level!($l): ", length(hier.levels[l+1].live), " blocks")
+    end
+    return nothing
+end
+stream_new_levels!()
 TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = RS === nothing ? 0.0 : RS.rhomax_now
 # GAS_TFFMODE = peak (default, the c9c/c9d rule: t_ff of the densest cell) | jeans (t_ff of the highest-density Jeans-UNSTABLE contour, jeans_limiter.jl; GAS_JMFAC scales M(>rho) in the test)
 include(joinpath(@__DIR__, "jeans_limiter.jl"))
@@ -661,7 +680,7 @@ try
             end
         end
         HFMON && hf_step!(an)
-        ts = time(); BA.gaszoom_step!(gs, an); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
+        ts = time(); BA.gaszoom_step!(gs, an); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
         (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")
         if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
