@@ -513,11 +513,11 @@ function _ps_tgather!(h, src, ids; nt::Int = Threads.nthreads())
     return h
 end
 function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2,
-                                  marg_fac::Real = 3.0, rim = nothing)
+                                  marg_fac::Real = 3.0, rim = nothing, lcap::Int = typemax(Int))
     ps = _PSTREAM[hz]; tr = _TIERS[hz]
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))
     be = hz.hier.be; htop = hz.L / hz.N
-    lj = [max(0, ceil(Int, log2(htop / d) - 1e-9)) for d in d_tier]
+    lj = [min(lcap, max(0, ceil(Int, log2(htop / d) - 1e-9))) for d in d_tier]
     lst = maximum(lj)
     if r_out !== nothing
         hfin = htop / 2.0^lst; req = (2 * hz.hier.B + 1) * hfin
