@@ -7,6 +7,8 @@
 using ZoomLPT, HDF5, TOML, Printf, Statistics, LinearAlgebra, KernelAbstractions, FFTW
 FFTW.set_num_threads(parse(Int, get(ENV, "ICS_FFTW_THREADS", "24"))); LinearAlgebra.BLAS.set_num_threads(4)
 const ZL = ZoomLPT; const DD = ZL.DeepDisp
+# ICS_BACKEND=cuda: the same script on the GPU (Float32 chains, Float64 device convolution as prepare17); run it under the gpu.lock (scripts/mask/gates_gpu.sh pattern)
+const USE_CUDA = get(ENV, "ICS_BACKEND", "cpu") == "cuda"; USE_CUDA && @eval using CUDA
 include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); include(joinpath(@__DIR__, "..", "p12", "tiered.jl"))
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl")); include(joinpath(@__DIR__, "..", "icfast", "levelstream.jl"))
 mode = ARGS[1]; wd = ARGS[2]; LEV = parse(Int, ARGS[3]); out = ARGS[4]; mkpath(out); RTRL = length(ARGS) >= 5 ? parse(Float64, ARGS[5]) : 14.2
@@ -32,7 +34,8 @@ rin, rout = tier_rin(lay, Rcov; lmax, levelmin, G, L, used_frac=USED); rin = ZL.
 lg(@sprintf("[%s] LEV %d: %d tiers (%d mask), pad %d, R_T %.4f, centre %s", mode, LEV, J, KM, pad, R_T, string(round.(qc0, digits=5))))
 # ---- the convolved density hierarchy (inside TF) on the CPU
 dn = joinpath(wd, "music_noise"); sh = ZL.music_domain_shift(joinpath(wd, "music_inside", "music.conf_log.txt")); t1 = time()
-r = ZL.music_conv_fields(dn; backend=KernelAbstractions.CPU(), T=Float64, wait=true, shift=sh); in1 = r.fields[1]; r = nothing; GC.gc()
+BE = USE_CUDA ? Base.invokelatest(() -> CUDA.CUDABackend()) : KernelAbstractions.CPU(); TC = USE_CUDA ? Float32 : Float64
+r = ZL.music_conv_fields(dn; backend=BE, T=Float64, wait=true, shift=sh); in1 = r.fields[1]; r = nothing; GC.gc()
 lg(@sprintf("conv: %d levels %d..%d in %.0f s, RSS HWM %.1f GB", length(in1.levels), in1.levelmin, in1.levelmax, time() - t1, hwm()))
 q_ref = collect(ZL.music_level_center(in1, in1.levelmax; near=qc0)); origin = ZL.lattice_origin(in1, in1.levelmax)
 lg("finest patch centre offset from the mask centre [finest cells]: ", string(round.((q_ref .- qc0) ./ dxf, digits=2)), "; patches ", join(["$(lv.level):$(lv.n[1])" for lv in in1.levels[end-5:end]], " "))
@@ -40,11 +43,11 @@ lg("finest patch centre offset from the mask centre [finest cells]: ", string(ro
 bg, lt = load_lin13(); kt = exp.(lt.lnk[:m]); kmaxc = kt[end]
 law = ode_law_all(lt; kband=(kt[1] * 1.0001, kmaxc), arange=(exp(lt.lna[1]), min(1 / (1 + 8.0), exp(lt.lna[end]))), nodes=600, scale=Din)
 LT = ZL.LawTime(law, bg; order2=true, kref=π / (L / 2.0^LEV))
-lays = music_layouts(in1); be = KernelAbstractions.CPU(); smax_in = R_T + 4 * lay.h_top
+lays = music_layouts(in1); be = BE; smax_in = R_T + 4 * lay.h_top
 geo = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in)
 lg("selected cells per level: ", join(["$(g.level):$(length(g.sel))" for g in geo], " "))
-mkp = (f, o) -> DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=be, T=Float64, work=wshare)
-wshare = DD.KAWork(be, Float64)
+mkp = (f, o) -> DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=be, T=TC, work=wshare)
+wshare = DD.KAWork(be, TC)
 function run_mode(mode)
     local ip = joinpath(out, "ics_$(mode).h5"); ats = Dict("R_N" => R_T, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17_maskcpu")
     t1 = time(); local w

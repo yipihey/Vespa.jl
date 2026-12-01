@@ -43,7 +43,7 @@ function levelstream_sources(m1, geo; q_ref, D::Real, law, make_provider, path::
             res = nothing
         end
         dlt = nothing; GC.gc(false); _trim()
-        verbose && println("  levelstream L", g.level, ": patch ", lev.n, " -> ", ne, " cells, stored ", isinf(rmax) ? ne : length(keep))
+        verbose && (println("  levelstream L", g.level, ": patch ", lev.n, " -> ", ne, " cells, stored ", isinf(rmax) ? ne : length(keep), " (", round(time() - t0; digits=1), " s)"); flush(stdout))
     end
     ZLf.levelstream_close!(w); tm === nothing || (tm["levelstream"] = time() - t0)
     return path

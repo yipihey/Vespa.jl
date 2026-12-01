@@ -78,11 +78,11 @@ get(ENV, "SPECIES_ONLY_VALIDATE", "0") == "1" && (lg("validation only"); exit(0)
 # ---- nested DeepDisp of every species field, crops on levels lamr0 .. lmax and lookups at the particles ----------------------------------------------------------
 tiers_d = tier_h5.d; rout = tier_h5.r_out
 # ic-l29: mask-shaped finest tiers (ics_tiers.h5 carries /tiermask): the crop of a mask level is the bounding box of the tier's outer region R_j (CDM) united with the same box
-# shifted by -d_b (the baryon pattern is sampled at q = x - d_b; d_b estimated from the species run of SPEC_DB_FROM = a species.jls of the same target, default the level-24 one),
+# shifted by -d_b (the baryon pattern is sampled at q = x - d_b; d_b estimated from the species run of SPEC_DB_FROM = a species.jls of the same target, default: the level-24 run (db_est_L24n1.jls = its logged d_b)),
 # + 48 cells of the level.  Crops of the coarser levels are the spherical ones as before.
 maskm = h5open(h -> haskey(h, "tiermask") ? ZL.read_tier_mask(h) : nothing, cfg["tiers"], "r")
 db_est = if maskm === nothing; zeros(3); else
-    f = get(ENV, "SPEC_DB_FROM", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L24n1/species.jls"); isfile(f) ? Float64.(deserialize(f).db_shift) : error("SPEC_DB_FROM=$f missing")
+    f = get(ENV, "SPEC_DB_FROM", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/mask/db_est_L24n1.jls"); isfile(f) ? Float64.(deserialize(f).db_shift) : error("SPEC_DB_FROM=$f missing")
 end
 maskm === nothing || lg("mask tiers: K = ", ZL.ntiers(maskm), " lvl ", maskm.lvl, " ; d_b estimate (from the L24 species) = ", db_est)
 function level_range(l, a, hw)          # (lo, hi) of the crop on axis a, relative to q_ref
