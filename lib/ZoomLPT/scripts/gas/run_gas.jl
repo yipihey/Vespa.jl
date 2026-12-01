@@ -45,7 +45,8 @@ it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] 
 pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(ENV, "GAS_MASSEXP", "0")),
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(ENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
-                            jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb)
+                            jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb,
+                            conf_lmin = (get(ENV, "GAS_CONFMASK", "") != "" && get(ENV, "GAS_CONFL", "") != "") ? parse(Int, ENV["GAS_CONFL"]) : typemax(Int))   # GAS_CONFMASK=<h5 with 'idx' = 0-based particle indices> GAS_CONFL=<level>: DM refinement at l >= CONFL only in the Eulerian image of the marked Lagrangian region (default off)
 say(@sprintf("n1: B = %d NB = %d hole.rl = %.4f zoom_r = %.4f (box units)", BBLK, NB, spec.hole.rl, pol.zoom_r))
 # IC AMPLITUDE (finding of the gas_smoke DM-lag diagnosis): the MUSIC ICs (tf_inside = CLASS delta_m) are the TOTAL-matter field; the two-fluid start needs
 #   delta_m = f_c delta_c + f_b delta_b = (f_c + f_b r) delta_c  =>  CDM displacement x 1/(f_c + f_b r_d), CDM velocity x 1/(f_c + f_b r_v)  (r = CLASS ratios, k = 100 h/Mpc).
@@ -74,6 +75,11 @@ hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+if pol.conf_lmin < typemax(Int)
+    cidx = h5open(f -> Int.(read(f, "idx")), ENV["GAS_CONFMASK"], "r") .+ 1                # 0-based (numpy) -> 1-based indices into the particle arrays
+    (minimum(cidx) >= 1 && maximum(cidx) <= length(hz.parts.px)) || error("GAS_CONFMASK idx out of range for $(length(hz.parts.px)) particles")
+    BA.set_conf_mark!(hz, cidx); say(@sprintf("Lagrangian DM confinement: %d marked particles, DM refinement at l >= %d only in their Eulerian image", length(cidx), pol.conf_lmin))
+end
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 BA.set_lattice_hole!(hz, ic.q)                               # hole removes the f_c lattice + the (full-weight) shell; the gas background is removed below with -f_b W
 # ---- gas: taper weight W(r) (smooth, 1 inside R_T - 3 dx0) and its background ---------------------------------------------------------------------

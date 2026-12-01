@@ -320,6 +320,21 @@ function tier_regrid!(hz::HybridZoom)
     hz.acc_valid = false
     return hz
 end
+const _CONFMARK = IdDict{Any,Any}()          # hz -> device 0/1 mark per particle (full parts array)
+_conf_mass(m::AbstractVector, mark) = m .* eltype(m).(mark)
+_conf_mass(m::Real, mark) = Float32(m) .* Float32.(mark)
+"""
+    set_conf_mark!(hz, idx; clear = false)
+
+Mark the particles `idx` (1-based indices into `hz.parts`) as the Lagrangian region whose Eulerian image confines DM refinement at levels >= `policy.conf_lmin`.
+`clear = true` removes the mark.  With `conf_lmin` at its default (typemax) the mark has no effect.
+"""
+function set_conf_mark!(hz, idx; clear::Bool = false)
+    clear && (delete!(_CONFMARK, hz); return hz)
+    n = length(hz.parts.px); h = zeros(Float32, n); h[Int.(idx)] .= 1.0f0
+    _CONFMARK[hz] = to_device(hz.hier.be, h, Float32)
+    return hz
+end
 function _do_regrid!(hz, tref; jeans_coef::Real = 0.0, jeans_efix::Real = 0.0, grow_only::Bool = false, margin::Real = 0.0)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
     jeans_coef > 0 && (kw = merge(kw, (jeans_coef = Float64(jeans_coef), jeans_efix = Float64(jeans_efix))))     # gas Jeans criterion (GasZoom): OR'd with the DM / tier criteria
@@ -327,6 +342,16 @@ function _do_regrid!(hz, tref; jeans_coef::Real = 0.0, jeans_efix::Real = 0.0, g
     kw = merge(kw, (defer_tables = overlap(:asyncregrid),))     # HybridZoom: every level solve is init = :parent (see regrid_async.jl)
     pol = margin == 0 ? hz.policy : _scaled_policy(hz.policy, margin)       # adaptive trigger: build with tightened thresholds
     ps = get(_PSTREAM, hz, nothing)
+    cm = get(_CONFMARK, hz, nothing)
+    if cm !== nothing && pol.conf_lmin < typemax(Int)             # Lagrangian confinement: the marked particles only (regrid.jl `conf_lmin`)
+        ps === nothing || error("conf_lmin: streamed particles are not supported")
+        if hz.fine_idx === nothing
+            kw = merge(kw, (conf_parts = hz.parts, conf_mass = _conf_mass(hz.mass, cm)))
+        else
+            ix = hz.fine_idx; pt = hz.parts
+            kw = merge(kw, (conf_parts = (px = pt.px[ix], py = pt.py[ix], pz = pt.pz[ix], vx = pt.vx[ix], vy = pt.vy[ix], vz = pt.vz[ix]), conf_mass = _conf_mass(hz.mass[ix], cm[ix])))
+        end
+    end
     if ps !== nothing                                            # ADR-0009 S7: streamed particles — the driving mass is a class
         regrid!(hz.hier, pol; parts = PSel(ps, ps.main, _PS_X, ps.fine ? :mfine : :mass), mass_code = 0.0, kw...)
     elseif hz.fine_idx === nothing

@@ -121,6 +121,10 @@ Base.@kwdef struct BlockRefinementPolicy
     # dthresh·RefineBy^(e·(l-l0)) = dthresh·2^(e (l-l0)) in cell MASS, i.e. dthresh·8^l · 2^(e (l-l0)) in the (level-mean-relative) density the kernel tests.  e < 0: less mass per cell at deeper
     # levels (super-Lagrangian, the halo refines further than the Lagrangian rule).  0 = the constant-cell-mass rule, bit-identical to the pre-exponent code.
     mass_exponent :: Float64 = 0.0
+    # LAGRANGIAN CONFINEMENT of the DM / total-matter criterion (Enzo MustRefineParticles-style spatial REGION, not a physics gate): at levels l >= conf_lmin (and l >= must_refine_lmax) the DM deposit that
+    # the criterion tests contains ONLY the marked particles (regrid! kwargs `conf_parts`, `conf_mass` = mass x 0/1 mark), so DM refinement can occur only in the Eulerian image of the marked
+    # Lagrangian region (the flag dilation `nbuf` then adds the margin).  The gas Jeans / floor terms are untouched.  typemax = off: bit-identical to the unconfined code.
+    conf_lmin :: Int = typemax(Int)
 end
 
 """
@@ -262,7 +266,8 @@ end
 function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
                           parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
                           jeans_efix = 0.0,
-                          static_parts = nothing, static_mass_code = 0.0, predone::Bool = false)
+                          static_parts = nothing, static_mass_code = 0.0, predone::Bool = false,
+                          conf_parts = nothing, conf_mass = 0.0)
     lev = hier.levels[l + 1]
     flags = device_zeros(lev.be, UInt8, (lev.cap * lev.stride,))
     count = device_zeros(lev.be, Int32, (lev.cap,))
@@ -283,6 +288,9 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     sm = static_mass_code isa Function ? static_mass_code(l) : static_mass_code
     dparts = (is_mustref && sp !== nothing) ? sp : parts
     dmcode = (is_mustref && sp !== nothing) ? sm : mass_code
+    if conf_parts !== nothing && !is_mustref && l >= pol.conf_lmin     # Lagrangian confinement: only the marked particles drive the DM criterion here
+        dparts = conf_parts; dmcode = conf_mass
+    end
     # DM-driven refinement: deposit DM onto THIS level and flag on the TOTAL
     # matter density (gas + CIC-DM), so DM-dominated minihalos refine on their
     # own overdensity, not only where gas has traced them.
@@ -456,7 +464,8 @@ tables and C/F registers are rebuilt.
 """
 function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool = true,
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
-                 static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false)
+                 static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false,
+                 conf_parts = nothing, conf_mass = 0.0)
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
     if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a regrid
         free_pf_cache!()
@@ -502,12 +511,13 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         lev = hier.levels[l + 1]
         isempty(lev.live) && continue
         if haskey(stold, l)
+            conf_parts !== nothing && l >= pol.conf_lmin && l >= pol.must_refine_lmax && error("Lagrangian confinement (conf_lmin) is not supported on streamed grid levels (level $l)")
             cnt[l], octS[l] = _stream_criterion!(hier, l, pol; parts, mass_code, jeans_coef, jeans_efix, static_parts,
                                                  static_mass_code)
             continue
         end
         Fd[l], cnt[l] = _criterion_flags(hier, l, pol; parts, mass_code, jeans_coef,
-                                         jeans_efix, static_parts, static_mass_code, predone = l in predone)
+                                         jeans_efix, static_parts, static_mass_code, predone = l in predone, conf_parts, conf_mass)
     end
     # 2) tile cascade fine→coarse: T[lf] = forced level-lf child footprints as
     #    level-(lf−1)-cell tile origins (multiples of Bh; every block spans
