@@ -834,6 +834,20 @@ end
 Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_idx`) particles: the envelope of the uncontaminated fine region.  Device reductions, no particle host copy.
 """
 function tier0_envelope(hz; q::Real = 0.99)
+    if haskey(_PSTREAM, hz)            # gaszoom-stream G5: streamed particles — host copies of the tier-0 subset (original order), same arithmetic on the host
+        ix = hz.fine_idx === nothing ? nothing : Array(hz.fine_idx)
+        sel(a) = ix === nothing ? a : a[ix]
+        comp = haskey(_PSTREAM[hz].main.host, :cx)
+        xs = ntuple(d -> sel(_hz_host(hz, (:px, :py, :pz)[d])), 3)
+        cs = comp ? ntuple(d -> sel(_hz_host(hz, (:cx, :cy, :cz)[d])), 3) : nothing
+        n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
+        ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)
+        rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
+        mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
+        r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
+        sort!(r2); r = sqrt(Float64(r2[clamp(ceil(Int, q * n), 1, n)]))
+        return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+    end
     P = hz.parts; ix = hz.fine_idx
     sel(a) = ix === nothing ? a : a[ix]
     comp = hasproperty(P, :cx)
@@ -887,8 +901,8 @@ function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
     # ADR-0009 S10: with per-level steps the root is limited by level 0's OWN CFL (the finer levels take more substeps), not by the global max signal
     λ = LEVELSTEP[] === nothing ? compute_lambda!(hier) : levelstep_root_λ(hier)
     dτ_cfl = Float64(λ) * dx0
-    if gs.hz !== nothing && !isempty(gs.hz.parts.vx)
-        vp = max(maximum(abs, gs.hz.parts.vx), maximum(abs, gs.hz.parts.vy), maximum(abs, gs.hz.parts.vz))
+    if gs.hz !== nothing && (haskey(_PSTREAM, gs.hz) || !isempty(gs.hz.parts.vx))
+        vp = _gz_vmax(gs.hz)
         dτ_cfl = min(dτ_cfl, cfl_part * dx0 / max(Float64(vp), 1e-30))
     end
     a_exp = a * exp(gs.dlnamax)
@@ -904,6 +918,34 @@ function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
         an += (dτ_cfl - d) * gas_dadtau(gc, 0.5 * (a + an))
     end
     return an, gc.drift(a, an)
+end
+
+# particle kick / drift of the CDM: resident arrays directly, streamed particles as deferred ops (applied tile by tile in the next pass; the same kernels,
+# the same factors as `particles_kick!` / `particles_drift!` — gaszoom-stream G5)
+function _gz_pkick!(hz, kf)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing ? particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf) : push!(ps.pend, (:kick, Float32(kf)))
+    return nothing
+end
+function _gz_pdrift!(hz, dτ)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing ? particles_drift!(hz.hier, hz.parts, dτ) : push!(ps.pend, (:drift, Float32(dτ / hz.hier.box)))
+    return nothing
+end
+"Max |v| of the particles of `hz` (code units; streamed: one pass over the tiles)."
+function _gz_vmax(hz)
+    ps = get(_PSTREAM, hz, nothing)
+    if ps === nothing
+        isempty(hz.parts.vx) && return 0.0f0
+        return max(maximum(abs, hz.parts.vx), maximum(abs, hz.parts.vy), maximum(abs, hz.parts.vz))
+    end
+    _ps_flush!(ps)
+    nt = cld(ps.main.n, ps.tile); vm = device_zeros(ps.be, Float32, (3 * nt,))
+    _ps_pass!(ps, ps.main, [:vx, :vy, :vz], Symbol[]; tag = :ps_vmax) do t, r, k
+        for (j, q) in enumerate((:vx, :vy, :vz)); _devreduce!(view(vm, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
+    end
+    _ps_sync!(ps)
+    return maximum(Array(vm))
 end
 
 """
@@ -953,9 +995,9 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
             gas_uniform_kick!(hier, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
-        particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+        _gz_pkick!(hz, kf1)
         dyn === nothing || _dyn_kick_drift!(dyn, kf1, hz.spec.drift_factor(a, a_next))
-        particles_drift!(hier, hz.parts, gc.drift(a, a_next))
+        _gz_pdrift!(hz, gc.drift(a, a_next))
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
     end
     _gm_units!(gs, am)
@@ -973,7 +1015,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
             gas_uniform_kick!(hier, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
-        particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+        _gz_pkick!(hz, kf2)
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
         dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)
         hz.a = a_next
@@ -1083,9 +1125,11 @@ end
 
 function gas_restart_state(gs::GasZoom)
     hz = gs.hz; hz === nothing && error("gas_restart_state: no HybridZoom")
-    (haskey(_PSORT, hz) || haskey(_PSTREAM, hz)) && error("gas_restart_state: sorted/streamed particles are not supported")
+    haskey(_PSORT, hz) && error("gas_restart_state: sorted particles are not supported")
     P = hz.parts; o = gs.outside
-    return (; parts = NamedTuple{keys(P)}(map(a -> Array(a), values(P))), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
+    # streamed particles (gaszoom-stream G5): the pinned host store in the ORIGINAL order (pending ops applied first)
+    pparts = haskey(_PSTREAM, hz) ? NamedTuple{keys(P)}(map(k -> Array(_hz_host(hz, k)), keys(P))) : NamedTuple{keys(P)}(map(a -> Array(a), values(P)))
+    return (; parts = pparts, hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
             outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD),
             dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab), gx = copy(d.gx))))
 end
@@ -1098,7 +1142,12 @@ re-derives the frame W, xc, p_f, D from `a`).
 function restore_gas_restart_state!(gs::GasZoom, st)
     hz = gs.hz; P = hz.parts
     keys(P) == keys(st.parts) || error("restore_gas_restart_state!: particle fields differ")
-    for k in keys(P); copyto!(getfield(P, k), st.parts[k]); end
+    if haskey(_PSTREAM, hz)
+        ps = _PSTREAM[hz]; _ps_flush!(ps); _ps_sync!(ps); _psg_unsort!(ps)        # host store back in the original order, then overwritten
+        for k in keys(P); copyto!(ps.main.host[k], st.parts[k]); end
+    else
+        for k in keys(P); copyto!(getfield(P, k), st.parts[k]); end
+    end
     hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
     o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside
     if hasproperty(st, :dyn) && st.dyn !== nothing

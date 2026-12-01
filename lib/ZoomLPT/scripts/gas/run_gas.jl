@@ -40,6 +40,8 @@ say("Ωb=$Ωb Ωc=$Ωc_ f_b=$(round(fb, digits=4)) h=$hlittle lstat=$lstat lmax=
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(bgc, :all))
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = GBE, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
 init_base_level!(hier); build_level_tables!(hier, 0)
+# gaszoom-stream G5: GAS_PSTREAM=tile,K keeps the CDM particles in pinned host memory (tiles streamed through the device; ADR-0009 S7); BAM_PLEAN=0 is required with streamed grid levels (G6)
+PSOPT = (s_ = get(ENV, "GAS_PSTREAM", ""); isempty(s_) ? nothing : (v_ = parse.(Int, split(s_, ",")); (; tile = v_[1], K = length(v_) > 1 ? v_[2] : 3)))
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
 pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(ENV, "GAS_MASSEXP", "0")),
@@ -71,7 +73,7 @@ end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
-                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
+                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, pstream = PSOPT, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
@@ -216,8 +218,8 @@ end
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
 function measure_vbc()      # region (r < R_f about the tier-0 centroid) mean gas velocity minus tier-0 DM mean velocity, code units (p/L); level-0 composite gas
-    P = hz.parts; ux = Float64.(Array(P.px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(Array(P.cx)[tier0]) : 0.0); uy = Float64.(Array(P.py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(Array(P.cy)[tier0]) : 0.0); uz = Float64.(Array(P.pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(Array(P.cz)[tier0]) : 0.0)
-    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(Array(getproperty(P, (:vx, :vy, :vz)[d]))[tier0])), 3)
+    P = hz.parts; ux = Float64.(hostpart(hz, :px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(hostpart(hz, :cx)[tier0]) : 0.0); uy = Float64.(hostpart(hz, :py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(hostpart(hz, :cy)[tier0]) : 0.0); uz = Float64.(hostpart(hz, :pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(hostpart(hz, :cz)[tier0]) : 0.0)
+    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(hostpart(hz, (:vx, :vy, :vz)[d])[tier0])), 3)
     D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; m = falses(N^3)
     for k in 1:N, j in 1:N, i in 1:N; m[i + N * (j - 1) + N^2 * (k - 1)] = L^2 * (((i - 0.5) / N - c[1])^2 + ((j - 0.5) / N - c[2])^2 + ((k - 0.5) / N - c[3])^2) < cfg["R_f"]^2; end
     w = sum(D[m]); vg = ntuple(d -> sum(S[d][m]) / w, 3); return ntuple(d -> vg[d] - vdm[d], 3), count(m), vg, vdm
@@ -257,15 +259,18 @@ REF && BA.set_gas_pinned!(gs, true)
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
+# particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
+hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
+core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(hostpart(hz, k)[coreidx]) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
 function core_state(hz)
-    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
+    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
     cx, cy, cz = median(px), median(py), median(pz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     r10 = r[max(2, length(r) ÷ 10)]; return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
 end
 function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
-    px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
+    px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
     Mdm = sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
     Mg = 0.0
     for l in 0:length(hier.levels)-1
@@ -281,7 +286,7 @@ function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r1
     return (; Mg_over_fb = Mg / fb, Mdm_over_fc = Mdm, conc = Mg / fb / Mdm)
 end
 function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fac*r10 of the DM core centre (each / mean fraction), and the gas centroid offset (gas-weighted, within the largest radius) from the DM core centre [r10 units, and R_L]
-    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev])); c = st.c; rmax = maximum(facs) * st.r10 / L
+    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = st.c; rmax = maximum(facs) * st.r10 / L
     mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
@@ -423,14 +428,14 @@ HF = get(ENV, "GAS_HF", "0") == "1"; HFMON = HF || get(ENV, "GAS_HFMON", "0") ==
 HF_NH = parse(Float64, get(ENV, "GAS_HF_NH", "30")); HF_RAMP = parse(Float64, get(ENV, "GAS_HF_RAMP", "0.004")); HF_TAU = parse(Float64, get(ENV, "GAS_HF_TAU", "0.002")); HF_R = parse(Float64, get(ENV, "GAS_HF_R", "3.0")) / (1000 * L)
 hf_on = Ref(false); hf_lna0 = Ref(0.0); hf_cum = Ref((0.0, 0.0, 0.0)); hf_io = Ref{Any}(nothing)
 function dm_core_vel()      # shrinking-sphere centre of the tier-0 DM about the core, mean velocity inside HF_R (code velocity, in the window frame)
-    P = hz.parts; px = Array(P.px[coredev]); py = Array(P.py[coredev]); pz = Array(P.pz[coredev]); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
+    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
     for _ in 1:40
         rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
         count(m) < 50 && return nothing
         c = [mean(px[m]), mean(py[m]), mean(pz[m])]; rad <= HF_R && break
     end
     m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
-    return (; c, n = count(m), v = ntuple(d -> mean(Array(getproperty(P, (:vx, :vy, :vz)[d])[coredev])[m]), 3))
+    return (; c, n = count(m), v = ntuple(d -> mean(core_part(hz, (:vx, :vy, :vz)[d])[m]), 3))
 end
 function hf_step!(an)       # called before every root step a -> an
     HFMON || return nothing
