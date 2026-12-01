@@ -11,7 +11,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.stats import norm
 from PIL import Image
-out = sys.argv[1]; pairs = list(zip(sys.argv[2::2], sys.argv[3::2])); NMC = int(os.environ.get("NMC", 20000)); rng = np.random.default_rng(1)
+out = sys.argv[1]; pairs = list(zip(sys.argv[2::2], sys.argv[3::2])); NMC = int(os.environ.get("NMC", 20000)); FIGTAG = os.environ.get("FIGTAG", "C5b_1e7"); rng = np.random.default_rng(1)
 
 def fof(gx, dx, sel):
     tr = cKDTree(gx[sel]); pr = tr.query_pairs(1.5 * dx[sel].max(), output_type="ndarray")
@@ -95,7 +95,7 @@ def project(D, cen, w, ax, npx):
 
 def figures(D, cen, cores):
     PC = D["PC"]; dxmin = D["dx"].min() * PC; P = D["P"]; names = "xyz"
-    for w, tag in ((2.0, "w2pc"), (0.5, "w0.5pc")):
+    for w, tag in [(float(x), f"w{x}pc") for x in os.environ.get("FIG_ZW", "2,0.5").split(",")]:
         npx = int(np.ceil(w / dxmin)); fig, axs = plt.subplots(1, 3, figsize=(15.5, 5.3), dpi=100, gridspec_kw=dict(left=0.01, right=0.92, top=0.93, bottom=0.01, wspace=0.03))
         d = (P - cen) * PC; inb = np.all(np.abs(d) < w / 2, axis=1); li = []; Ps = []
         for a in range(3):
@@ -110,7 +110,7 @@ def figures(D, cen, cores):
             ax.plot([-0.42 * w, -0.42 * w + Lb], [-0.42 * w] * 2, "w-", lw=3); ax.text(-0.42 * w, -0.40 * w, f"{Lb:g} pc", color="w", fontsize=9, va="bottom")
             ax.set_title(f"along {names[a]}; {inb.sum()} tier-0 DM particles in the {w:g} pc cube (white dots)", fontsize=9)
         cb = fig.colorbar(imh, ax=axs, fraction=0.02, pad=0.01); cb.set_label(r"log $\langle n_H\rangle_{\rho^2}$ [cm$^{-3}$]", fontsize=8)
-        name = f"{out}/C5b_1e7_dmoverlay_{tag}"; fig.savefig(name + ".png", dpi=100); plt.close(fig)
+        name = f"{out}/{FIGTAG}_dmoverlay_{tag}"; fig.savefig(name + ".png", dpi=100); plt.close(fig)
         Image.open(name + ".png").convert("RGB").save(name + ".jpg", quality=90); os.remove(name + ".png"); print("wrote", name + ".jpg")
 
 if __name__ == "__main__":

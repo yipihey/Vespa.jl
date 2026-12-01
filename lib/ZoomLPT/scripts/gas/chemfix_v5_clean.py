@@ -67,7 +67,7 @@ def figure(cen, w, npx, name, title):
     fig.savefig(name + ".png", dpi=100); plt.close(fig); im_ = Image.open(name + ".png").convert("RGB"); im_.save(name + ".jpg", quality=90); os.remove(name + ".png"); print("wrote", name + ".jpg", im_.size)
 hdr = f"{tag} z={A['z']:.3f} n_H,max={A['nHmax']:.2e}: rho^2-weighted projections, depth = width"
 if mode == "wide":
-    for w in (131.0, 13.1, 4.0): figure(cen, w, 512, f"{out}/{tag}_clean_w{w:g}pc", hdr + f", width {w:g} pc, centred on the COM of n_H>1e5 gas")
+    for w in [float(x) for x in os.environ.get("FIG_WW", "131,13.1,4").split(",")]: figure(cen, w, 512, f"{out}/{tag}_clean_w{w:g}pc", hdr + f", width {w:g} pc, centred on the COM of n_H>1e5 gas")
 elif mode == "zoom":
     for w in [float(x) for x in os.environ.get("FIG_ZW", "2,1,0.5,0.25").split(",")]:
         npx = int(np.ceil(w / dxmin_pc)); figure(cen, w, npx, f"{out}/{tag}_zoom_w{w:g}pc", hdr + f", width {w:g} pc, centred on the COM of n_H>1e5 gas")

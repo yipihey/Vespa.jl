@@ -233,3 +233,50 @@ M(<10 pc) and M(<100 pc) of C5b agree with the old J64 profile to 1.7 % and 1.9 
 
 **Conclusions.**  (1) With NREF 24 and e = -0.3 (Enzo convention) the host halo grows to the old pipeline's M200m and gas content: M200m 1.75e6 (old 1.73e6, C 1.41e6), M_gas(<R200) 98 % of old, M(<100 pc) agrees to 2 %, z(1e6) = 21.738 vs C's 22.702: the 0.9 offset is closed (C5b lands 0.06 after the brief's 21.80 +- 0.01 and 0.006 before the s2_j64f450 snapshot at 21.744; the NREF sensitivity C5 vs C5b at 1e5 is 0.024).  M_gas(<30 pc) recovers 78 % of the old value.  (2) The AMR audit shows almost identical levels inside R200 as C, so it does not identify where the gain comes from; the exponent adds DM resolution only at levels > 5 where the threshold drops below NREF x the level mean, i.e. in the pre-collapse growth of the halo (untested which levels matter).  (3) The core is more fragmented than the old pipeline's (10 / 16 clumps at 1e6 / 1e7, Mt5 and Mt4 up to 2x the old robust values); BE-stable at all radii < 30 pc.  (4) Memory: C4 and C5 (NREF 16) OOM'd, NREF 24 fits (41.4 GiB pool at the end) with < 3 GiB margin.
 **GAS_CONTAM monitor fix** (run_gas.jl): `contam_monitor` took the densest cell from `CONTAM_PEAK`, which only `gas_diag_ref` sets, and the default path uses the fast `gas_diag` (diag_fast.jl), so it always printed (0.5, 0.5, 0.5) (C5b: tier >= 1 distance 3.2 kpc; the true distance, 4.9 kpc, from the dump).  Now the monitor finds the densest cell inside the tier-0 region exactly as `write_snapshot` pass 1 does (`BA.leaf_cell_densest` per level, `_intgt_params`); default (GAS_CONTAM = 0) code path unchanged, parse-checked.
+
+## 13. C6s: z-shift and DM force smoothing (GAS_LDM = 10) at C5b's configuration (1 Dec 2026)
+**Run.**  C6s = C5b's configuration restarted from the z = 22 checkpoint with `GAS_LDM = 10`: the raw DM particle deposit is capped at level 10 (2 pc cells), so the DM force is smooth on ~2-4 pc (8ca2853d).  z(n_H,max = 1e3 ... 1e7) = 21.997, 21.153, 20.991, 20.973 (3e5), 20.961 (1e6), 20.953 (3e6), 20.950 (1e7), versus C5b 21.997, 21.832, 21.768, 21.765, 21.738, 21.681, 21.632.  Analysis in `n3/chemfix/v7/` (scripts `chemfix_dump.jl`, `chemfix_halos.py`, `chemfix_v4_nclump.py`, `chemfix_v5_clean.py`, `chemfix_v6_dmcore.py`, `chemfix_z22_profiles.py`, new `chemfix_v7_so.py`, `chemfix_v7_profcmp.py`, `chemfix_v7_measures.py`); CPU only.  C5b numbers are redone on the same scripts (C5b dumps re-made with the extended dump for v_r/v_rot).
+
+**Z-shift.**  Smoothing the DM force delays the 1e6 collapse from z = 21.738 to 20.961 (dz = -0.78, Delta t about +2 % of the Hubble time at z = 21, ~ +7 Myr), and the 1e4 -> 1e7 interval shrinks from dz = 0.200 (C5b) to 0.203 -> 0.011 after n_H = 1e5: z(1e5) -> z(1e7) is 0.041 vs 0.136 for C5b, i.e. the final collapse is ~3x faster in z once it starts.  The host halo is the same object but grew in the extra time.
+
+**1. Host halo** (`chemfix_halos.py`; `chemfix_v7_so.py` = shrinking sphere from the gas peak; C5b in brackets).
+
+| snapshot | z | M200m [Msun] | R200 [pc] | densest gas from halo centre (halos.py) | M200m / R200 (SO about peak) |
+|---|---|---|---|---|---|
+| C6s 1e6 | 20.9606 | 2.04e6 (1.749e6) | 180.3 (165.5) | 15.0 pc = 0.083 R200 (26.8 pc = 0.16) | 2.03e6 / 179.9 pc, peak 1.1 pc from centre (1.73e6 / 164.9) |
+| C6s 1e7 | 20.9499 | 2.04e6 (1.790e6) | 180.5 (167.5) | 15.1 pc (26.8 pc) | 2.03e6 / 180.2 pc (1.77e6 / 166.9) |
+
+Halo mass is +16 % (R200 +9 %) relative to C5b, as expected from 0.78 more redshift of growth; tier-0 only (no tier >= 1 particles).  `chemfix_halos.py` also lists the host's main FoF group (75 311 particles) as a second entry at 118 pc with M200m 1.49e6, an artefact of its shrinking sphere on a FoF group with an off-centre peak; the 274-particle FoF fragment and the SO about the gas peak (second column) agree, M200m = 2.03-2.04e6.  M_gas(<R200) = 1.76e5 (C5b 1.31e5; 1.36e5 at 1e7).
+
+**2. Core-to-particle test** (`chemfix_v6_dmcore.py`, 20 000 MC draws; `v6core_*.log`).  Cores = FoF of n_H > 1e5 cells within 4 pc of the COM of that gas.
+
+| | n_H,max | cores (<4 pc) | nearest tier-0 particle per core | MC median (R<2 pc) | significance |
+|---|---|---|---|---|---|
+| C5b | 1.09e6 | 5 | 0.003-0.014 pc (all < 0.03 pc) | 0.51 +- 0.12 pc | p = 5e-5 (3.9 sigma, floor of the MC) |
+| C5b | 1.01e7 | 21 (20 inside 2 pc) | 0.003-0.015 pc, 21/21 < 0.03 pc | 0.52 +- 0.07 pc | p = 5e-5 |
+| C6s | 1.02e6 | 1 | 0.211 pc | 0.55 +- 0.21 pc | p = 0.041 (1.7 sigma) within 2 pc; 0.024 (2.0 sigma) within 4 pc |
+| C6s | 1.06e7 | 1 | 0.232 pc | 0.54 +- 0.21 pc | p = 0.057 (1.6 sigma); 0.030 (1.9 sigma) |
+
+With the smoothed DM force the dense gas is one core (n_H > 1e5 mass 289 Msun at 1e6, 509 at 1e7; C5b 6.5 and 78 Msun split over 5 and 21 cores) whose nearest tier-0 particle is 0.21-0.23 pc away (14-15 x the 0.015 pc of C5b), indistinguishable from a random position (1.6-2 sigma, one core, so no power).  No tier-0 particle lies within 0.03 pc of the core peak (0/36 within 2 pc), versus 20/55 in C5b.  The seeding of the cores by individual 99 Msun particles is therefore an N-body discreteness effect of the unsmoothed force: the tracer-particle potential wells (softening 0.015 pc) fragment the gas; with a force smoothed over 2-4 pc the fragments disappear and the gas collapses as a single object.
+
+**3. Images** (`v7/`; rho^2-weighted <n_H>, <T>, <x_H2>, three axes, no overlays, centred on the COM of n_H > 1e5 gas): `C6s_1e06_clean_w{131,13.1}pc.jpg`, `C6s_1e06_zoom_w{2,0.5}pc.jpg` and the same for `C6s_1e07_*`; DM overlays at 2 pc (white dots = tier-0 particles): `C6s_1e06_dmoverlay_w2pc.jpg`, `C6s_1e07_dmoverlay_w2pc.jpg`.  Viewed: at 131 and 13 pc a single dense, cold (T 250-300 K core, hot 1e3-1e4 K surroundings) filamentary complex with the core at its centre; at 2 and 0.5 pc one smooth, nearly round n_H peak with extended spokes, no sub-clumps (C5b has 16 clumps at 1e7); the 1e6 snapshot at 0.5 pc is a slightly elongated, bipolar core with a hot ridge (T up to ~400 K) beside it.  In the overlay no DM particle sits on the peak; 16 lie in the 2 pc cube at 1e7, uncorrelated with it.
+
+**4. Profiles about the density peak** (`v7/profiles_1e06.jpg`, `profiles_1e07.jpg`; C6s solid, C5b dashed; CSV `prof_*/profile_peak.csv`).  Out to ~30 pc the profiles are alike (n_H, T, x_H2 coincide; DM enclosed mass agrees: M_DM(<30 pc) 2.09e5 vs 1.93e5).  Inside 10 pc C6s is a smooth power law without the spikes of C5b: n_H ~ 1e5 at 0.1-0.2 pc with a plateau of ~1e6-1e7 inside 0.03 pc; T = 250-300 K and monotonic (C5b 400-600 K at < 0.1 pc and spiky); x_H2 about 1.6e-3 vs 3e-3 (the C5b core is at higher T and later chemical state).  Enclosed gas mass is 4x larger at 0.3-3 pc.  M_gas/M_BE rises above 1 for 0.05 < r < 10 pc, with maximum 4.0 at 1.6 pc (1e6) and 4.9 at 1.3 pc (1e7); C5b reaches only 0.37 (1e6) and 2.0 (1e7, in a single spike at 0.6 pc).  v_r about -1.1 to -1.3 km/s (0.3-3 pc), smooth inflow; C5b -0.7 and ~0 (outflow spikes).  v_rot ~ 1.0-1.15 km/s = 0.33-0.35 v_circ (C5b 1.1 / 2.1 km/s).  v_circ in C6s rises monotonically inwards-out because the central enclosed gas, not the DM, grows with r, whereas C5b has a 99 Msun particle at the centre (v_circ ~ 6 km/s at 0.01 pc).
+
+**5. Robust core quantities** (`chemfix_v7_measures.py`, `v7/measures.log`; `nclump_*.log`).  Mt5 = enclosed gas mass at the first radius where the shell-mean n_H falls below 1e5 (reproduces the section 4 values 2.2 / 22 for C5b); "cells" = total mass of cells above the threshold; clumps = FoF of n_H > 1e4 cells.
+
+| quantity | C6s 1e6 | C5b 1e6 | C6s 1e7 | C5b 1e7 |
+|---|---|---|---|---|
+| z | 20.961 | 21.738 | 20.950 | 21.632 |
+| M(n_H > 1e4), cells [Msun] | 1.17e3 | 21.7 | 1.5e3 | 233 |
+| M(n_H > 1e5), cells [Msun] | 289 | 6.5 | 509 | 78 |
+| Mt5 (profile) | 254 | 2.2 | 530 | 22.5 |
+| M(< 10 pc) [Msun] | 1.26e4 | 2.97e3 | 1.27e4 | 4.30e3 |
+| M_gas(< 30 pc) [Msun] | 2.97e4 | 1.48e4 | 2.98e4 | 1.66e4 |
+| M_gas(< R200) [Msun] | 1.76e5 | 1.31e5 | 1.76e5 | 1.36e5 |
+| clumps (n_H > 1e4), all / M > 1 Msun | 12 / 2 | 10 / 5 | 6 / 3 | 16 / 11 |
+| max M_gas/M_BE (r < 30 pc) | 4.0 | 0.37 | 4.9 | 2.0 |
+
+C6s has 5.4x (1e6) and 6.4x (1e7) more n_H > 1e4 gas than C5b at equal n_H,max, and 45x / 6.5x more at n_H > 1e5: the core is far more compact in n_H at fixed peak (the opposite of the C5b-vs-C trend of section 12) and not fragmented.  The M(< 10 pc) and M_gas(< 30 pc) excesses (4.2x and 2.0x at 1e6) cannot be a redshift effect of the halo alone (M_gas(<R200) +34 %, M200m +16 %): the smoothed force lets gas fall in coherently and flatten the inner gas profile, while in C5b the inner gas is partly held up/heated by the 99 Msun-particle scattering (T 400-600 K at < 0.1 pc vs 250-300 K).  The number of clumps at 1e7 drops from 16 to 6 (5 of them > 0.1 Msun).
+
+**Conclusions.**  (1) The z(1e6) shift 21.738 -> 20.961 is caused by the smoothing alone (same ICs, same z = 22 start, same AMR config); the halo it forms in is 16 % more massive, because it is observed 0.78 later in z.  (2) Smoothing the DM force over 2-4 pc removes the association between gas cores and DM particles (21/21 cores within 0.015 pc of a tier-0 particle in C5b, p < 5e-5, vs 0/1 within 0.2 pc in C6s): the C5b fragmentation into ~20 cores at n_H > 1e5 is seeded by individual 99 Msun particles, i.e. the unsmoothed run measures particle-noise-dominated core structure.  (3) The smooth core is supercritical (M_gas/M_BE 4-5 over 0.1-10 pc) with steady inflow v_r about -1.1 km/s, so the smoothed run, not C5b, is the better estimate of the (still resolution-limited, 2 pc DM smoothing) collapse; but the core masses M(n_H>1e4) and M(n_H>1e5) differ by 6x and 45x between the two treatments, so the section 12 core masses are not converged with respect to the DM force treatment.  Caveat: one halo, one realisation; the smoothing scale (2-4 pc) is a free parameter, and the true answer lies in a deeper-DM run (deep-DM plan) with m_DM << 99 Msun.
