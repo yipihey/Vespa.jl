@@ -67,17 +67,24 @@ function region_bbox(R::TierRegion)
     lo = ntuple(a -> minimum(c[a] for c in I), 3); hi = ntuple(a -> maximum(c[a] for c in I), 3)
     return (R.lo .+ lo .- 1, R.lo .+ hi .- 1)
 end
-"erode by `n` cells: cells whose whole (2n+1)^3 neighbourhood is inside the region (the outside of the array counts as outside)"
+"erode by `n` cells: cells whose whole (2n+1)^3 neighbourhood is inside the region (the outside of the array counts as outside).  Separable window test by prefix sums: O(cells) in the region's own array, independent of n (n larger than the half-width gives the empty set)"
 function erode_region(R::TierRegion, n::Integer)
     n <= 0 && return R
-    s = size(R.inside); ns = s .+ (2n + 2)
-    comp = trues(ns...); comp[n+2:n+1+s[1], n+2:n+1+s[2], n+2:n+1+s[3]] .= .!R.inside      # complement over the padded box
-    D = dilate_region(TierRegion(R.lvl, (0, 0, 0), Array{Bool,3}(comp)), n).inside
-    out = falses(s...)
-    for k in 1:s[3], j in 1:s[2], i in 1:s[1]
-        out[i, j, k] = R.inside[i, j, k] && !D[i + n + 1 + n, j + n + 1 + n, k + n + 1 + n]
+    A = R.inside; s = size(A)
+    any(a -> 2n + 1 > s[a], 1:3) && return TierRegion(R.lvl, R.lo, falses(s...) |> Array{Bool,3})        # the window does not fit in one direction: nothing survives
+    cur = A
+    for ax in 1:3
+        m = s[ax]; out = falses(s...)
+        cs = cumsum(Int32.(cur); dims=ax)                                  # count of true cells up to and including i along the axis
+        for I in CartesianIndices(cur)
+            i = I[ax]; (i - n >= 1 && i + n <= m) || continue
+            hi = cs[I]; lo = i - n - 1 >= 1 ? cs[CartesianIndex(ntuple(a -> a == ax ? i - n - 1 : I[a], 3))] : Int32(0)
+            hi_ = cs[CartesianIndex(ntuple(a -> a == ax ? i + n : I[a], 3))]
+            out[I] = (hi_ - lo) == 2n + 1
+        end
+        cur = Array{Bool,3}(out)
     end
-    return TierRegion(R.lvl, R.lo, Array{Bool,3}(out))
+    return TierRegion(R.lvl, R.lo, cur)
 end
 
 """
@@ -339,10 +346,10 @@ end
 
 The outer-rim trim callback of `BlockAMR.set_tier_refinement!(...; rim)` for mask tiers: `rim(jm, marg, x, y, z) -> keep` (x, y, z = frozen positions in box units, `marg` in
 h^-1 Mpc).  A tier-`jm` particle (jm < K) is kept iff its coarse cell lies in R_jm eroded by ceil(marg / dm) cells (Chebyshev distance to the outside of its tier region >= marg);
-spherical tiers keep the radial rule |(p - 1/2) L| <= r_out[jm+1] - marg.  `x_c0` = absolute frame centre at a_start (`ic.x_c0`).
+spherical tiers keep the radial rule |(p - 1/2) L| <= r_out[jm+1] - marg.  `x_c0` = absolute frame centre at a_start (`ic.x_c0`), `L` = the simulation box (box-unit positions), `Lbox` = the cosmological box that defines the mask cells (`ic.origin.boxlength`).
 """
-function make_rim_trim(m::TierMask, x_c0, L::Real, r_out)
-    dm = L / 2.0^m.lvl; K = ntiers(m); cache = Dict{Tuple{Int,Int},TierRegion}()
+function make_rim_trim(m::TierMask, x_c0, L::Real, r_out; Lbox::Real=16384.0)
+    dm = Lbox / 2.0^m.lvl; K = ntiers(m); cache = Dict{Tuple{Int,Int},TierRegion}()      # dm: the mask cell in the COSMOLOGICAL box (positions x_c0 are absolute); L: the simulation box of the box-unit positions
     return function (jm::Int, marg::Float64, x, y, z)
         n = length(x); keep = trues(n)
         if jm < K

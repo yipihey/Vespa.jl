@@ -52,3 +52,25 @@ end
     @test region_has(E1, 102, 102, 102) && !region_has(E1, 100, 102, 102)
     E = erode_region(dilate_region(R, 2), 2); @test length(E) == length(R) && all(region_has(E, (R.lo .+ Tuple(c) .- 1)...) for c in findall(R.inside))
 end
+@testset "make_rim_trim: the L28 call (real 2 R200 mask, 4 mask tiers, sim box 4, cosmological box 16384)" begin
+    using HDF5
+    f = "/zpool/nvme/data/tabel_scratch/deepzoom/gas/mask/c5b_lag2_cells.h5"
+    if isfile(f)
+        cells = h5open(h -> Int.(read(h["cells"])), f); m = build_tier_mask(cells, 24; lmax=28, K=4, dil=2, buf=2)
+        x_c0 = [14432.27392578125, 2691.46484375, 364.42578125]; Lsim = 4.0; htop = Lsim / 128; Lbox = 16384.0
+        rim = make_rim_trim(m, x_c0, Lsim, [0.04, 0.045, 0.05, 0.055, 0.1, 0.2, 0.3, 0.5, 0.7, 0.8]; Lbox)
+        # particles at the mask cell centres (box units: (abs - x_c0)/Lsim + 1/2)
+        dm = Lbox / 2.0^24; P = [(c .+ 0.5) .* dm for c in eachcol(cells[:, 1:2000])]
+        bx = [(p[1] - x_c0[1]) / Lsim + 0.5 for p in P]; by = [(p[2] - x_c0[2]) / Lsim + 0.5 for p in P]; bz = [(p[3] - x_c0[3]) / Lsim + 0.5 for p in P]
+        t = @elapsed for l in 0:9                      # every AMR level of the run: marg = 3 (B/2 - 1 + nbuf) htop / 2^l, B = 8, nbuf = 2
+            marg = 3 * (8 ÷ 2 - 1 + 2) * htop / 2.0^l
+            for jm in (0, 1, 2, 3)
+                k = rim(jm, marg, bx, by, bz); @test length(k) == length(bx)
+            end
+        end
+        @test t < 30                                    # bounded by the mask array, not by marg / dm (= 480 cells at l = 0)
+        # a margin of 0 keeps everything inside the tier-0 region (its own cells); a huge margin keeps nothing
+        k0 = rim(0, 1e-9, bx, by, bz); @test all(k0)
+        @test !any(rim(0, 0.47, bx, by, bz))
+    end
+end

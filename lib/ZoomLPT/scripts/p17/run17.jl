@@ -141,7 +141,7 @@ tsay(tag) = say(@sprintf("  setup %-28s %7.1f s  (host RSS %.1f GB, CUDA used %.
 tsay("HybridZoom")
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0); tsay("set_tiers!")
 if lmax > 0
-    RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out)
+    RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out; Lbox = (hasproperty(ic, :origin) && ic.origin !== nothing ? ic.origin.boxlength : 16384.0))
     BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM)
 end
 tsay("set_tier_refinement!")
