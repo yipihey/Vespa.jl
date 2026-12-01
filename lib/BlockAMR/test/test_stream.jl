@@ -633,6 +633,16 @@ for BE in BACKENDS
             end
         end
         r1, r2 = cont(nothing)
+        # BAM_SLIM: the O twins are shared by the resident levels; the pool-less levels leave the shared set
+        BA.slim_pools!(true)
+        try
+            BA.set_memory_mode!(:stream)
+            h = mk(); BA.restore_checkpoint!(h, ck; stream = Dict(2 => (chunk_blocks = 5,)))
+            @test BA.is_streamed(h, 2) && !BA._slim_is(h.levels[3]) && length(h.levels[2].Do) > 0
+            @test BA.checkpoint_state(h).levels[3].D == ck.levels[3].D
+        finally
+            BA.set_memory_mode!(:device); BA.slim_pools!(false)
+        end
         for st in (Dict(2 => (chunk_blocks = 5,)), Dict(1 => (chunk_blocks = 4,), 2 => (chunk_blocks = 6, K = 2)))
             s1, s2 = cont(st)
             for l in 1:3, f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi)
