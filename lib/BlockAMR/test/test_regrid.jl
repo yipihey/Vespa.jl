@@ -281,3 +281,33 @@ end
     @test m(pe, 5) == pe.dthresh
     @test BA.dm_mass_factor(BlockRefinementPolicy(; dthresh = 1.0, must_refine_lmax = 2, mass_exponent = 0.2), 4) ≈ 2.0^(0.2 * 2)   # positive exponent: sub-Lagrangian
 end
+
+# ── Lagrangian confinement of the DM criterion (conf_lmin): only the marked particles drive the DM flags at levels >= conf_lmin; default off is bit-identical
+for BE in BACKENDS
+@testset "DM criterion Lagrangian confinement (conf_lmin) [$BE]" begin
+    hier = AMRHierarchy(; nbase = (16, 16, 16), B = 8, backend = BE, nsp = 0, T = Float32, gamma = 5/3, cfl = 0.3)
+    init_base_level!(hier); build_level_tables!(hier, 0)
+    set_ic!(hier, 0, x -> (0.9, 0.0, 0.0, 0.0, 1.0))
+    be = BA.backend(BE); dv(x) = BA.to_device(be, Float32.(x), Float32)
+    # two clumps: A (marked) in block (1,1,1) of the 2x2x2 blocks, B (unmarked) in the opposite block
+    xa = [0.25 + 0.001 * i for i in 0:3]; xb = [0.75 + 0.001 * i for i in 0:3]
+    px = vcat(xa, xb); py = vcat(fill(0.25, 4), fill(0.75, 4)); pz = py
+    z8 = zeros(8)
+    parts = (px = dv(px), py = dv(py), pz = dv(pz), vx = dv(z8), vy = dv(z8), vz = dv(z8))
+    mass = dv(fill(1e-3, 8)); mark = Float32[1, 1, 1, 1, 0, 0, 0, 0]
+    pol0 = BlockRefinementPolicy(; dthresh = 0.5, nbuf = 0, every = 1, lmax = 1, dm_criterion = true, dm_gas_weight = 0.0)
+    pol1 = BlockRefinementPolicy(; dthresh = 0.5, nbuf = 0, every = 1, lmax = 1, dm_criterion = true, dm_gas_weight = 0.0, conf_lmin = 0)
+    nblk(cnt) = count(>(0), cnt[hier.levels[1].live])
+    f0, c0 = BA._criterion_flags(hier, 0, pol0; parts, mass_code = mass)
+    @test nblk(c0) == 2                                                    # both clumps flag (unconfined)
+    _, cd = BA._criterion_flags(hier, 0, pol0; parts, mass_code = mass, conf_parts = parts, conf_mass = mass .* dv(mark))
+    @test cd == c0                                                         # conf_lmin off: kwargs ignored, identical flags
+    _, c1 = BA._criterion_flags(hier, 0, pol1; parts, mass_code = mass, conf_parts = parts, conf_mass = mass .* dv(mark))
+    @test nblk(c1) == 1 && sum(c1) < sum(c0)                               # confined: only the marked clump's block
+    _, c2 = BA._criterion_flags(hier, 0, pol1; parts, mass_code = mass)    # no conf_parts supplied: unconfined
+    @test c2 == c0
+    pol3 = BlockRefinementPolicy(; dthresh = 0.5, nbuf = 0, every = 1, lmax = 1, dm_criterion = true, dm_gas_weight = 0.0, conf_lmin = 1)
+    _, c3 = BA._criterion_flags(hier, 0, pol3; parts, mass_code = mass, conf_parts = parts, conf_mass = mass .* dv(mark))
+    @test c3 == c0                                                         # level 0 < conf_lmin = 1: not confined
+end
+end
