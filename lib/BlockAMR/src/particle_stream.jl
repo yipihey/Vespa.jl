@@ -521,7 +521,7 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
     lst = maximum(lj)
     if r_out !== nothing
         hfin = htop / 2.0^lst; req = (2 * hz.hier.B + 1) * hfin
-        ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]; bad = findall(<(req * (1 - max(1e-12, shell_slack))), ws)
+        ws = [r_out[j+1] - r_out[j] for j in 1:length(r_out)-1]; bad = [j for j in findall(<(req * (1 - max(1e-12, shell_slack))), ws) if j + 1 > length(lj) || lj[j+1] < lj[j]]      # ic-l29: a shell next to a tier of the SAME static level (lcap) has no tile-spill problem
         isempty(bad) || error("set_tier_refinement!: tier shell(s) $bad are $(round.(ws[bad] ./ hfin, digits = 1)) finest cells wide; the rule needs >= 2B+1 = $(2 * hz.hier.B + 1) (B = $(hz.hier.B)): refined tiles would reach into coarser tiers (ADR-0008 P10c)")
     end
     _ps_flush!(ps; positions = true); _ps_sync!(ps); _psg_unsort!(ps)
