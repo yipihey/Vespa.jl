@@ -2,8 +2,8 @@
 # ic-l29: the L28 mask-tier gas run, C5b physics as C7c (chemfix_run.sh C: n3 J64 configuration, ChemistryKernels-hd), FRESH from z = 200.  *** NOT LAUNCHED. ***
 #   usage: run_gas_l28.sh TAG [MAXSTEPS=0] [ENV=val ...]      prerequisites: maskic/l28/{run.toml,ics.h5,ics_tiers.h5,table.h5} and maskic/l28/species/species.jls
 # Differences from C7c (all because the level count changed, physics identical):
-#   * GAS_NDYN=10 GAS_LSTATCAP=8 (lmax = lstat + NDYN = 9 + 9 = 18 = the C5b cap: lstat is 9 at L28, 5 at L24)
-#   * GAS_NREF=1448 = 8 (C7c, in tier-0 particle masses) x 8^4 (tier-0 mass is 8^4 smaller) x 2^(-0.5 x 4) (the mass exponent is anchored at lstat, 9 instead of 5): the same cell-mass threshold
+#   * GAS_LSTATCAP=8, GAS_NDYN=10 (lmax = 8 + 10 = 18, the C5b cap): the static tier-following refinement stops one level above the L28 particle spacing (1.6e8 tier-0 particles refined to their own spacing = ~100 GB of grid: the L28smoke OOM at the first tier_regrid); deposit and dynamic levels are unchanged
+#   * GAS_NREF=1448 = 8192 m_f x sqrt(2) / 8: the C7c cell-mass threshold as a function of physical resolution, in cell masses at lstat = 8 (the mass exponent is anchored at lstat)
 #     as a function of physical resolution (943 Msun-class at level 5), GAS_MASSEXP=-0.5 as C7c
 #   * no GAS_CONFMASK/GAS_CONFL: tier 0 IS the mask (run_gas.jl errors if both are given)
 #   * BAM_PLEAN=0 (the lean particle store's device trim is spherical), fresh start: no GAS_RESTART, GAS_CKPT_Z=22 (checkpoint kept, as C mode)
