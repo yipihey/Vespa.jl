@@ -606,3 +606,40 @@ for BE in BACKENDS
         for levels in ([1], [2], [1, 2]); @test sel(:stream, levels) == ref; end
     end
 end
+
+# gaszoom-stream: restore_checkpoint!(; stream) creates the streamed levels pool-less and fills their host stores chunk-wise
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: restore_checkpoint! into pool-less streamed levels ≡ resident restore [$BE]" begin
+        function mk()
+            h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = BE, T = Float32, nsp = 2, gamma = 5 / 3, cfl = 0.3, Lcap = 2, scheme = :rk2)
+            init_base_level!(h); h
+        end
+        src = _st_hier(BE; scheme = :rk2, nsp = 2)
+        λ0 = compute_lambda!(src); advance_level_w!(src, 0, λ0; selfgrav = merge(_ST_SG, (use_dm = false,)))
+        ck = BA.checkpoint_state(src)
+        function cont(stream)
+            BA.set_memory_mode!(stream === nothing ? :device : :stream)
+            try
+                h = mk(); BA.restore_checkpoint!(h, ck; stream)
+                if stream !== nothing
+                    for l in keys(stream); @test BA.is_streamed(h, l); @test length(h.levels[l + 1].D) == 0; end
+                end
+                c1 = BA.checkpoint_state(h)
+                for _ in 1:2; λ = compute_lambda!(h); advance_level_w!(h, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,))); end
+                return c1, BA.checkpoint_state(h)
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        r1, r2 = cont(nothing)
+        for st in (Dict(2 => (chunk_blocks = 5,)), Dict(1 => (chunk_blocks = 4,), 2 => (chunk_blocks = 6, K = 2)))
+            s1, s2 = cont(st)
+            for l in 1:3, f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi)
+                @test getfield(s1.levels[l], f) == getfield(ck.levels[l], f)
+                @test getfield(s2.levels[l], f) == getfield(r2.levels[l], f)
+            end
+            @test s1.levels[3].sp == ck.levels[3].sp && s2.levels[3].sp == r2.levels[3].sp
+        end
+    end
+end
