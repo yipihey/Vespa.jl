@@ -23,7 +23,9 @@ lmax = maximum(ic.level); lamr0 = lmax - (length(tier_h5.d) - 1)                
 lg("particles ", size(ic.q, 2), " levels ", extrema(ic.level), " R_T ", RT, " tier d ", tier_h5.d, " r_out ", tier_h5.r_out)
 # ---- species kernels from CLASS A_s -----------------------------------------------------------------------------------------------------------------------
 bg, lt = load_lin13()
-tabs = [SP.kernel_table(lt, s, a0) for s in SP.SPECIES]; idx = Dict(s => i for (i, s) in enumerate(SP.SPECIES))
+# ic-l29: levels >= 26 reach k beyond the species table (ln k <= 9.33): span the table of the run's own tf1.bin (the prep's matter kernel) and extend beyond CLASS' kmax with its shape
+tf1 = ZL.DeepDisp.read_tf_table(joinpath(dn, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
+tabs = [SP.kernel_table(lt, s, a0; u1=max(SP.KERNEL_U1, tfu1), ref=tf1) for s in SP.SPECIES]; idx = Dict(s => i for (i, s) in enumerate(SP.SPECIES))
 lg(@sprintf("kernels: %d species, a0 = %.6f", length(tabs), a0))
 # ---- device convolution of one PANPHASIA noise with all of them -------------------------------------------------------------------------------------------
 function panphasia_noise(dn)

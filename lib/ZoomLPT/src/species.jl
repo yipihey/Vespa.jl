@@ -34,11 +34,22 @@ class_ratio(lt, s1::Symbol, s2::Symbol, k, a) = species_amplitude(lt, s1, k, a) 
 
 MUSIC-style convolution kernel table (uniform in ln k, ln T; the format of `DeepDisp.read_tf_table`) of the species `s`.  `A_s` normalisation (see the module header).
 """
-function kernel_table(lt, s::Symbol, a0::Real; As=2.1064e-9, ns=0.96822, h=0.67742, kpiv=0.05, n::Int=65536, u0=KERNEL_U0, u1=KERNEL_U1)
+function kernel_table(lt, s::Symbol, a0::Real; As=2.1064e-9, ns=0.96822, h=0.67742, kpiv=0.05, n::Int=65536, u0=KERNEL_U0, u1=KERNEL_U1, ref=nothing, floor_ratio::Real=1e-6)
     lnT = Vector{Float64}(undef, n)
+    kmaxc = exp(minimum(lt.lnk[x][end] for x in (:c, :b, :m))) * (1 - 1e-9)            # the CLASS table ends here
+    amp(k) = (2π)^-1.5 * sqrt(2π^2 / k^3 * As * (k * h / kpiv)^(ns - 1)) * species_amplitude(lt, s, k, a0)
+    # ic-l29: beyond the CLASS table (k > 2.6e4 h/Mpc, levels >= 26) the species kernel continues as the species' value at the edge times the run's total-matter kernel
+    # shape `ref` (= MUSIC's tf1.bin: u0, du, lt, n), i.e. the same extrapolation the prep convolution uses for delta_m; without `ref` the table must end inside CLASS' range
+    Tedge = (ref !== nothing && u1 > log(kmaxc)) ? amp(kmaxc) : NaN
+    function refT(k)
+        u = (log(k) - ref.u0) / ref.du; u <= 0 && return exp(ref.lt[1]); u >= ref.n - 1 && return exp(ref.lt[ref.n]); i0 = floor(Int, u); t = u - i0
+        return exp((1 - t) * ref.lt[i0+1] + t * ref.lt[i0+2])
+    end
     for i in 1:n
         k = exp(u0 + (u1 - u0) * (i - 1) / (n - 1))
-        T = (2π)^-1.5 * sqrt(2π^2 / k^3 * As * (k * h / kpiv)^(ns - 1)) * species_amplitude(lt, s, k, a0)
+        T = (ref !== nothing && k > kmaxc) ? Tedge * refT(k) / refT(kmaxc) : amp(k)
+        # the baryon velocity potential changes sign at k ~ 2e4 h/Mpc (|G_b| / G_c < 1e-6 there): the log-interpolated table keeps it positive and negligible (`floor_ratio` x |T|)
+        isfinite(T) && T <= 0 && s in (:Gb, :Gc, :Gm, :db) && (T = floor_ratio * abs(T))
         (isfinite(T) && T > 0) || error("kernel_table($s): non-positive kernel T = $T at k = $k h/Mpc (the log-interpolated table needs a sign-definite species)")
         lnT[i] = log(T)
     end
