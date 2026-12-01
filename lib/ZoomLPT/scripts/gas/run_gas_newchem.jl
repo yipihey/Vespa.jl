@@ -474,11 +474,10 @@ st = RS === nothing ? core_state(hz) : RS.st; tgt_c[] = st.c; step = RS === noth
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
 # gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
-# (GAS_LSPF=0; parent-first is not available for streamed levels), BAM_SLIM=0, the block-sparse MG, resident particles.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
+# (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
 # GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
 SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
 if !isempty(SLEV)
-    BA.SLIM_POOLS[] && error("GAS_STREAM: BAM_SLIM must be 0 (slim pools share the O twins; streamed levels keep their own)")
     BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end

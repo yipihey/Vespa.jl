@@ -501,3 +501,24 @@ for BE in BACKENDS
         end
     end
 end
+
+# gaszoom-stream: the diag_fast.jl access pattern (column gather from a reshaped pool) fails on the empty device pool of a streamed level and works through devpool
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: reshape(devpool)[:, slots] ≡ resident; raw pool of a streamed level is empty [$BE]" begin
+        function col(mode)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                mode === :stream && BA.stream_level!(hier, 2; chunk_blocks = 4, K = 2)
+                lev = hier.levels[3]
+                idx = BA.to_device(hier.be, Int32[3, 5, 9], Int32)
+                mode === :stream && @test_throws BoundsError reshape(lev.D, lev.stride, :)[:, Array(idx)]
+                return Array(reshape(BA.devpool(hier, lev, :D), lev.stride, :)[:, idx])
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        @test col(:device) == col(:stream)
+    end
+end

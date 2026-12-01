@@ -18,7 +18,7 @@ function _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     csd = BA.to_device(be, Int32.(slots), Int32)
     pat = interior_pat(lev)
     dsc = BA.to_device(be, Float64.(Dsc[slots]), Float64)
-    Dm = reshape(lev.D, stride, :)[:, csd]; cmm = reshape(cmd, stride, :)[:, csd]
+    Dm = reshape(BA.devpool(hier, lev, :D), stride, :)[:, csd]; cmm = reshape(cmd, stride, :)[:, csd]
     sel = pat .& (cmm .== 0x00) .& ((Float64.(Dm) .* reshape(dsc, 1, :)) .> thr)
     ix = Array(findall(vec(sel))); n = length(ix); _selt[1] += time() - _t0; _t0 = time()
     slot = Vector{Int}(undef, n); ci = Vector{Int}(undef, n); cj = similar(ci); ck = similar(ci); orig = Vector{Int}(undef, n)
@@ -88,7 +88,7 @@ function dense_cells(hier, gc, a)      # == dense_cells_ref
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         _t0 = time(); Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); _dct[1] += time() - _t0; isempty(slots) && continue
-        _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (lev.D, lev.Ge, lev.sp[1])); _dct[2] += time() - _t0; _t0 = time()
+        _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (BA.devpool(hier, lev, :D), BA.devpool(hier, lev, :Ge), BA.devpool(hier, lev, :sp1))); _dct[2] += time() - _t0; _t0 = time()
         Gsc = Array(lev.Gsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); vol = BA.level_dx(hier, l)^3
         pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, false); _dct[3] += time() - _t0; _t0 = time()
         _append_dense!(nHv, Tv, mv, pr, JCONF > 0, nHm, fb, vol, Mu)
@@ -126,7 +126,7 @@ function gas_diag(hier, gc, a)      # == gas_diag_ref
         ljmin = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         if !isempty(slots)
             Gsc = Array(lev.Gsc)
-            sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (lev.D, lev.Ge, lev.sp[1], lev.sp[2], NSP >= 3 ? lev.sp[3] : lev.sp[2]))
+            sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (BA.devpool(hier, lev, :D), BA.devpool(hier, lev, :Ge), BA.devpool(hier, lev, :sp1), BA.devpool(hier, lev, :sp2), NSP >= 3 ? BA.devpool(hier, lev, :sp3) : BA.devpool(hier, lev, :sp2)))
             pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, true)
             cmo = Float64[cmax_out[1], cmax_out[2], cmax_out[3], cmax_out[4], cmax_out[5]]; cmm = Float64[cm_out[1], cm_out[2]]
             ljmin, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N)
@@ -176,7 +176,7 @@ function _sph_levels(hier, c, rmax, thr2)       # sums over all levels: (mg, cen
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         slots = sphere_slots(lev, l, c, rmax); isempty(slots) && continue
         csd = BA.to_device(be, Int32.(slots), Int32)
-        cm = gat_slots(lev, BA._cov_mask!(hier, l), csd); D = gat_slots(lev, lev.D, csd); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+        cm = gat_slots(lev, BA._cov_mask!(hier, l), csd); D = gat_slots(lev, BA.devpool(hier, lev, :D), csd); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
         wsum = _sph_k!(mg, cen, thr2, cm, D, Dsc, slots, gi0, gfr, 2.0^(-l), lev.B, lev.ng, lev.nd, BA.level_dx(hier, l)^3, c[1], c[2], c[3], rmax^2, N, fb, wsum)
     end
     return mg, cen, wsum
