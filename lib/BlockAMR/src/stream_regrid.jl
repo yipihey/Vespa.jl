@@ -15,7 +15,7 @@
 
 # ── 1. chunk-wise criterion flags ─────────────────────────────────────────────────────────────────────────────────────
 function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
-                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0)
+                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0, violations = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
     is_mustref = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
     sp = static_parts isa Function ? static_parts(l) : static_parts
@@ -52,10 +52,26 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
                         Int32(cl.stride); ndrange = ch.n * B^3)
         return F, cnt
     end
+    # gaszoom-stream G3: `violations = (cm, om, octpat)` turns this into the regrid TRIGGER check — the number of flagged LEAF cells whose
+    # child block the regrid would keep (`_flag_violations`: F ≠ 0 & not covered by the child level & refinable octant), counted per chunk
+    # on the device; pass 2 (ghost import, dilation, octants) is skipped.
+    vcnt = violations === nothing ? nothing : device_zeros(be, Float32, (length(ss.chunks),))
     _st_pass!(ss, loads, Symbol[]; tag = :st_flag1) do ch, cl
         F, cnt = flags!(ch, cl)
         copyto!(view(cnt_g, ch.s0:ch.s1), cnt)
-        _sx_export!(cl.be, fbF, F, ch.xexp, cl.nd, cl.stride)
+        if violations === nothing
+            _sx_export!(cl.be, fbF, F, ch.xexp, cl.nd, cl.stride)
+        else
+            cm, om, octpat = violations
+            cms = view(cm, ((ch.s0 - 1) * cl.stride + 1):(ch.s1 * cl.stride))
+            Oc = view(om, :, ch.s0:ch.s1)[octpat, :]
+            _devreduce!(view(vcnt, ch.c:ch.c), (f, c, o) -> (f != 0x00 && c == 0x00 && o != 0x00) ? 1.0f0 : 0.0f0, +,
+                        view(F, 1:(ch.n * cl.stride)), cms, vec(Oc))
+        end
+    end
+    if violations !== nothing
+        _st_sync!(ss.eng)
+        return Int(round(sum(Array(vcnt))))
     end
     _st_pass!(ss, loads, Symbol[]; tag = :st_flag2) do ch, cl
         F, _ = flags!(ch, cl)
@@ -159,10 +175,12 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go)
     if get(ss_old.shared, :o_from_r, false)                   # the news were prolonged into R before the device compaction's O := R
         for (a, s) in enumerate(news), (k, ko) in zip(_ST_GAS, _ST_GASO)
-            haskey(host, ko) && copyto!(host[ko], (s - 1) * st + 1, host[k], (s - 1) * st + 1, st)
+            bs = pk(ko) ? B^3 : st                            # packed O (RK2 leaf) stores the B³ actives only
+            haskey(host, ko) && copyto!(host[ko], (s - 1) * bs + 1, host[k], (s - 1) * bs + 1, bs)
         end
         for s in news, q in 1:nsp
-            haskey(host, _spok(q)) && copyto!(host[_spok(q)], (s - 1) * st + 1, host[_spk(q)], (s - 1) * st + 1, st)
+            bs = pk(_spok(q)) ? B^3 : st
+            haskey(host, _spok(q)) && copyto!(host[_spok(q)], (s - 1) * bs + 1, host[_spk(q)], (s - 1) * bs + 1, bs)
         end
     end
     go || build_cf_register!(hier, l)

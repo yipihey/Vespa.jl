@@ -1159,11 +1159,10 @@ function _octant_pattern(lev)
     end
 end
 
-"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; `nothing` if the hierarchy has streamed levels / a particle stream (caller regrids)"
+"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; `nothing` if the particles are streamed (caller regrids); streamed grid levels are counted chunk by chunk (gaszoom-stream G3)"
 function _criterion_violations(gs, margin::Real, a::Real; report = nothing)
     hz = gs.hz; hier = gs.hier; pol0 = hz.policy
     get(_PSTREAM, hz, nothing) === nothing || return nothing
-    any(l -> _isstreamed(l), hier.levels) && return nothing
     pol = margin == 0 ? pol0 : _scaled_policy(pol0, margin)
     tref = get(_TIERREF, hz, nothing)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
@@ -1184,6 +1183,13 @@ function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::
     nv = 0
     for l in 0:ltop
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
+        if _isstreamed(lev)                                  # gaszoom-stream G3: chunk-wise count, nothing is gathered
+            cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
+            nvl = _stream_criterion!(hier, l, pol; kw..., violations = (cm, om, _octant_pattern(lev)))
+            nv += nvl
+            nothing
+            continue
+        end
         F, cnt = _criterion_flags(hier, l, pol; kw...)
         sum(cnt) == 0 && continue
         cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)

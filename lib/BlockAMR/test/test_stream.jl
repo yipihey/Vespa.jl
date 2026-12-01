@@ -385,3 +385,29 @@ for BE in BACKENDS
         end
     end
 end
+
+# gaszoom-stream G3: the regrid trigger's violation count on streamed levels (chunk-wise) ≡ the resident count; RK2 re-stream after regrid
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: regrid-trigger violation count (streamed levels) ≡ device [$BE]" begin
+        function nviol(mode, levels, dth)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                pol = BlockRefinementPolicy(; dthresh = dth, nbuf = 2, every = 1, lmax = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ)
+                return BA._flag_violations(hier, pol, pol, (;))
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        for dth in (1.02, 1.3)
+            ref = nviol(:device, Int[], dth)
+            dth == 1.02 && @test ref > 0
+            for levels in ([1], [1, 2], [2])
+                @test nviol(:stream, levels, dth) == ref
+            end
+        end
+    end
+end
