@@ -836,10 +836,10 @@ Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_id
 function tier0_envelope(hz; q::Real = 0.99)
     if haskey(_PSTREAM, hz)            # gaszoom-stream G5: streamed particles — host copies of the tier-0 subset (original order), same arithmetic on the host
         ix = hz.fine_idx === nothing ? nothing : Array(hz.fine_idx)
-        sel(a) = ix === nothing ? a : a[ix]
+        selh(a) = ix === nothing ? a : a[ix]
         comp = haskey(_PSTREAM[hz].main.host, :cx)
-        xs = ntuple(d -> sel(_hz_host(hz, (:px, :py, :pz)[d])), 3)
-        cs = comp ? ntuple(d -> sel(_hz_host(hz, (:cx, :cy, :cz)[d])), 3) : nothing
+        xs = ntuple(d -> selh(_hz_host(hz, (:px, :py, :pz)[d])), 3)
+        cs = comp ? ntuple(d -> selh(_hz_host(hz, (:cx, :cy, :cz)[d])), 3) : nothing
         n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
         ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)
         rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
