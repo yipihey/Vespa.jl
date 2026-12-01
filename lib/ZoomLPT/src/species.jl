@@ -144,19 +144,20 @@ their neighbour).  At first order 1/J - 1 = delta_L = -div psi; the second-order
 function inv_jacobian_delta(psi::AbstractArray{<:Real,4}, dx::Real)
     n = size(psi)[1:3]; out = zeros(Float32, n)
     c = (1 / 12, -2 / 3, 0.0, 2 / 3, -1 / 12)
-    Threads.@threads for k in 3:n[3]-2
+    Threads.@threads for k in 3:n[3]-2                       # ic-l29: allocation-free (the 3x3 Jacobian in scalars, explicit determinant): was zeros(3,3) + det per cell (GC-bound)
         @inbounds for j in 3:n[2]-2, i in 3:n[1]-2
-            Jm = zeros(3, 3)
-            for a in 1:3
-                for (t, w) in enumerate(c)
-                    w == 0.0 && continue
-                    o = t - 3
-                    Jm[a, 1] += w * psi[i+o, j, k, a]; Jm[a, 2] += w * psi[i, j+o, k, a]; Jm[a, 3] += w * psi[i, j, k+o, a]
-                end
+            J11 = 0.0; J12 = 0.0; J13 = 0.0; J21 = 0.0; J22 = 0.0; J23 = 0.0; J31 = 0.0; J32 = 0.0; J33 = 0.0
+            for (t, w) in enumerate(c)
+                w == 0.0 && continue
+                o = t - 3
+                J11 += w * psi[i+o, j, k, 1]; J12 += w * psi[i, j+o, k, 1]; J13 += w * psi[i, j, k+o, 1]
+                J21 += w * psi[i+o, j, k, 2]; J22 += w * psi[i, j+o, k, 2]; J23 += w * psi[i, j, k+o, 2]
+                J31 += w * psi[i+o, j, k, 3]; J32 += w * psi[i, j+o, k, 3]; J33 += w * psi[i, j, k+o, 3]
             end
-            Jm ./= dx
-            for a in 1:3; Jm[a, a] += 1.0; end
-            out[i, j, k] = Float32(1 / det(Jm) - 1)
+            idx = 1 / dx
+            a11 = J11 * idx + 1; a12 = J12 * idx; a13 = J13 * idx; a21 = J21 * idx; a22 = J22 * idx + 1; a23 = J23 * idx; a31 = J31 * idx; a32 = J32 * idx; a33 = J33 * idx + 1
+            dt = a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31)
+            out[i, j, k] = Float32(1 / dt - 1)
         end
     end
     for k in 1:n[3], j in 1:n[2], i in 1:n[1]

@@ -1,5 +1,5 @@
 # ic-l29: block-sparse species crops: BlockArr == dense on stored blocks, NaN elsewhere; sampling and inv_jacobian_delta_blocks vs the dense versions.
-using Test, Random
+using Test, Random, LinearAlgebra
 import ZoomLPT; const SP = ZoomLPT.Species
 @testset "BlockArr" begin
     Random.seed!(1); n = (50, 41, 37); B = 8; A = randn(Float32, n..., 3); S = randn(Float32, n...)
@@ -26,4 +26,15 @@ end
     keep = SP.block_mask_from_region(inside, lo, first_cell, n, B, ratio, pad)
     @test count(keep) > 0 && count(keep) < length(keep)
     @test all(keep[(i - 1) ÷ B + 1, (j - 1) ÷ B + 1, (k - 1) ÷ B + 1] for (i, j, k) in ((20, 14, 14), (13, 11, 11)))        # fine cells inside the region
+end
+@testset "inv_jacobian_delta allocation-free == det reference" begin
+    Random.seed!(3); psi = 0.02f0 .* randn(Float32, 20, 18, 16, 3); dx = 0.7
+    out = SP.inv_jacobian_delta(psi, dx)
+    ref = zeros(Float32, 20, 18, 16); c = (1 / 12, -2 / 3, 0.0, 2 / 3, -1 / 12)
+    for k in 3:14, j in 3:16, i in 3:18
+        Jm = zeros(3, 3)
+        for a in 1:3, (t, w) in enumerate(c); w == 0.0 && continue; o = t - 3; Jm[a, 1] += w * psi[i+o, j, k, a]; Jm[a, 2] += w * psi[i, j+o, k, a]; Jm[a, 3] += w * psi[i, j, k+o, a]; end
+        Jm ./= dx; for a in 1:3; Jm[a, a] += 1; end; ref[i, j, k] = Float32(1 / det(Jm) - 1)
+    end
+    @test maximum(abs.(out[3:18, 3:16, 3:14] .- ref[3:18, 3:16, 3:14])) < 2e-6
 end
