@@ -576,3 +576,33 @@ for BE in BACKENDS
         end
     end
 end
+
+# gaszoom-stream: leaf selection on streamed levels after regrids (block geometry tables of a streamed level go stale on their own)
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: leaf_cells_in_box / leaf_cell_densest after regrids ≡ device [$BE]" begin
+        function sel(mode, levels)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                out = Int[]
+                for r in 1:3
+                    λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                    r < 3 && regrid!(hier, pol)
+                    for l in 0:2
+                        push!(out, length(BA.leaf_cells_in_box(hier, l, (0.5, 0.5, 0.5), 0.2, 32 * 2^l).idx))
+                        d = BA.leaf_cell_densest(hier, l, 32 * 2^l, (0.5, 0.5, 0.5), 0.05, true); push!(out, d === nothing ? -1 : d.slot)
+                    end
+                end
+                out
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = sel(:device, Int[])
+        @test any(>(0), ref)
+        for levels in ([1], [2], [1, 2]); @test sel(:stream, levels) == ref; end
+    end
+end

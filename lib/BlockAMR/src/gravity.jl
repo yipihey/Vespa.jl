@@ -13,6 +13,11 @@
 # cell faces and consistent with the house CIC/Enzo convention.  Kick is
 # KE-consistent: Tau += (S·ΔS + ½|ΔS|²)/ρ (matches patchgrid _grav_kick!).
 
+"(gi0, gfr) of a level.  A STREAMED level's cached tables go stale (its regrid builds topology only: cap and slot order change without a rebuild), so they are rebuilt on every request."
+function block_geometry(lev::Level)
+    (_isstreamed(lev) || !haskey(lev.tabs, :gi0)) && sync_block_geometry!(lev)
+    return lev.tabs[:gi0], lev.tabs[:gfr]
+end
 "Attach per-block device geometry (topgrid cell + fraction) to `lev.tabs`."
 function sync_block_geometry!(lev::Level)
     hi0 = zeros(Int32, 3 * lev.cap)
