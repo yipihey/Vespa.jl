@@ -276,7 +276,6 @@ Enable Enzo-style per-level time steps for `advance_level_w!` (FINE-FIRST, paren
 function set_levelstep!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, nmax::Int = 64, nfix = nothing, parent_first::Bool = true)
     # gaszoom-stream G2: fine-first (frozen parent) per-level steps run on streamed levels; the parent-first time-interpolated
     # ghost / φ-ring protocol is not available for streamed levels (the stash + ring are host-pool operations not ported)
-    (memory_mode() === :stream && parent_first) && error("set_levelstep!: parent_first = true is not supported with memory_mode :stream (use parent_first = false)")
     LEVELSTEP[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), nmax, nfix = nfix === nothing ? nothing : collect(Int, nfix), pf = parent_first)
     return LEVELSTEP[]
 end
@@ -390,6 +389,7 @@ end
 
 # one level Poisson solve (cadence / MG2 / MG / red-black selection) with an optional time-interpolated parent-φ ring `bc`
 function _level_grav_solve!(hier::AMRHierarchy, l::Int, selfgrav, dosolve::Bool, bc)
+    bc = _st_bc(bc)                                  # a streamed parent's φ ring (gaszoom-stream parent-first)
     if !dosolve
         # cadence substep: TRACK with warm-started red-black sweeps on the
         # POOLS (traffic ∝ real cells; no dense pyramid touched).  The
@@ -459,7 +459,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
     l == 0 && gamma_eff_active() && hier.scheme !== :rk2 && error("per-cell gamma_eff (set_gamma_eff!) supports the RK2 scheme only")
     isempty(lev.live) && return nothing
-    _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th)   # ADR-0009 S3 (stream.jl)
+    _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ)   # ADR-0009 S3 (stream.jl)
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent
     # (inside, hier.levels[l] is the window — not streamed — so this recursion happens once)
     (l >= 1 && _isstreamed(hier.levels[l])) &&

@@ -56,7 +56,7 @@ const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm =
                 nu2 = 2, nub = 20, mgeps = 1e-6)
 
 function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
-                 debug = false, levels = [2], nfix = nothing, kw...)
+                 debug = false, levels = [2], nfix = nothing, pf = false, kw...)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -70,7 +70,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         if mode === :stream
             for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K, nresident = nres); end
         end
-        nfix === nothing || BA.set_levelstep!(hier; nfix, parent_first = false)
+        nfix === nothing || BA.set_levelstep!(hier; nfix, parent_first = pf)
         sg = grav ? (parts ? _ST_SG : merge(_ST_SG, (use_dm = false,))) : nothing
         for _ in 1:nroot
             if grav && parts
@@ -375,13 +375,24 @@ for BE in BACKENDS
             @test all(k -> refg[k] == strg[k], keys(refg))
         end
     end
-    @testset "stream: parent-first level steps are refused [$BE]" begin
-        BA.set_memory_mode!(:stream)
-        try
-            h = _st_hier(BE)
-            @test_throws ErrorException BA.set_levelstep!(h; parent_first = true)
-        finally
-            BA.set_memory_mode!(:device)
+    @testset "stream: parent-first level steps (θ ghosts, φ ring, host stash) ≡ device [$BE]" begin
+        for scheme in (:rk2, :ctu)
+            ref, _ = _st_run(BE, :device; grav = false, scheme, nfix = [2, 3, 2, 2], pf = true)
+            for levels in ([2], [1], [1, 2])
+                str, _ = _st_run(BE, :stream; grav = false, scheme, nfix = [2, 3, 2, 2], pf = true, levels)
+                @test all(k -> ref[k] == str[k], keys(ref))
+            end
+        end
+        refg, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+        for (levels, chunk, nres) in (([2], 3, 1), ([1], 3, 0), ([1, 2], 4, 0))
+            strg, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels, chunk, nres)
+            @test all(k -> refg[k] == strg[k], keys(refg))
+        end
+        ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+        withenv("BAM_TCMB_FLOOR" => "0") do
+            refc, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+            strc, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels = [1, 2], chunk = 4, nres = 0)
+            @test all(k -> refc[k] == strc[k], keys(refc))
         end
     end
 end

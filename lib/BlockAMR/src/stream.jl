@@ -823,6 +823,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
                            rho_ext = nothing, init::Symbol = :warm, ncycle::Int = 6, nu1::Int = 3, nu2::Int = 3,
                            nub::Int = 80, ω::Real = 0.65, bc_phi = nothing, mgeps::Real = 0, kick = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
+    bc_phi = _st_bc(bc_phi)                              # parent-first: a streamed parent's φ ring is evaluated into its host φ first
     mgsolver() === :sparse || error("streamed level $l: the block-sparse MG solver is required (set_mgsolver!(:sparse))")
     init in (:warm, :parent) || error("streamed MG: init = :warm | :parent")
     H = lev.tabs[:bsmg]
@@ -998,8 +999,9 @@ function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply:
 end
 
 # ── stage C: hydro substep (+K2, chem, max signal) ───────────────────────────────────────────────────────────────
-function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2)
-    ss.shared[:rk2]::Bool && return _st_hydro_rk2!(ss, hier, l, λ; k2, chem, cdt, nsub)
+function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2,
+                    th::NTuple{2,Float32} = (0.0f0, 0.0f0))
+    ss.shared[:rk2]::Bool && return _st_hydro_rk2!(ss, hier, l, λ; k2, chem, cdt, nsub, th)
     lev = hier.levels[l + 1]; be = lev.be
     ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
     proxy = _st_proxy!(ss, hier)
@@ -1020,7 +1022,7 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
     chemargs = chem === nothing ? nothing : Base.structdiff(chem, NamedTuple{(:chemk,)})
     _st_pass!(ss, loads, stores; tag = :st_hydro, pwin = true) do ch, cl
         proxy.levels[l + 1] = cl
-        fill_ghosts!(proxy, l; θ = 0.0f0, buf = :R)
+        fill_ghosts!(proxy, l; θ = 0.5f0 * (th[1] + th[2]), buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
         ctu_level!(proxy, l, λ)
         if ch.ncf > 0
@@ -1047,7 +1049,8 @@ end
 # O's cross rectangles; pass 2 (stage 2, O → R, w = ½) needs the ghosts of O, which only exist once every chunk has run
 # stage 1 — so O is stored to the host between the passes.  Each chunk runs the reference kernels (stage_level!,
 # capture_*!) on its own Level: the arithmetic is the resident RK2 arithmetic.
-function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2)
+function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2,
+                        th::NTuple{2,Float32} = (0.0f0, 0.0f0))
     lev = hier.levels[l + 1]; be = lev.be
     ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
     gamma_eff_active() && _st_unsupported("per-cell gamma_eff")
@@ -1076,7 +1079,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     # the next substep, as in the resident path where the stage-1 ghost fill is in place)
     _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true) do ch, cl
         proxy.levels[l + 1] = cl
-        fill_ghosts!(proxy, l; θ = 0.0f0, buf = :R)
+        fill_ghosts!(proxy, l; θ = th[1], buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
         stage_level!(proxy, l, λ; w = 0.0f0, IN = :R, OUT = :O)
         capf!(cl, ch, :R)
@@ -1087,7 +1090,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     loads = vcat(gk, ok, rk); k2 === nothing || push!(loads, :phi)
     _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true) do ch, cl
         proxy.levels[l + 1] = cl
-        fill_ghosts!(proxy, l; θ = 0.0f0, buf = :O)
+        fill_ghosts!(proxy, l; θ = th[2], buf = :O)
         _st_import_O!(ss, ch, cl, lev)
         stage_level!(proxy, l, λ; w = 0.5f0, IN = :O, OUT = :R)
         capf!(cl, ch, :O)
@@ -1200,25 +1203,114 @@ function _stream_gather!(hier::AMRHierarchy, l::Int, parts, ax, ay, az, done; or
 end
 
 # ── the W-cycle substep of a streamed (leaf) level ───────────────────────────────────────────────────────────────
+# ── parent-first stepping (gaszoom-stream): the start state / φ ring of a streamed PARENT live in pinned host stores ──────
+# Reference (`advance_level_w!`, `lsp.pf`): after the K1 kick the level stashes its start state; after its own step (and an end-of-step
+# gravity solve) the children run with R := start, O := end (their ghost fills interpolate (1-θ)R + θO, windows read both), the φ the
+# children see is the ring (1-θ)φ_start + θφ_end.  Streamed parent: the stash is a host copy, "arrange" swaps the host store entries
+# (R ↔ stash, end → O), the ring is a separate host array that stands in for host φ while the children run.
+struct _StRing
+    hier::Any
+    l::Int
+    θ::Float32
+    ss::Any
+end
+
+function _st_pf_stash!(ss::StreamLevel)
+    _st_sync!(ss.eng)
+    st = get!(ss.shared, :pfstash) do
+        Dict{Symbol,Any}()
+    end
+    for k in vcat(collect(_ST_GAS), _st_spkeys(ss))
+        h = ss.host[k]
+        a = get(st, k, nothing)
+        (a === nothing || length(a) != length(h)) && (a = _st_host_alloc(ss.chunks[1].cl.be, eltype(h), length(h)); st[k] = a)
+        Threads.@threads :static for c in 1:Threads.nthreads()
+            r = _st_thr_range(length(h), c, Threads.nthreads()); copyto!(a, first(r), h, first(r), length(r))
+        end
+    end
+    return st
+end
+_st_thr_range(n, c, nt) = (((c - 1) * n) ÷ nt + 1):((c * n) ÷ nt)
+
+"Swap the host entries: R := start (stash), O := end (the current R); the old O becomes the stash buffer.  `reverse` undoes it."
+function _st_pf_arrange!(ss::StreamLevel; reverse::Bool = false)
+    st = ss.shared[:pfstash]
+    pairs = vcat(collect(zip(_ST_GAS, _ST_GASO)), [(_spk(q), _spok(q)) for q in 1:ss.nsp])
+    for (k, ko) in pairs
+        if !reverse
+            e = ss.host[k]; j = ss.host[ko]; ss.host[ko] = e; ss.host[k] = st[k]; st[k] = j
+        else
+            e = ss.host[ko]; sv = ss.host[k]; j = st[k]; ss.host[k] = e; ss.host[ko] = j; st[k] = sv
+        end
+    end
+    ss.shared[:version] = ss.shared[:version]::Int + 1
+    return nothing
+end
+
+function _st_ring_begin!(ss::StreamLevel, p0)
+    p1 = ss.host[:phi]
+    buf = get(ss.shared, :pfring, nothing)
+    (buf === nothing || length(buf) != length(p1)) && (buf = _st_host_alloc(ss.chunks[1].cl.be, eltype(p1), length(p1)); ss.shared[:pfring] = buf)
+    ss.shared[:pfring_src] = (p0, p1)
+    ss.host[:phi] = buf
+    ss.shared[:version] = ss.shared[:version]::Int + 1
+    return nothing
+end
+function _st_ring_end!(ss::StreamLevel)
+    ss.host[:phi] = ss.shared[:pfring_src][2]
+    delete!(ss.shared, :pfring_src)
+    ss.shared[:version] = ss.shared[:version]::Int + 1
+    return nothing
+end
+"Evaluate the ring at θ into the host φ stand-in of the streamed parent (and into the window of a resident child, if one is bound)."
+function _st_ring_apply!(r::_StRing)
+    hier = r.hier; l = r.l; pss = r.ss
+    _st_sync!(pss.eng)
+    p0, p1 = pss.shared[:pfring_src]; buf = pss.host[:phi]; θ = r.θ
+    Threads.@threads :static for c in 1:Threads.nthreads()
+        for i in _st_thr_range(length(buf), c, Threads.nthreads())
+            @inbounds buf[i] = (1.0f0 - θ) * p0[i] + θ * p1[i]
+        end
+    end
+    pss.shared[:version] = pss.shared[:version]::Int + 1
+    if l + 2 <= length(hier.levels)                       # a resident child's window: refresh its φ in place
+        w = get(hier.levels[l + 2].tabs, :st_pwin, nothing)
+        if w !== nothing && w.ptopo === pss
+            st = pss.stride
+            for (s0, w0, n) in w.win.runs
+                _st_h2d_ordered!(pss.eng, w.wb[:phi], (w0 - 1) * st + 1, buf, (s0 - 1) * st + 1, n * st)
+            end
+            w.ver[] = pss.shared[:version]::Int
+        end
+    end
+    return nothing
+end
+@inline _st_bc(bc) = bc isa _StRing ? (_st_ring_apply!(bc); nothing) : bc
+
 function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing,
-                            nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0))
-    (th[1] == 0.0f0 && th[2] == 0.0f0) || _st_unsupported("parent-first (time-interpolated) child steps")
+                            nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev)
     GROWREGRID[] === nothing || _st_unsupported("per-substep growth (GROWREGRID)")
     ZOOMMOVIE[] === nothing || _st_unsupported("the zoom-movie tap")
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
     (haskids && !(ss.shared[:haskids]::Bool)) && _st_unsupported("children born after the level was streamed (re-stream it)")
     φ === nothing || _st_unsupported("the topgrid-φ kick (grav_kick_level!)")
-    if haskids                                                # S7: fine first (the frozen parent is read through windows)
+    lsp = LEVELSTEP[]
+    pf = haskids && lsp !== nothing && lsp.pf                # ADR-0009 S10 parent-first order
+    nc = haskids ? _child_nsub(hier, l, λ) : 2
+    λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
+    if haskids && !pf                                         # S7: fine first (the frozen parent is read through windows)
         # gaszoom-stream G2: ADR-0009 S10 per-level steps (fine-first): n child substeps of dt_l/n (n = 2 without `set_levelstep!`)
-        nc = _child_nsub(hier, l, λ)
-        λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
         for _ in 1:nc
             advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc)
         end
     end
     dt_l = Float64(λ) * level_dx(hier, l)
     k2 = nothing
+    gsolve(bc, kick) = _stream_solve_mg!(hier, l; source_coef = selfgrav.coef, rho_ext = get(selfgrav, :rho_ext, nothing),
+                          rho_mean = get(selfgrav, :rho_mean, 0), use_dm = get(selfgrav, :use_dm, false),
+                          ncycle = get(selfgrav, :ncycle, 4), nu1 = get(selfgrav, :nu1, 3), nu2 = get(selfgrav, :nu2, 3),
+                          nub = get(selfgrav, :nub, 80), mgeps = get(selfgrav, :mgeps, 0), bc_phi = bc, kick)
     if selfgrav !== nothing
         gravk = get(selfgrav, :gravk, 0)
         (gravk > 1 && get(selfgrav, :gravk_lmin, 6) <= l <= get(selfgrav, :gravk_lmax, 999)) &&
@@ -1226,12 +1318,19 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         (l >= max(1, get(selfgrav, :mg2_lmin, 3)) && get(selfgrav, :mg2, false)) && _st_unsupported("MG2")
         get(selfgrav, :mg, false) || _st_unsupported("the red-black level solve (selfgrav.mg = false)")
         _t = _tic(lev.be)
-        _stream_solve_mg!(hier, l; source_coef = selfgrav.coef, rho_ext = get(selfgrav, :rho_ext, nothing),
-                          rho_mean = get(selfgrav, :rho_mean, 0), use_dm = get(selfgrav, :use_dm, false),
-                          ncycle = get(selfgrav, :ncycle, 4), nu1 = get(selfgrav, :nu1, 3), nu2 = get(selfgrav, :nu2, 3),
-                          nub = get(selfgrav, :nub, 80), mgeps = get(selfgrav, :mgeps, 0), kick = 0.5 * dt_l)
+        gsolve(bcφ === nothing ? nothing : bcφ.a, 0.5 * dt_l)
         _toc(lev.be, :grav_solve, l, _t)
         k2 = 0.5 * dt_l
+    end
+    pgas = pf && !ss.gravity_only
+    ringed = pf && selfgrav !== nothing && l >= 1
+    if pgas; _st_pf_stash!(ss); end                           # start state (after K1)
+    p0 = nothing
+    if ringed
+        _st_sync!(ss.eng)
+        p0 = get(ss.shared, :pfphi0, nothing)
+        (p0 === nothing || length(p0) != length(ss.host[:phi])) && (p0 = _st_host_alloc(lev.be, eltype(ss.host[:phi]), length(ss.host[:phi])); ss.shared[:pfphi0] = p0)
+        copyto!(p0, ss.host[:phi])
     end
     cdt = 0.0; chemk = nothing
     if chem !== nothing
@@ -1241,8 +1340,23 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         end
     end
     _t = _tic(lev.be)
-    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub)
+    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub, th)
     _toc(lev.be, :hydro, l, _t)
+    if pf
+        ringed && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
+        pgas && _st_pf_arrange!(ss)
+        ringed && _st_ring_begin!(ss, p0)
+        try
+            for k in 1:nc
+                θ0 = Float32((k - 1) / nc); θ1 = Float32(k / nc)
+                bc = ringed ? (a = _StRing(hier, l, θ0, ss), b = _StRing(hier, l, θ1, ss)) : nothing
+                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc, th = (θ0, θ1), bcφ = bc)
+            end
+        finally
+            ringed && _st_ring_end!(ss)
+            pgas && _st_pf_arrange!(ss; reverse = true)
+        end
+    end
     if haskids                                                # S7: stage D' — restriction + reflux of the children
         _t = _tic(lev.be); _stream_restrict_reflux!(hier, l, λ); _toc(lev.be, :restrict_reflux, l, _t)
     end
