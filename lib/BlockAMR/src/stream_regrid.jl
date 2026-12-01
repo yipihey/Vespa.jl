@@ -35,6 +35,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     usejeans = pol.jeans_ncells > 0 && jeans_coef > 0 && !ss.gravity_only
     jcoef = usejeans ? Float32(jeans_coef) : 0.0f0
     jdx2 = usejeans ? Float32((pol.jeans_ncells * level_dx(hier, l))^2) : 0.0f0
+    jmask = usejeans ? _jeans_block_mask(hier, l) : nothing      # set_jeans_region!: per-slot enable (compacted level: slot = position)
     jfloor = Float32(pol.jeans_rho_floor)
     nb = ss.nb; B = lev.B
     cnt_g = device_zeros(be, Int32, (nb,)); oct_g = device_zeros(be, UInt8, (8 * nb,))
@@ -48,7 +49,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         dmarr = usedm ? cl.dm : cl.D
         gearr = usejeans ? cl.Ge : cl.D; escarr = usejeans ? cl.Gsc : cl.Dsc
         _flag_k!(cl.be)(F, cnt, cl.D, dmarr, cl.live_d, cl.Dsc, gearr, escarr, thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor,
-                        Float32(jeans_efix), Float32(pol.jeans_rho_floor2), device_ones(cl.be, UInt8, (ch.n,)), Int32(B), Int32(cl.ng), Int32(cl.nd),
+                        Float32(jeans_efix), Float32(pol.jeans_rho_floor2), usejeans ? view(jmask, ch.s0:ch.s1) : device_ones(cl.be, UInt8, (ch.n,)), Int32(B), Int32(cl.ng), Int32(cl.nd),
                         Int32(cl.stride); ndrange = ch.n * B^3)
         return F, cnt
     end

@@ -414,6 +414,27 @@ for BE in BACKENDS
                 BA.set_memory_mode!(:device)
             end
         end
+        # Jeans criterion confined to a region (set_jeans_region!): the chunk flags must honour the per-block enable (GasZoom GAS_JCONF)
+        function nviolJ(mode, levels, region)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                region === nothing || BA.set_jeans_region!(hier; center = (0.46, 0.5, 0.5), radius = region)
+                pol = BlockRefinementPolicy(; dthresh = 1e30, nbuf = 2, every = 1, lmax = 2, jeans_ncells = 400.0, jeans_rho_floor = 1.0)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                BA.clear_jeans_region!(hier); region === nothing || BA.set_jeans_region!(hier; center = (0.46, 0.5, 0.5), radius = region)
+                return BA._flag_violations(hier, pol, pol, (jeans_coef = 1.0e4, jeans_efix = 0.0))
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        for region in (nothing, 0.15)
+            rj = nviolJ(:device, Int[], region)
+            region === nothing && @test rj > 0
+            for levels in ([1], [1, 2])
+                @test nviolJ(:stream, levels, region) == rj
+            end
+        end
         for dth in (1.02, 1.3)
             ref = nviol(:device, Int[], dth)
             dth == 1.02 && @test ref > 0
