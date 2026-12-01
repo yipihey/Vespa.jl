@@ -71,11 +71,11 @@ function run_mode(mode)
 end
 for md in (mode == "both" ? ["stream", "mem"] : [mode]); run_mode(md); end
 if mode == "both"
-    same = true
+    same = Ref(true)
     h5open(joinpath(out, "ics_mem.h5")) do a; h5open(joinpath(out, "ics_stream.h5")) do b
-        for k in ("dxq", "prel", "level", "qidx", "mean_psi", "level_fc"); eq = read(a[k]) == read(b[k]); same &= eq; lg("  dataset ", k, ": ", eq ? "IDENTICAL" : "DIFFERENT"); end
-        for k in keys(HDF5.attributes(a)); (k == "dxq_err_max" || true) || continue; eq = read(HDF5.attributes(a)[k]) == read(HDF5.attributes(b)[k]); eq || (same = false; lg("  attribute ", k, " differs")); end
+        for k in ("dxq", "prel", "level", "qidx", "mean_psi", "level_fc"); eq = read(a[k]) == read(b[k]); same[] &= eq; lg("  dataset ", k, ": ", eq ? "IDENTICAL" : "DIFFERENT"); end
+        for k in keys(HDF5.attributes(a)); (k == "dxq_err_max" || true) || continue; eq = read(HDF5.attributes(a)[k]) == read(HDF5.attributes(b)[k]); eq || (same[] = false; lg("  attribute ", k, " differs")); end
     end; end
-    lg("STREAM == MEM (all datasets and attributes): ", same)
+    lg("STREAM == MEM (all datasets and attributes): ", same[])
 end
 lg("===== DONE ", mode)

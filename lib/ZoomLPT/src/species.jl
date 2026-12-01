@@ -212,8 +212,8 @@ end
 end
 "number of stored cells (x components)"
 nstored(A::BlockArr) = sum(b === nothing ? 0 : length(b) for b in A.grid)
-"rms over the stored cells"
-brms(A::BlockArr) = (s = 0.0; n = 0; for b in A.grid; b === nothing && continue; s += sum(abs2, b); n += length(b); end; sqrt(s / max(n, 1)))
+"rms over the stored FINITE cells (padding beyond the array and the Jacobian cells without a full stencil are NaN)"
+brms(A::BlockArr) = (s = 0.0; n = 0; for b in A.grid; b === nothing && continue; for x in b; isfinite(x) && (s += Float64(x)^2; n += 1); end; end; sqrt(s / max(n, 1)))
 "copy of the stored blocks of a dense array `A` (n1 x n2 x n3 [x 3]); `keep[bi,bj,bk]` selects the blocks; edge blocks are zero-padded beyond the array"
 function to_blockarr(A::AbstractArray{T,N}, B::Int, keep::AbstractArray{Bool,3}) where {T,N}
     sz = size(A); nb = cld.(sz[1:3], B); size(keep) == nb || error("to_blockarr: keep $(size(keep)) != $nb")
