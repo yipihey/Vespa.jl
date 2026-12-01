@@ -15,6 +15,16 @@ include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
 prep = ARGS[1]; dn = ARGS[2]; outdir = ARGS[3]; mkpath(outdir)
 logf = open(joinpath(outdir, "species_ics.log"), "a"); lg(args...) = (s = string(args...); println(s); println(logf, s); flush(logf); flush(stdout))
 T0 = time(); lg("== species_ics ", prep, " ", dn)
+# ic-l29 instrumentation: one line per phase (wall, host RSS / high-water mark from /proc/self/status, page-locked StreamFFT pools, device memory in use, GC time, bytes allocated since the last line)
+const _PH = Ref((time(), Base.gc_num().allocd, Base.gc_time_ns()))
+_proc(key) = (for l in eachline("/proc/self/status"); startswith(l, key) && return parse(Int, split(l)[2]) / 1e6; end; NaN)
+_pinned() = sum((sum((sizeof(a) for a in values(e.pool)); init=0) for e in (DD.CONV_ENGINE[], DD.OOC_ENGINE[], DD.ENGINE[]) if e !== nothing); init=0) / 1e9
+function phase(tag)
+    t, al, gc = _PH[]; n = (time(), Base.gc_num().allocd, Base.gc_time_ns())
+    dev = try; (CUDA.total_memory() - CUDA.available_memory()) / 1e9; catch; NaN; end
+    lg(@sprintf("[phase] %-38s +%7.1f s (t %7.1f) rss %6.1f hwm %6.1f GB pinned %6.1f dev %5.1f GB gc +%5.1f s alloc +%7.1f GB", tag, n[1] - t, n[1] - T0, _proc("VmRSS:"), _proc("VmHWM:"), _pinned(), dev, (n[3] - gc) / 1e9, (n[2] - al) / 1e9))
+    _PH[] = n
+end
 cfg = TOML.parsefile(joinpath(prep, "run.toml")); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier=Int.(read(h["tier"])), r_out=read(h["r_out"]), d=read(h["d"])); end
 Lbox = 16384.0; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h; a0 = cfg["a_start"]
@@ -42,7 +52,7 @@ end
 sh = ZL.music_domain_shift(joinpath(prep, "music_inside", "music.conf_log.txt"))
 t0 = time(); r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=(get(ENV, "SPEC_CONV_T", h5open(h -> haskey(h, "tiermask"), cfg["tiers"], "r") ? "64" : "32") == "64" ? Float64 : Float32), wait=false, shift=sh, noise=panphasia_noise(dn), tabs)
 M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); lg(@sprintf("music_conv: %d species hierarchies in %.1f s; %s", length(M), time() - t0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", ")))
-GC.gc(true)
+phase("music_conv (6 species hierarchies)"); GC.gc(true); phase("gc after conv")
 # ---- validation 1: delta_m of the new hierarchy vs the P16 MUSIC run (same noise, same tf_inside) ----------------------------------------------------------
 oldic = joinpath(prep, "music_inside", "ic.hdf5")
 if isfile(oldic) && get(ENV, "SPEC_NOVAL", "0") != "1"
@@ -123,14 +133,14 @@ function run_chain(m, name)
     for (il, lev) in enumerate(m.levels)
         l = lev.level; dx = Lbox / 2.0^l
         ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=Lbox, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=1, first=il == 1)
-        res = prov(ld); Vs[l] = Float64.(res[3])
+        phase("$name L$l delta copy"); res = prov(ld); Vs[l] = Float64.(res[3]); phase("$name L$l DeepDisp provider")
         if l >= lamr0
             st = Int64.(ZL.music_true_start(m, l)); ax = [_axis_rel(origin, a, q_ref[a], l, dx, st[a] .+ (0:lev.n[a]-1)) for a in 1:3]
             hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3)
-            psi = Array{Float32,4}(res[1][rg..., :]); dlt = Array{Float32,3}(lev.fields[:delta][rg...])
+            psi = Array{Float32,4}(res[1][rg..., :]); dlt = Array{Float32,3}(lev.fields[:delta][rg...]); phase("$name L$l dense crop $(size(dlt))")
             if SPARSE && maskm !== nothing && l > maskm.lvl          # ic-l29: block-sparse crop (cubes of SPARSE_B cells overlapping the tier region, its baryon-shifted copy and the pad)
                 keep = get!(() -> level_block_mask(l, st, rg, size(dlt)), BMASK, l)
-                psi = ZL.Species.to_blockarr(psi, SPARSE_B, keep); dlt = ZL.Species.to_blockarr(dlt, SPARSE_B, keep)
+                psi = ZL.Species.to_blockarr(psi, SPARSE_B, keep); dlt = ZL.Species.to_blockarr(dlt, SPARSE_B, keep); phase("$name L$l sparse blocks ($(ZL.Species.nstored(dlt)) cells)")
             end
             crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=dlt, V=Vs[l])
         end
@@ -144,7 +154,7 @@ function run_chain(m, name)
             for a in 1:3; c.psi[:, :, :, a] .+= Float32(c.V[a] - Vf[a]); end
         end
     end
-    DD._ka_release!(w); GC.gc(true)
+    DD._ka_release!(w); GC.gc(true); phase("$name chain end (KAWork released)")
     return (; crops, Vfin=Vf)
 end
 function lookup(ch, level, q)          # psi (3 x N, Float64, finest-level frame) at the cells of the particles (cell centres rel target `q`)
@@ -162,7 +172,8 @@ end
 chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = Dict{Symbol,Vector{Float64}}()
 Vw = ic.V ./ sum(ic.V)
 for s in (:dm, :dc, :db, :Gm, :Gc, :Gb)
-    chains[s] = run_chain(M[s], string(s)); part[s] = lookup(chains[s], ic.level, ic.q)
+    length(chains) >= parse(Int, get(ENV, "SPEC_STOP_AFTER", "6")) && (phase("STOP (SPEC_STOP_AFTER chains done: profiling run)"); exit(0))
+    chains[s] = run_chain(M[s], string(s)); part[s] = lookup(chains[s], ic.level, ic.q); phase("$s particle lookup")
     mean_abs[s] = chains[s].Vfin .+ [sum(Vw .* part[s][a, :]) for a in 1:3]
     lg(@sprintf("  %s: <psi> over the %d particles (absolute, finest frame) = (%.6e, %.6e, %.6e) ; rms local psi' = %.4e", s, length(Vw), mean_abs[s]..., sqrt(mean(abs2, part[s] .- mean(part[s]; dims=2)))))
 end
@@ -196,7 +207,7 @@ lg(@sprintf("CDM change: rms(x_new - x_old) = %.4e (rms displacement %.4e) ; rms
 # ---- gas level crops: delta and velocities (km/s, relative to the CDM frame / the matter frame) ---------------------------------------------------------------
 levels = Dict{Int,Any}(); rms_(x) = x isa ZL.Species.BlockArr ? ZL.Species.brms(x) : sqrt(mean(abs2, x))
 for l in lamr0:lmax
-    cc = chains[:dc].crops[l]
+    cc = chains[:dc].crops[l]; phase("derived L$l start")
     sparse_ = cc.psi isa ZL.Species.BlockArr
     bshift(s, ref, k) = ZL.Species.bmap(b -> (v = similar(b); for a in 1:3; v[:, :, :, a] = Float32.(k .* (Float64.(b[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a]))); end; v), chains[s].crops[l].psi)
     vel(s, ref) = sparse_ ? bshift(s, ref, cf) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
@@ -208,10 +219,10 @@ for l in lamr0:lmax
                  rc=rho(:dc), rb=rho(:db), rm=rho(:dm),                             # (the linear deltas are not stored: -div psi = delta_L to first order)
                  sc=disp(:dc, :dc), sb=disp(:db, :dc), sm=disp(:dm, :dm),            # displacements [h^-1 Mpc] relative to the CDM mean (db includes d_b) / the matter mean
                  vc=vel(:Gc, :Gc), vb=vel(:Gb, :Gc), vm=vel(:Gm, :Gm))              # velocities [km/s]: v_c, v_b rel. to the CDM mean; v_m rel. to the matter mean (control)
-    lg(@sprintf("  level %d crop %s: rms(1/J-1) c %.4e b %.4e m %.4e ; rms(delta_L) c %.4e b %.4e m %.4e", l, string(size(cc.delta)), rms_(levels[l].rc), rms_(levels[l].rb), rms_(levels[l].rm),
+    phase("derived L$l (rc rb rm sc sb sm vc vb vm)"); lg(@sprintf("  level %d crop %s: rms(1/J-1) c %.4e b %.4e m %.4e ; rms(delta_L) c %.4e b %.4e m %.4e", l, string(size(cc.delta)), rms_(levels[l].rc), rms_(levels[l].rb), rms_(levels[l].rm),
                 rms_(cc.delta), rms_(chains[:db].crops[l].delta), rms_(chains[:dm].crops[l].delta)))
 end
 sp = (; a0, cf, vbc, db_shift, vcm, kx, kp, kx_lin, kp_lin, fb=lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc), levels, xrel_new, prel_new, q_ref, RT, lamr0, lmax, npart=size(ic.q, 2),
       validation=valrows, provenance="species_ics.jl, A_s kernels, ONE PANPHASIA noise, $(now())")
-serialize(joinpath(outdir, "species.jls"), sp)
+phase("levels assembled"); serialize(joinpath(outdir, "species.jls"), sp); phase("serialize")
 lg(@sprintf("wrote %s (levels %s: %s cells); total %.1f s", joinpath(outdir, "species.jls"), string(collect(lamr0:lmax)), join([levels[l].sc isa ZL.Species.BlockArr ? "$(prod(levels[l].n)) (sparse $(ZL.Species.nstored(levels[l].rc)))" : string(prod(levels[l].n)) for l in lamr0:lmax], "/"), time() - T0))
