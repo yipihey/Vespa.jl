@@ -51,7 +51,7 @@ function panphasia_noise(dn)
 end
 sh = ZL.music_domain_shift(joinpath(prep, "music_inside", "music.conf_log.txt"))
 t0 = time(); r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=(get(ENV, "SPEC_CONV_T", h5open(h -> haskey(h, "tiermask"), cfg["tiers"], "r") ? "64" : "32") == "64" ? Float64 : Float32), wait=false, shift=sh, noise=panphasia_noise(dn), tabs)
-M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); lg(@sprintf("music_conv: %d species hierarchies in %.1f s; %s", length(M), time() - t0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", ")))
+M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); rtimes = r.times; r = nothing; lg(@sprintf("music_conv: %d species hierarchies in %.1f s; %s", length(M), time() - t0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(rtimes); by=first)], ", ")))
 phase("music_conv (6 species hierarchies)"); GC.gc(true); phase("gc after conv")
 # ---- validation 1: delta_m of the new hierarchy vs the P16 MUSIC run (same noise, same tf_inside) ----------------------------------------------------------
 oldic = joinpath(prep, "music_inside", "ic.hdf5")
@@ -121,29 +121,50 @@ function level_block_mask(l, st, rg, n)
         g = ntuple(a -> R.lo[a] + I[a] - 1 + off[a] + d[a] - lo[a] + 1, 3); U[g...] = true
     end
     first_cell = ntuple(a -> Int(mod(st[a] + first(rg[a]) - 1, 2^l)), 3)
-    return ZL.Species.block_mask_from_region(U, lo, first_cell, n, SPARSE_B, ratio, 48 + 4 * ratio)
+    return ZL.Species.block_mask_from_region(U, lo, first_cell, n, SPARSE_B, ratio, 48 + SPARSE_B ÷ 2)       # 48 cells (blocks, ghosts, regrid margin) + half a block
 end
 function crop_rg(axa, l, a, hw)
     lo_, hi_ = level_range(l, a, hw); ii = findall(x -> lo_ <= x <= hi_, axa); isempty(ii) && error("empty crop"); return first(ii):last(ii)
 end
+# ic-l29 memory/time fixes: (1) the particle lookup happens INSIDE the chain on the level's full psi array (no crops for particles, threaded), (2) crops (sparse on mask levels) are
+# kept only for the species the gas run reads (SPEC_STORE = "b": db, Gb [+ the CDM-frame references come from the particle means]; "bm": + dm, Gm; "all": all six),
+# (3) each level's delta of the species' hierarchy is freed as soon as its chain level is done.
+const STORE = Set(Symbol.(get(ENV, "SPEC_STORE", "b") == "all" ? SP.SPECIES : get(ENV, "SPEC_STORE", "b") == "bm" ? (:db, :Gb, :dm, :Gm) : (:db, :Gb)))
+const PIDS = Dict(l => findall(==(l), ic.level) for l in unique(ic.level))
 function run_chain(m, name)
+    store = Symbol(name) in STORE
     lays = music_layouts(m); w = DD.KAWork(CUDABackend(), Float32)
     prov = DD.deepdisp_provider_ka(lays; order=1, filter=nothing, backend=CUDABackend(), T=Float32, work=w)
-    crops = Dict{Int,Any}(); Vs = Dict{Int,Vector{Float64}}(); t0 = time()
+    crops = Dict{Int,Any}(); Vs = Dict{Int,Vector{Float64}}(); plev = Dict{Int,Matrix{Float64}}(); t0 = time()
     for (il, lev) in enumerate(m.levels)
         l = lev.level; dx = Lbox / 2.0^l
         ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=Lbox, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=1, first=il == 1)
-        phase("$name L$l delta copy"); res = prov(ld); Vs[l] = Float64.(res[3]); phase("$name L$l DeepDisp provider")
+        phase("$name L$l delta copy"); res = prov(ld); ld = nothing; Vs[l] = Float64.(res[3]); phase("$name L$l DeepDisp provider")
         if l >= lamr0
             st = Int64.(ZL.music_true_start(m, l)); ax = [_axis_rel(origin, a, q_ref[a], l, dx, st[a] .+ (0:lev.n[a]-1)) for a in 1:3]
-            hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3)
-            psi = Array{Float32,4}(res[1][rg..., :]); dlt = Array{Float32,3}(lev.fields[:delta][rg...]); phase("$name L$l dense crop $(size(dlt))")
-            if SPARSE && maskm !== nothing && l > maskm.lvl          # ic-l29: block-sparse crop (cubes of SPARSE_B cells overlapping the tier region, its baryon-shifted copy and the pad)
-                keep = get!(() -> level_block_mask(l, st, rg, size(dlt)), BMASK, l)
-                psi = ZL.Species.to_blockarr(psi, SPARSE_B, keep); dlt = ZL.Species.to_blockarr(dlt, SPARSE_B, keep); phase("$name L$l sparse blocks ($(ZL.Species.nstored(dlt)) cells)")
+            ids = get(PIDS, l, Int[])
+            if !isempty(ids)                                  # raw psi (finest-frame shift added after the chain) at the cells of this level's particles, threaded
+                out = zeros(3, length(ids)); psi_full = res[1]
+                Threads.@threads for k in eachindex(ids)
+                    p = ids[k]; ii = ntuple(a -> round(Int, (ic.q[a, p] - ax[a][1]) / dx) + 1, 3)
+                    (all(1 .<= ii) && ii[1] <= size(psi_full, 1) && ii[2] <= size(psi_full, 2) && ii[3] <= size(psi_full, 3)) || error("particle outside the patch of level $l")
+                    for a in 1:3; out[a, k] = psi_full[ii..., a]; end
+                end
+                plev[l] = out
             end
-            crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=dlt, V=Vs[l])
+            if store
+                hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3)
+                if SPARSE && maskm !== nothing && l > maskm.lvl          # block-sparse crop straight from the full arrays (no dense crop copy)
+                    keep = get!(() -> level_block_mask(l, st, rg, (length(rg[1]), length(rg[2]), length(rg[3]))), BMASK, l)
+                    psi = ZL.Species.to_blockarr(view(res[1], rg..., :), SPARSE_B, keep); dlt = ZL.Species.to_blockarr(view(lev.fields[:delta], rg...), SPARSE_B, keep)
+                    phase("$name L$l sparse blocks ($(ZL.Species.nstored(dlt)) cells)")
+                else
+                    psi = Array{Float32,4}(res[1][rg..., :]); dlt = Array{Float32,3}(lev.fields[:delta][rg...]); phase("$name L$l dense crop $(size(dlt))")
+                end
+                crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=dlt, V=Vs[l])
+            end
         end
+        res = nothing; delete!(lev.fields, :delta)            # this species' delta of this level is not needed again
         GC.gc(false); lg(@sprintf("  chain %s level %d done (%.0f s)", name, l, time() - t0))
     end
     Vf = Vs[m.levelmax]
@@ -154,26 +175,16 @@ function run_chain(m, name)
             for a in 1:3; c.psi[:, :, :, a] .+= Float32(c.V[a] - Vf[a]); end
         end
     end
+    pl = zeros(3, size(ic.q, 2))                                                                     # (particle psi in the finest-level frame, as the crops' lookup gave)
+    for (l, o) in plev; ids = PIDS[l]; for k in eachindex(ids), a in 1:3; pl[a, ids[k]] = o[a, k] + Float32(Vs[l][a] - Vf[a]); end; end
     DD._ka_release!(w); GC.gc(true); phase("$name chain end (KAWork released)")
-    return (; crops, Vfin=Vf)
-end
-function lookup(ch, level, q)          # psi (3 x N, Float64, finest-level frame) at the cells of the particles (cell centres rel target `q`)
-    N = size(q, 2); out = zeros(3, N)
-    for l in unique(level)
-        c = ch.crops[l]; ids = findall(==(l), level)
-        for p in ids
-            ii = ntuple(a -> round(Int, (q[a, p] - c.first[a]) / c.dx) + 1, 3)
-            (all(1 .<= ii) && ii[1] <= size(c.psi, 1) && ii[2] <= size(c.psi, 2) && ii[3] <= size(c.psi, 3)) || error("particle outside the crop of level $l")
-            for a in 1:3; out[a, p] = c.psi[ii..., a]; end
-        end
-    end
-    return out
+    return (; crops, Vfin=Vf, part=pl)
 end
 chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = Dict{Symbol,Vector{Float64}}()
 Vw = ic.V ./ sum(ic.V)
 for s in (:dm, :dc, :db, :Gm, :Gc, :Gb)
     length(chains) >= parse(Int, get(ENV, "SPEC_STOP_AFTER", "6")) && (phase("STOP (SPEC_STOP_AFTER chains done: profiling run)"); exit(0))
-    chains[s] = run_chain(M[s], string(s)); part[s] = lookup(chains[s], ic.level, ic.q); phase("$s particle lookup")
+    chains[s] = run_chain(M[s], string(s)); part[s] = chains[s].part; M[s] = nothing; GC.gc(false); phase("$s chain + lookup done")
     mean_abs[s] = chains[s].Vfin .+ [sum(Vw .* part[s][a, :]) for a in 1:3]
     lg(@sprintf("  %s: <psi> over the %d particles (absolute, finest frame) = (%.6e, %.6e, %.6e) ; rms local psi' = %.4e", s, length(Vw), mean_abs[s]..., sqrt(mean(abs2, part[s] .- mean(part[s]; dims=2)))))
 end
@@ -206,23 +217,27 @@ lg(@sprintf("CDM change: rms(x_new - x_old) = %.4e (rms displacement %.4e) ; rms
             sqrt(mean(abs2, xrel_new .- ic.xrel)), sqrt(mean(abs2, dx_old)), sqrt(mean(abs2, prel_new .- ic.prel)) / sqrt(mean(abs2, ic.prel))))
 # ---- gas level crops: delta and velocities (km/s, relative to the CDM frame / the matter frame) ---------------------------------------------------------------
 levels = Dict{Int,Any}(); rms_(x) = x isa ZL.Species.BlockArr ? ZL.Species.brms(x) : sqrt(mean(abs2, x))
+has(s) = haskey(chains[s].crops, lamr0)
+c1 = first(s for s in (:db, :dm, :dc, :Gb, :Gm, :Gc) if has(s))                 # a stored species (for the geometry)
 for l in lamr0:lmax
-    cc = chains[:dc].crops[l]; phase("derived L$l start")
+    cc = chains[c1].crops[l]; phase("derived L$l start")
     sparse_ = cc.psi isa ZL.Species.BlockArr
     bshift(s, ref, k) = ZL.Species.bmap(b -> (v = similar(b); for a in 1:3; v[:, :, :, a] = Float32.(k .* (Float64.(b[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a]))); end; v), chains[s].crops[l].psi)
-    vel(s, ref) = sparse_ ? bshift(s, ref, cf) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
+    vel(s, ref) = !has(s) ? nothing : sparse_ ? bshift(s, ref, cf) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
                    for a in 1:3; v[:, :, :, a] = Float32.(cf .* (Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a]))); end; v)
-    disp(s, ref) = sparse_ ? bshift(s, ref, 1.0) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
+    disp(s, ref) = !has(s) ? nothing : sparse_ ? bshift(s, ref, 1.0) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
                     for a in 1:3; v[:, :, :, a] = Float32.(Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a])); end; v)
-    rho(s) = sparse_ ? ZL.Species.inv_jacobian_delta_blocks(chains[s].crops[l].psi, cc.dx) : ZL.Species.inv_jacobian_delta(chains[s].crops[l].psi, cc.dx)           # Zel'dovich Eulerian delta = 1/J - 1 on the Lagrangian lattice
+    rho(s) = !has(s) ? nothing : sparse_ ? ZL.Species.inv_jacobian_delta_blocks(chains[s].crops[l].psi, cc.dx) : ZL.Species.inv_jacobian_delta(chains[s].crops[l].psi, cc.dx)      # Zel'dovich Eulerian delta = 1/J - 1 on the Lagrangian lattice
+    # the gas run reads the baryon triple (rb, sb, vb) or, with GAS_FOLLOW, the matter triple; the CDM triple is stored only with SPEC_STORE=all (`nothing` otherwise)
     levels[l] = (; l_amr=l - lamr0, level=l, dx=cc.dx, first=cc.first, n=size(cc.delta),
                  rc=rho(:dc), rb=rho(:db), rm=rho(:dm),                             # (the linear deltas are not stored: -div psi = delta_L to first order)
                  sc=disp(:dc, :dc), sb=disp(:db, :dc), sm=disp(:dm, :dm),            # displacements [h^-1 Mpc] relative to the CDM mean (db includes d_b) / the matter mean
                  vc=vel(:Gc, :Gc), vb=vel(:Gb, :Gc), vm=vel(:Gm, :Gm))              # velocities [km/s]: v_c, v_b rel. to the CDM mean; v_m rel. to the matter mean (control)
-    phase("derived L$l (rc rb rm sc sb sm vc vb vm)"); lg(@sprintf("  level %d crop %s: rms(1/J-1) c %.4e b %.4e m %.4e ; rms(delta_L) c %.4e b %.4e m %.4e", l, string(size(cc.delta)), rms_(levels[l].rc), rms_(levels[l].rb), rms_(levels[l].rm),
-                rms_(cc.delta), rms_(chains[:db].crops[l].delta), rms_(chains[:dm].crops[l].delta)))
+    phase("derived L$l (stored species only)")
+    lg(@sprintf("  level %d crop %s: %s", l, string(size(cc.delta)), join(["rms(1/J-1) $(k) $(@sprintf("%.4e", rms_(getfield(levels[l], k))))" for k in (:rc, :rb, :rm) if getfield(levels[l], k) !== nothing], " ; ") * " ; rms(delta_L) " *
+                join(["$(s) $(@sprintf("%.4e", rms_(chains[s].crops[l].delta)))" for s in (:dc, :db, :dm) if has(s)], " ")))
 end
 sp = (; a0, cf, vbc, db_shift, vcm, kx, kp, kx_lin, kp_lin, fb=lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc), levels, xrel_new, prel_new, q_ref, RT, lamr0, lmax, npart=size(ic.q, 2),
       validation=valrows, provenance="species_ics.jl, A_s kernels, ONE PANPHASIA noise, $(now())")
 phase("levels assembled"); serialize(joinpath(outdir, "species.jls"), sp); phase("serialize")
-lg(@sprintf("wrote %s (levels %s: %s cells); total %.1f s", joinpath(outdir, "species.jls"), string(collect(lamr0:lmax)), join([levels[l].sc isa ZL.Species.BlockArr ? "$(prod(levels[l].n)) (sparse $(ZL.Species.nstored(levels[l].rc)))" : string(prod(levels[l].n)) for l in lamr0:lmax], "/"), time() - T0))
+lg(@sprintf("wrote %s (levels %s: %s cells); total %.1f s", joinpath(outdir, "species.jls"), string(collect(lamr0:lmax)), join([levels[l].rb isa ZL.Species.BlockArr ? "$(prod(levels[l].n)) (sparse $(ZL.Species.nstored(levels[l].rb)))" : string(prod(levels[l].n)) for l in lamr0:lmax], "/"), time() - T0))
