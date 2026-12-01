@@ -160,7 +160,7 @@ if ICMODE == "species"
         xr = ((X .- cb0[1]) .* L, (Y .- cb0[2]) .* L, (Z .- cb0[3]) .* L)
         # Lagrangian -> Eulerian (Zel'dovich) mapping of the species crops: x = q + s(q), delta_E = 1/J - 1, v attached to q.  GAS_VBC < 1 removes (1 - GAS_VBC) of the baryon-CDM offset d_b.
         xq = FOLLOW ? xr : ntuple(a -> xr[a] .+ (1 - sVBC) * SPEC.db_shift[a], 3)
-        D, V1, V2, V3 = ZL.Species.sample_levels_lag(SPEC.levels, SPEC.lamr0, min(l, lstat), xq; skey = FOLLOW ? :sm : :sb, dkey = FOLLOW ? :rm : :rb, vkey = FOLLOW ? :vm : :vb); V = [V1, V2, V3]
+        D, V1, V2, V3 = ZL.Species.sample_levels_lag(SPEC.levels, SPEC.lamr0, min(l, lstat), xq; skey = FOLLOW ? :sm : :sb, dkey = FOLLOW ? :rm : :rb, vkey = FOLLOW ? :vm : :vb, q0 = FOLLOW ? (0.0, 0.0, 0.0) : Tuple(Float64.(SPEC.db_shift))); V = [V1, V2, V3]
         ok = isfinite.(D) .& (sqrt.((X .- 0.5) .^ 2 .+ (Y .- 0.5) .^ 2 .+ (Z .- 0.5) .^ 2) .< rin_)
         vbcu = FOLLOW ? (0.0, 0.0, 0.0) : ntuple(a -> (1 - sVBC) * SPEC.vbc[a], 3)          # GAS_VBC scales the uniform stream (the fluctuating part is physics)
         return (fb .* (1 .+ boost .* ifelse.(ok, D, 0.0)), [vfac .* boost .* ifelse.(ok, V[a], 0.0) .- vfac .* vbcu[a] .* (FOLLOW ? 0 : 1) .* ok for a in 1:3]..., ok)

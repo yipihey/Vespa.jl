@@ -35,8 +35,11 @@ lg("particles ", size(ic.q, 2), " levels ", extrema(ic.level), " R_T ", RT, " ti
 bg, lt = load_lin13()
 # ic-l29: levels >= 26 reach k beyond the species table (ln k <= 9.33): span the table of the run's own tf1.bin (the prep's matter kernel) and extend beyond CLASS' kmax with its shape
 tf1 = ZL.DeepDisp.read_tf_table(joinpath(dn, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
-tabs = [SP.kernel_table(lt, s, a0; u1=max(SP.KERNEL_U1, tfu1), ref=tf1) for s in SP.SPECIES]; idx = Dict(s => i for (i, s) in enumerate(SP.SPECIES))
-lg(@sprintf("kernels: %d species, a0 = %.6f", length(tabs), a0))
+# ic-l29: dm = f_c dc + f_b db and Gm = f_c Gc + f_b Gb exactly (CLASS delta_m, theta_m are the density-weighted means), and the Poisson solve is linear: only dc, db, Gc, Gb are convolved and solved;
+# dm / Gm are formed from them (particle values, frame vectors, and the crops when requested)
+RUN = (:dc, :db, :Gc, :Gb); fbar = lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc)
+TABS = Dict(s => SP.kernel_table(lt, s, a0; u1=max(SP.KERNEL_U1, tfu1), ref=tf1) for s in RUN); tabs = [TABS[s] for s in RUN]; idx = Dict(s => i for (i, s) in enumerate(RUN))
+lg(@sprintf("kernels: %d independent species %s (dm, Gm by linearity), a0 = %.6f", length(RUN), string(RUN), a0))
 # ---- device convolution of one PANPHASIA noise with all of them -------------------------------------------------------------------------------------------
 function panphasia_noise(dn)
     meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "30"))
@@ -49,44 +52,23 @@ function panphasia_noise(dn)
         lg(@sprintf("  Panphasia L%02d %d^3 (%s, %d spectra)", l, g.n[1], st, ns)); return R
     end
 end
+# ic-l29: the species are convolved one at a time (host memory = ONE species hierarchy, not six); the PANPHASIA noise of every level is generated once and cached on NVMe as Float32
+# (the prep uses Float32 spectra, P17_PAN_TS = 32) so that the later passes read it (SPEC_NOISE_CACHE = dir, default <outdir>/noise)
+function cached_noise(dn, cdir)
+    gen = panphasia_noise(dn); mkpath(cdir)
+    return function (l, np)
+        f = joinpath(cdir, @sprintf("noise_L%02d.f32", l)); sz = (np[1], np[2], np[3])
+        if isfile(f) && filesize(f) == 4 * prod(sz)
+            return open(io -> read!(io, Array{Float32}(undef, sz...)), f)
+        end
+        R = gen(l, np); A = R isa Array ? Float32.(R) : Float32.(Array(R)); open(io -> write(io, A), f, "w"); lg(@sprintf("  noise L%02d cached (%.1f GB)", l, sizeof(A) / 1e9))
+        return R
+    end
+end
 sh = ZL.music_domain_shift(joinpath(prep, "music_inside", "music.conf_log.txt"))
-t0 = time(); r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=(get(ENV, "SPEC_CONV_T", h5open(h -> haskey(h, "tiermask"), cfg["tiers"], "r") ? "64" : "32") == "64" ? Float64 : Float32), wait=false, shift=sh, noise=panphasia_noise(dn), tabs)
-M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); rtimes = r.times; r = nothing; lg(@sprintf("music_conv: %d species hierarchies in %.1f s; %s", length(M), time() - t0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(rtimes); by=first)], ", ")))
-phase("music_conv (6 species hierarchies)"); GC.gc(true); phase("gc after conv")
-# ---- validation 1: delta_m of the new hierarchy vs the P16 MUSIC run (same noise, same tf_inside) ----------------------------------------------------------
-oldic = joinpath(prep, "music_inside", "ic.hdf5")
-if isfile(oldic) && get(ENV, "SPEC_NOVAL", "0") != "1"
-    mo = ZL.read_music_generic(oldic; boxlength=Lbox, shift=sh, fields=(:delta,))
-    for l in (21, 23, 25)
-        a = ZL.music_level(M[:dm], l).fields[:delta]; b = ZL.music_level(mo, l).fields[:delta]
-        sl = sum(a .* b) / sum(b .* b)
-        lg(@sprintf("  delta_m vs P16 MUSIC, level %d: slope %.6f (Din = %.6f), max|new - old| / rms(old) = %.3e, after the slope %.3e (n %s)", l, sl, ZL.lcdm_growth_ratio(200.0; Om=0.3099), maximum(abs.(a .- b)) / sqrt(mean(abs2, b)), maximum(abs.(a .- sl .* b)) / sqrt(mean(abs2, b)), string(size(a))))
-    end
-    mo = nothing
-end
-# ---- validation 2: species ratios per level vs CLASS (at z = 200) ------------------------------------------------------------------------------------------
-valrows = NamedTuple[]
-for lev in M[:dc].levels
-    l = lev.level; n = lev.n; c = min.(n, 192); i0 = (n .- c) .÷ 2
-    rg = ntuple(a -> i0[a]+1:i0[a]+c[a], 3); dx = Lbox / 2.0^l
-    dcF = ZL.music_level(M[:dc], l).fields[:delta][rg...]; dbF = ZL.music_level(M[:db], l).fields[:delta][rg...]; GcF = ZL.music_level(M[:Gc], l).fields[:delta][rg...]; GbF = ZL.music_level(M[:Gb], l).fields[:delta][rg...]
-    rd = SP.ratio_spectrum(dcF, dbF; dx, nbins=10, kmin_cells=6, kmax_frac=0.5, expect=k -> SP.class_ratio(lt, :db, :dc, k, a0))
-    rg_ = SP.ratio_spectrum(GcF, GbF; dx, nbins=10, kmin_cells=6, kmax_frac=0.5, expect=k -> SP.class_ratio(lt, :Gb, :Gc, k, a0))
-    for j in eachindex(rd.k)
-        isfinite(rd.ratio[j]) || continue
-        push!(valrows, (; l, k=rd.k[j], rd=rd.ratio[j], cd=rd.expected[j], rg=rg_.ratio[j], cg=rg_.expected[j], cd_pt=SP.class_ratio(lt, :db, :dc, rd.k[j], a0), cg_pt=SP.class_ratio(lt, :Gb, :Gc, rd.k[j], a0)))
-    end
-end
-open(joinpath(outdir, "ratio_validation.csv"), "w") do io
-    println(io, "level,k_h_per_Mpc,db_dc_measured,db_dc_CLASS_weighted,db_dc_CLASS_at_k,Gb_Gc_measured,Gb_Gc_CLASS_weighted,Gb_Gc_CLASS_at_k")
-    for v in valrows; @printf(io, "%d,%.5e,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", v.l, v.k, v.rd, v.cd, v.cd_pt, v.rg, v.cg, v.cg_pt); end
-end
-for l in sort(unique(v.l for v in valrows))
-    vv = filter(v -> v.l == l, valrows)
-    lg(@sprintf("  ratios level %2d: %2d k-bins %.2e..%.2e h/Mpc: max |meas/CLASS(|dc|^2-weighted) - 1|: db/dc %.2e, Gb/Gc (= theta_b/theta_c) %.2e", l, length(vv), minimum(v.k for v in vv), maximum(v.k for v in vv),
-                maximum(abs(v.rd / v.cd - 1) for v in vv), maximum(abs(v.rg / v.cg - 1) for v in vv)))
-end
-get(ENV, "SPECIES_ONLY_VALIDATE", "0") == "1" && (lg("validation only"); exit(0))
+CT = (get(ENV, "SPEC_CONV_T", h5open(h -> haskey(h, "tiermask"), cfg["tiers"], "r") ? "64" : "32") == "64" ? Float64 : Float32)
+NOISE = cached_noise(dn, get(ENV, "SPEC_NOISE_CACHE", joinpath(outdir, "noise")))
+valc = Dict{Symbol,Dict{Int,Array{Float32,3}}}()          # central 192^3 crops of every species' delta per level (for the CLASS ratio validation), 28 MB each
 # ---- nested DeepDisp of every species field, crops on levels lamr0 .. lmax and lookups at the particles ----------------------------------------------------------
 tiers_d = tier_h5.d; rout = tier_h5.r_out
 # ic-l29: mask-shaped finest tiers (ics_tiers.h5 carries /tiermask): the crop of a mask level is the bounding box of the tier's outer region R_j (CDM) united with the same box
@@ -97,12 +79,12 @@ db_est = if maskm === nothing; zeros(3); else
     f = get(ENV, "SPEC_DB_FROM", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/mask/db_est_L24n1.jls"); isfile(f) ? Float64.(deserialize(f).db_shift) : error("SPEC_DB_FROM=$f missing")
 end
 maskm === nothing || lg("mask tiers: K = ", ZL.ntiers(maskm), " lvl ", maskm.lvl, " ; d_b estimate (from the L24 species) = ", db_est)
-function level_range(l, a, hw)          # (lo, hi) of the crop on axis a, relative to q_ref
+function level_range(l, a, hw)          # (lo, hi) of the crop window on axis a, relative to q_ref (the stored blocks follow the mask inside it)
     if maskm !== nothing && l > maskm.lvl
         R = maskm.regions[lmax-l+1]; blo, bhi = ZL.region_bbox(R); dm = Lbox / 2.0^maskm.lvl; dxl = Lbox / 2.0^l
-        lo = blo[a] * dm - q_ref[a]; hi = (bhi[a] + 1) * dm - q_ref[a]
-        pad = 48dxl + 2dm * 0 + (l == lamr0 ? 4 * dxl : 0.0)
-        return (min(lo, lo - db_est[a]) - pad - 2dm, max(hi, hi - db_est[a]) + pad + 2dm)      # db_est: baryon pattern shifted by -d_b, +2 coarse cells for the estimate
+        lo = blo[a] * dm - q_ref[a] - db_est[a]; hi = (bhi[a] + 1) * dm - q_ref[a] - db_est[a]      # the baryon pattern is read at q = x - d_b: the mask image shifted by -d_b only (sample_levels_lag starts there)
+        pad = 32dxl + 2dm
+        return (lo - pad, hi + pad)
     end
     return (-hw, hw)
 end
@@ -110,18 +92,18 @@ function level_halfwidth(l)           # crop half-width [h^-1 Mpc] of MUSIC leve
     dxl = Lbox / 2.0^l; it = findfirst(d -> abs(d / dxl - 1) < 1e-6, tiers_d)
     ro = it === nothing ? RT : min(RT, rout[it]); return min(RT, ro) + 48dxl + (l == lamr0 ? 4 * dxl : 0.0) + 0.12          # + 0.12 h^-1 Mpc: the baryon pattern is sampled at q = x - d_b (d_b ~ 0.056 at this target)
 end
-const SPARSE = get(ENV, "SPEC_SPARSE", "1") == "1"; const SPARSE_B = parse(Int, get(ENV, "SPEC_SPARSE_B", "32")); const BMASK = Dict{Int,Any}()
+const SPARSE = get(ENV, "SPEC_SPARSE", "1") == "1"; const BMASK = Dict{Int,Any}()
+blockB(l) = clamp(2^(l - maskm.lvl), 8, 16)          # block edge: one coarse cell at L28 (exact union of the region cells), 8 cells on the coarser mask levels
 "block mask of the level-l crop: blocks overlapping R_j united with R_j shifted by -d_b (rounded to coarse cells, +1 cell), dilated by 48 fine cells + the pad of the estimate"
 function level_block_mask(l, st, rg, n)
-    R = maskm.regions[lmax-l+1]; dm = Lbox / 2.0^maskm.lvl; ratio = 2^(l - maskm.lvl); sh = ntuple(a -> round(Int, -db_est[a] / dm), 3)
-    lo = ntuple(a -> min(R.lo[a], R.lo[a] + sh[a]) - 1, 3); hi = ntuple(a -> max(R.lo[a] + size(R.inside, a) - 1, R.lo[a] + sh[a] + size(R.inside, a) - 1) + 1, 3)
+    R = maskm.regions[lmax-l+1]; dm = Lbox / 2.0^maskm.lvl; ratio = 2^(l - maskm.lvl); sh = ntuple(a -> round(Int, -db_est[a] / dm), 3); Bl = blockB(l)
+    lo = ntuple(a -> R.lo[a] + sh[a] - 2, 3); hi = ntuple(a -> R.lo[a] + size(R.inside, a) - 1 + sh[a] + 2, 3)
     U = falses((hi .- lo .+ 1)...)
-    for I in findall(R.inside), (o, off) in ((1, (0, 0, 0)), (2, sh)), d in CartesianIndices((-1:1, -1:1, -1:1))
-        (o == 1 && d != CartesianIndex(0, 0, 0)) && continue
-        g = ntuple(a -> R.lo[a] + I[a] - 1 + off[a] + d[a] - lo[a] + 1, 3); U[g...] = true
+    for I in findall(R.inside), d in CartesianIndices((-1:1, -1:1, -1:1))                  # the shifted region dilated by one coarse cell (the d_b estimate)
+        g = ntuple(a -> R.lo[a] + I[a] - 1 + sh[a] + d[a] - lo[a] + 1, 3); U[g...] = true
     end
     first_cell = ntuple(a -> Int(mod(st[a] + first(rg[a]) - 1, 2^l)), 3)
-    return ZL.Species.block_mask_from_region(U, lo, first_cell, n, SPARSE_B, ratio, 48 + SPARSE_B ÷ 2)       # 48 cells (blocks, ghosts, regrid margin) + half a block
+    return ZL.Species.block_mask_from_region(U, lo, first_cell, n, Bl, ratio, 32)           # + 32 cells: the 4-point stencil, the tile and one buffer block of the static refinement
 end
 function crop_rg(axa, l, a, hw)
     lo_, hi_ = level_range(l, a, hw); ii = findall(x -> lo_ <= x <= hi_, axa); isempty(ii) && error("empty crop"); return first(ii):last(ii)
@@ -129,7 +111,8 @@ end
 # ic-l29 memory/time fixes: (1) the particle lookup happens INSIDE the chain on the level's full psi array (no crops for particles, threaded), (2) crops (sparse on mask levels) are
 # kept only for the species the gas run reads (SPEC_STORE = "b": db, Gb [+ the CDM-frame references come from the particle means]; "bm": + dm, Gm; "all": all six),
 # (3) each level's delta of the species' hierarchy is freed as soon as its chain level is done.
-const STORE = Set(Symbol.(get(ENV, "SPEC_STORE", "b") == "all" ? SP.SPECIES : get(ENV, "SPEC_STORE", "b") == "bm" ? (:db, :Gb, :dm, :Gm) : (:db, :Gb)))
+get(ENV, "SPEC_STORE", "b") == "b" || error("SPEC_STORE: only \"b\" (db, Gb) is supported by the one-species-at-a-time pipeline")
+const STORE = Set((:db, :Gb))
 const PIDS = Dict(l => findall(==(l), ic.level) for l in unique(ic.level))
 function run_chain(m, name)
     store = Symbol(name) in STORE
@@ -156,7 +139,7 @@ function run_chain(m, name)
                 hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3)
                 if SPARSE && maskm !== nothing && l > maskm.lvl          # block-sparse crop straight from the full arrays (no dense crop copy)
                     keep = get!(() -> level_block_mask(l, st, rg, (length(rg[1]), length(rg[2]), length(rg[3]))), BMASK, l)
-                    psi = ZL.Species.to_blockarr(view(res[1], rg..., :), SPARSE_B, keep); dlt = ZL.Species.to_blockarr(view(lev.fields[:delta], rg...), SPARSE_B, keep)
+                    psi = ZL.Species.to_blockarr(view(res[1], rg..., :), blockB(l), keep); dlt = ZL.Species.to_blockarr(view(lev.fields[:delta], rg...), blockB(l), keep)
                     phase("$name L$l sparse blocks ($(ZL.Species.nstored(dlt)) cells)")
                 else
                     psi = Array{Float32,4}(res[1][rg..., :]); dlt = Array{Float32,3}(lev.fields[:delta][rg...]); phase("$name L$l dense crop $(size(dlt))")
@@ -182,11 +165,41 @@ function run_chain(m, name)
 end
 chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = Dict{Symbol,Vector{Float64}}()
 Vw = ic.V ./ sum(ic.V)
-for s in (:dm, :dc, :db, :Gm, :Gc, :Gb)
-    length(chains) >= parse(Int, get(ENV, "SPEC_STOP_AFTER", "6")) && (phase("STOP (SPEC_STOP_AFTER chains done: profiling run)"); exit(0))
-    chains[s] = run_chain(M[s], string(s)); part[s] = chains[s].part; delete!(M, s); GC.gc(false); phase("$s chain + lookup done")
+for s in RUN
+    length(chains) >= parse(Int, get(ENV, "SPEC_STOP_AFTER", "4")) && (phase("STOP (SPEC_STOP_AFTER chains done: profiling run)"); exit(0))
+    r_ = ZL.music_conv_fields(dn; backend=CUDABackend(), T=CT, wait=false, shift=sh, noise=NOISE, tabs=[TABS[s]]); m_ = r_.fields[1]; rt_ = r_.times; r_ = nothing
+    phase("conv $s (one species hierarchy; $(join([@sprintf("%s %.0f", k, v) for (k, v) in sort(collect(rt_); by=first) if v > 5], ", ")))")
+    valc[s] = Dict{Int,Array{Float32,3}}()
+    for lev in m_.levels; n = lev.n; c = min.(n, 192); i0 = (n .- c) .÷ 2; valc[s][lev.level] = Float32.(lev.fields[:delta][ntuple(a -> i0[a]+1:i0[a]+c[a], 3)...]); end
+    chains[s] = run_chain(m_, string(s)); m_ = nothing; part[s] = chains[s].part; GC.gc(false); phase("$s chain + lookup done")
     mean_abs[s] = chains[s].Vfin .+ [sum(Vw .* part[s][a, :]) for a in 1:3]
     lg(@sprintf("  %s: <psi> over the %d particles (absolute, finest frame) = (%.6e, %.6e, %.6e) ; rms local psi' = %.4e", s, length(Vw), mean_abs[s]..., sqrt(mean(abs2, part[s] .- mean(part[s]; dims=2)))))
+end
+# dm, Gm by linearity (f_c x + f_b y): particle values, frame vectors, means
+for (sm_, sc_, sb_) in ((:dm, :dc, :db), (:Gm, :Gc, :Gb))
+    part[sm_] = (1 - fbar) .* part[sc_] .+ fbar .* part[sb_]; mean_abs[sm_] = (1 - fbar) .* mean_abs[sc_] .+ fbar .* mean_abs[sb_]
+    chains[sm_] = (; crops=Dict{Int,Any}(), Vfin=(1 - fbar) .* chains[sc_].Vfin .+ fbar .* chains[sb_].Vfin, part=part[sm_])
+end
+# ---- validation: species ratios per level vs CLASS (at z = 200), from the stored central crops -------------------------------------------------------------------
+valrows = NamedTuple[]
+for l in sort(collect(keys(valc[:dc])))
+    c = size(valc[:dc][l]); dx = Lbox / 2.0^l
+    dcF = valc[:dc][l]; dbF = valc[:db][l]; GcF = valc[:Gc][l]; GbF = valc[:Gb][l]
+    rd = SP.ratio_spectrum(dcF, dbF; dx, nbins=10, kmin_cells=6, kmax_frac=0.5, expect=k -> SP.class_ratio(lt, :db, :dc, k, a0))
+    rg_ = SP.ratio_spectrum(GcF, GbF; dx, nbins=10, kmin_cells=6, kmax_frac=0.5, expect=k -> SP.class_ratio(lt, :Gb, :Gc, k, a0))
+    for j in eachindex(rd.k)
+        isfinite(rd.ratio[j]) || continue
+        push!(valrows, (; l, k=rd.k[j], rd=rd.ratio[j], cd=rd.expected[j], rg=rg_.ratio[j], cg=rg_.expected[j], cd_pt=SP.class_ratio(lt, :db, :dc, rd.k[j], a0), cg_pt=SP.class_ratio(lt, :Gb, :Gc, rd.k[j], a0)))
+    end
+end
+open(joinpath(outdir, "ratio_validation.csv"), "w") do io
+    println(io, "level,k_h_per_Mpc,db_dc_measured,db_dc_CLASS_weighted,db_dc_CLASS_at_k,Gb_Gc_measured,Gb_Gc_CLASS_weighted,Gb_Gc_CLASS_at_k")
+    for v in valrows; @printf(io, "%d,%.5e,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", v.l, v.k, v.rd, v.cd, v.cd_pt, v.rg, v.cg, v.cg_pt); end
+end
+for l in sort(unique(v.l for v in valrows))
+    vv = filter(v -> v.l == l, valrows)
+    lg(@sprintf("  ratios level %2d: %2d k-bins %.2e..%.2e h/Mpc: max |meas/CLASS(|dc|^2-weighted) - 1|: db/dc %.2e, Gb/Gc (= theta_b/theta_c) %.2e", l, length(vv), minimum(v.k for v in vv), maximum(v.k for v in vv),
+                maximum(abs(v.rd / v.cd - 1) for v in vv), maximum(abs(v.rg / v.cg - 1) for v in vv)))
 end
 # ---- calibration against the old chains --------------------------------------------------------------------------------------------------------------------
 dpm(s) = part[s] .- reshape([sum(Vw .* part[s][a, :]) for a in 1:3], 3, 1)            # frame-relative (particle-set mean removed)

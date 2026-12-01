@@ -175,11 +175,11 @@ displacement crop `levels[..][skey]`, n^3 x 3), then D = `levels[..][dkey]`(q) (
 element).  Finest level <= `l` whose crop holds q (and x), else the coarser ones; NaN where none.  This removes the O(psi'/R) mismatch of sampling a Lagrangian field at Eulerian
 positions: at a 3 sigma peak the displacement is 0.1-0.2 of the core scale already at z = 200.
 """
-function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey::Symbol=:rb, vkey::Symbol=:vb, niter::Int=4)
+function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey::Symbol=:rb, vkey::Symbol=:vb, niter::Int=4, q0=(0.0, 0.0, 0.0))
     n = length(x[1]); D = fill(NaN, n); V = [fill(NaN, n) for _ in 1:3]
     for lv in l:-1:0
         cr = levels[lamr0+lv]; sl = getproperty(cr, skey)
-        q = [copy(x[a]) for a in 1:3]; ok = trues(n)
+        q = [x[a] .- q0[a] for a in 1:3]; ok = trues(n)             # q0 = the baryon offset d_b: start the fixed point where the block-sparse crops live
         for it in 1:niter
             fx = ntuple(a -> (q[a] .- cr.first[a]) ./ cr.dx .+ 1, 3)
             for a in 1:3
