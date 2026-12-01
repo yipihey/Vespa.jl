@@ -47,3 +47,21 @@ Stream run (`gzs_str`, GAS_STREAM=4,5,6,7,8, chunk 1024, same config): queued be
 ### Stream run 1 (`gzt_str`) — FAIL, two bugs found and fixed
 1. `gzs_str` died at step 294: `diag_fast.jl` (gas_diag) read `lev.D/Ge/sp` of streamed levels directly (empty device pool).  Fixed through `BA.devpool` (+ CPU test); a CPU-backend restart of C5 with GAS_STREAM=4..8 through step 295 (363 s, diagnostics, regrid, cascade) now runs clean.
 2. `gzt_str` ran (683 s wall, 22.3 s/step mean 30 s incl. startup, CUDA pool 25.4 GiB vs 2.5 s/step and 23.5 GiB for device) but the topology diverged: 70824 vs 65088 blocks (L7 9307 vs 7810, L8 4676 vs 2070), 20 regrids with 20 `cascade_stuck` vs 8.  The unstreamed levels L9-L14 agreed with the device within its spread (rho rel L2 7.6e-8 ... 3.2e-5), Eth 5.8550e-4 identical, Ek 0.35881 vs 0.35883/4.  Cause: `_stream_criterion!` ignored the Jeans-region block mask (`set_jeans_region!`, GAS_JCONF = 0.3 in this config; `_flag_k!` got all-ones), so the streamed levels flagged Jeans-unstable cells outside the region and refined more (also in the real regrid, not only the trigger).  Fixed (mask sliced per chunk) + CPU test with a region (`nviolJ`).  Rerun `gzu_str` queued.
+
+### Stream run 2-4: three more bugs found by the GPU gate (all fixed, CPU tests added), then PASS (`gzw_str`)
+* `gzu_str` (after the Jeans-mask fix) still showed a different snapshot and died at step 297 (out-of-bounds kernel).  CPU-backend restarts (`GAS_BACKEND=cpu`, 1 step, ~5 min, DIAGN=1) of device vs stream gave the diagnosis: block counts matched but per-level leaf-cell counts did not.
+* `_cov_mask!` of a level whose CHILD is streamed was stale after regrids (the streamed child keeps no `:res` table that follows the topology): wrong leaf-only masks for chemistry/diagnostics/trigger.  Now keyed by the topology epochs of the level and its child, jobs rebuilt from metadata for a streamed child.
+* `gi0/gfr` (block geometry) of a streamed level go stale after a regrid (cap and slot order change, tables not rebuilt): wrong positions in `leaf_cells_in_box` / snapshots / diagnostics (BoundsError on CPU).  New accessor `BA.block_geometry(lev)` (rebuilds for streamed levels); `run_gas.jl`, `diag_fast.jl`, leaf_select use it.
+**Gate result (`gzw_str` = levels 4-8 streamed, chunk 1024, parent-first + slim, C5 step 294 -> 314), vs `gzr_dev1/2`:**
+| | dev1 | dev2 | stream |
+|---|---|---|---|
+| blocks, per-level blocks (all 19 levels) | 65088 | 65088 | 65088, identical |
+| regrid trigger (checks / regrids / reasons) | 20 / 8 / none 12, first 1, criteria 7 | same | same |
+| Eth | 5.8550e-4 | 5.8551e-4 | 5.8551e-4 |
+| Ek | 0.35883 | 0.35884 | 0.35883 |
+| nH,max [cm^-3] at step 314 | 2081 | 2062 | 2078 |
+| T(rho_max) [K] | 356.8 | 355.8 | 356.6 |
+| leaf fields in the nH=1e3 snapshot, rel L2 vs dev1 (L5 ... L14) | dev2: 6e-9 ... 3.3e-5 (rho) | | 6e-9 ... 3.5e-5 (rho), vx 6e-8 ... 7e-5, T up to 4.5e-5 (dev2: 7e-6 at L13; one cell 5e-3), xH2 up to 1e-3 max |
+| wall for 20 steps / s per step (last print) | 201 s / 2.5 | 201 s / 2.5 | 551 s / 11.1 (mean 23.2 incl. startup + first regrids) |
+| CUDA pool in use at the end | 23.47 GiB | 23.56 GiB | 24.83 GiB |
+Verdict: PASS (global budget and topology identical; leaf fields within ~1-2x the device run-to-run spread, T at L13 ~6x in L2 norm from a few chemistry-sensitive cells).  Streaming is 4.4x slower per step here because 55k of the 65k blocks are in the forced-streamed levels at chunk 1024 with the bandwidth-bound passes; nothing fits-in-device is gained at this size (the CUDA pool number is the allocator high-water mark, not the live set).
