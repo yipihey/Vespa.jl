@@ -71,7 +71,7 @@ end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
-                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier)))   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
+                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
