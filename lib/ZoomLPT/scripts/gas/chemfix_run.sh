@@ -18,5 +18,5 @@ elif [ "$MODE" = C ]; then
 else
   XTRA="GAS_RESTART=$W/deep/n3/chemfix/${GAS_A_TAG:-A2}/${GAS_A_TAG:-A2}/ckpt_z22.jls GAS_RGMODE=adaptive GAS_JEANS=64 GAS_JFLOOR=450 GAS_JCONF=0.3 GAS_JRAD=20 GAS_HF=1 GAS_HFMON=1 GAS_NREF=32 GAS_ZSTOP=10 GAS_NHSTOP=${GAS_NHSTOP:-1e7} GAS_SNAPNH=${GAS_SNAPNH:-1e3,1e4,1e5,3e5,1e6,3e6,1e7} GAS_CKPT_MIN=0 GAS_CKPT_Z= GAS_FINALSNAP=0 GAS_MAXWALL=${GAS_MAXWALL:-9000} BAM_SLIM=1"
 fi
-env $COMMON $XTRA JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB OPENBLAS_NUM_THREADS=2 RUN_TAG=chemfix_$TAG "$@" numactl --cpunodebind=6 --preferred=6 $HOME/.juliaup/bin/julia -t 8 --project=$PROJ $SCR $W/n1prep24 $D $MS $TAG > $D/$TAG.out 2>&1
+env $COMMON $XTRA JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB OPENBLAS_NUM_THREADS=2 RUN_TAG=chemfix_$TAG "$@" numactl --cpunodebind=6 --preferred=6 $HOME/.juliaup/bin/julia -t 8 $CF_JFLAGS --project=$PROJ $SCR $W/n1prep24 $D $MS $TAG > $D/$TAG.out 2>&1
 echo "===== EXIT $? =====" >> $D/$TAG.out
