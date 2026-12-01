@@ -38,7 +38,7 @@ function panphasia_noise(dn)
     end
 end
 sh = ZL.music_domain_shift(joinpath(prep, "music_inside", "music.conf_log.txt"))
-t0 = time(); r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float32, wait=false, shift=sh, noise=panphasia_noise(dn), tabs)
+t0 = time(); r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=(get(ENV, "SPEC_CONV_T", h5open(h -> haskey(h, "tiermask"), cfg["tiers"], "r") ? "64" : "32") == "64" ? Float64 : Float32), wait=false, shift=sh, noise=panphasia_noise(dn), tabs)
 M = Dict(s => r.fields[idx[s]] for s in SP.SPECIES); lg(@sprintf("music_conv: %d species hierarchies in %.1f s; %s", length(M), time() - t0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", ")))
 GC.gc(true)
 # ---- validation 1: delta_m of the new hierarchy vs the P16 MUSIC run (same noise, same tf_inside) ----------------------------------------------------------
