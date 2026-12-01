@@ -211,7 +211,10 @@ if ICMODE == "lpt"
                  (interp1(ctab.k, ctab.tb[izc, :] ./ ctab.tc[izc, :], k_) - 1 for k_ in (20.0, 100.0, 300.0))...))
 end
 RESTART == "" && set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 = fill(sp0[1], N^3), sp2 = fill(sp0[2], N^3), sp3 = USEHD ? fill(sp0[3], N^3) : nothing)
-RESTART == "" && lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+RESTART == "" && lmax > 0 && for k_ in 1:lmax+1
+    BA.tier_regrid!(hz)
+    get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("  initial regrid %d: %.2f GiB used; blocks/level %s", k_, (CUDA.total_memory() - CUDA.available_memory()) / 2^30, join((length(l.live) for l in hier.levels), "/")))
+end
 if species_fs !== nothing && RESTART == ""
     nset = BA.set_species_gas!(hier, species_fs; e = e0, lmax = min(lstat, length(hier.levels) - 1))
     say("species gas set on levels 1..: cells ", join(nset, "/"), " (live blocks ", join((length(l.live) for l in hier.levels), "/"), ")")
