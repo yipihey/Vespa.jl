@@ -168,7 +168,7 @@ E_f = (lay0.tiers[1].r_out + 3.5 * dxf * 2) / USED + dxf
 # ic-l29 anisotropic finest patch (P17_ANISO = 1: per-axis MUSIC extents from the mask; = cube: the same code path with equal extents, bit-identical to the old path (gate); needs P17_MASK, global padding)
 const ANISO = get(ENV, "P17_ANISO", "0"); ANISO == "0" || MASK !== nothing || error("P17_ANISO needs P17_MASK")
 E_ax = ANISO == "0" ? (E_f, E_f, E_f) : ANISO == "cube" ? (E_f, E_f, E_f) : ntuple(a -> (lay0.tiers[1].r_axes[a] + 3.5 * dxf * 2) / USED + dxf, 3)
-pad = 16
+pad = parse(Int, get(ENV, "P17_PADMIN", "16"))      # ic-l29: P17_PADMIN starts the padding search higher (control runs)
 Gaxes(pad) = [ZL.music_patch_extents(; E_f=E_ax[a], lmax, levelmin, padding=pad, L) for a in 1:3]
 Gmin(Ga) = [minimum(Ga[a][i] for a in 1:3) for i in eachindex(Ga[1])]
 okpad(G, lay, Rcov; Ga=nothing) = all(lay.tiers) do t
