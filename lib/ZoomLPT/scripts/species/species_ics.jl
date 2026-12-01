@@ -98,6 +98,19 @@ function level_halfwidth(l)           # crop half-width [h^-1 Mpc] of MUSIC leve
     dxl = Lbox / 2.0^l; it = findfirst(d -> abs(d / dxl - 1) < 1e-6, tiers_d)
     ro = it === nothing ? RT : min(RT, rout[it]); return min(RT, ro) + 48dxl + (l == lamr0 ? 4 * dxl : 0.0) + 0.12          # + 0.12 h^-1 Mpc: the baryon pattern is sampled at q = x - d_b (d_b ~ 0.056 at this target)
 end
+const SPARSE = get(ENV, "SPEC_SPARSE", "1") == "1"; const SPARSE_B = parse(Int, get(ENV, "SPEC_SPARSE_B", "32")); const BMASK = Dict{Int,Any}()
+"block mask of the level-l crop: blocks overlapping R_j united with R_j shifted by -d_b (rounded to coarse cells, +1 cell), dilated by 48 fine cells + the pad of the estimate"
+function level_block_mask(l, st, rg, n)
+    R = maskm.regions[lmax-l+1]; dm = Lbox / 2.0^maskm.lvl; ratio = 2^(l - maskm.lvl); sh = ntuple(a -> round(Int, -db_est[a] / dm), 3)
+    lo = ntuple(a -> min(R.lo[a], R.lo[a] + sh[a]) - 1, 3); hi = ntuple(a -> max(R.lo[a] + size(R.inside, a) - 1, R.lo[a] + sh[a] + size(R.inside, a) - 1) + 1, 3)
+    U = falses((hi .- lo .+ 1)...)
+    for I in findall(R.inside), (o, off) in ((1, (0, 0, 0)), (2, sh)), d in CartesianIndices((-1:1, -1:1, -1:1))
+        (o == 1 && d != CartesianIndex(0, 0, 0)) && continue
+        g = ntuple(a -> R.lo[a] + I[a] - 1 + off[a] + d[a] - lo[a] + 1, 3); U[g...] = true
+    end
+    first_cell = ntuple(a -> Int(mod(st[a] + first(rg[a]) - 1, 2^l)), 3)
+    return ZL.Species.block_mask_from_region(U, lo, first_cell, n, SPARSE_B, ratio, 48 + 4 * ratio)
+end
 function crop_rg(axa, l, a, hw)
     lo_, hi_ = level_range(l, a, hw); ii = findall(x -> lo_ <= x <= hi_, axa); isempty(ii) && error("empty crop"); return first(ii):last(ii)
 end
@@ -112,13 +125,23 @@ function run_chain(m, name)
         if l >= lamr0
             st = Int64.(ZL.music_true_start(m, l)); ax = [_axis_rel(origin, a, q_ref[a], l, dx, st[a] .+ (0:lev.n[a]-1)) for a in 1:3]
             hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3)
-            psi = Array{Float32,4}(res[1][rg..., :])
-            crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=Array{Float32,3}(lev.fields[:delta][rg...]), V=Vs[l])
+            psi = Array{Float32,4}(res[1][rg..., :]); dlt = Array{Float32,3}(lev.fields[:delta][rg...])
+            if SPARSE && maskm !== nothing && l > maskm.lvl          # ic-l29: block-sparse crop (cubes of SPARSE_B cells overlapping the tier region, its baryon-shifted copy and the pad)
+                keep = get!(() -> level_block_mask(l, st, rg, size(dlt)), BMASK, l)
+                psi = ZL.Species.to_blockarr(psi, SPARSE_B, keep); dlt = ZL.Species.to_blockarr(dlt, SPARSE_B, keep)
+            end
+            crops[l] = (; rg, first=ntuple(a -> ax[a][first(rg[a])], 3), dx, psi, delta=dlt, V=Vs[l])
         end
         GC.gc(false); lg(@sprintf("  chain %s level %d done (%.0f s)", name, l, time() - t0))
     end
     Vf = Vs[m.levelmax]
-    for (l, c) in crops; for a in 1:3; c.psi[:, :, :, a] .+= Float32(c.V[a] - Vf[a]); end; end       # frame of the finest level (as tiered_sources)
+    for (l, c) in crops                                                                              # frame of the finest level (as tiered_sources)
+        if c.psi isa ZL.Species.BlockArr
+            sh = Float32.(c.V .- Vf); for b in c.psi.grid; b === nothing && continue; for a in 1:3; view(b, :, :, :, a) .+= sh[a]; end; end
+        else
+            for a in 1:3; c.psi[:, :, :, a] .+= Float32(c.V[a] - Vf[a]); end
+        end
+    end
     DD._ka_release!(w); GC.gc(true)
     return (; crops, Vfin=Vf)
 end
@@ -169,22 +192,24 @@ lg(@sprintf("v_c - v_m (CDM frame vs matter frame) = (%.4f, %.4f, %.4f) km/s (= 
 lg(@sprintf("CDM change: rms(x_new - x_old) = %.4e (rms displacement %.4e) ; rms(p_new - p_old)/rms(p_old) = %.4f",
             sqrt(mean(abs2, xrel_new .- ic.xrel)), sqrt(mean(abs2, dx_old)), sqrt(mean(abs2, prel_new .- ic.prel)) / sqrt(mean(abs2, ic.prel))))
 # ---- gas level crops: delta and velocities (km/s, relative to the CDM frame / the matter frame) ---------------------------------------------------------------
-levels = Dict{Int,Any}()
+levels = Dict{Int,Any}(); rms_(x) = x isa ZL.Species.BlockArr ? ZL.Species.brms(x) : sqrt(mean(abs2, x))
 for l in lamr0:lmax
     cc = chains[:dc].crops[l]
-    vel(s, ref) = (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
+    sparse_ = cc.psi isa ZL.Species.BlockArr
+    bshift(s, ref, k) = ZL.Species.bmap(b -> (v = similar(b); for a in 1:3; v[:, :, :, a] = Float32.(k .* (Float64.(b[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a]))); end; v), chains[s].crops[l].psi)
+    vel(s, ref) = sparse_ ? bshift(s, ref, cf) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
                    for a in 1:3; v[:, :, :, a] = Float32.(cf .* (Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a]))); end; v)
-    disp(s, ref) = (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
+    disp(s, ref) = sparse_ ? bshift(s, ref, 1.0) : (c = chains[s].crops[l]; v = Array{Float32,4}(undef, size(c.psi)...);
                     for a in 1:3; v[:, :, :, a] = Float32.(Float64.(c.psi[:, :, :, a]) .+ (chains[s].Vfin[a] - mean_abs[ref][a])); end; v)
-    rho(s) = ZL.Species.inv_jacobian_delta(chains[s].crops[l].psi, cc.dx)           # Zel'dovich Eulerian delta = 1/J - 1 on the Lagrangian lattice
+    rho(s) = sparse_ ? ZL.Species.inv_jacobian_delta_blocks(chains[s].crops[l].psi, cc.dx) : ZL.Species.inv_jacobian_delta(chains[s].crops[l].psi, cc.dx)           # Zel'dovich Eulerian delta = 1/J - 1 on the Lagrangian lattice
     levels[l] = (; l_amr=l - lamr0, level=l, dx=cc.dx, first=cc.first, n=size(cc.delta),
                  rc=rho(:dc), rb=rho(:db), rm=rho(:dm),                             # (the linear deltas are not stored: -div psi = delta_L to first order)
                  sc=disp(:dc, :dc), sb=disp(:db, :dc), sm=disp(:dm, :dm),            # displacements [h^-1 Mpc] relative to the CDM mean (db includes d_b) / the matter mean
                  vc=vel(:Gc, :Gc), vb=vel(:Gb, :Gc), vm=vel(:Gm, :Gm))              # velocities [km/s]: v_c, v_b rel. to the CDM mean; v_m rel. to the matter mean (control)
-    lg(@sprintf("  level %d crop %s: rms(1/J-1) c %.4e b %.4e m %.4e ; rms(delta_L) c %.4e b %.4e m %.4e", l, string(size(cc.delta)), sqrt(mean(abs2, levels[l].rc)), sqrt(mean(abs2, levels[l].rb)), sqrt(mean(abs2, levels[l].rm)),
-                sqrt(mean(abs2, cc.delta)), sqrt(mean(abs2, chains[:db].crops[l].delta)), sqrt(mean(abs2, chains[:dm].crops[l].delta))))
+    lg(@sprintf("  level %d crop %s: rms(1/J-1) c %.4e b %.4e m %.4e ; rms(delta_L) c %.4e b %.4e m %.4e", l, string(size(cc.delta)), rms_(levels[l].rc), rms_(levels[l].rb), rms_(levels[l].rm),
+                rms_(cc.delta), rms_(chains[:db].crops[l].delta), rms_(chains[:dm].crops[l].delta)))
 end
 sp = (; a0, cf, vbc, db_shift, vcm, kx, kp, kx_lin, kp_lin, fb=lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc), levels, xrel_new, prel_new, q_ref, RT, lamr0, lmax, npart=size(ic.q, 2),
       validation=valrows, provenance="species_ics.jl, A_s kernels, ONE PANPHASIA noise, $(now())")
 serialize(joinpath(outdir, "species.jls"), sp)
-lg(@sprintf("wrote %s (levels %s: %s cells); total %.1f s", joinpath(outdir, "species.jls"), string(collect(lamr0:lmax)), join([prod(levels[l].n) for l in lamr0:lmax], "/"), time() - T0))
+lg(@sprintf("wrote %s (levels %s: %s cells); total %.1f s", joinpath(outdir, "species.jls"), string(collect(lamr0:lmax)), join([levels[l].sc isa ZL.Species.BlockArr ? "$(prod(levels[l].n)) (sparse $(ZL.Species.nstored(levels[l].rc)))" : string(prod(levels[l].n)) for l in lamr0:lmax], "/"), time() - T0))

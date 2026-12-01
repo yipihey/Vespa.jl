@@ -10,7 +10,7 @@
 module Species
 using ..ZoomLPT: lin_T, lin_theta
 using FFTW, Statistics, Printf, LinearAlgebra
-export sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
+export BlockArr, block_mask_from_region, to_blockarr, bmap, brms, inv_jacobian_delta_blocks, sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
 
 const SPECIES = (:dc, :db, :dm, :Gc, :Gb, :Gm)
 const KERNEL_U0 = -8.559330641989835           # ln k range of MUSIC's tf1.bin (Nyquist of the level-25 patches x sqrt 3 is 1.1e4 h/Mpc)
@@ -183,6 +183,90 @@ function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey
         end
     end
     return D, V[1], V[2], V[3]
+end
+
+
+# ---- block-sparse crops (ic-l29): mask levels keep only the cubes of B^3 cells that overlap the mask tier region (+ the baryon-shifted copy, + a pad) ------------------------------------
+"""
+    BlockArr{T,N}
+
+A virtual dense array of size `sz` (N = 3 or 4; the 4th dimension, size 3, is stored whole) of which only the B^3 blocks listed in `grid` exist; elements of missing blocks read as NaN,
+which is exactly the "not covered by this level" convention of `cubic_sample` / `sample_levels(_lag)` (the finer level's NaN falls back to the coarser level).  getindex only, no setindex.
+"""
+struct BlockArr{T,N} <: AbstractArray{T,N}
+    sz::NTuple{N,Int}
+    B::Int
+    grid::Array{Union{Nothing,Array{T,N}},3}
+end
+Base.size(A::BlockArr) = A.sz
+Base.IndexStyle(::Type{<:BlockArr}) = IndexCartesian()
+@inline function Base.getindex(A::BlockArr{T,3}, i::Int, j::Int, k::Int) where {T}
+    B = A.B; b = A.grid[(i - 1) ÷ B + 1, (j - 1) ÷ B + 1, (k - 1) ÷ B + 1]
+    b === nothing && return T(NaN)
+    return @inbounds b[(i - 1) % B + 1, (j - 1) % B + 1, (k - 1) % B + 1]
+end
+@inline function Base.getindex(A::BlockArr{T,4}, i::Int, j::Int, k::Int, c::Int) where {T}
+    B = A.B; b = A.grid[(i - 1) ÷ B + 1, (j - 1) ÷ B + 1, (k - 1) ÷ B + 1]
+    b === nothing && return T(NaN)
+    return @inbounds b[(i - 1) % B + 1, (j - 1) % B + 1, (k - 1) % B + 1, c]
+end
+"number of stored cells (x components)"
+nstored(A::BlockArr) = sum(b === nothing ? 0 : length(b) for b in A.grid)
+"rms over the stored cells"
+brms(A::BlockArr) = (s = 0.0; n = 0; for b in A.grid; b === nothing && continue; s += sum(abs2, b); n += length(b); end; sqrt(s / max(n, 1)))
+"copy of the stored blocks of a dense array `A` (n1 x n2 x n3 [x 3]); `keep[bi,bj,bk]` selects the blocks; edge blocks are zero-padded beyond the array"
+function to_blockarr(A::AbstractArray{T,N}, B::Int, keep::AbstractArray{Bool,3}) where {T,N}
+    sz = size(A); nb = cld.(sz[1:3], B); size(keep) == nb || error("to_blockarr: keep $(size(keep)) != $nb")
+    grid = Array{Union{Nothing,Array{T,N}},3}(nothing, nb...)
+    for bk in 1:nb[3], bj in 1:nb[2], bi in 1:nb[1]
+        keep[bi, bj, bk] || continue
+        r = ntuple(a -> ((a == 1 ? bi : a == 2 ? bj : bk) - 1) * B + 1:min(sz[a], (a == 1 ? bi : a == 2 ? bj : bk) * B), 3)
+        blk = fill(T(NaN), B, B, B, (N == 4 ? (sz[4],) : ())...)
+        N == 4 ? (blk[1:length(r[1]), 1:length(r[2]), 1:length(r[3]), :] .= view(A, r..., :)) : (blk[1:length(r[1]), 1:length(r[2]), 1:length(r[3])] .= view(A, r...))
+        grid[bi, bj, bk] = blk
+    end
+    return BlockArr{T,N}(sz, B, grid)
+end
+"new BlockArr with `f` applied to every stored block (f: block -> block of the same size / eltype)"
+bmap(f, A::BlockArr{T,N}) where {T,N} = BlockArr{T,N}(A.sz, A.B, Array{Union{Nothing,Array{T,N}},3}([b === nothing ? nothing : f(b) for b in A.grid]))
+"""
+    block_mask_from_region(inside, lo, first_cell, n, B, ratio, pad_cells) -> Array{Bool,3}
+
+Blocks (edge B fine cells) of a crop of n cells whose first cell has global fine index `first_cell` that overlap the coarse-cell set `inside` (array with global coarse index of its
+[1,1,1] = `lo`, `ratio` = fine cells per coarse cell), dilated by `pad_cells` fine cells.
+"""
+function block_mask_from_region(inside::AbstractArray{Bool,3}, lo, first_cell, n, B::Int, ratio::Int, pad_cells::Int)
+    nb = cld.(n, B); keep = falses(nb...); pc = cld(pad_cells, ratio)
+    for I in findall(inside)
+        g = ntuple(a -> (lo[a] + I[a] - 1) * ratio, 3)                  # global fine index of the coarse cell's first fine cell
+        lo_b = ntuple(a -> max(1, cld(g[a] - pad_cells - first_cell[a] + 1 + 0, B)) , 3)
+        hi_b = ntuple(a -> min(nb[a], fld(g[a] + ratio - 1 + pad_cells - first_cell[a], B) + 1), 3)
+        all(a -> lo_b[a] <= hi_b[a], 1:3) || continue
+        keep[lo_b[1]:hi_b[1], lo_b[2]:hi_b[2], lo_b[3]:hi_b[3]] .= true
+    end
+    return keep
+end
+"""
+    inv_jacobian_delta_blocks(psi::BlockArr{T,4}, dx) -> BlockArr{Float32,3}
+
+`inv_jacobian_delta` per stored block of the displacement (with a 3-cell halo read through the neighbours; where a neighbour block is missing the halo is NaN and the cell
+near the edge of the stored set is NaN, which the padded block set keeps outside the region of interest).
+"""
+function inv_jacobian_delta_blocks(psi::BlockArr{T,4}, dx::Real) where {T}
+    B = psi.B; h = 3; nb = size(psi.grid); out = Array{Union{Nothing,Array{Float32,3}},3}(nothing, nb...)
+    Threads.@threads for bk in 1:nb[3]
+        for bj in 1:nb[2], bi in 1:nb[1]
+            psi.grid[bi, bj, bk] === nothing && continue
+            buf = Array{Float32,4}(undef, B + 2h, B + 2h, B + 2h, 3)
+            for c in 1:3, k in 1:B+2h, j in 1:B+2h, i in 1:B+2h
+                I = (bi - 1) * B + i - h; J = (bj - 1) * B + j - h; K = (bk - 1) * B + k - h
+                buf[i, j, k, c] = (1 <= I <= psi.sz[1] && 1 <= J <= psi.sz[2] && 1 <= K <= psi.sz[3]) ? Float32(psi[I, J, K, c]) : Float32(NaN)
+            end
+            d = inv_jacobian_delta(buf, dx)
+            out[bi, bj, bk] = Float32.(d[h+1:h+B, h+1:h+B, h+1:h+B])
+        end
+    end
+    return BlockArr{Float32,3}(psi.sz[1:3], B, out)
 end
 
 end # module Species
