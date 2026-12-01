@@ -116,8 +116,9 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     pk_old = ss_old.shared[:pack]::Bool
     hostkeys = Symbol[]
     go || append!(hostkeys, _ST_GAS)
-    (haskids && !go) && append!(hostkeys, _ST_GASO)
-    for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); haskids && push!(hostkeys, _spok(q)); end
+    rk2 = hier.scheme === :rk2                                 # gaszoom-stream G1: O is a host store between the two RK2 passes
+    ((haskids || rk2) && !go) && append!(hostkeys, _ST_GASO)
+    for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); (haskids || rk2) && push!(hostkeys, _spok(q)); end
     push!(hostkeys, :phi, :dm)
     T = eltype(lev.D)
     eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 : startswith(String(k), "sp") ? UInt16 : Float32)

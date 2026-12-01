@@ -6,9 +6,9 @@ const BA = BlockAMR
 using Random
 
 # 3-level W-cycle hierarchy, B = 8: L0 nbase³, L1 a centred cube of side s1 (L1 cells), L2 a centred cube of side s2
-function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, defer = false)
+function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, defer = false, scheme = :ctu)
     hier = AMRHierarchy(; nbase = (nb, nb, nb), B, ng = 2, backend = BE, T, nsp, gamma = 5 / 3, cfl = 0.3, Lcap = 2,
-                        scheme = :ctu)
+                        scheme)
     init_base_level!(hier)
     for (l, side) in ((1, s1), (2, s2))
         plev = hier.levels[l]; Pp = Int(plev.P[1]); half = side ÷ 4
@@ -323,6 +323,36 @@ end
             @test BA.stream_predict(hier; plan = p).K ≈ 2 * pr0.K
         finally
             BA.STREAM_CAL[] = old
+        end
+    end
+end
+
+# gaszoom-stream G1: the RK2 scheme on streamed levels (two chunk passes per substep) ≡ device mode bit for bit
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream RK2: hydro W-cycle (no gravity) ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; grav = false, scheme = :rk2)
+        str, _ = _st_run(BE, :stream; grav = false, scheme = :rk2)
+        @test ref[:nstep] == str[:nstep] == [2, 4, 8]
+        @test all(k -> ref[k] == str[k], keys(ref))
+        str2, _ = _st_run(BE, :stream; grav = false, scheme = :rk2, chunk = 5, K = 3, nres = 0, debug = true)
+        @test all(k -> ref[k] == str2[k], keys(ref))
+        for levels in ([1], [1, 2])
+            strp, _ = _st_run(BE, :stream; grav = false, scheme = :rk2, levels)
+            @test all(k -> ref[k] == strp[k], keys(ref))
+        end
+    end
+    @testset "stream RK2: gas + self-gravity + species/chem, leaf and parent ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; parts = false, scheme = :rk2)
+        str, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, chunk = 5, K = 3, nres = 0)
+        @test all(k -> ref[k] == str[k], keys(ref))
+        strp, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, chunk = 4, K = 2, nres = 0, levels = [1, 2])
+        @test all(k -> ref[k] == strp[k], keys(ref))
+        ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+        withenv("BAM_TCMB_FLOOR" => "0") do
+            refc, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2)
+            strc, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, levels = [1, 2], chunk = 4, nres = 0)
+            @test all(k -> refc[k] == strc[k], keys(refc))
         end
     end
 end

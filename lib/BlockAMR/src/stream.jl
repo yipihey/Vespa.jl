@@ -338,7 +338,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     pstr = _isstreamed(plev)                                   # ADR-0009 S7: a streamed parent → per-chunk parent windows
     pss = pstr ? _stream(plev) : nothing
     (pstr && pss.shared[:pack]::Bool) && error("stream_level!: the streamed parent level $(l-1) stores packed pools (it was configured as a leaf)")
-    hier.scheme === :ctu || error("stream_level!: the CTU scheme is required")
+    hier.scheme in (:ctu, :rk2) || error("stream_level!: the CTU or RK2 scheme is required")
+    rk2 = hier.scheme === :rk2                                  # gaszoom-stream G1: two chunk passes per hydro substep (stage 1 R→O, stage 2 O→R)
     isempty(lev.live) && error("stream_level!: level $l is empty")
     _ensure_all_tables!(hier)
     be = lev.be
@@ -366,8 +367,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     # ── host pools (pinned, first-touched by the run's threads) ──
     hostkeys = Symbol[]
     go || append!(hostkeys, _ST_GAS)
-    (haskids && !go) && append!(hostkeys, _ST_GASO)          # S7: a parent keeps both twins (children read its ghost frames)
-    for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); haskids && push!(hostkeys, _spok(q)); end
+    ((haskids || rk2) && !go) && append!(hostkeys, _ST_GASO)  # S7: a parent keeps both twins (children read its ghost frames); RK2: O carries stage 1 → stage 2
+    for q in 1:nsp; push!(hostkeys, _spk(q), _sprk(q)); (haskids || rk2) && push!(hostkeys, _spok(q)); end
     push!(hostkeys, :phi, :dm)
     pack = _st_pack_rule(hier, l, go, haskids)
     pk(k) = pack && _st_packed(k)
@@ -410,12 +411,12 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     function mkstream()
         d = Dict{Symbol,Any}()
         for k in setkeys
-            if isO(k) && pack                     # O twins: compute-only once the new R is packed → shared
+            if isO(k) && pack && !rk2             # O twins: compute-only once the new R is packed → shared (RK2: O crosses passes)
                 haskey(oshared, k) || (oshared[k] = device_zeros(be, eltp(k), (cmax * stride,)))
                 d[k] = oshared[k]
             else
                 d[k] = device_zeros(be, eltp(k), (cmax * stride,))
-                (pk(k) && !isO(k)) && (d[_pkk(k)] = device_zeros(be, eltp(k), (cmax * B^3,)))
+                (pk(k) && (rk2 || !isO(k))) && (d[_pkk(k)] = device_zeros(be, eltp(k), (cmax * B^3,)))
             end
         end
         return d
@@ -565,6 +566,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     _tpr("chunk levels")
     proxy.levels[l + 1] = lev
+    shared[:rk2] = rk2
     shared[:version] = 0; shared[:pss] = pss; shared[:pwin] = wins; shared[:haskids] = haskids
     if pstr                                                    # window buffers: one set per slot set + one for resident chunks
         nwmax = maximum(w -> w.nw, wins)
@@ -577,6 +579,10 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         for k in _ST_GAS; fb[k] = [device_zeros(be, T, (nxa,))]; end      # 2nd buffer only for gravity-free hydro
     end
     for q in 1:nsp; fb[_spk(q)] = [device_zeros(be, UInt16, (nxa,))]; end
+    if rk2 && !go                                                       # stage-1 output (O) ghosts for the stage-2 pass
+        for k in _ST_GASO; fb[k] = [device_zeros(be, T, (nxa,))]; end
+        for q in 1:nsp; fb[_spok(q)] = [device_zeros(be, UInt16, (nxa,))]; end
+    end
     fb[:phi] = [device_zeros(be, Float32, (nxa,)), device_zeros(be, Float32, (nxa,))]
     fb[:dm] = device_zeros(be, Float32, (nxa,))
     ss = StreamLevel(l, nb, cb, stride, nsp, go, host, hostkeys, setkeys, chunks, sets, shared, fb, nx,
@@ -771,6 +777,23 @@ function _st_import_gas!(ss::StreamLevel, ch::StChunk, cl, lev)
     for k in _st_spkeys(ss)
         _sx_import!(be, _st_arr(cl, k), ss.fb[k][1], ch.ximp, cl.nd, cl.stride)
     end
+    return nothing
+end
+
+# RK2 (gaszoom-stream G1): the stage-1 output O of a chunk, its cross rectangles through the O face buffers
+function _st_export_O!(ss::StreamLevel, ch::StChunk, cl)
+    be = cl.be
+    for k in _ST_GASO; _sx_export!(be, ss.fb[k][1], _st_arr(cl, k), ch.xexp, cl.nd, cl.stride); end
+    for q in 1:ss.nsp; _sx_export!(be, ss.fb[_spok(q)][1], cl.spo[q], ch.xexp, cl.nd, cl.stride); end
+    return nothing
+end
+function _st_import_O!(ss::StreamLevel, ch::StChunk, cl, lev)
+    be = cl.be
+    sc = classes(lev)
+    for (fi, k) in enumerate(_ST_GASO)
+        _sx_import_sc!(be, _st_arr(cl, k), ss.fb[k][1], sc[fi], ch.ximp, cl.nd, cl.stride)
+    end
+    for q in 1:ss.nsp; _sx_import!(be, cl.spo[q], ss.fb[_spok(q)][1], ch.ximp, cl.nd, cl.stride); end
     return nothing
 end
 
@@ -975,7 +998,8 @@ function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply:
 end
 
 # ── stage C: hydro substep (+K2, chem, max signal) ───────────────────────────────────────────────────────────────
-function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0)
+function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2)
+    ss.shared[:rk2]::Bool && return _st_hydro_rk2!(ss, hier, l, λ; k2, chem, cdt, nsub)
     lev = hier.levels[l + 1]; be = lev.be
     ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
     proxy = _st_proxy!(ss, hier)
@@ -1014,6 +1038,68 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
     proxy.levels[l + 1] = lev
     (k2 === nothing && !hk) && _st_fbswap!(ss, gk)
     ss.shared[:gfree_export] = k2 === nothing && hk            # S7: a parent exports after its stage D' (restriction, reflux)
+    ss.smax_ok = true
+    return nothing
+end
+
+# RK2 hydro of a streamed level: TWO passes over the chunks per substep.  Pass 1 (stage 1, R → O, w = 0) reads R with its
+# ghosts (sibling copy / C/F prolongation per chunk, cross-chunk rectangles from the R face buffers), writes O and exports
+# O's cross rectangles; pass 2 (stage 2, O → R, w = ½) needs the ghosts of O, which only exist once every chunk has run
+# stage 1 — so O is stored to the host between the passes.  Each chunk runs the reference kernels (stage_level!,
+# capture_*!) on its own Level: the arithmetic is the resident RK2 arithmetic.
+function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2)
+    lev = hier.levels[l + 1]; be = lev.be
+    ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
+    gamma_eff_active() && _st_unsupported("per-cell gamma_eff")
+    proxy = _st_proxy!(ss, hier)
+    gk = vcat(collect(_ST_GAS), _st_spkeys(ss))
+    ok = vcat(collect(_ST_GASO), [_spok(q) for q in 1:ss.nsp])
+    rk = [_sprk(q) for q in 1:ss.nsp]
+    if k2 === nothing
+        for k in gk
+            length(ss.fb[k]) == 1 && push!(ss.fb[k], similar(ss.fb[k][1]))
+        end
+    end
+    hk = ss.shared[:haskids]::Bool
+    W = Int32(6 + ss.nsp)
+    reg = _tabf(lev, :cfreg)
+    γ = Float32(hier.gamma)
+    wf = 0.5f0 / Float32(nsub)
+    chemargs = chem === nothing ? nothing : Base.structdiff(chem, NamedTuple{(:chemk,)})
+    capf!(cl, ch, buf) = if ch.ncf > 0
+        _sx_regcopy_k!(be)(cl.tabs[:cfreg], reg, ch.cfidx, W, true; ndrange = ch.ncf * Int(W))
+        capture_fine!(proxy, l, buf, wf; λ)
+        _sx_regcopy_k!(be)(reg, cl.tabs[:cfreg], ch.cfidx, W, false; ndrange = ch.ncf * Int(W))
+    end
+    # stage 1
+    # a parent also stores R after stage 1: its filled ghost frames persist (the children's C/F prolongation reads them in
+    # the next substep, as in the resident path where the stage-1 ghost fill is in place)
+    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true) do ch, cl
+        proxy.levels[l + 1] = cl
+        fill_ghosts!(proxy, l; θ = 0.0f0, buf = :R)
+        _st_import_gas!(ss, ch, cl, lev)
+        stage_level!(proxy, l, λ; w = 0.0f0, IN = :R, OUT = :O)
+        capf!(cl, ch, :R)
+        hk && _st_capture_coarse_rk2!(ss, hier, ch, cl, :R, 0.5f0, γ)
+        _st_export_O!(ss, ch, cl)
+    end
+    # stage 2
+    loads = vcat(gk, ok, rk); k2 === nothing || push!(loads, :phi)
+    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true) do ch, cl
+        proxy.levels[l + 1] = cl
+        fill_ghosts!(proxy, l; θ = 0.0f0, buf = :O)
+        _st_import_O!(ss, ch, cl, lev)
+        stage_level!(proxy, l, λ; w = 0.5f0, IN = :O, OUT = :R)
+        capf!(cl, ch, :O)
+        hk && _st_capture_coarse_rk2!(ss, hier, ch, cl, :O, 0.5f0, γ)
+        k2 === nothing || grav_kick_level_pool!(proxy, l, k2)
+        chem === nothing || chem_level!(proxy, l, cdt; chemargs...)
+        _st_maxsig!(ss, ch, cl, γ)
+        (k2 === nothing && !hk) && _st_export_gas!(ss, ch, cl, gk, 2)
+    end
+    proxy.levels[l + 1] = lev
+    (k2 === nothing && !hk) && _st_fbswap!(ss, gk)
+    ss.shared[:gfree_export] = k2 === nothing && hk
     ss.smax_ok = true
     return nothing
 end
@@ -1141,7 +1227,6 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         _toc(lev.be, :grav_solve, l, _t)
         k2 = 0.5 * dt_l
     end
-    hier.scheme === :ctu || _st_unsupported("the RK2 scheme")
     cdt = 0.0; chemk = nothing
     if chem !== nothing
         ck = get(chem, :chemk, 1)
