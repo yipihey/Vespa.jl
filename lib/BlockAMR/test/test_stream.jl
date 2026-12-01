@@ -56,9 +56,10 @@ const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm =
                 nu2 = 2, nub = 20, mgeps = 1e-6)
 
 function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
-                 debug = false, levels = [2], nfix = nothing, pf = false, kw...)
+                 debug = false, levels = [2], nfix = nothing, pf = false, slim = false, kw...)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
+    BA.slim_pools!(slim)
     try
         hier = _st_hier(BE; nsp, kw...)
         rng = Xoshiro(7); NP = 4000
@@ -101,7 +102,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         out[:nstep] = copy(hier.nstep)
         return out, hier
     finally
-        BA.set_memory_mode!(:device); BA.stream_debug!(false); BA.clear_levelstep!()
+        BA.set_memory_mode!(:device); BA.stream_debug!(false); BA.clear_levelstep!(); BA.slim_pools!(false)
     end
 end
 _st_maxdiff(a, b) = maximum(k -> k === :nstep ? 0.0 : Float64(maximum(abs, Float64.(a[k]) .- Float64.(b[k]); init = 0.0)), keys(a))
@@ -482,6 +483,20 @@ for BE in BACKENDS
         ref = go(:device, Int[])
         for levels in ([2], [1, 2])
             str = go(:stream, levels)
+            @test all(k -> ref[k] == str[k], keys(ref))
+        end
+    end
+end
+
+# gaszoom-stream: production class (RK2, parent-first, BAM_SLIM shared O twins): streamed levels leave the shared set alone
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: slim pools + parent-first RK2 ≡ device (private pools) [$BE]" begin
+        ref, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+        refs, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, slim = true)
+        @test all(k -> ref[k] == refs[k], keys(ref))
+        for levels in ([2], [1, 2])
+            str, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, slim = true, levels, chunk = 4, nres = 0)
             @test all(k -> ref[k] == str[k], keys(ref))
         end
     end

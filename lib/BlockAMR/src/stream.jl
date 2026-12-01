@@ -384,7 +384,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     for k in (host_in === nothing ? hostkeys : Symbol[])
         src = _st_arr(lev, k)
         h = _st_host_alloc(be, eltp(k), hlen(k))
-        if length(src) >= n_el
+        slimO = _slim_is(lev) && (k in _ST_GASO || startswith(String(k), "spo"))      # BAM_SLIM: the O twins are the shared scratch (dead data): the host store starts zero
+        if length(src) >= n_el && !slimO
             if pk(k)
                 tmp = device_zeros(be, eltp(k), (n_pk,))
                 _st_pack!(be, tmp, src, nb, B, ng, nd, stride; unpack = false)
@@ -604,16 +605,23 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         end
     end
     # the level's own pools: freed (zero-length), or NaN-poisoned full-size arrays in residency-debug mode
+    # (slim pools: the O twins are shared by every level — leave the shared set, never finalize it)
+    slim = _slim_is(lev)
+    if slim
+        so = get(_SHARED_O, be, nothing)
+        so === nothing || filter!(w -> w.value !== lev, so.levs)
+        delete!(lev.tabs, :slimO)
+    end
     for k in vcat(collect(_ST_GAS), collect(_ST_GASO), [:phi, :rhs, :dm])
         a = k === :dm ? lev.dm : getfield(lev, k)
         length(a) == 0 && continue
         na = ss.poison ? _st_poison!(similar(a)) : similar(a, 0)
         k === :dm ? (lev.dm = na) : setfield!(lev, k, na)
-        ss.poison || finalize(a)
+        (ss.poison || (slim && k in _ST_GASO)) || finalize(a)
     end
     for q in 1:nsp
         for (vec, key) in ((lev.sp, :sp), (lev.spo, :spo), (lev.spr, :spr))
-            a = vec[q]; vec[q] = ss.poison ? _st_poison!(similar(a)) : similar(a, 0); ss.poison || finalize(a)
+            a = vec[q]; vec[q] = ss.poison ? _st_poison!(similar(a)) : similar(a, 0); (ss.poison || (slim && key === :spo)) || finalize(a)
         end
     end
     for k in (:sib, :sibf, :pro, :proint, :pkey, :pslot, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host)
