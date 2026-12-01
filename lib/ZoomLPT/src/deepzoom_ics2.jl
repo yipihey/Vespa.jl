@@ -120,7 +120,7 @@ function _dz2_validate(fill_block!, nb::Int, cap::Int, lat::DZLattice, have_lat:
         @inbounds for i in 1:m                                    # first V of each level (serial, cheap)
             l = Int(buf.lev[i]) + 1; isnan(Vlev[l]) && (Vlev[l] = buf.V[i])
         end
-        Threads.@threads :static for t in 1:nt
+        Threads.@threads for t in 1:nt
             lo = div((t - 1) * m, nt) + 1; hi = div(t * m, nt)
             @inbounds for i in lo:hi
                 l = Int(buf.lev[i]) + 1; cl[t][l] += 1
@@ -197,7 +197,7 @@ function _dz2_write(path::AbstractString, fill_block!, nb::Int, cap::Int; meta, 
             m = fill_block!(buf, b, true)
             m == 0 && continue
             em = zeros(nt); ec = [zeros(256) for _ in 1:nt]; dm = [zeros(256) for _ in 1:nt]; pm = zeros(nt)
-            Threads.@threads :static for t in 1:nt
+            Threads.@threads for t in 1:nt
                 lo = div((t - 1) * m, nt) + 1; hi = div(t * m, nt)
                 @inbounds for i in lo:hi
                     l = Int(buf.lev[i]) + 1
