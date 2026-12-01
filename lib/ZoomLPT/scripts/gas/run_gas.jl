@@ -30,6 +30,9 @@ gmem() = GBE === :cuda ? (CUDA.total_memory() - CUDA.available_memory()) / 2^30 
 get(ENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)      # unified-memory pools (host RAM backs what does not fit on the card)
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+# ic-l29: mask-shaped finest tiers: the outer-rim trim of the tier-following refinement follows the mask regions (ZoomLPT.make_rim_trim); needs the non-lean particle store (BAM_PLEAN=0)
+const MASKM = h5open(h -> haskey(h, "tiermask") ? ZoomLPT.read_tier_mask(h) : nothing, cfg["tiers"], "r")
+MASKM !== nothing && get(ENV, "BAM_PLEAN", "1") != "0" && error("this IC set has mask-shaped tiers: run with BAM_PLEAN=0 (the lean particle store's device trim is spherical)")
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]
 LT = ZL.LawTime(tab.growth); bgc = LT.bg; Ωb = bgc.Ωb; Ωc_ = bgc.Ωc; fc = Ωc_ / (Ωb + Ωc_); fb = 1 - fc
 haskey(ENV, "GAS_FB") && (fb = parse(Float64, ENV["GAS_FB"]); fc = 1 - fb)      # control (c): ~0 gas mass, DM carries the matter (run-B-like)
@@ -73,7 +76,8 @@ get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
                 mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
-BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out)
+BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM)
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 BA.set_lattice_hole!(hz, ic.q)                               # hole removes the f_c lattice + the (full-weight) shell; the gas background is removed below with -f_b W
 # ---- gas: taper weight W(r) (smooth, 1 inside R_T - 3 dx0) and its background ---------------------------------------------------------------------

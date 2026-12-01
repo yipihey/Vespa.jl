@@ -43,6 +43,9 @@ function _h5vec!(h, name, v::AbstractVector)
     close(d); return nothing
 end
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int8.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+# ic-l29: mask-shaped finest tiers: the outer-rim trim of the tier-following refinement follows the mask regions (ZoomLPT.make_rim_trim); needs the non-lean particle store (BAM_PLEAN=0)
+const MASKM = h5open(h -> haskey(h, "tiermask") ? ZoomLPT.read_tier_mask(h) : nothing, cfg["tiers"], "r")
+MASKM !== nothing && get(ENV, "BAM_PLEAN", "1") != "0" && error("this IC set has mask-shaped tiers: run with BAM_PLEAN=0 (the lean particle store's device trim is spherical)")
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]; J = cfg["J"]; dxf = cfg["dx_fine"]
 LT = ZL.LawTime(tab.growth); Ωc = LT.bg.Ωc + LT.bg.Ωb      # all matter clusters
 a0 = cfg["a_start"]; a_end = cfg["a_end"]; a_end_tol = cfg["a_end"] * (1 + 1e-6)
@@ -138,7 +141,8 @@ tsay(tag) = say(@sprintf("  setup %-28s %7.1f s  (host RSS %.1f GB, CUDA used %.
 tsay("HybridZoom")
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0); tsay("set_tiers!")
 if lmax > 0
-    BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+    RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out)
+    BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM)
 end
 tsay("set_tier_refinement!")
 BA.set_lattice_hole!(hz, ic.q); tsay("set_lattice_hole!")

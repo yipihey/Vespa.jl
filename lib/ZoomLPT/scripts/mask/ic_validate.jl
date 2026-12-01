@@ -12,7 +12,8 @@ cells = h5open(h -> Int.(read(h["cells"])), ARGS[3]); lo = vec(minimum(cells; di
 n = Tuple(hi .- lo .+ 1); N = maximum(n); n = (N, N, N); lg("grid ", n, " cells of ", dm * 1e3, " kpc/h; mask cells ", size(cells, 2))
 absx(ic) = ic.x_c0 .+ ic.xrel
 mass_in_cells(ic) = begin
-    X = absx(ic); M = Dict{NTuple{3,Int},Float64}()
+    X = ic.q .+ ic.q_c   # LAGRANGIAN positions (a coarse cell's mass is exactly its volume if the tiers tile it)
+    M = Dict{NTuple{3,Int},Float64}()
     for e in 1:size(X, 2)
         t = (floor(Int, X[1, e] / dm), floor(Int, X[2, e] / dm), floor(Int, X[3, e] / dm)); M[t] = get(M, t, 0.0) + ic.V[e]
     end; M
@@ -34,7 +35,7 @@ mA = mass_in_cells(icA); mB = mass_in_cells(icB); dmax = 0.0; ncell = 0
 for c in eachcol(cells)
     t = (c[1], c[2], c[3]); a = get(mA, t, 0.0); b = get(mB, t, 0.0); global dmax = max(dmax, abs(b / a - 1)); global ncell += 1
 end
-lg(@sprintf("mass in the %d mask cells: max |V_new/V_old - 1| over cells = %.3e  (cells straddled by the Eulerian displacement; per-cell, not exact)", ncell, dmax))
+lg(@sprintf("mass in the %d mask cells: max |V_new/V_old - 1| over cells = %.3e  (Lagrangian cells: exact up to Float64 round-off)", ncell, dmax))
 sA = sum(get(mA, (c[1], c[2], c[3]), 0.0) for c in eachcol(cells)); sB = sum(get(mB, (c[1], c[2], c[3]), 0.0) for c in eachcol(cells))
 lg(@sprintf("total volume in the mask cells: old %.8e new %.8e ratio-1 %.2e", sA, sB, sB / sA - 1))
 tierA = h5open(h -> Int.(read(h["tier"])), cA["tiers"]); tierB = h5open(h -> Int.(read(h["tier"])), cB["tiers"])
