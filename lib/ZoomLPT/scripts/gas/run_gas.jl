@@ -474,6 +474,7 @@ if RESTART != ""
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
 GBE === :cuda && say(@sprintf("MEMTRACE after setup/restore: %.2f GiB in use (CUDA.jl pool %s)", gmem(), isempty(SLEV) ? "device-resident" : "streamed levels " * join(SLEV, ",")))
+get(ENV, "GAS_MEMREP", "0") == "1" && try; io_ = IOBuffer(); BA.memory_report(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("MEMREP ", l_); end; catch e_; say("MEMREP failed: ", e_); end
 refresh_region!()
 bud0 = gas_budget(hier); M0, rows0 = gas_diag(hier, gc, a0)
 RS !== nothing && (bud0 = RS.bud0; M0 = RS.M0; isdefined(@__MODULE__, :dstd0) || (global dstd0 = RS.dstd0))

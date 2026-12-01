@@ -258,6 +258,8 @@ end
 REF && BA.set_gas_pinned!(gs, true)
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
+# pool(hier, lev, k): the device pool of a resident level, the HOST store (hostpool) of a streamed one -- the diagnostics below never upload a whole streamed level
+pool(hier, lev, k::Symbol) = (r = BA.poolref(hier, lev, k); r isa Symbol ? BA.hostpool(hier, lev, k) : r)
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
 # particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
 hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
@@ -307,7 +309,7 @@ cmax_out = Any[0.0, -1, 0.0, 0.0, 0.0]; cm_out = [0.0, 0.0]
 # n1: device prefilter -- live block slots whose (ghost-inclusive) max density exceeds the Jeans floor (a superset of the slots with a dense leaf cell), so the host loop skips the other ~99 % of the blocks
 function dense_slots(lev, Dsc)
     live = Array(lev.live); isempty(live) && return live
-    mx = Array(vec(maximum(reshape(BA.devpool(hier, lev, :D), lev.stride, :); dims = 1))); dsc = Array(Dsc)
+    mx = Array(vec(maximum(reshape(pool(hier, lev, :D), lev.stride, :); dims = 1))); dsc = Array(Dsc)
     return [s for s in live if Float64(mx[Int(s)]) * Float64(dsc[Int(s)]) > JFL * fb]
 end
 # n1: device-side leaf-cell count and mass of one level (interior cells of the live slots not covered by a finer level)
@@ -319,14 +321,15 @@ function leaf_sums(lev, cmd, Dsc, vol)
         BA.to_device(be, v, Bool)
     end
     live = Array(lev.live); isempty(live) && return 0, 0.0
-    Dm = reshape(BA.devpool(hier, lev, :D), lev.stride, :); cmr = reshape(cmd, lev.stride, :)
+    Dm = reshape(pool(hier, lev, :D), lev.stride, :); cmr = reshape(cmd, lev.stride, :)
     leaf = pat .& (cmr .== 0x00)
     ns = Array(vec(sum(leaf; dims = 1, init = 0)))
     # chunked over blocks: the full-pool Float64 temporary (8 B x stride x cap = 0.5-2 GiB on the finest levels) OOMed the J64 / cap-19 runs at the diagnostic steps
     sm = zeros(size(Dm, 2)); CH = 2048
     for c0 in 1:CH:size(Dm, 2)
         c1 = min(c0 + CH - 1, size(Dm, 2))
-        sm[c0:c1] .= Array(vec(sum(ifelse.(view(leaf, :, c0:c1), Float64.(view(Dm, :, c0:c1)), 0.0); dims = 1)))
+        Dc = Dm isa Array && !(leaf isa Array) ? BA.to_device(be, Array(view(Dm, :, c0:c1)), eltype(Dm)) : view(Dm, :, c0:c1)
+        sm[c0:c1] .= Array(vec(sum(ifelse.(view(leaf, :, c0:c1), Float64.(Dc), 0.0); dims = 1)))
     end
     dsc = Array(Dsc)
     nleaf = 0; mass = 0.0
@@ -470,6 +473,7 @@ if RESTART != ""
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
+GBE === :cuda && say(@sprintf("MEMTRACE after setup/restore: %.2f GiB in use (CUDA.jl pool %s)", gmem(), isempty(SLEV) ? "device-resident" : "streamed levels " * join(SLEV, ",")))
 refresh_region!()
 bud0 = gas_budget(hier); M0, rows0 = gas_diag(hier, gc, a0)
 RS !== nothing && (bud0 = RS.bud0; M0 = RS.M0; isdefined(@__MODULE__, :dstd0) || (global dstd0 = RS.dstd0))
@@ -504,8 +508,8 @@ function dense_cells_ref(hier, gc, a)      # leaf cells above the Jeans floor: n
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); isempty(slots) && continue
-        csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = Array(reshape(x, lev.stride, :)[:, csd])
-        cm = gat(BA._cov_mask!(hier, l)); D = gat(BA.devpool(hier, lev, :D)); Ge = gat(BA.devpool(hier, lev, :Ge)); s1 = gat(BA.devpool(hier, lev, :sp1)); Gsc = Array(lev.Gsc)
+        csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = x isa Array && !(csd isa Array) ? reshape(x, lev.stride, :)[:, Array(csd)] : Array(reshape(x, lev.stride, :)[:, csd])
+        cm = gat(BA._cov_mask!(hier, l)); D = gat(pool(hier, lev, :D)); Ge = gat(pool(hier, lev, :Ge)); s1 = gat(pool(hier, lev, :sp1)); Gsc = Array(lev.Gsc)
         B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
         for (n, s) in enumerate(slots)
             ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
@@ -586,7 +590,7 @@ end
 # box test + per-cell arithmetic run on the gathered cells.  The data tuple is self-contained (copies), so Serialization runs on a background task while the run continues.
 const SNAP_TASKS = Task[]
 function snap_flush(); for t in SNAP_TASKS; try; wait(t); catch err; say("SNAPSHOT writer failed: ", sprint(showerror, err)); end; end; empty!(SNAP_TASKS); nothing; end
-function _gather(f, idx_d); length(idx_d) == 0 ? eltype(f)[] : Array(vec(f)[idx_d]); end
+function _gather(f, idx_d); length(idx_d) == 0 ? eltype(f)[] : (f isa Array && !(idx_d isa Array) ? vec(f)[Array(idx_d)] : Array(vec(f)[idx_d])); end
 # per-cell host arithmetic of the snapshot, threaded (cells independent => the same values as the sequential loop; the formulas are the old loop's)
 function _snap_cells_k!(R, Tv, H2, HD, V1, V2, V3, keep, slot, Dv, S1v, S2v, S3v, Gev, s1, s2, s3, Dsc, Gsc, Ssc, fhh, fbb, uv, gc)
     Threads.@threads :static for n in eachindex(keep)
@@ -620,8 +624,8 @@ function write_snapshot(tag)
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         sel = BA.leaf_cells_in_box(hier, l, c0, SNAPR, N); isempty(sel.idx) && continue
         id = BA.to_device(lev.be, Int32.(sel.idx), Int32)
-        Dv = _gather(BA.devpool(hier, lev, :D), id); S1v = _gather(BA.devpool(hier, lev, :S1), id); S2v = _gather(BA.devpool(hier, lev, :S2), id); S3v = _gather(BA.devpool(hier, lev, :S3), id); Gev = _gather(BA.devpool(hier, lev, :Ge), id)
-        s1 = _gather(BA.devpool(hier, lev, :sp1), id); s2 = _gather(BA.devpool(hier, lev, :sp2), id); s3 = NSP >= 3 ? _gather(BA.devpool(hier, lev, :sp3), id) : s2
+        Dv = _gather(pool(hier, lev, :D), id); S1v = _gather(pool(hier, lev, :S1), id); S2v = _gather(pool(hier, lev, :S2), id); S3v = _gather(pool(hier, lev, :S3), id); Gev = _gather(pool(hier, lev, :Ge), id)
+        s1 = _gather(pool(hier, lev, :sp1), id); s2 = _gather(pool(hier, lev, :sp2), id); s3 = NSP >= 3 ? _gather(pool(hier, lev, :sp3), id) : s2
         Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
         keep = Int[]; X = Float64[]; Y = Float64[]; Z = Float64[]
         for q in eachindex(sel.idx)               # exact host box test (cheap, sequential: same order)
