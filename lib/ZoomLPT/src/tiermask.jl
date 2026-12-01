@@ -11,7 +11,7 @@
 #
 # Cell indices are GLOBAL integer lattice indices (mod 2^lvl): exact, independent of the patch centre.
 
-export make_rim_trim, mask_layout, region_extent_about, mask_centre, TierRegion, TierMask, region_has, region_local, dilate_region, erode_region, region_bbox, build_tier_mask, tier_mask_cells, region_axis_index, region_linf, write_tier_mask, read_tier_mask, mask_rin!, tier_of_mask_cell, mask_shell_check, ntiers
+export region_extent_axes, make_rim_trim, mask_layout, region_extent_about, mask_centre, TierRegion, TierMask, region_has, region_local, dilate_region, erode_region, region_bbox, build_tier_mask, tier_mask_cells, region_axis_index, region_linf, write_tier_mask, read_tier_mask, mask_rin!, tier_of_mask_cell, mask_shell_check, ntiers
 """
     TierRegion(lvl, lo, inside)
 
@@ -289,6 +289,11 @@ function region_extent_about(R::TierRegion, boxlength::Real, c)
     lo, hi = region_bbox(R); dm = boxlength / 2.0^R.lvl
     return maximum(max(abs(lo[a] * dm - c[a]), abs((hi[a] + 1) * dm - c[a])) for a in 1:3)
 end
+"per-axis extent (h^-1 Mpc) of the region about the absolute position `c`: max(|lower face - c|, |upper face - c|) on every axis (the L-infinity extent is the maximum of the three)"
+function region_extent_axes(R::TierRegion, boxlength::Real, c)
+    lo, hi = region_bbox(R); dm = boxlength / 2.0^R.lvl
+    return ntuple(a -> max(abs(lo[a] * dm - c[a]), abs((hi[a] + 1) * dm - c[a])), 3)
+end
 "centre (absolute, h^-1 Mpc) of the bounding box of the outermost region"
 function mask_centre(m::TierMask, boxlength::Real)
     lo, hi = region_bbox(m.regions[end]); dm = boxlength / 2.0^m.lvl
@@ -310,19 +315,20 @@ function mask_layout(m::TierMask; R_f::Real, R_T::Real, L::Real, n_tiers_sph::In
     lay = many_level_layout(; R_f, R_T, dx_f=dm, L, levelmin, n_tiers=n_tiers_sph, kw...)
     lay.lmax == m.lvl || error("mask_layout: sphere layout lmax $(lay.lmax) != $(m.lvl)")
     ext = [region_extent_about(R, L, centre) + margin_cells * dm for R in m.regions]
+    axx = [region_extent_axes(R, L, centre) .+ margin_cells * dm for R in m.regions]           # per-axis extents (anisotropic patches)
     # corner distance of the outermost region must stay inside R_f (the sphere tier it is carved out of)
     lo, hi = region_bbox(m.regions[end]); rc = sqrt(sum(max(abs(lo[a] * dm - centre[a]), abs((hi[a] + 1) * dm - centre[a]))^2 for a in 1:3))
     rc < R_f || error("mask_layout: the outermost mask region reaches $(round(rc, sigdigits=4)) from the centre, beyond the sphere tier R_f = $R_f")
     tiers = Any[]
     for j in 0:K-1
         d = dxf * 2.0^j; cells = length(m.regions[j+1]) - (j == 0 ? 0 : length(m.regions[j]))
-        push!(tiers, (; j, level=m.lmax - j, d, mass_ratio=8^j, r_in=j == 0 ? 0.0 : ext[j], r_out=ext[j+1], n_part=cells * (dm / d)^3,
+        push!(tiers, (; j, level=m.lmax - j, d, mass_ratio=8^j, r_in=j == 0 ? 0.0 : ext[j], r_out=ext[j+1], r_axes=axx[j+1], n_part=cells * (dm / d)^3,
                       eps=tier_softening(d), n_cells_music=NaN, G=NaN, used=NaN, mask=true))
     end
     for t in lay.tiers
         j = t.j + K; d = dxf * 2.0^j
         abs(d / t.d - 1) < 1e-12 || error("mask_layout: spacing mismatch")
-        push!(tiers, merge(t, (; j, level=m.lmax - j, mass_ratio=8^j, mask=false)))
+        push!(tiers, merge(t, (; j, level=m.lmax - j, mass_ratio=8^j, mask=false, r_axes=(t.r_out, t.r_out, t.r_out))))
     end
     return merge(lay, (; tiers, J=lay.J + K, lmax=m.lmax, dx_f=dxf, n_total=sum(t -> t.n_part, tiers), K_mask=K, mask_ext=ext, mask_centre=centre,
                        lowest_tier_level=m.lmax - (lay.J + K - 1), growth=lay.growth))
