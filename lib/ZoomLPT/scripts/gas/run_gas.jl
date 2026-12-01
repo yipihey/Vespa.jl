@@ -480,6 +480,7 @@ SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, 
 if !isempty(SLEV)
     BA.SLIM_POOLS[] && error("GAS_STREAM: BAM_SLIM must be 0 (slim pools share the O twins; streamed levels keep their own)")
     BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
+    PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end
 function stream_new_levels!()
     isempty(SLEV) && return nothing
