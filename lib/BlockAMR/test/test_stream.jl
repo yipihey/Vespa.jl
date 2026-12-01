@@ -56,7 +56,7 @@ const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm =
                 nu2 = 2, nub = 20, mgeps = 1e-6)
 
 function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
-                 debug = false, levels = [2], kw...)
+                 debug = false, levels = [2], nfix = nothing, kw...)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -70,6 +70,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         if mode === :stream
             for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K, nresident = nres); end
         end
+        nfix === nothing || BA.set_levelstep!(hier; nfix, parent_first = false)
         sg = grav ? (parts ? _ST_SG : merge(_ST_SG, (use_dm = false,))) : nothing
         for _ in 1:nroot
             if grav && parts
@@ -100,7 +101,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         out[:nstep] = copy(hier.nstep)
         return out, hier
     finally
-        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+        BA.set_memory_mode!(:device); BA.stream_debug!(false); BA.clear_levelstep!()
     end
 end
 _st_maxdiff(a, b) = maximum(k -> k === :nstep ? 0.0 : Float64(maximum(abs, Float64.(a[k]) .- Float64.(b[k]); init = 0.0)), keys(a))
@@ -353,6 +354,34 @@ for BE in BACKENDS
             refc, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2)
             strc, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, levels = [1, 2], chunk = 4, nres = 0)
             @test all(k -> refc[k] == strc[k], keys(refc))
+        end
+    end
+end
+
+# gaszoom-stream G2: ADR-0009 S10 per-level steps (fine-first) on streamed levels ≡ device, both schemes
+for BE in BACKENDS
+    BE === :metal && continue
+    for scheme in (:ctu, :rk2)
+        @testset "stream per-level steps (n = 3, 2) $scheme ≡ device [$BE]" begin
+            ref, _ = _st_run(BE, :device; grav = false, scheme, nfix = [2, 3, 2, 2])
+            @test ref[:nstep] == [2, 6, 12]
+            for levels in ([2], [1], [1, 2])
+                str, _ = _st_run(BE, :stream; grav = false, scheme, nfix = [2, 3, 2, 2], levels)
+                @test ref[:nstep] == str[:nstep]
+                @test all(k -> ref[k] == str[k], keys(ref))
+            end
+            refg, _ = _st_run(BE, :device; parts = false, scheme, nfix = [2, 3, 2, 2])
+            strg, _ = _st_run(BE, :stream; parts = false, scheme, nfix = [2, 3, 2, 2], levels = [1, 2], chunk = 4, nres = 0)
+            @test all(k -> refg[k] == strg[k], keys(refg))
+        end
+    end
+    @testset "stream: parent-first level steps are refused [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            h = _st_hier(BE)
+            @test_throws ErrorException BA.set_levelstep!(h; parent_first = true)
+        finally
+            BA.set_memory_mode!(:device)
         end
     end
 end

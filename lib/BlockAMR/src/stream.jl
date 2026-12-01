@@ -1025,7 +1025,7 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
         ctu_level!(proxy, l, λ)
         if ch.ncf > 0
             _sx_regcopy_k!(be)(cl.tabs[:cfreg], reg, ch.cfidx, W, true; ndrange = ch.ncf * Int(W))
-            capture_fine!(proxy, l, :R, 0.5f0; λ)
+            capture_fine!(proxy, l, :R, 1.0f0 / Float32(nsub); λ)
             _sx_regcopy_k!(be)(reg, cl.tabs[:cfreg], ch.cfidx, W, false; ndrange = ch.ncf * Int(W))
         end
         hk && _st_capture_coarse!(ss, hier, ch, cl, λ, γ)      # S7: the coarse fluxes into the children's register
@@ -1200,7 +1200,9 @@ function _stream_gather!(hier::AMRHierarchy, l::Int, parts, ax, ay, az, done; or
 end
 
 # ── the W-cycle substep of a streamed (leaf) level ───────────────────────────────────────────────────────────────
-function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing)
+function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing,
+                            nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0))
+    (th[1] == 0.0f0 && th[2] == 0.0f0) || _st_unsupported("parent-first (time-interpolated) child steps")
     lev = hier.levels[l + 1]; ss = _stream(lev)
     GROWREGRID[] === nothing || _st_unsupported("per-substep growth (GROWREGRID)")
     ZOOMMOVIE[] === nothing || _st_unsupported("the zoom-movie tap")
@@ -1208,8 +1210,12 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     (haskids && !(ss.shared[:haskids]::Bool)) && _st_unsupported("children born after the level was streamed (re-stream it)")
     φ === nothing || _st_unsupported("the topgrid-φ kick (grav_kick_level!)")
     if haskids                                                # S7: fine first (the frozen parent is read through windows)
-        advance_level_w!(hier, l + 1, λ; φ, chem, selfgrav)
-        advance_level_w!(hier, l + 1, λ; φ, chem, selfgrav)
+        # gaszoom-stream G2: ADR-0009 S10 per-level steps (fine-first): n child substeps of dt_l/n (n = 2 without `set_levelstep!`)
+        nc = _child_nsub(hier, l, λ)
+        λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
+        for _ in 1:nc
+            advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc)
+        end
     end
     dt_l = Float64(λ) * level_dx(hier, l)
     k2 = nothing
@@ -1235,7 +1241,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         end
     end
     _t = _tic(lev.be)
-    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt)
+    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub)
     _toc(lev.be, :hydro, l, _t)
     if haskids                                                # S7: stage D' — restriction + reflux of the children
         _t = _tic(lev.be); _stream_restrict_reflux!(hier, l, λ); _toc(lev.be, :restrict_reflux, l, _t)
