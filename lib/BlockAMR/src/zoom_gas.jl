@@ -1284,16 +1284,18 @@ function _octant_pattern(lev)
     end
 end
 
-"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; `nothing` if the particles are streamed (caller regrids); streamed grid levels are counted chunk by chunk (gaszoom-stream G3)"
+"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; streamed particles and streamed grid levels are handled (gaszoom-stream G3/G5)"
 function _criterion_violations(gs, margin::Real, a::Real; report = nothing)
     hz = gs.hz; hier = gs.hier; pol0 = hz.policy
-    get(_PSTREAM, hz, nothing) === nothing || return nothing
     pol = margin == 0 ? pol0 : _scaled_policy(pol0, margin)
     tref = get(_TIERREF, hz, nothing)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
     jc = pol0.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
     jc > 0 && (kw = merge(kw, (jeans_coef = Float64(jc), jeans_efix = 0.0)))
-    if hz.fine_idx === nothing
+    ps_ = get(_PSTREAM, hz, nothing)
+    if ps_ !== nothing                         # gaszoom-stream: streamed particles — the same driving selection as `_do_regrid!` (a class of the pinned store), flags deposited tile by tile
+        kw = merge(kw, (parts = PSel(ps_, ps_.main, _PS_X, ps_.fine ? :mfine : :mass), mass_code = 0.0))
+    elseif hz.fine_idx === nothing
         kw = merge(kw, (parts = hz.parts, mass_code = hz.mass))
     else
         ix = hz.fine_idx; pt = hz.parts

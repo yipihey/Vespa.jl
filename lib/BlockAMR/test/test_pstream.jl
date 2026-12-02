@@ -276,3 +276,17 @@ for BE in BACKENDS
     end
 end
 end
+
+for BE in BACKENDS
+@testset "regrid-trigger violation count with streamed particles ≡ resident [$BE]" begin
+    BA.set_overlap!(:s1)
+    function nv(streamed)
+        hz = _pst_setup(BE; n = 4000)
+        hz.policy = BlockRefinementPolicy(; dthresh = 1.5, nbuf = 2, every = 2, lmax = 2, dm_criterion = true)
+        streamed && enable_particle_stream!(hz; tile = 900, K = 2)
+        BA._criterion_violations((; hz, hier = hz.hier), 0.0, 0.02)
+    end
+    r = nv(false); s = nv(true)
+    @test r isa Integer && s isa Integer && s == r
+end
+end
