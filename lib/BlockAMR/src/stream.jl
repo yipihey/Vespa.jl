@@ -1542,6 +1542,34 @@ function stream_apply!(hier::AMRHierarchy, plan)
                          plan)
 end
 
+# device bytes held by the streaming machinery of a level, by category (gaszoom-stream memory work)
+function _st_devbytes(x, seen = Base.IdSet{Any}())
+    x in seen && return 0
+    if x isa AbstractArray && !(x isa Array{<:Any,0}) && !(eltype(x) <: AbstractArray) && !(eltype(x) <: Tuple)
+        (x isa Array && !isbitstype(eltype(x))) && return 0
+        push!(seen, x); return length(x) * sizeof(eltype(x))
+    elseif x isa RectJobTable
+        return _st_devbytes(x.jobs, seen) + _st_devbytes(x.cellstart, seen)
+    elseif x isa Tuple || x isa NamedTuple
+        return sum((_st_devbytes(y, seen) for y in x); init = 0)
+    elseif x isa AbstractDict
+        return sum((_st_devbytes(y, seen) for y in values(x)); init = 0)
+    elseif x isa AbstractVector
+        return sum((_st_devbytes(y, seen) for y in x); init = 0)
+    end
+    return 0
+end
+"Device bytes of a streamed level's machinery: (slot sets, face buffers, chunk tables, chunk Level tabs, shared scratch)."
+function stream_device_inventory(lev::Level)
+    ss = _stream(lev); seen = Base.IdSet{Any}()
+    sets = sum((_st_devbytes(set, seen) for set in ss.sets); init = 0)
+    fb = _st_devbytes(ss.fb, seen)
+    ctab = sum((_st_devbytes((ch.nbr, ch.ximp, ch.xexp, ch.xseed, ch.cfidx), seen) for ch in ss.chunks); init = 0)
+    ltab = sum((_st_devbytes(ch.cl.tabs, seen) + _st_devbytes((ch.cl.Dsc, ch.cl.Ssc, ch.cl.Esc, ch.cl.Gsc, ch.cl.live_d), seen) for ch in ss.chunks); init = 0)
+    shared = _st_devbytes(ss.shared, seen) + _st_devbytes(lev.tabs, seen)
+    return (; sets, fb, chunk_tables = ctab, chunk_level = ltab, shared_and_level = shared)
+end
+
 function _stream_report(io, hier::AMRHierarchy)
     GB = 1 / 2^30
     for lev in hier.levels
@@ -1552,6 +1580,9 @@ function _stream_report(io, hier::AMRHierarchy)
         sb = isempty(ss.sets) ? 0 : sum(length(a) * sizeof(eltype(a)) for a in values(ss.sets[1]))
         @printf(io, "  stream L%d: %d blocks in %d chunks of ≤ %d (%d resident), K = %d slot sets × %.2f GiB, host pinned %.2f GiB, face buffers %d cells\n",
                 ss.l, ss.nb, length(ss.chunks), ss.cb, nres, length(ss.sets), sb * GB, hb * GB, ss.nx)
+        inv = stream_device_inventory(lev)
+        @printf(io, "  stream L%d: device GiB  slot sets %.2f  face buffers %.2f  chunk job tables %.2f  chunk Level tabs %.2f  shared+level tabs %.2f\n", ss.l,
+                inv.sets * GB, inv.fb * GB, inv.chunk_tables * GB, inv.chunk_level * GB, inv.shared_and_level * GB)
         @printf(io, "  stream L%d: transferred H2D %.2f GB (%d copies), D2H %.2f GB (%d copies), %d passes\n", ss.l,
                 ss.stats[:h2d] / 1e9, Int(ss.stats[:h2d_n]), ss.stats[:d2h] / 1e9, Int(ss.stats[:d2h_n]), Int(ss.stats[:passes]))
         if ss.plan !== nothing && hasproperty(ss.plan, :rank)
