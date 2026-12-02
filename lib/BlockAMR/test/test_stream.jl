@@ -622,7 +622,7 @@ for BE in BACKENDS
             BA.set_memory_mode!(stream === nothing ? :device : :stream)
             try
                 h = mk(); BA.restore_checkpoint!(h, ck; stream)
-                if stream !== nothing
+                if stream isa AbstractDict
                     for l in keys(stream); @test BA.is_streamed(h, l); @test length(h.levels[l + 1].D) == 0; end
                 end
                 c1 = BA.checkpoint_state(h)
@@ -633,6 +633,12 @@ for BE in BACKENDS
             end
         end
         r1, r2 = cont(nothing)
+        # planner form: a function of the checkpoint's level census (blocks, substeps per root step)
+        let seen = Ref{Any}(nothing)
+            s3, _ = cont((b, n) -> (seen[] = (b, n); Dict(2 => (chunk_blocks = 5,))))
+            @test seen[][1] == [length(l.origins) for l in ck.levels] && length(seen[][2]) == 3 && seen[][2][1] == 1.0
+            @test getfield(s3.levels[3], :D) == getfield(r1.levels[3], :D)
+        end
         # BAM_SLIM: the O twins are shared by the resident levels; the pool-less levels leave the shared set
         empty!(BA._SHARED_O)                      # the shared O set is sized by the first slim level of the process (nsp)
         BA.slim_pools!(true)

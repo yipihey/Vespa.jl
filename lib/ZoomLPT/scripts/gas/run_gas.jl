@@ -491,13 +491,22 @@ RS = nothing
 # gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
 # (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
 # GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
-SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
+# GAS_STREAM=auto:<budget GiB>: the multi-level residency plan (`BA.stream_plan_levels`, evaluated on the restart checkpoint's level census; lowest touches per byte go to the host first)
+GSTR = get(ENV, "GAS_STREAM", ""); AUTOSTREAM = startswith(GSTR, "auto")
+SLEV = (AUTOSTREAM || isempty(GSTR)) ? Int[] : sort(parse.(Int, split(GSTR, ",")))
+AUTOSTREAM && (SLEV = [-1])       # placeholder: replaced by the planner's levels inside the restore
 if !isempty(SLEV)
     BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end
 if RESTART != ""
-    ex = BA.restore_checkpoint!(hier, RESTART; stream = isempty(SLEV) ? nothing :
+    ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
+            bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
+            pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), slim = BA.SLIM_POOLS[])
+            say(@sprintf("STREAM PLAN (budget %.1f GiB, fixed %.1f GiB): stream levels %s, resident after %.1f GiB (fits %s), host ~%.1f GiB", bud_ / 2^30, fx_ / 2^30, string(pl_.levels), pl_.resident_bytes / 2^30, string(pl_.fits), pl_.host_bytes / 2^30))
+            global SLEV = pl_.levels
+            Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = 0) for l in pl_.levels)
+        end) : isempty(SLEV) ? nothing :
         Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex

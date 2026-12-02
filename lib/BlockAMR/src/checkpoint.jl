@@ -128,6 +128,11 @@ end
 straight into pinned host memory — the device never holds them (gaszoom-stream: the restart peak stays within the device budget).  Ascending order, parents first.
 """
 function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
+    if stream isa Function                 # gaszoom-stream: a planner `(blocks, substeps per root step) -> Dict(level => spec)` evaluated on the checkpoint's own level census
+        blocks = [length(ckl.origins) for ckl in ck.levels]
+        nsub = [Float64(ck.nstep[l]) / max(Float64(ck.nstep[1]), 1.0) for l in 1:length(ck.levels)]
+        stream = stream(blocks, nsub)
+    end
     sl = stream === nothing ? Int[] : sort!(filter(l -> 1 <= l < length(ck.levels) && !isempty(ck.levels[l + 1].origins), collect(Int, keys(stream))))
     isempty(sl) || memory_mode() === :stream || error("restore_checkpoint!(; stream): memory mode :stream required")
     _t() = time()
