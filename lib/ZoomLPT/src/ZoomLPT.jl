@@ -55,5 +55,8 @@ include("icplan.jl")
 include("zoom.jl")
 # P10 (ADR-0008): GPU periodic parent PM, in-core or chunked from pinned host memory
 include("pm_stream.jl")
+# FFTW.jl#236: pinned spawn callback (also installed globally by ~/.julia/config/startup.jl)
+include("fftw_safe.jl")
+__init__() = (install_fftw_safe_callback(); nothing)
 
 end # module
