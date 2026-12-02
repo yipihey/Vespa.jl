@@ -96,3 +96,12 @@ Top levers (estimated, on the 330 s): (1) regrid re-stream 69 s -> ~25 s: levels
 * Re-stream keeps the pinned host stores of levels whose own topology did not change (counters in the STREAMREPORT line), carries over the pinned scratch.
 * `gas_kick_fused!`: gravity + uniform gas kick in one pass per streamed level (bit-identical).
 * Queued under the lock: `gzs11_oc` (C5 294->314, shared slot pool, chunk 2048, K 2, 11 GiB = 0.47x resident), `gzps_ps` (C5 with GAS_PSTREAM=1M,3: streamed particles in GasZoom; compare `cmp_part.jl gzr_dev1 gzr_dev2 gzps_ps`).
+
+### Step count and wall time, nH 1e6 -> 1e10 at J256 / J1024 (`gaszoom_stream/jeans_time.jl`, L28g snapshot nH,max 1.1e5 as the template)
+Calibration at J64: 1.0e8 cell updates per root step (hot levels 9+: leaf cells per level x 2^(l-9) substeps per root step, + 4e7 for the static grid) -> 3.6 s/step at 40 Mcell/s vs 4.4 s measured in L28g.  The root step is NOT the free-fall limiter: at nH 1e5-1e6 L28g takes dt = 0.068 t_ff (dlna 1.9e-5) and the density rises only d ln rho = 0.012 per root step (the contraction is quasi-static, e-fold ~ 5.6 t_ff), so nH 1e6 -> 1e10 (ln = 9.2) needs ~770 root steps (t ~ 11 t_ff(1e6) = 3.8e5 yr), independent of J if the same limiter holds.  The finest-level work per root step is invariant along the collapse (cells per front level fixed, dt_fine/dt_root ~ 1/J), so the per-step cost is the snapshot's:
+| J | hot leaf cells | cell updates / root step | s/step @40 Mcell/s | 770 steps |
+|---|---|---|---|---|
+| 64 | 1.8e6 (deepest L19) | 1.4e8 | 3.6 | 0.8 h |
+| 256 | 4.5e7 (L21) | 9.3e9 | 232 | **50 h** |
+| 1024 | 2.9e9 (L23, 8e7 cells at the deepest level) | 2.4e12 | 5.9e4 (16 h) | **~5e7 s = 526 days** |
+J256 is feasible (2 days; 17 GiB resident at the end -> no streaming needed); J1024 is not at 40 Mcell/s (needs ~1 Gcell/s sustained, i.e. hydro+gravity-only kernels without full chemistry on every substep, or J1024 only inside a ~1/10 radius region: cells and updates scale ~r^3).  The cost is dominated by updates (cells x substeps ~ J^4), not by transfers: 260 GB per sweep is ~13 s of PCIe against 16 h of compute.
