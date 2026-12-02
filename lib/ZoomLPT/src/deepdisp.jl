@@ -11,6 +11,7 @@
 # Frame-relative storage psi' = psi - V_l with V_l = psi_l at the cell containing the target (Float64, accumulated).  Lengths Mpc/h, delta at the level's D.
 module DeepDisp
 using HDF5, FFTW, LinearAlgebra, Statistics, Printf
+const Mmap = Base.require(Base.PkgId(Base.UUID("a63ad114-7e13-5084-954f-fe012c677804"), "Mmap"))      # stdlib, loaded without a [deps] entry (the run environments' manifests stay untouched)
 using StreamFFT
 export deepdisp_provider_ka, prolong_provider, use_engine!, with_engine, harmfit_eval, harm_basis, DLevel, DRes, read_deep, solve_deep, solve_periodic, interp_mats, apply3, deepdisp_provider, deep_root, deep_step
 

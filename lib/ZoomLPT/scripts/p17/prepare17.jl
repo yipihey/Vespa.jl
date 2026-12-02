@@ -298,7 +298,8 @@ function music_job(name, tf, s8)
             lg(@sprintf("  noise dump started after %.1f s; device convolution as the levels arrive", time() - tw))
             sh = ZL.music_domain_shift(joinpath(d, "music.conf_log.txt"))
             r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh, noise=(NOISE_GEN == "gpu" && !PAN_FUSED) ? panphasia_noise(dn) : nothing,
-                                     noise_spec=(NOISE_GEN == "gpu" && PAN_FUSED) ? panphasia_spec(dn) : nothing)
+                                     noise_spec=(NOISE_GEN == "gpu" && PAN_FUSED) ? panphasia_spec(dn) : nothing,
+                                     store=(d_ = get(ENV, "DELTA_STORE", ""); isempty(d_) ? nothing : ZL.DeepDisp.ConvStore(d_)))
             NOISE_GEN == "gpu" && lg("  Panphasia: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(PAN_TIMES); by=first)], ", "))
             lg("  music_conv: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", "))
             OUT_CONV[] = r.fields[2]; m = r.fields[1]

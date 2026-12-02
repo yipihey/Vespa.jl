@@ -14,6 +14,38 @@
 # the coarse-mean correction (ascending levels), the top-grid mean subtracted from the top grid, then from every level.
 # Device arithmetic: Float32 FFTs and fields (CUDA), Float64 multipliers/blend weights; CPU backend with Float64 arrays = the parity oracle.
 
+
+# ── ic-l29: the DELTA STORE — disk-backed (mmap) level arrays for the convolution and the restriction pass ─────────────────────────────────────────────
+# `ConvStore(dir)` hands out Float64 3-D arrays backed by files in `dir` (NVMe scratch, MAP_SHARED): the pages are file-backed, so resident memory is the working set of the access
+# pattern (one level + its parent in the restriction pass), not the hierarchy, and a level is final the moment `music_conv_finish` has cut it.  `alloc(store)` is the `alloc`
+# hook of `music_conv` / `music_conv_finish` / `music_conv_fields`; `release!(store, A)` drops the file (the mapping is freed with the array).  The arithmetic is the in-memory
+# code's: the results are BIT-IDENTICAL (test_convstore.jl).
+mutable struct ConvStore
+    dir::String
+    files::IdDict{Any,String}
+    n::Int
+    bytes::Int
+    peak::Int
+end
+function ConvStore(dir::AbstractString)
+    mkpath(dir); ConvStore(String(dir), IdDict{Any,String}(), 0, 0, 0)
+end
+function (st::ConvStore)(kind::Symbol, t::Integer, l::Integer, dims)
+    st.n += 1; path = joinpath(st.dir, string(kind, "_t", t, "_l", l, "_", st.n, ".f64"))
+    A = open(path, "w+") do io; Mmap.mmap(io, Array{Float64,3}, Tuple(dims); shared=true); end
+    st.files[A] = path; st.bytes += 8 * prod(dims); st.peak = max(st.peak, st.bytes)
+    return A
+end
+function release!(st::ConvStore, A)
+    path = pop!(st.files, A, nothing); path === nothing && return nothing
+    st.bytes -= 8 * length(A); rm(path; force=true); return nothing
+end
+cleanup!(st::ConvStore) = (for (_, p) in st.files; rm(p; force=true); end; empty!(st.files); st.bytes = 0; nothing)
+# hook helpers: `alloc === nothing` = the in-memory behaviour
+_dst(alloc, kind, t, l, dims) = alloc === nothing ? Array{Float64,3}(undef, dims...) : alloc(kind, t, l, dims)
+_keep(alloc, t, l, A::AbstractArray{Float64,3}) = alloc === nothing ? A : (B = alloc(:data, t, l, size(A)); copyto!(B, A); B)
+_is_pad(st::ConvStore, A) = startswith(basename(get(st.files, A, "")), "pad_")
+
 "meta.txt of a MUSIC noise dump"
 function noise_meta(dir)
     lines = readlines(joinpath(dir, "meta.txt"))
@@ -209,7 +241,7 @@ The density hierarchies (one per transfer function) from MUSIC's noise dump: `da
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
 `.done` file (MUSIC still running).  `noise = (l, np) -> Array{Float64,3}`: generate each level's noise instead of reading noise_LXX.bin (Panphasia GPU).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing)
+function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing, alloc=nothing)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
     # species set (docs/zoomlpt/reports/gas_smoke.md, species ICs): `tabs` = any number of kernel tables (u0, du, lt, n) (e.g. ZoomLPT.Species.kernel_table), all convolved with the SAME noise
@@ -263,7 +295,7 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
                 _conv_cspec(w, coarse[t], o, jc, KC, eng)
             end
             fin = l == meta.levelmax
-            dests = [(fin && !top) ? Array{Float64,3}(undef, lv.tf_n[3], lv.tf_n[2], lv.tf_n[1]) : Array{Float64,3}(undef, jn...) for _ in 1:nT]
+            dests = [(fin && !top) ? _dst(alloc, :data, t_, l, (lv.tf_n[3], lv.tf_n[2], lv.tf_n[1])) : _dst(alloc, top ? :data : :pad, t_, l, jn) for t_ in 1:nT]
             outs = [StreamFFT.Out(dests[t]; off=(fin && !top) ? (m, m, m) : (0, 0, 0)) for t in 1:nT]
             P1h = jn[1] ÷ 2 + 1
             kmul = (io, y, x, i0, c) -> (tb = tabs[io]; _launch!(_conv_ooc_k!, backend, size(y), y, x, i0, P1h, jn[2], jn[3], kfac, fftnorm, dlt[io], tb.u0, tb.du, tb.n,
@@ -279,9 +311,9 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
                 if fin || top
                     data[t][l] = dests[t]           # (top grid: the whole periodic box; also the next level's coarse grid, read before music_conv_finish)
                 else
-                    data[t][l] = dests[t][m+1:m+lv.tf_n[3], m+1:m+lv.tf_n[2], m+1:m+lv.tf_n[1]]
+                    data[t][l] = alloc === nothing ? dests[t][m+1:m+lv.tf_n[3], m+1:m+lv.tf_n[2], m+1:m+lv.tf_n[1]] : _keep(alloc, t, l, view(dests[t], m+1:m+lv.tf_n[3], m+1:m+lv.tf_n[2], m+1:m+lv.tf_n[1]))
                 end
-                coarse[t] === nothing || _free!(coarse[t]); coarse[t] = fin ? nothing : dests[t]
+                coarse[t] === nothing || (_free!(coarse[t]); alloc isa ConvStore && _is_pad(alloc, coarse[t]) && release!(alloc, coarse[t])); coarse[t] = fin ? nothing : dests[t]
             end
             tadd("device_ooc", t0); times["ooc_levels"] = get(times, "ooc_levels", 0.0) + 1
             continue
@@ -315,11 +347,11 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
             end
             # level data on the TF grid: the interior (margin m) of the padded patch; the top grid is the whole periodic box
             if l == lmin
-                data[t][l] = Array{Float64,3}(Array(y))
+                data[t][l] = _keep(alloc, t, l, Array{Float64,3}(Array(y)))
             else
                 ji = (lv.tf_n[3], lv.tf_n[2], lv.tf_n[1]); yi = KA.allocate(backend, T, ji...)
                 _launch!(_cblock_k!, backend, ji, yi, y, m, m, m)
-                data[t][l] = Array{Float64,3}(Array(yi)); _free!(yi)
+                data[t][l] = _keep(alloc, t, l, Array{Float64,3}(Array(yi))); _free!(yi)
             end
             coarse[t] === nothing || (coarse[t] isa Array || _free!(coarse[t])); coarse[t] = y
         end
@@ -336,7 +368,7 @@ end
 
 MUSIC's coarsen_density(rh_Poisson, f, false, true) + normalize_density on one hierarchy (TF grids, Julia (z, y, x) order) -> the Poisson-grid levels.
 """
-function music_conv_finish(meta, d)
+function music_conv_finish(meta, d; alloc=nothing)
     lmin = meta.levelmin; lmax = meta.levelmax; lev = meta.lev
     g = d                                                                # (consumed: the TF-grid arrays are modified / replaced in place)
     off = Dict(l => lev[l].tf_off for l in lmin:lmax)                  # current relative offsets (MUSIC x, y, z) of level l in its parent
@@ -360,7 +392,7 @@ function music_conv_finish(meta, d)
         dx = p.p_abs .- absf[l]; all(iseven, dx) || error("cut_patch: odd shift")
         nx = p.p_n
         old = g[l]
-        new = Array{Float64,3}(undef, nx[3], nx[2], nx[1])
+        new = _dst(alloc, :cut, 1, l, (nx[3], nx[2], nx[1]))
         part = zeros(nx[1])
         Threads.@threads for i in 1:nx[1]
             acc = 0.0
@@ -370,7 +402,7 @@ function music_conv_finish(meta, d)
             part[i] = acc
         end
         finesum = 0.0; for i in 1:nx[1]; finesum += part[i]; end
-        g[l] = new
+        g[l] = new; alloc isa ConvStore && release!(alloc, old)
         absf[l] = absf[l] .+ dx
         off[l] = off[l] .+ dx .÷ 2
         l < lmax && (off[l+1] = off[l+1] .- dx)

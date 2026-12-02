@@ -689,17 +689,18 @@ IC-fast 2: the density hierarchies of a MUSIC noise dump (`[setup] noise_only = 
 coarsening / patch cut / normalisation on the host), one MusicFields per transfer function (tf1 = the run's transfer_file, tf2 = density_tf2_file), in the
 layout `read_music_generic` returns (Poisson grids, `:delta` only).
 """
-function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0), noise=nothing, noise_spec=nothing, tabs=nothing)
+function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0), noise=nothing, noise_spec=nothing, tabs=nothing, store=nothing)
     t0 = time()
-    r = DeepDisp.music_conv(dir; backend, T, wait, noise, noise_spec, tabs)
+    r = DeepDisp.music_conv(dir; backend, T, wait, noise, noise_spec, tabs, alloc = store)
     t1 = time(); out = MusicFields[]; meta = r.meta
     for t in 1:r.ntf
-        g = DeepDisp.music_conv_finish(meta, r.data[t])          # (consumes r.data[t]; levels are deleted as they are converted)
+        g = DeepDisp.music_conv_finish(meta, r.data[t]; alloc = store)          # (consumes r.data[t]; levels are deleted as they are converted)
         levs = MusicLevel[]
         for l in meta.levelmin:meta.levelmax
             p = meta.lev[l]; n = p.p_n; o = p.p_off
             st = l == meta.levelmin ? (0, 0, 0) : ntuple(a -> 2 * (levs[end].start[a] + o[a]), 3)
-            push!(levs, MusicLevel(l, l == meta.levelmin ? (0, 0, 0) : o, st, n, Dict{Symbol,Array{Float64,3}}(:delta => _crop_permute(g[l], n, 0))))
+            push!(levs, MusicLevel(l, l == meta.levelmin ? (0, 0, 0) : o, st, n, Dict{Symbol,Array{Float64,3}}(:delta => (store === nothing ? _crop_permute(g[l], n, 0) : _crop_permute(g[l], n, 0; out = store(:fld, t, l, n))))))
+            store === nothing || DeepDisp.release!(store, g[l])
             delete!(g, l)
         end
         push!(out, MusicFields(meta.levelmin, meta.levelmax, meta.boxlength, 4, Tuple(shift), levs))
