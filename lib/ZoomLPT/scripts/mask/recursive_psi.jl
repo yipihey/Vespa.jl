@@ -6,7 +6,13 @@ const P = Panphasia; const DD = ZoomLPT.DeepDisp
 dn = ARGS[1]; ddir = ARGS[2]; l0 = parse(Int, ARGS[3]); B = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 64
 Slist = length(ARGS) >= 5 ? parse.(Int, split(ARGS[5], ",")) : [16, 32]; hH = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 32
 FFTW.set_num_threads(8); Random.seed!(2)
-pm = P.music_meta(dn); e = P.Engine(KernelAbstractions.CPU()); L = 16384.0; m = 4; LV = pm.levelmax; mt = DD.noise_meta(dn); tf = DD.read_tf_table(joinpath(dn, "tf1.bin"))
+pm = P.music_meta(dn); e = P.Engine(KernelAbstractions.CPU()); L = 16384.0; m = 4; LV = haskey(ENV, "LVT") ? parse(Int, ENV["LVT"]) : pm.levelmax; mt = DD.noise_meta(dn); tf = DD.read_tf_table(joinpath(dn, "tf1.bin"))
+VEL = get(ENV, "VEL", "0") == "1"
+if VEL
+    include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); const SPm = ZoomLPT.Species; bgl, ltl = load_lin13(); a0 = 0.004975124378109453
+    rcv = k -> SPm.class_ratio(ltl, :Gc, :dc, min(k, 2.6e4), a0); rinfv = rcv(2.6e4); LKS = collect(range(log(1e-3), log(2.6e4); length=3000)); VAL = [rcv(exp(x)) / rinfv for x in LKS]
+end
+Bvf(k) = VEL ? (u = (log(clamp(k, 1e-3, 2.6e4)) - LKS[1]) / (LKS[2] - LKS[1]); i = clamp(floor(Int, u) + 1, 1, length(LKS) - 1); f = u - (i - 1); (1 - f) * VAL[i] + f * VAL[i+1]) : 1.0
 Tk(k) = (u = (log(k) - tf.u0) / tf.du; i = clamp(floor(Int, u), 0, tf.n - 2); f = u - i; exp((1 - f) * tf.lt[i+1] + f * tf.lt[i+2]))
 meyer(k, kmax) = (x = abs(k) / kmax * 2π; x < 2π/3 ? 1.0 : x < 4π/3 ? cos(0.5π * clamp(3x / (2π) - 1, 0.0, 1.0)) : 0.0)
 mode(n) = [i <= n ÷ 2 ? i : i - n for i in 0:n-1]; nrm(x) = sqrt(mean(abs2, x))
@@ -16,7 +22,7 @@ function hp_psi(Rb, dx, km)         # (1-b) T i k/k^2 on a noise box, sharp; 3 a
     n = size(Rb, 1); mm = mode(n); k1 = 2π .* mm ./ (n * dx); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5); X = fft(Rb); outs = [similar(X) for _ in 1:3]
     Threads.@threads for c in 1:n; for b in 1:n, a in 1:n
         kz, ky, kx = k1[a], k1[b], k1[c]; kq = sqrt(kz^2 + ky^2 + kx^2); if kq == 0; for o in outs; o[a, b, c] = 0; end; continue; end
-        w = X[a, b, c] * Tk(kq) * fn * (1 - meyer(kz, km) * meyer(ky, km) * meyer(kx, km))
+        w = X[a, b, c] * Tk(kq) * fn * (1 - meyer(kz, km) * meyer(ky, km) * meyer(kx, km)) * Bvf(kq)
         for (d, (kd, md)) in enumerate(((kz, mm[a]), (ky, mm[b]), (kx, mm[c]))); outs[d][a, b, c] = abs(md) == n ÷ 2 ? 0.0im : im * kd / kq^2 * w; end
     end; end
     [real(bfft(o)) for o in reverse(outs)]          # components (x, y, z) = DeepDisp's order (outs are (z, y, x))
@@ -40,7 +46,7 @@ function interp8(C, clo, flo, fn_)    # C: coarse array (z,y,x) with first eleme
     end; end
     out
 end
-DDL = Dict{Int,Any}(); for l in l0:LV; DDL[l] = deserialize(joinpath(ddir, @sprintf("L%02d.jls", l))); end
+DDL = Dict{Int,Any}(); for l in l0:LV; DDL[l] = deserialize(joinpath(ddir, @sprintf("L%02d%s.jls", l, VEL ? "_vel" : ""))); end
 ddabs(l) = (d = DDL[l]; [Float64.(permutedims(d.psi[:, :, :, c] .+ Float32(d.V[c]), (3, 2, 1))) for c in 1:3])        # absolute psi, arrays (z,y,x)
 pabs(l) = mt.lev[l].p_abs
 function psi_region(l, lo, hi, S)       # lattice box [lo, hi] (x,y,z tuples, inclusive) at level l -> 3 arrays (z,y,x)
@@ -60,6 +66,7 @@ function psi_region(l, lo, hi, S)       # lattice box [lo, hi] (x,y,z tuples, in
     hb = hp_psi(P.level_noise(e, gb), dxl(l), kmaxl(l)); o = ntuple(a -> lo[a] - cen[a], 3)
     return [lp[d] .+ hb[d][o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]] for d in 1:3]
 end
+if abspath(PROGRAM_FILE) == @__FILE__
 ctr = ntuple(a -> pabs(LV)[a] + mt.lev[LV].p_n[a] ÷ 2, 3)
 lo = ntuple(a -> ctr[a] - B ÷ 2 + rand(-20:20), 3); hi = lo .+ (B - 1)
 A = ddabs(LV); ix = ntuple(a -> lo[a] - pabs(LV)[a] + 1, 3); dd = [a[ix[3]:ix[3]+B-1, ix[2]:ix[2]+B-1, ix[1]:ix[1]+B-1] for a in A]
@@ -81,4 +88,5 @@ if get(ENV, "DIAG", "0") == "1"
         @printf("DIAG shift %s: rms(dd - LP) %.3e  rms(HP block) %.3e  rms(diff)/rms(dd-LP) %.3e   corr %.4f\n", string(sh), sqrt(sum(nrm(r_)^2 for r_ in Rdd)), sqrt(sum(nrm(mrm(h))^2 for h in hbc)),
                 sqrt(sum(nrm(Rdd[d] .- mrm(hbc[d]))^2 for d in 1:3) / sum(nrm(r_)^2 for r_ in Rdd)), cor(vec(Rdd[1]), vec(hbc[1])))
     end
+end
 end

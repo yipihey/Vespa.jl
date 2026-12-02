@@ -9,14 +9,20 @@ noise(l, np) = (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom 
 t0 = time(); r = ZL.music_conv_fields(dn; backend=KernelAbstractions.CPU(), T=Float64, wait=false, noise, tabs=[DD.read_tf_table(joinpath(dn, "tf1.bin"))], shift=(0, 0, 0)); m = r.fields[1]
 @printf("music_conv_fields: %.0f s, levels %d..%d\n", time() - t0, m.levelmin, m.levelmax)
 lastl = m.levels[end]; dxL = L / 2.0^lastl.level; stL = ZL.music_true_start(m, lastl.level); q_ref = [(stL[a] + lastl.n[a] / 2 + 0.5) * dxL for a in 1:3]
-prov = DD.deepdisp_provider(; order=2)
+VEL = get(ENV, "VEL", "0") == "1"
+if VEL
+    include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); const SP = ZL.Species; bg, lt = load_lin13(); a0 = 0.004975124378109453
+    rc = k -> SP.class_ratio(lt, :Gc, :dc, min(k, 2.6e4), a0); rinf = rc(2.6e4); LKS = collect(range(log(1e-3), log(2.6e4); length=3000)); VAL = [rc(exp(x)) / rinf for x in LKS]
+    global Bv = k -> (u = (log(clamp(k, 1e-3, 2.6e4)) - LKS[1]) / (LKS[2] - LKS[1]); i = clamp(floor(Int, u) + 1, 1, length(LKS) - 1); f = u - (i - 1); (1 - f) * VAL[i] + f * VAL[i+1])
+end
+prov = VEL ? DD.deepdisp_provider(; order=1, filter=Bv) : DD.deepdisp_provider(; order=2)
 for (il, lev) in enumerate(m.levels)
     l = lev.level; dx = L / 2.0^l; t1 = time()
-    ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=L, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=2, first=il == 1)
+    ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=L, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=VEL ? 1 : 2, first=il == 1)
     psi, psi2, V, V2 = prov(ld)
     @printf("  level %d n=%s: %.0f s, rms psi' %.3e\n", l, string(lev.n), time() - t1, sqrt(sum(abs2, psi) / length(psi)))
     if l >= lsave
-        serialize(joinpath(out, @sprintf("L%02d.jls", l)), (; level=l, dx, n=lev.n, start=ld.start, psi=Float32.(psi), psi2=Float32.(psi2), V, V2, q_ref))
+        serialize(joinpath(out, @sprintf("L%02d%s.jls", l, VEL ? "_vel" : "")), (; level=l, dx, n=lev.n, start=ld.start, psi=Float32.(psi), psi2=(psi2 === nothing ? nothing : Float32.(psi2)), V, V2, q_ref))
     end
     flush(stdout)
 end
