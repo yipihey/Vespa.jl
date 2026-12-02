@@ -19,7 +19,7 @@ function hp_psi(Rb, dx, km)         # (1-b) T i k/k^2 on a noise box, sharp; 3 a
         w = X[a, b, c] * Tk(kq) * fn * (1 - meyer(kz, km) * meyer(ky, km) * meyer(kx, km))
         for (d, (kd, md)) in enumerate(((kz, mm[a]), (ky, mm[b]), (kx, mm[c]))); outs[d][a, b, c] = abs(md) == n ÷ 2 ? 0.0im : im * kd / kq^2 * w; end
     end; end
-    [real(bfft(o)) for o in outs]
+    [real(bfft(o)) for o in reverse(outs)]          # components (x, y, z) = DeepDisp's order (outs are (z, y, x))
 end
 function kern1(l, S)                # 1-D real-space kernel of the Meyer window on the parent lattice (spacing 2 dx_l), taps -S..S
     N = 8192; dxc = 2dxl(l); mm = mode(N); k = 2π .* mm ./ (N * dxc); w = [meyer(x, kmaxl(l)) for x in k]; kr = real(ifft(w)); [kr[mod(j, N)+1] for j in -S:S]
@@ -67,4 +67,18 @@ mrm(x) = x .- mean(x)
 for S in Slist
     t0 = time(); est = psi_region(LV, lo, hi, S); e_ = sqrt(sum(nrm(mrm(a) .- mrm(b))^2 for (a, b) in zip(est, dd)) / sum(nrm(mrm(b))^2 for b in dd))
     @printf("recursion L%d -> L%d (base DeepDisp at L%d), B=%d, h=%d, b-kernel half-width S=%d coarse cells: rms(local - DeepDisp)/rms(DeepDisp) = %.3e  (%.0f s; rms psi in block %.3e)\n", l0, LV, l0, B, hH, S, e_, time() - t0, sqrt(sum(nrm(mrm(b))^2 for b in dd)))
+end
+if get(ENV, "DIAG", "0") == "1"
+    S = 32; n = (B, B, B); plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3)
+    Ap = ddabs(LV - 1); ixp = ntuple(a -> plo[a] - pabs(LV - 1)[a] + 1, 3); npp = phi .- plo .+ 1
+    ψp = [a[ixp[3]:ixp[3]+npp[3]-1, ixp[2]:ixp[2]+npp[2]-1, ixp[1]:ixp[1]+npp[1]-1] for a in Ap]; ker = kern1(LV, S)
+    ψb = [conv1(conv1(conv1(a, 1, ker), 2, ker), 3, ker) for a in ψp]; lp = [interp8(a, ntuple(a -> plo[a] + S, 3), lo, n) for a in ψb]
+    nb = B + 2hH; nb += mod(-nb, 4); gl = P.level_geom(pm, LV); bs = base(LV); c0 = (nb - B) ÷ 2; cen = ntuple(a -> lo[a] - c0, 3)
+    for sh in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (-1, 0, 0), (0, -1, 0), (0, 0, -1))
+        cen2 = cen .+ sh; gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen2[a] - bs[a]), 3), gl.abs0, gl.per)
+        hb = hp_psi(P.level_noise(e, gb), dxl(LV), kmaxl(LV)); hbc = [h[c0+1:c0+B, c0+1:c0+B, c0+1:c0+B] for h in hb]
+        Rdd = [mrm(dd[d]) .- mrm(lp[d]) for d in 1:3]
+        @printf("DIAG shift %s: rms(dd - LP) %.3e  rms(HP block) %.3e  rms(diff)/rms(dd-LP) %.3e   corr %.4f\n", string(sh), sqrt(sum(nrm(r_)^2 for r_ in Rdd)), sqrt(sum(nrm(mrm(h))^2 for h in hbc)),
+                sqrt(sum(nrm(Rdd[d] .- mrm(hbc[d]))^2 for d in 1:3) / sum(nrm(r_)^2 for r_ in Rdd)), cor(vec(Rdd[1]), vec(hbc[1])))
+    end
 end
