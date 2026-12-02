@@ -103,3 +103,21 @@ L26 results are unchanged (v_bc 9.06 km/s, d_b 0.942 R_L, CLASS ratio checks ide
 * **L28a OOM = a units bug**: `make_rim_trim` took the mask cell from the simulation box (`dm = 4/2^24` instead of 16384/2^24: 480-cell dilations of 1e9-cell arrays).  Fixed (`Lbox = ic.origin.boxlength`), `erode_region` rewritten as a separable prefix-sum window test (O(cells) of the region's own array, independent of the margin; the margin exceeds the region at every AMR level, so the rim trim is a no-op, as the old radial trim was), test `make_rim_trim: the L28 call` (real mask, 4 tiers, all 10 AMR levels, < 30 s, 43 checks).
 * **Then the GPU memory**: with the resident non-lean particle store (BAM_PLEAN=0) the 1.95e8 particles take 13.3 GB + 2 GB per static selection; every static level costs ~3.1 GB in the deposit buffers and one regrid round of the initial cascade takes ~90 s (2e8-particle deposit).  Static refinement at the particle spacing (lstat 9) needs ~100 GB, lstat 8/7 OOM in the cascade (level-5 alone 19.7k blocks, 38 GB after 6 rounds), lstat 5 (the C5b static grid) reaches the first step (IC diagnostics fine) but needs 43.2 of 44 GiB and OOMs in step 1 (63 s for the first step vs 3.8 s for C5b).  Fixes kept: `lcap` / `GAS_LSTATCAP` (cap of the static level), shared frozen selections for identical driving sets, `shell_slack`, the P10c shell rule only where the static level changes, `GAS_INITREGRID`, `CUDA.reclaim()` between rounds, NREF corrected (the earlier 8192 was 4x too low; `run_gas_l28.sh`: LSTATCAP=5, NDYN=13, NREF=32).
 * **Conclusion**: the L28 gas run (2e8 DM particles resident) does not fit the 44 GiB card with the present resident store; it needs the streamed particle store (G5 `HybridZoom(pstream)`, branch gaszoom-stream) or a lean store with mask-rim support, and the static selection deposit must not be redone every regrid (90 s).
+
+## L28 gas run: profile and fixes (lstat-cap 5)
+
+Measured with `BAM_RGPROF=1 GAS_TIMERS=1 GAS_MEMTRACE=1` (runs L28prof3, L28fix1, L28fix2).
+
+* **The "90 s deposit" was not a deposit.** The CIC deposits of 1.9e8 particles take 0.01-0.6 s per level (particles outside the live blocks exit early; the
+  first scatter of a level 0.56 s + fold 0.33 s, later ones 0.02 s). The 90 s per cascade round was the HOST construction of the frozen static selection
+  `sel(l)` in `set_tier_refinement!` (single-thread `rim` loop over 1.9e8 particles, 3 Float64 gathers, `hash(ids)`), run once per new level
+  (7 rounds = ~10 min). Fix: rim evaluated only for the outermost driving tier, gathers and the mask lookup threaded: 88 s -> 4.7 s per level;
+  the whole initial regrid cascade 10 min -> 1 min. A JIT warm-up (62 s in step 1) was also mistaken for a slow step: the step is 3.0-3.2 s.
+* **Memory.** Every level's rim-trimmed selection is a different set, so 6 gathered copies (px,py,pz,mass = 16 B x 1.9e8 = 3.1 GB each, 18.7 GB) were
+  resident. `BAM_SELMASK=1` stores each selection as a 4 B/particle mass vector over the shared resident positions (0.78 GB each; a zero mass deposits
+  exactly 0). After the init regrid: 37.7 -> 25.3 GiB. `tier0_envelope` (called every step by `update_jeans_region!`) gathered 6 fine-index copies and
+  sorted 1.6e8 values (~10 GiB transient, the OOM of the earlier smoke test): now chunked, quantile by bisection on counts.
+* **Result** (run_gas_l28.sh, 5 steps from z=200): step 1 62 s (JIT), steps 2-5 3.0-3.2 s; GPU 31.5 -> 34.9 GiB (9.5 GiB free of 44.4): fits at lstat 5.
+  Step phases (steps 2-5): chem 34 %, gz_accel2 (level 0) 21 %, hydro 20 %, level solves 7 %, level deposits 5.5 %, lattice hole 3 %.
+* Not yet fixed: host diagnostics, ~35 s per print (periodic 36 s per 2 steps) and 4.7 min of one-time level-5 diagnostics after the init regrid (host loops over
+  10 M cells, ~6 us/cell); the device-resident store is ~90 B/particle (13 x F32 state + 12 B lattice-hole copy + 4 B fine_idx + selection masks).

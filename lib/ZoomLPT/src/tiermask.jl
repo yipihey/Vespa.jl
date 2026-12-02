@@ -355,13 +355,13 @@ function make_rim_trim(m::TierMask, x_c0, L::Real, r_out; Lbox::Real=16384.0)
         if jm < K
             nn = ceil(Int, marg / dm); R = get!(() -> erode_region(m.regions[jm+1], nn), cache, (jm, nn))
             any(R.inside) || return falses(n)                      # the margin exceeds the half-width of the region: every particle of the tier is within the margin of its boundary
-            for e in 1:n
+            Threads.@threads for e in 1:n
                 t1 = floor(Int, (x_c0[1] + (x[e] - 0.5) * L) / dm); t2 = floor(Int, (x_c0[2] + (y[e] - 0.5) * L) / dm); t3 = floor(Int, (x_c0[3] + (z[e] - 0.5) * L) / dm)
                 keep[e] = region_has(R, t1, t2, t3)
             end
         else
             cut = r_out[jm+1] - marg
-            for e in 1:n; keep[e] = sqrt((x[e] - 0.5)^2 + (y[e] - 0.5)^2 + (z[e] - 0.5)^2) * L <= cut; end
+            Threads.@threads for e in 1:n; keep[e] = sqrt((x[e] - 0.5)^2 + (y[e] - 0.5)^2 + (z[e] - 0.5)^2) * L <= cut; end
         end
         return keep
     end

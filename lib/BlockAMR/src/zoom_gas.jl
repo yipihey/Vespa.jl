@@ -811,18 +811,30 @@ end
 Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_idx`) particles: the envelope of the uncontaminated fine region.  Device reductions, no particle host copy.
 """
 function tier0_envelope(hz; q::Real = 0.99)
+    # ic-l29: chunked (the former whole-array gathers + sort! allocated ~10 GiB transient at 1.6e8 fine particles and OOM'd the 44 GiB card); the q-quantile of r² is found by bisection on counts
     P = hz.parts; ix = hz.fine_idx
-    sel(a) = ix === nothing ? a : a[ix]
     comp = hasproperty(P, :cx)
-    xs = ntuple(d -> (a = sel(d == 1 ? P.px : d == 2 ? P.py : P.pz); a), 3)
-    cs = comp ? ntuple(d -> sel(d == 1 ? P.cx : d == 2 ? P.cy : P.cz), 3) : nothing
-    n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
-    ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)       # f32 reference near the centre (compensated positions: px + cx)
-    rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
-    mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
-    r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
-    sort!(r2); r = sqrt(Float64(Array(view(r2, clamp(ceil(Int, q * n), 1, n):clamp(ceil(Int, q * n), 1, n)))[1]))
-    return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+    n = ix === nothing ? length(P.px) : length(ix); n > 0 || error("tier0_envelope: no fine particles")
+    CH = 1 << 24; chunks = [i:min(i + CH - 1, n) for i in 1:CH:n]
+    pos(a, r) = ix === nothing ? view(a, r) : a[view(ix, r)]
+    xyz(r) = ntuple(d -> pos(d == 1 ? P.px : d == 2 ? P.py : P.pz, r), 3)
+    cmp(r) = comp ? ntuple(d -> pos(d == 1 ? P.cx : d == 2 ? P.cy : P.cz, r), 3) : nothing
+    r0 = 1:min(n, 1000); x0 = xyz(r0)
+    ref = ntuple(d -> Float32(sum(identity, x0[d]) / length(r0)), 3)       # f32 reference near the centre (compensated positions: px + cx)
+    relc(r) = (x = xyz(r); c = cmp(r); ntuple(d -> c === nothing ? x[d] .- ref[d] : (x[d] .- ref[d]) .+ c[d], 3))
+    msum = zeros(Float64, 3)
+    for r in chunks; rl = relc(r); for d in 1:3; msum[d] += Float64(sum(x -> Float64(x), rl[d])); end; end
+    mrel = msum ./ n
+    r2c(r) = (rl = relc(r); (rl[1] .- Float32(mrel[1])) .^ 2 .+ (rl[2] .- Float32(mrel[2])) .^ 2 .+ (rl[3] .- Float32(mrel[3])) .^ 2)
+    hi = 0.0f0
+    for r in chunks; hi = max(hi, Float32(maximum(r2c(r)))); end
+    kq = clamp(ceil(Int, q * n), 1, n); lo = 0.0f0
+    for _ in 1:60                                  # smallest t with count(r2 <= t) >= kq (the kq-th order statistic)
+        mid = 0.5f0 * (lo + hi); (mid == lo || mid == hi) && break
+        cnt = 0; for r in chunks; cnt += count(<=(mid), r2c(r)); end
+        cnt >= kq ? (hi = mid) : (lo = mid)
+    end
+    return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r = sqrt(Float64(hi)), n)
 end
 const _GASJFAC = IdDict{Any,Float64}()
 const _GASJENV = IdDict{Any,Any}()
