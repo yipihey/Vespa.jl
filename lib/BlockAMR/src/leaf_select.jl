@@ -19,7 +19,7 @@ end
 
 # per-chunk positions (stride × n Float64 device arrays) of all local cells of the chunk's slots
 function _ls_pos(lev, hl, Nn, gi0, gfr, slots, P)
-    xb = ntuple(d -> to_device(lev.be, Float64[Float64(gi0[3 * (Int(s) - 1) + d] + gfr[3 * (Int(s) - 1) + d]) for s in slots], Float64), 3)   # host expression: Int32 + Float32 -> Float32
+    xb = ntuple(d -> to_device(lev.be, Float64[Float64((Float64(gi0[3 * (Int(s) - 1) + d]) + Float64(gfr[3 * (Int(s) - 1) + d]))) for s in slots], Float64), 3)   # Float64 sum (Int32 + Float32 was evaluated in Float32: block origins quantised beyond AMR 20, the L28g P40+ snapshot stripes)
     off = (P.oi, P.oj, P.ok)
     return ntuple(d -> (reshape(xb[d], 1, :) .+ off[d] .* hl) ./ Nn, 3)
 end

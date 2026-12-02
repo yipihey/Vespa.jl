@@ -64,7 +64,7 @@ function _cellprops_k!(ρ, intg, e, xe, T, h2, hd, slot, ci, cj, ck, Dv, Gev, s1
             r = Float64(Dv[n]) * Float64(Dsc[s]); ρ[n] = r
             ig = true
             if jc
-                x = (gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / Nn; y = (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / Nn; z = (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / Nn
+                x = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / Nn; y = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / Nn; z = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / Nn
                 ig = (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2 <= r2
             end
             intg[n] = ig
@@ -102,7 +102,7 @@ function _diag_acc(pr, sc, jc::Bool, thr, fbb, jcoef_a, dx, vol, cmo, cmm, l, gi
     @inbounds for n in eachindex(sc.slot)
         s = sc.slot[n]; b0 = 3 * (s - 1); i = sc.i[n]; j = sc.j[n]; k = sc.k[n]; ρ = pr.ρ[n]
         if ρ > thr && jc && !pr.intg[n]
-            if ρ / fbb > cmo[1]; cmo[1] = ρ / fbb; cmo[2] = l; cmo[3] = (gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / Nn; cmo[4] = (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / Nn; cmo[5] = (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / Nn; end
+            if ρ / fbb > cmo[1]; cmo[1] = ρ / fbb; cmo[2] = l; cmo[3] = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / Nn; cmo[4] = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / Nn; cmo[5] = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / Nn; end
             ρ > thr && (cmm[1] += ρ * vol; ρ / fbb > 100 && (cmm[2] += ρ * vol))
         elseif ρ > thr
             e = pr.e[n]; T = pr.T[n]; h2 = pr.h2[n]; hd = pr.hd[n]
@@ -161,7 +161,7 @@ function _sph_k!(mg, cen, thr2, cm, D, Dsc, slots, gi0, gfr, hl, B, ng, nd, vol,
         b0 = 3 * (Int(sl) - 1); ds = Float64(Dsc[sl])
         for k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx, n] != 0x00 && continue
-            x = (gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / Nn; y = (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / Nn; z = (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / Nn
+            x = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / Nn; y = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / Nn; z = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / Nn
             r2 = (x - c1)^2 + (y - c2)^2 + (z - c3)^2; r2 < rmax2 || continue; m = Float64(D[idx, n]) * ds * vol
             for q in 1:nf; r2 < thr2[q] && (mg[q] += m / fbb); end
             wsum += m; cx += m * (x - c1); cy += m * (y - c2); cz += m * (z - c3)
