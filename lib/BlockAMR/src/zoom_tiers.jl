@@ -276,7 +276,7 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
     # the static selections are FROZEN at the IC positions (regrid.jl: the zoom mesh reproduces the IC grid and must not follow the particles; the dynamic-frame shift in `sparts` assumes IC-frame positions):
     # the mask modes share ONE frozen copy of the positions (12 B/particle, taken here = at set-up, so a restarted run also freezes the IC positions, not the restored ones) instead of aliasing the live arrays
     fz = selmask ? (px = copy(p0.px), py = copy(p0.py), pz = copy(p0.pz)) : nothing
-    nP = length(p0.px); hbits = selbits ? zeros(UInt16, nP) : UInt16[]; dbits = Ref{Any}(nothing)
+    nP = length(p0.px); hbits = selbits ? zeros(UInt32, nP) : UInt32[]; dbits = Ref{Any}(nothing)
     function sel(l)                       # particles driving the refinement of level l -> l+1: tiers with lj >= l+1
         get!(cache, l) do
             _t0s = time()
@@ -301,12 +301,12 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
             haskey(ENV, "BAM_RGPROF") && (println("  TIERSEL l=$l ids+rim $(round(time()-_t0s, digits=2)) s n=$(length(ids))"); flush(stdout))
             skey = (length(ids), hash(ids))
             if selbits
-                # ic-l29 BAM_SELBITS: ONE UInt16 per particle holds the membership of all (<= 16) static levels (UInt8 overflowed at level 8 in L28c) (bit l = particle drives level l -> l+1); the per-level mass vector is
+                # ic-l29 BAM_SELBITS: ONE UInt32 per particle holds the membership of all (<= 32) selection levels (UInt8/UInt16 overflowed at levels 8/16 in L28c/L28d: selections exist down to particle_lmax) (bit l = particle drives level l -> l+1); the per-level mass vector is
                 # built into a single shared scratch when a level's selection is consumed (the contract of the dynamic-frame shift scratch): 1 B + 4 B instead of 4 B per level
-                l < 16 || error("BAM_SELBITS: static level $l >= 16")
-                sl = _slots_of(hz, ids); bit = UInt16(1) << UInt16(l)
+                l < 32 || error("BAM_SELBITS: static level $l >= 32")
+                sl = _slots_of(hz, ids); bit = UInt32(1) << UInt32(l)
                 Threads.@threads for a in eachindex(sl); @inbounds hbits[sl[a]] |= bit; end
-                dbits[] === nothing ? (dbits[] = to_device(be, hbits, UInt16)) : copyto!(dbits[], hbits)
+                dbits[] === nothing ? (dbits[] = to_device(be, hbits, UInt32)) : copyto!(dbits[], hbits)
                 return (parts = fz, mass = nothing)
             end
             get!(shared, skey) do
@@ -350,8 +350,8 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
     function smass(l)
         r = sel(l)
         selbits || return r.mass
-        msc = view(shared_scratch(be, :tier_selmass, Float32, nP), 1:nP); bt = UInt16(l); bd = dbits[]
-        if m0 isa AbstractVector; msc .= m0 .* Float32.((bd .>> bt) .& 0x0001); else msc .= Float32(m0) .* Float32.((bd .>> bt) .& 0x0001); end
+        msc = view(shared_scratch(be, :tier_selmass, Float32, nP), 1:nP); bt = UInt32(l); bd = dbits[]
+        if m0 isa AbstractVector; msc .= m0 .* Float32.((bd .>> bt) .& 0x00000001); else msc .= Float32(m0) .* Float32.((bd .>> bt) .& 0x00000001); end
         return msc
     end
     _TIERREF[hz] = TierRefinement(lj, sparts, smass, lst, rt, (cache = cache, sel = sel))
