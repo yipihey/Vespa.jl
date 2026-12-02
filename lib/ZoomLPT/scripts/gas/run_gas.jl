@@ -283,7 +283,8 @@ pool(hier, lev, k::Symbol) = (r = BA.poolref(hier, lev, k); r isa Symbol ? BA.ho
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
 # particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
 hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
-core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(hostpart(hz, k)[coreidx]) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
+hz_ps_host_() = haskey(BA._PSTREAM, hz) ? BA._PSTREAM[hz].main.host : Dict{Symbol,Any}()
+core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(BA.hz_gather_host(hz, k, coreidx)) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
 function core_state(hz)
     P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
     cx, cy, cz = median(px), median(py), median(pz)
@@ -374,7 +375,14 @@ function contam_monitor(hz, z)
         end
     end
     c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); mu = Ωm * 2.775366e11 / hlittle
-    dd = if haskey(BA._PSORT, hz) || haskey(BA._PSTREAM, hz)
+    dd = if haskey(BA._PSTREAM, hz)           # gaszoom-stream: gather the tier >= 1 particles from the host store (O(n_hi), not the 2e8-particle Float64 copy of _upos)
+        ux = Float64.(BA.hz_gather_host(hz, :px, CONTAM_HI)); uy = Float64.(BA.hz_gather_host(hz, :py, CONTAM_HI)); uz = Float64.(BA.hz_gather_host(hz, :pz, CONTAM_HI))
+        if haskey(hz_ps_host_(), :cx); ux .+= Float64.(BA.hz_gather_host(hz, :cx, CONTAM_HI)); uy .+= Float64.(BA.hz_gather_host(hz, :cy, CONTAM_HI)); uz .+= Float64.(BA.hz_gather_host(hz, :cz, CONTAM_HI)); end
+        d_ = zeros(length(CONTAM_HI))
+        for n in eachindex(CONTAM_HI)
+            dx_ = ux[n] - c[1]; dy_ = uy[n] - c[2]; dz_ = uz[n] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); d_[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
+        end; d_
+    elseif haskey(BA._PSORT, hz)
         ux, uy, uz = BA._upos(hz); d_ = zeros(length(CONTAM_HI))
         for (n, i) in enumerate(CONTAM_HI)
             dx_ = ux[i] - c[1]; dy_ = uy[i] - c[2]; dz_ = uz[i] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); d_[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb

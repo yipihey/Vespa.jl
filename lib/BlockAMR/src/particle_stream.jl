@@ -601,6 +601,15 @@ function _hz_host(hz, k::Symbol)
     a = k === :mass ? hz.mass : k in _PS_A ? getfield(hz, k) : getfield(hz.parts, k)
     return _orig_host(hz, a)
 end
+"Class `k` of the particles `idx` (original indices) of `hz`: O(length(idx)) for streamed particles (the host store is read through the inverse sort permutation; no full-store copy)."
+function hz_gather_host(hz, k::Symbol, idx::AbstractVector{<:Integer})
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing && return Array(getproperty(hz.parts, k)[to_device(hz.hier.be, Int32.(idx), Int32)])
+    _ps_flush!(ps; positions = true); _ps_sync!(ps)
+    h = ps.main.host[k]; sl = _psg_slots(ps, idx)
+    out = similar(h, length(idx)); Threads.@threads :static for a in eachindex(sl); @inbounds out[a] = h[sl[a]]; end
+    return out
+end
 "Number of particles of `hz` (streamed or not)."
 hz_nparticles(hz) = haskey(_PSTREAM, hz) ? _PSTREAM[hz].main.n : length(hz.parts.px)
 "The DM deposit source of `hz` for the movie tap: (parts, mass_code)."

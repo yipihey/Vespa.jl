@@ -263,3 +263,16 @@ for BE in BACKENDS
     end
 end
 end
+
+for BE in BACKENDS
+@testset "hz_gather_host (O(n_idx) streamed gather) ≡ full original-order copy [$BE]" begin
+    BA.set_overlap!(:s1)
+    hz = _pst_setup(BE; n = 4000)
+    enable_particle_stream!(hz; tile = 900, K = 2)
+    BA.hybrid_compute_accel!(hz, 0.02); BA._gz_pdrift!(hz, 0.002 * hz.hier.box)          # a pending drift: the gather must flush it
+    idx = collect(1:7:4000)
+    for k in (:px, :vy, :cx)
+        @test BA.hz_gather_host(hz, k, idx) == BA._hz_host(hz, k)[idx]
+    end
+end
+end
