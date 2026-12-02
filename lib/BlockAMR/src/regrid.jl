@@ -768,7 +768,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     for l in sort!(collect(keys(stold)))
         delete!(hier.levels[l + 1].tabs, :st_regrid)
         (changed[l + 1] || (l >= 1 && changed[l])) || continue
-        _st_restream!(hier, l, stold[l][1], stold[l][2])
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1])
     end
     for (lc, orgs) in resnews; _st_resident_news!(hier, lc, orgs); end
     tPH = @elapsed for l in 0:length(hier.levels)-1

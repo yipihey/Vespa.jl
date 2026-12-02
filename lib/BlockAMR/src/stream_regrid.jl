@@ -111,13 +111,15 @@ function _st_pk2frame!(dst, i, src, j, B, ng, nd, stride)
     end
 end
 
+"Counters of `_st_restream!`: levels whose host stores were kept (:reuse) vs migrated block by block (:migrate)."
+const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 """
     _st_restream!(hier, l, oldmap, params)
 
 Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
 old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
 """
-function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::Dict{Origin,Int32})
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::Dict{Origin,Int32}; own::Bool = true)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _st_sync!(ss_old.eng)
     nres = count(c -> c.resident, ss_old.chunks)
@@ -142,7 +144,13 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     src_of = [get(oldmap, lev.meta[s].origin, Int32(0)) for s in lev.live]       # new slot i ← old slot (0 = new block)
     news = Int32[Int32(i) for i in 1:nb if src_of[i] == 0]
     host = Dict{Symbol,Any}()
-    for k in hostkeys
+    # gaszoom-stream: a level whose OWN topology did not change (only its parent's did) keeps its slots, so its pinned host stores are kept as they are
+    # (no ~GB page-locked allocation + copy per regrid); only the chunk machinery / window tables are rebuilt
+    reuse = !own && pk_old == pack && nb == ss_old.nb && isempty(news) && all(src_of[i] == i for i in 1:nb) &&
+            Set(keys(ss_old.host)) == Set(hostkeys) && !(get(lev.tabs, :st_compacted, false) === true)
+    reuse && (host = ss_old.host)
+    _ST_RESTREAM[reuse ? :reuse : :migrate] += 1
+    for k in (reuse ? Symbol[] : hostkeys)
         bs = pk(k) ? B^3 : st
         h = _st_host_alloc(be, eltp(k), nb * bs)
         old = get(ss_old.host, k, nothing)
@@ -171,7 +179,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated
     get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end     # (a shared pool outlives its levels)
     ss_old.host = Dict{Symbol,Any}()
-    GC.gc(false)
+    reuse || GC.gc(false)
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go)
     if get(ss_old.shared, :o_from_r, false)                   # the news were prolonged into R before the device compaction's O := R
@@ -187,6 +195,9 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     go || build_cf_register!(hier, l)
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
     ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host)
+    for k in (:pfstash, :pfphi0, :pfring, :r0h)           # pinned scratch of the old level object: lengths are checked at use
+        haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])
+    end
     return ss
 end
 
