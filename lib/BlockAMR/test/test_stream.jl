@@ -681,3 +681,30 @@ for BE in BACKENDS
         end
     end
 end
+
+# gaszoom-stream: fused gravity + uniform gas kick (one chunk pass per streamed level) ≡ the two separate kicks, bit for bit
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: gas_kick_fused! ≡ gas_gravity_kick! + gas_uniform_kick! [$BE]" begin
+        function go(mode, levels, fused)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2, nsp = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 4, K = 2); end
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                g = (0.01, -0.02, 0.005)
+                if fused; BA.gas_kick_fused!(hier, 1.0e-3, g); else BA.gas_gravity_kick!(hier, 1.0e-3); BA.gas_uniform_kick!(hier, g); end
+                act(lev, a) = Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1] for s in lev.live for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1]
+                [act(hier.levels[l + 1], BA.hostpool(hier, hier.levels[l + 1], k)) for l in 0:2 for k in (:D, :S1, :S2, :S3, :Tau)]
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = go(:device, Int[], false)
+        @test go(:device, Int[], true) == ref
+        for levels in ([2], [1, 2])
+            @test go(:stream, levels, true) == ref
+            @test go(:stream, levels, false) == ref
+        end
+    end
+end

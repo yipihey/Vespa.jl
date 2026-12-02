@@ -688,6 +688,35 @@ function gas_uniform_kick!(hier::AMRHierarchy, g)
     return nothing
 end
 
+"""
+    gas_kick_fused!(hier, kfac, g)
+
+`gas_gravity_kick!(hier, kfac)` followed by `gas_uniform_kick!(hier, g)`, level by level: on a STREAMED level both kicks run in ONE chunk pass (the same kernels in the same
+order on the chunk, so the result is bit-identical; one pass over the level instead of two) — gaszoom-stream speed lever.
+"""
+function gas_kick_fused!(hier::AMRHierarchy, kfac::Real, g)
+    zero_g = g[1] == 0 && g[2] == 0 && g[3] == 0
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l + 1]
+        if !zero_g && _isstreamed(lev) && !isempty(lev.live) && !_stream(lev).gravity_only
+            ss = _stream(lev); proxy = _st_proxy!(ss, hier)
+            _st_pass!(ss, Symbol[:phi, :D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_kickfuse) do ch, cl
+                proxy.levels[l + 1] = cl
+                grav_kick_level_pool!(proxy, l, kfac)
+                _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
+                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                _st_export_gas!(ss, ch, cl, _ST_KICK, 1)
+            end
+            proxy.levels[l + 1] = lev; ss.smax_ok = false
+        else
+            grav_kick_level_pool!(hier, l, kfac)
+            zero_g || isempty(lev.live) || _uniform_kick_k!(lev.be)(lev.S1, lev.S2, lev.S3, lev.Tau, lev.D, lev.live_d, lev.Dsc, lev.Ssc, lev.Esc,
+                    Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = length(lev.live) * lev.B^3)
+        end
+    end
+    return nothing
+end
+
 "Gravity kick of the gas on every level from that level's φ pool with the combined factor `kfac = 1.5 Ω_m ∫da/(a²E)` over the half step."
 function gas_gravity_kick!(hier::AMRHierarchy, kfac::Real)
     for l in 0:length(hier.levels)-1
@@ -998,13 +1027,12 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     if hz !== nothing
         hz.acc_valid || hybrid_compute_accel!(hz, a)
         _tg = _tic(hier.be)
-        gas_gravity_kick!(hier, kf1)
         dyn = get(_DYNFRAME, hz, nothing)
         if dyn === nothing
             _, _, _, gf1, _ = _frame(hz.spec, a)
-            gas_uniform_kick!(hier, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf1, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
         else                                              # dynamic / baryon frame: the frame is a particle kicked by the external (l = 1) force; gas and DM feel -g
-            gas_uniform_kick!(hier, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf1, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
         _gz_pkick!(hz, kf1)
@@ -1019,12 +1047,11 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         _tg = _tic(hier.be)
         hybrid_compute_accel!(hz, a_next)
         _toc(hier.be, :gz_accel2, 0, _tg); _tg = _tic(hier.be)
-        gas_gravity_kick!(hier, kf2)
         if dyn === nothing
             _, _, _, gf2, _ = _frame(hz.spec, a_next)
-            gas_uniform_kick!(hier, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf2, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
         else
-            gas_uniform_kick!(hier, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf2, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
         _gz_pkick!(hz, kf2)
