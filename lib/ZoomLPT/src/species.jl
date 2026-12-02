@@ -10,7 +10,7 @@
 module Species
 using ..ZoomLPT: lin_T, lin_theta
 using FFTW, Statistics, Printf, LinearAlgebra
-export sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
+export BlockArr, block_mask_from_region, to_blockarr, bmap, brms, inv_jacobian_delta_blocks, sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
 
 const SPECIES = (:dc, :db, :dm, :Gc, :Gb, :Gm)
 const KERNEL_U0 = -8.559330641989835           # ln k range of MUSIC's tf1.bin (Nyquist of the level-25 patches x sqrt 3 is 1.1e4 h/Mpc)
@@ -34,11 +34,22 @@ class_ratio(lt, s1::Symbol, s2::Symbol, k, a) = species_amplitude(lt, s1, k, a) 
 
 MUSIC-style convolution kernel table (uniform in ln k, ln T; the format of `DeepDisp.read_tf_table`) of the species `s`.  `A_s` normalisation (see the module header).
 """
-function kernel_table(lt, s::Symbol, a0::Real; As=2.1064e-9, ns=0.96822, h=0.67742, kpiv=0.05, n::Int=65536, u0=KERNEL_U0, u1=KERNEL_U1)
+function kernel_table(lt, s::Symbol, a0::Real; As=2.1064e-9, ns=0.96822, h=0.67742, kpiv=0.05, n::Int=65536, u0=KERNEL_U0, u1=KERNEL_U1, ref=nothing, floor_ratio::Real=1e-6)
     lnT = Vector{Float64}(undef, n)
+    kmaxc = exp(minimum(lt.lnk[x][end] for x in (:c, :b, :m))) * (1 - 1e-9)            # the CLASS table ends here
+    amp(k) = (2π)^-1.5 * sqrt(2π^2 / k^3 * As * (k * h / kpiv)^(ns - 1)) * species_amplitude(lt, s, k, a0)
+    # ic-l29: beyond the CLASS table (k > 2.6e4 h/Mpc, levels >= 26) the species kernel continues as the species' value at the edge times the run's total-matter kernel
+    # shape `ref` (= MUSIC's tf1.bin: u0, du, lt, n), i.e. the same extrapolation the prep convolution uses for delta_m; without `ref` the table must end inside CLASS' range
+    Tedge = (ref !== nothing && u1 > log(kmaxc)) ? amp(kmaxc) : NaN
+    function refT(k)
+        u = (log(k) - ref.u0) / ref.du; u <= 0 && return exp(ref.lt[1]); u >= ref.n - 1 && return exp(ref.lt[ref.n]); i0 = floor(Int, u); t = u - i0
+        return exp((1 - t) * ref.lt[i0+1] + t * ref.lt[i0+2])
+    end
     for i in 1:n
         k = exp(u0 + (u1 - u0) * (i - 1) / (n - 1))
-        T = (2π)^-1.5 * sqrt(2π^2 / k^3 * As * (k * h / kpiv)^(ns - 1)) * species_amplitude(lt, s, k, a0)
+        T = (ref !== nothing && k > kmaxc) ? Tedge * refT(k) / refT(kmaxc) : amp(k)
+        # the baryon velocity potential changes sign at k ~ 2e4 h/Mpc (|G_b| / G_c < 1e-6 there): the log-interpolated table keeps it positive and negligible (`floor_ratio` x |T|)
+        isfinite(T) && T <= 0 && s in (:Gb, :Gc, :Gm, :db) && (T = floor_ratio * abs(T))
         (isfinite(T) && T > 0) || error("kernel_table($s): non-positive kernel T = $T at k = $k h/Mpc (the log-interpolated table needs a sign-definite species)")
         lnT[i] = log(T)
     end
@@ -133,19 +144,20 @@ their neighbour).  At first order 1/J - 1 = delta_L = -div psi; the second-order
 function inv_jacobian_delta(psi::AbstractArray{<:Real,4}, dx::Real)
     n = size(psi)[1:3]; out = zeros(Float32, n)
     c = (1 / 12, -2 / 3, 0.0, 2 / 3, -1 / 12)
-    Threads.@threads for k in 3:n[3]-2
+    Threads.@threads for k in 3:n[3]-2                       # ic-l29: allocation-free (the 3x3 Jacobian in scalars, explicit determinant): was zeros(3,3) + det per cell (GC-bound)
         @inbounds for j in 3:n[2]-2, i in 3:n[1]-2
-            Jm = zeros(3, 3)
-            for a in 1:3
-                for (t, w) in enumerate(c)
-                    w == 0.0 && continue
-                    o = t - 3
-                    Jm[a, 1] += w * psi[i+o, j, k, a]; Jm[a, 2] += w * psi[i, j+o, k, a]; Jm[a, 3] += w * psi[i, j, k+o, a]
-                end
+            J11 = 0.0; J12 = 0.0; J13 = 0.0; J21 = 0.0; J22 = 0.0; J23 = 0.0; J31 = 0.0; J32 = 0.0; J33 = 0.0
+            for (t, w) in enumerate(c)
+                w == 0.0 && continue
+                o = t - 3
+                J11 += w * psi[i+o, j, k, 1]; J12 += w * psi[i, j+o, k, 1]; J13 += w * psi[i, j, k+o, 1]
+                J21 += w * psi[i+o, j, k, 2]; J22 += w * psi[i, j+o, k, 2]; J23 += w * psi[i, j, k+o, 2]
+                J31 += w * psi[i+o, j, k, 3]; J32 += w * psi[i, j+o, k, 3]; J33 += w * psi[i, j, k+o, 3]
             end
-            Jm ./= dx
-            for a in 1:3; Jm[a, a] += 1.0; end
-            out[i, j, k] = Float32(1 / det(Jm) - 1)
+            idx = 1 / dx
+            a11 = J11 * idx + 1; a12 = J12 * idx; a13 = J13 * idx; a21 = J21 * idx; a22 = J22 * idx + 1; a23 = J23 * idx; a31 = J31 * idx; a32 = J32 * idx; a33 = J33 * idx + 1
+            dt = a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31)
+            out[i, j, k] = Float32(1 / dt - 1)
         end
     end
     for k in 1:n[3], j in 1:n[2], i in 1:n[1]
@@ -163,11 +175,11 @@ displacement crop `levels[..][skey]`, n^3 x 3), then D = `levels[..][dkey]`(q) (
 element).  Finest level <= `l` whose crop holds q (and x), else the coarser ones; NaN where none.  This removes the O(psi'/R) mismatch of sampling a Lagrangian field at Eulerian
 positions: at a 3 sigma peak the displacement is 0.1-0.2 of the core scale already at z = 200.
 """
-function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey::Symbol=:rb, vkey::Symbol=:vb, niter::Int=4)
+function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey::Symbol=:rb, vkey::Symbol=:vb, niter::Int=4, q0=(0.0, 0.0, 0.0))
     n = length(x[1]); D = fill(NaN, n); V = [fill(NaN, n) for _ in 1:3]
     for lv in l:-1:0
         cr = levels[lamr0+lv]; sl = getproperty(cr, skey)
-        q = [copy(x[a]) for a in 1:3]; ok = trues(n)
+        q = [x[a] .- q0[a] for a in 1:3]; ok = trues(n)             # q0 = the baryon offset d_b: start the fixed point where the block-sparse crops live
         for it in 1:niter
             fx = ntuple(a -> (q[a] .- cr.first[a]) ./ cr.dx .+ 1, 3)
             for a in 1:3
@@ -183,6 +195,91 @@ function sample_levels_lag(levels, lamr0::Int, l::Int, x; skey::Symbol=:sb, dkey
         end
     end
     return D, V[1], V[2], V[3]
+end
+
+
+# ---- block-sparse crops (ic-l29): mask levels keep only the cubes of B^3 cells that overlap the mask tier region (+ the baryon-shifted copy, + a pad) ------------------------------------
+"""
+    BlockArr{T,N}
+
+A virtual dense array of size `sz` (N = 3 or 4; the 4th dimension, size 3, is stored whole) of which only the B^3 blocks listed in `grid` exist; elements of missing blocks read as NaN,
+which is exactly the "not covered by this level" convention of `cubic_sample` / `sample_levels(_lag)` (the finer level's NaN falls back to the coarser level).  getindex only, no setindex.
+"""
+struct BlockArr{T,N} <: AbstractArray{T,N}
+    sz::NTuple{N,Int}
+    B::Int
+    grid::Array{Union{Nothing,Array{T,N}},3}
+end
+Base.size(A::BlockArr) = A.sz
+Base.IndexStyle(::Type{<:BlockArr}) = IndexCartesian()
+@inline function Base.getindex(A::BlockArr{T,3}, i::Int, j::Int, k::Int) where {T}
+    B = A.B; b = A.grid[(i - 1) ÷ B + 1, (j - 1) ÷ B + 1, (k - 1) ÷ B + 1]
+    b === nothing && return T(NaN)
+    return @inbounds b[(i - 1) % B + 1, (j - 1) % B + 1, (k - 1) % B + 1]
+end
+@inline function Base.getindex(A::BlockArr{T,4}, i::Int, j::Int, k::Int, c::Int) where {T}
+    B = A.B; b = A.grid[(i - 1) ÷ B + 1, (j - 1) ÷ B + 1, (k - 1) ÷ B + 1]
+    b === nothing && return T(NaN)
+    return @inbounds b[(i - 1) % B + 1, (j - 1) % B + 1, (k - 1) % B + 1, c]
+end
+"number of stored cells (x components)"
+nstored(A::BlockArr) = sum(b === nothing ? 0 : length(b) for b in A.grid)
+"rms over the stored FINITE cells (padding beyond the array and the Jacobian cells without a full stencil are NaN)"
+brms(A::BlockArr) = (s = 0.0; n = 0; for b in A.grid; b === nothing && continue; for x in b; isfinite(x) && (s += Float64(x)^2; n += 1); end; end; sqrt(s / max(n, 1)))
+"copy of the stored blocks of a dense array `A` (n1 x n2 x n3 [x 3]); `keep[bi,bj,bk]` selects the blocks; edge blocks are zero-padded beyond the array"
+function to_blockarr(A::AbstractArray{T,N}, B::Int, keep::AbstractArray{Bool,3}) where {T,N}
+    sz = size(A); nb = cld.(sz[1:3], B); size(keep) == nb || error("to_blockarr: keep $(size(keep)) != $nb")
+    grid = Array{Union{Nothing,Array{T,N}},3}(nothing, nb...)
+    todo = findall(keep)                                              # ic-l29: threaded over the stored blocks (the serial copy was ~100 s at L28)
+    Threads.@threads for t in eachindex(todo)
+        bi, bj, bk = Tuple(todo[t])
+        r = ntuple(a -> ((a == 1 ? bi : a == 2 ? bj : bk) - 1) * B + 1:min(sz[a], (a == 1 ? bi : a == 2 ? bj : bk) * B), 3)
+        blk = fill(T(NaN), B, B, B, (N == 4 ? (sz[4],) : ())...)
+        N == 4 ? (blk[1:length(r[1]), 1:length(r[2]), 1:length(r[3]), :] .= view(A, r..., :)) : (blk[1:length(r[1]), 1:length(r[2]), 1:length(r[3])] .= view(A, r...))
+        grid[bi, bj, bk] = blk
+    end
+    return BlockArr{T,N}(sz, B, grid)
+end
+"new BlockArr with `f` applied to every stored block (f: block -> block of the same size / eltype)"
+bmap(f, A::BlockArr{T,N}) where {T,N} = BlockArr{T,N}(A.sz, A.B, Array{Union{Nothing,Array{T,N}},3}([b === nothing ? nothing : f(b) for b in A.grid]))
+"""
+    block_mask_from_region(inside, lo, first_cell, n, B, ratio, pad_cells) -> Array{Bool,3}
+
+Blocks (edge B fine cells) of a crop of n cells whose first cell has global fine index `first_cell` that overlap the coarse-cell set `inside` (array with global coarse index of its
+[1,1,1] = `lo`, `ratio` = fine cells per coarse cell), dilated by `pad_cells` fine cells.
+"""
+function block_mask_from_region(inside::AbstractArray{Bool,3}, lo, first_cell, n, B::Int, ratio::Int, pad_cells::Int)
+    nb = cld.(n, B); keep = falses(nb...); pc = cld(pad_cells, ratio)
+    for I in findall(inside)
+        g = ntuple(a -> (lo[a] + I[a] - 1) * ratio, 3)                  # global fine index of the coarse cell's first fine cell
+        lo_b = ntuple(a -> max(1, cld(g[a] - pad_cells - first_cell[a] + 1 + 0, B)) , 3)
+        hi_b = ntuple(a -> min(nb[a], fld(g[a] + ratio - 1 + pad_cells - first_cell[a], B) + 1), 3)
+        all(a -> lo_b[a] <= hi_b[a], 1:3) || continue
+        keep[lo_b[1]:hi_b[1], lo_b[2]:hi_b[2], lo_b[3]:hi_b[3]] .= true
+    end
+    return keep
+end
+"""
+    inv_jacobian_delta_blocks(psi::BlockArr{T,4}, dx) -> BlockArr{Float32,3}
+
+`inv_jacobian_delta` per stored block of the displacement (with a 3-cell halo read through the neighbours; where a neighbour block is missing the halo is NaN and the cell
+near the edge of the stored set is NaN, which the padded block set keeps outside the region of interest).
+"""
+function inv_jacobian_delta_blocks(psi::BlockArr{T,4}, dx::Real) where {T}
+    B = psi.B; h = 3; nb = size(psi.grid); out = Array{Union{Nothing,Array{Float32,3}},3}(nothing, nb...)
+    Threads.@threads for bk in 1:nb[3]
+        for bj in 1:nb[2], bi in 1:nb[1]
+            psi.grid[bi, bj, bk] === nothing && continue
+            buf = Array{Float32,4}(undef, B + 2h, B + 2h, B + 2h, 3)
+            for c in 1:3, k in 1:B+2h, j in 1:B+2h, i in 1:B+2h
+                I = (bi - 1) * B + i - h; J = (bj - 1) * B + j - h; K = (bk - 1) * B + k - h
+                buf[i, j, k, c] = (1 <= I <= psi.sz[1] && 1 <= J <= psi.sz[2] && 1 <= K <= psi.sz[3]) ? Float32(psi[I, J, K, c]) : Float32(NaN)
+            end
+            d = inv_jacobian_delta(buf, dx)
+            out[bi, bj, bk] = Float32.(d[h+1:h+B, h+1:h+B, h+1:h+B])
+        end
+    end
+    return BlockArr{Float32,3}(psi.sz[1:3], B, out)
 end
 
 end # module Species

@@ -848,18 +848,30 @@ function tier0_envelope(hz; q::Real = 0.99)
         sort!(r2); r = sqrt(Float64(r2[clamp(ceil(Int, q * n), 1, n)]))
         return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
     end
+    # ic-l29: chunked (the former whole-array gathers + sort! allocated ~10 GiB transient at 1.6e8 fine particles and OOM'd the 44 GiB card); the q-quantile of r² is found by bisection on counts
     P = hz.parts; ix = hz.fine_idx
-    sel(a) = ix === nothing ? a : a[ix]
     comp = hasproperty(P, :cx)
-    xs = ntuple(d -> (a = sel(d == 1 ? P.px : d == 2 ? P.py : P.pz); a), 3)
-    cs = comp ? ntuple(d -> sel(d == 1 ? P.cx : d == 2 ? P.cy : P.cz), 3) : nothing
-    n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
-    ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)       # f32 reference near the centre (compensated positions: px + cx)
-    rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
-    mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
-    r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
-    sort!(r2); r = sqrt(Float64(Array(view(r2, clamp(ceil(Int, q * n), 1, n):clamp(ceil(Int, q * n), 1, n)))[1]))
-    return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+    n = ix === nothing ? length(P.px) : length(ix); n > 0 || error("tier0_envelope: no fine particles")
+    CH = 1 << 24; chunks = [i:min(i + CH - 1, n) for i in 1:CH:n]
+    pos(a, r) = ix === nothing ? view(a, r) : a[view(ix, r)]
+    xyz(r) = ntuple(d -> pos(d == 1 ? P.px : d == 2 ? P.py : P.pz, r), 3)
+    cmp(r) = comp ? ntuple(d -> pos(d == 1 ? P.cx : d == 2 ? P.cy : P.cz, r), 3) : nothing
+    r0 = 1:min(n, 1000); x0 = xyz(r0)
+    ref = ntuple(d -> Float32(sum(identity, x0[d]) / length(r0)), 3)       # f32 reference near the centre (compensated positions: px + cx)
+    relc(r) = (x = xyz(r); c = cmp(r); ntuple(d -> c === nothing ? x[d] .- ref[d] : (x[d] .- ref[d]) .+ c[d], 3))
+    msum = zeros(Float64, 3)
+    for r in chunks; rl = relc(r); for d in 1:3; msum[d] += Float64(sum(x -> Float64(x), rl[d])); end; end
+    mrel = msum ./ n
+    r2c(r) = (rl = relc(r); (rl[1] .- Float32(mrel[1])) .^ 2 .+ (rl[2] .- Float32(mrel[2])) .^ 2 .+ (rl[3] .- Float32(mrel[3])) .^ 2)
+    hi = 0.0f0
+    for r in chunks; hi = max(hi, Float32(maximum(r2c(r)))); end
+    kq = clamp(ceil(Int, q * n), 1, n); lo = 0.0f0
+    for _ in 1:60                                  # smallest t with count(r2 <= t) >= kq (the kq-th order statistic)
+        mid = 0.5f0 * (lo + hi); (mid == lo || mid == hi) && break
+        cnt = 0; for r in chunks; cnt += count(<=(mid), r2c(r)); end
+        cnt >= kq ? (hi = mid) : (lo = mid)
+    end
+    return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r = sqrt(Float64(hi)), n)
 end
 const _GASJFAC = IdDict{Any,Float64}()
 const _GASJENV = IdDict{Any,Any}()
@@ -1141,12 +1153,26 @@ re-derives the frame W, xc, p_f, D from `a`).
 """
 function restore_gas_restart_state!(gs::GasZoom, st)
     hz = gs.hz; P = hz.parts
-    keys(P) == keys(st.parts) || error("restore_gas_restart_state!: particle fields differ")
-    if haskey(_PSTREAM, hz)
-        ps = _PSTREAM[hz]; _ps_flush!(ps); _ps_sync!(ps); _psg_unsort!(ps)        # host store back in the original order, then overwritten
-        for k in keys(P); copyto!(ps.main.host[k], st.parts[k]); end
-    else
-        for k in keys(P); copyto!(getfield(P, k), st.parts[k]); end
+    # ic-l29: a checkpoint of the compensated store (px + cx) restarts under an uncompensated one (cx folded into px, rounded to Float32) and vice versa (cx = 0)
+    # gaszoom-stream: streamed particles are written into the pinned host store (original order) instead of the device arrays
+    cmp_ = (:cx, :cy, :cz); sk = keys(st.parts)
+    if keys(P) != sk
+        Set(k for k in keys(P) if !(k in cmp_)) == Set(k for k in sk if !(k in cmp_)) || error("restore_gas_restart_state!: particle fields differ ($(keys(P)) vs $sk)")
+    end
+    ps_ = get(_PSTREAM, hz, nothing)
+    if ps_ !== nothing; _ps_flush!(ps_); _ps_sync!(ps_); _psg_unsort!(ps_); end              # host store back in the original order, then overwritten
+    dst(k) = ps_ === nothing ? getfield(P, k) : ps_.main.host[k]
+    for k in keys(P)
+        if k in sk
+            copyto!(dst(k), st.parts[k])
+        else                                            # cx, cy, cz absent from the checkpoint
+            fill!(dst(k), zero(eltype(dst(k))))
+        end
+    end
+    if !hasproperty(P, :cx) && :cx in sk
+        for (a, c) in ((:px, :cx), (:py, :cy), (:pz, :cz))
+            ps_ === nothing ? (getfield(P, a) .+= to_device(hz.hier.be, Float32.(st.parts[c]), Float32)) : (ps_.main.host[a] .+= Float32.(st.parts[c]))
+        end
     end
     hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
     o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside

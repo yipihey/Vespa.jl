@@ -131,6 +131,18 @@ write_timing() = (open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.pr
                       for r in DD.LEDGER; @printf(io, "%.1f,%s,%s,%s,%s,%.3f,%s,%s\n", r.t - T0, r.tag, r.name, r.type, r.shape, r.bytes / 1e9, r.where, r.ev); end; end)
 LEV = parse(Int, get(ENV, "P16_LEVEL", "26")); L = BOX13; a0 = 1 / (1 + ZSTART13); a_end = 1 / (1 + z_end); RL = tgt["R_L_hMpc"]; qc0 = Float64.(tgt["q_hMpc"])
 Din = ZL.lcdm_growth_ratio(ZSTART13; Om=COSMO13.Omega_m)
+# ic-l29: mask-shaped finest tiers (P17_MASK = HDF5 with `cells` (3 x N global level-`lvl` indices), see scripts/mask/make_mask.jl; P17_MASK_DIL / P17_MASK_BUF in mask cells).
+# The K = LEV - lvl finest tiers are the nested mask regions; the spherical tiers (P13_NTIERS of them, the level-`lvl` run's tiers, R_f = P13_RF_KPC) are unchanged;
+# the target / MUSIC refinement centre moves to the centre of the mask's bounding box.
+const MASK = (mf = get(ENV, "P17_MASK", ""); isempty(mf) ? nothing :
+              (h5open(mf, "r") do h; cc = Int.(read(h["cells"])); lv = Int(read(HDF5.attributes(h)["lvl"]));
+                  ZL.build_tier_mask(cc, lv; lmax=LEV, K=LEV - lv, dil=parse(Int, get(ENV, "P17_MASK_DIL", "2")), buf=(bs = get(ENV, "P17_MASK_BUF", "auto"); bs == "auto" ? max(1, ceil(Int, 17 * (L / 2.0^LEV) / (L / 2.0^lv) - 1e-9)) : parse(Int, bs))); end))
+const MASKLVL = MASK === nothing ? 1000 : MASK.lvl      # (levels above it: cube-shaped mask tiers, L-infinity extent vs the inscribed half-width)
+const KMASK = MASK === nothing ? 0 : ZL.ntiers(MASK)
+MASK === nothing || (qc0 = collect(Float64.(ZL.mask_centre(MASK, L))))
+finish_rin(rin) = MASK === nothing ? rin : ZL.mask_rin!(Dict{Int,Any}(rin), MASK)
+LAYF(; R_f, R_T, dx_f, L, R_L, levelmin, w_factor, n_tiers) = MASK === nothing ? ZL.many_level_layout(; R_f, R_T, dx_f, L, R_L, levelmin, w_factor, n_tiers) :
+    ZL.mask_layout(MASK; R_f, R_T, L, n_tiers_sph=n_tiers - KMASK, levelmin, R_L, w_factor)
 lg("== prepare13 ", wd, " target q = ", qc0, " nu = ", tgt["nu_sigma"], " R_L = ", RL, " z_end = ", z_end)
 # ---- transfer: CLASS delta_m(z=200) as a camb_file, outside = inside x supergaussian (as P12)
 tic("setup_law"); bg, lt = load_lin13(); kt = exp.(lt.lnk[:m]); nsg = 6.0
@@ -149,15 +161,23 @@ lg(@sprintf("law (all-matter ODE, rank 2): D_eff(kref=%.0f): a0 %.5e -> z=%g %.5
 R_f = haskey(ENV, "P13_RF_KPC") ? parse(Float64, ENV["P13_RF_KPC"]) * 1e-3 : RF_RL * RL
 RT_RL = parse(Float64, get(ENV, "P13_RT_RL", string(RTF * get(tgt, "rtau_RL_est", 100.0))))
 R_T0 = RT_RL * RL
-lay0 = ZL.many_level_layout(; R_f, R_T=R_T0, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=isempty(NT) ? nothing : parse(Int, NT))
+lay0 = LAYF(; R_f, R_T=R_T0, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=isempty(NT) ? nothing : parse(Int, NT) + KMASK)
 lmax = lay0.lmax; dxf = lay0.dx_f; J = lay0.J; h_top = lay0.h_top
 R_S0 = R_T0 * (1 + w_factor); t_ = 4h_top; Rcov0 = R_S0 + t_ / 2 + h_top
-E_f = (R_f + 3.5 * dxf * 2) / USED + dxf
-pad = 16
-okpad(G, lay, Rcov) = all(t -> (t.j == J - 1 ? Rcov : t.r_out) + 3.5 * t.d <= USED * G[lmax-t.j-levelmin+1] * (1 + 1e-9), lay.tiers)
-G = ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
-while PADMODE != "perlevel" && !okpad(G, lay0, Rcov0)
-    global pad += 1; global G = ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L)
+E_f = (lay0.tiers[1].r_out + 3.5 * dxf * 2) / USED + dxf
+# ic-l29 anisotropic finest patch (P17_ANISO = 1: per-axis MUSIC extents from the mask; = cube: the same code path with equal extents, bit-identical to the old path (gate); needs P17_MASK, global padding)
+const ANISO = get(ENV, "P17_ANISO", "0"); ANISO == "0" || MASK !== nothing || error("P17_ANISO needs P17_MASK")
+E_ax = ANISO == "0" ? (E_f, E_f, E_f) : ANISO == "cube" ? (E_f, E_f, E_f) : ntuple(a -> (lay0.tiers[1].r_axes[a] + 3.5 * dxf * 2) / USED + dxf, 3)
+pad = parse(Int, get(ENV, "P17_PADMIN", "16"))      # ic-l29: P17_PADMIN starts the padding search higher (control runs)
+Gaxes(pad) = [ZL.music_patch_extents(; E_f=E_ax[a], lmax, levelmin, padding=pad, L) for a in 1:3]
+Gmin(Ga) = [minimum(Ga[a][i] for a in 1:3) for i in eachindex(Ga[1])]
+okpad(G, lay, Rcov; Ga=nothing) = all(lay.tiers) do t
+    li = lmax - t.j - levelmin + 1
+    (Ga !== nothing && get(t, :mask, false)) ? all(a -> t.r_axes[a] + 3.5 * t.d <= USED * Ga[a][li] * (1 + 1e-9), 1:3) : (t.j == J - 1 ? Rcov : t.r_out) + 3.5 * t.d <= USED * G[li] * (1 + 1e-9)
+end
+Gax = Gaxes(pad); G = ANISO == "0" ? ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L) : Gmin(Gax)
+while PADMODE != "perlevel" && !okpad(G, lay0, Rcov0; Ga=ANISO == "1" ? Gax : nothing)
+    global pad += 1; global Gax = Gaxes(pad); global G = ANISO == "0" ? ZL.music_patch_extents(; E_f, lmax, levelmin, padding=pad, L) : Gmin(Gax)
     2 * G[2] > L / 2 && error("padding $pad breaks MUSIC's half-box rule")
 end
 # IC-fast per-level padding (P17_PADMODE=perlevel): the smallest padding >= 16 for EACH level that satisfies that level's tier rule (top-down; MUSIC [setup] padding_per_level)
@@ -182,8 +202,8 @@ if PADMODE == "perlevel"
 end
 lg(@sprintf("layout: %d tiers, lmax %d dx_f %.4e (%.2f cells/R_L), R_f %.2f R_L, design R_T %.1f R_L, h_top %.4e = %.1f R_L (NB %d, L_dom %.4e), E_f %.3f R_L, MUSIC padding %d, 2*G[2] = %.1f (<= L/2 = %.0f)",
             J, lmax, dxf, RL / dxf, R_f / RL, RT_RL, h_top, h_top / RL, lay0.NB, lay0.L_dom, E_f / RL, pad, 2G[2], L / 2))
-ref_ext = 2E_f / L; ref_c = Tuple(qc0 ./ L)
-cfg_fp() = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s lmin=%d tf=%s", pad, lmax, ref_ext, string(ref_c), levelmin, string(s8_in)) * (PADMODE == "perlevel" ? " padl=" * join(padl[levelmin+1:lmax-1], ",") : "")
+ref_ext = 2E_f / L; ref_c = Tuple(qc0 ./ L); ref_ext3 = ANISO == "1" ? Tuple(2 .* E_ax ./ L) : (ref_ext, ref_ext, ref_ext)
+cfg_fp() = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s lmin=%d tf=%s", pad, lmax, ref_ext, string(ref_c), levelmin, string(s8_in)) * (ANISO == "1" ? " ext3=" * string(ref_ext3) : "") * (PADMODE == "perlevel" ? " padl=" * join(padl[levelmin+1:lmax-1], ",") : "")
 # outside truncation (opt-in, P17_LCUT < lmax): NOT the default.  The outside run's finer levels are not interpolation of the coarser ones: every level adds 0.2-1 % rms of
 # long-wave content (the low-k tails of the finer PANPHASIA levels through the filtered transfer function; IC_fast.md §3), so truncating changes the outside field at ~1 %.
 LCUT = haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax
@@ -219,7 +239,7 @@ function music_noise()
     t0 = time()
     if !fresh
         for f in readdir(dn); rm(joinpath(dn, f); force=true); end
-        conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf=tf_in, sigma8=s8_in)
+        conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf=tf_in, sigma8=s8_in)
         txt = read(conf, String)
         LCUT < lmax && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
         add = "density_only = yes\nnoise_only = yes\nnoise_dump = $(dn)\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" *
@@ -237,7 +257,7 @@ function music_combined()
     t0 = time()
     if !fresh
         for d in (d_in, d_out), f in ("ic.hdf5", "ic.hdf5.done", "layout.txt"); rm(joinpath(d, f); force=true); end
-        conf = music_conf13(d_in; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf=tf_in, sigma8=s8_in)
+        conf = music_conf13(d_in; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf=tf_in, sigma8=s8_in)
         txt = read(conf, String)
         add = "density_only = yes\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" * (LCUT < lmax ? error("P17_LCUT needs P17_MUSIC_COMBINED=0") : "") *
               (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
@@ -293,12 +313,12 @@ function music_job(name, tf, s8)
         out = joinpath(d, "ic.hdf5")
         name == "outside" && !isfile(joinpath(d, "music.conf_log.txt")) && (cp(joinpath(wd, "music_inside", "music.conf_log.txt"), joinpath(d, "music.conf_log.txt"); force=true))
     elseif FAST && isempty(ext)
-        conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf, sigma8=s8)
+        conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf, sigma8=s8)
         txt = read(conf, String); add = "density_only = yes\n" * (name == "outside" && LCUT < lmax ? "levelmax_density = $LCUT\n" : "") * (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
         write(conf, replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add)))
         out = (stale || !isfile(joinpath(d, "ic.hdf5"))) ? run_music_fast(conf) : joinpath(d, "ic.hdf5")
     elseif isempty(ext)
-        out = run_music13(music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=(ref_ext, ref_ext, ref_ext), padding=pad, tf, sigma8=s8); force=stale)
+        out = run_music13(music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf, sigma8=s8); force=stale)
     else
         out = joinpath(d, "ic.hdf5"); isfile(out) || error("no $out")
     end
@@ -369,14 +389,15 @@ if stage == "music"; tic("music_outside"); music_job("outside", tf_out, s8_out);
 led!("MUSIC density hierarchy inside (Float64)", in1; ev="live")
 tic("gact"); q_ref = collect(ZL.music_level_center(in1, in1.levelmax; near=qc0)); origin = ZL.lattice_origin(in1, in1.levelmax)
 lg(@sprintf("finest patch centre offset from the target: %s h^-1Mpc = %s finest cells; levels %d..%d", string(round.(q_ref .- qc0, sigdigits=3)), string(round.((q_ref .- qc0) ./ dxf, digits=2)), in1.levelmin, in1.levelmax))
-Gact = fill(Inf, length(in1.levels))
+Gact = fill(Inf, length(in1.levels)); Gact_ax = fill((Inf, Inf, Inf), length(in1.levels))
 for (il, lev) in enumerate(in1.levels)
     lev.level == in1.levelmin && continue
     st = ZL.music_true_start(in1, lev.level); dxl = L / 2.0^lev.level
     cl = [Float64(origin.idx2[a]) / 2.0^(origin.level - lev.level + 1) for a in 1:3]
     Gact[il] = minimum(min(cl[a] - st[a], st[a] + lev.n[a] - cl[a]) for a in 1:3) * dxl
+    Gact_ax[il] = ntuple(a -> min(cl[a] - st[a], st[a] + lev.n[a] - cl[a]) * dxl, 3)        # per axis (anisotropic patches)
 end
-toc("gact"); rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED)
+toc("gact"); rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED); rin0 = finish_rin(rin0)
 dummy = ld -> (zeros(ld.n..., 3), nothing, zeros(3), zeros(3))
 tic("rtau")
 if GEO        # the rtau profile needs only qrel, delta, V of the selection: no provider, no zero psi arrays
@@ -408,14 +429,14 @@ toc("rtau_profile"); stage == "rtau" && (lg("stage rtau done"); exit(0))
 isnan(rt) && error("r_tau not found")
 rt <= R_T0 * 1.0001 || error(@sprintf("r_tau %.1f R_L exceeds the layout design R_T %.1f R_L: rerun with P13_RT_RL >= %.0f", rt / RL, RT_RL, rt / RL))
 R_T = floor(rt / (0.1RL)) * 0.1RL
-lay = ZL.many_level_layout(; R_f, R_T, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=J)
+lay = LAYF(; R_f, R_T, dx_f=L / 2.0^LEV, L, R_L=RL, levelmin, w_factor, n_tiers=J)
 lay.J == J && lay.lmax == lmax || error("tier count changed with R_T")
 R_S = lay.R_S; h_top = lay.h_top; t_ = 4h_top; Rcov = R_S + t_ / 2 + h_top
-okpad(G, lay, Rcov) || error("the final layout violates the used-fraction rule for the MUSIC patches")
-rin, rout = tier_rin(lay, Rcov; lmax, levelmin, G, L, used_frac=USED)
+okpad(G, lay, Rcov; Ga=ANISO == "1" ? Gax : nothing) || error("the final layout violates the used-fraction rule for the MUSIC patches")
+rin, rout = tier_rin(lay, Rcov; lmax, levelmin, G, L, used_frac=USED); rin = finish_rin(rin)
 lg(@sprintf("FINAL R_T = r_tau = %.2f R_L (%.4e h^-1Mpc); R_S = %.4e (%.1f R_L), taper t = %.3e, Rcov = %.1f R_L, NB %d, L_dom %.4e (%.0f R_L); tier boundaries [R_L]: %s",
             R_T / RL, R_T, R_S, R_S / RL, t_, Rcov / RL, lay.NB, lay.L_dom, lay.L_dom / RL, join([@sprintf("%.1f", t.r_out / RL) for t in lay.tiers], " ")))
-lg("level  rin[R_L]  rout[R_L]  : " * join([@sprintf("%d:%.1f/%.1f", l, rin[l] / RL, get(rout, l, NaN) / RL) for l in sort(collect(keys(rin)); rev=true)], "  "))
+lg("level  rin[R_L]  rout[R_L]  : " * join([@sprintf("%d:%.1f/%.1f", l, rin[l] isa Real ? rin[l] / RL : NaN, get(rout, l, NaN) / RL) for l in sort(collect(keys(rin)); rev=true)], "  "))
 for (nm, ch) in (("rules: tier_shell_check", () -> ZL.tier_shell_check(; r_out=[t.r_out for t in lay.tiers], dx_f=dxf, B=8)),
                  ("rules: coarse_tile_check", () -> ZL.coarse_tile_check(; R_f, h_top, B=8, R_S, t=t_, nbuf=1)),
                  ("rules: ext_validity_check", () -> ZL.ext_validity_check(; h_top, R_S, t=t_, n_amr=J - 1)))
@@ -540,13 +561,13 @@ let mx = 0.0, bad = String[]
         o = src_out.level_offsets[il]; n = src_out.level_sizes[il]; n == 0 && continue
         l == levelmin && continue
         dxl = src_out.level_dx[il]; qq = src_out.qrel                     # IC-fast 3: threaded max |qrel| (sqrt is monotone: = maximum of the sqrt'd vector)
-        pm = zeros(Threads.nthreads() * 4)
+        pm = zeros(Threads.nthreads() * 4); gax = Gact_ax[il]
         Threads.@threads for ch in 1:length(pm)
             lo = o + div((ch - 1) * n, length(pm)) + 1; hi = o + div(ch * n, length(pm)); m_ = 0.0
-            @inbounds for e in lo:hi; m_ = max(m_, qq[1, e]^2 + qq[2, e]^2 + qq[3, e]^2); end
+            @inbounds for e in lo:hi; m_ = max(m_, (l > MASKLVL ? max((qq[1, e] / gax[1])^2, (qq[2, e] / gax[2])^2, (qq[3, e] / gax[3])^2) : qq[1, e]^2 + qq[2, e]^2 + qq[3, e]^2)); end
             pm[ch] = m_
         end
-        used = (sqrt(maximum(pm)) + 0.866 * dxl) / Gact[il]; mx = max(mx, used); used > 0.76 && push!(bad, @sprintf("level %d used/inscribed %.3f", l, used))
+        used = l > MASKLVL ? sqrt(maximum(pm)) + 0.866 * dxl / minimum(gax) : (sqrt(maximum(pm)) + 0.866 * dxl) / Gact[il]; mx = max(mx, used); used > 0.76 && push!(bad, @sprintf("level %d used/inscribed %.3f", l, used))
     end
     lg(@sprintf("max used/inscribed over levels: %.3f %s", mx, isempty(bad) ? "" : "WARN: " * join(bad, "; ")))
 end
@@ -615,6 +636,7 @@ function make_ics()
     lg("particles per tier: ", join([@sprintf("t%d:%d", j, count(==(j), tier_of)) for j in 0:J-1], " "), @sprintf(" ; total %d ; |p_f0| %.3e", n_, norm(pf0)))
     h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
         h["tier"] = tier_of; h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
+        MASK === nothing || (ZL.write_tier_mask(h, MASK); h["mask_centre"] = collect(qc0); h["n_mask_tiers"] = KMASK)
     end
     return (; n=n_, th, tw=time() - t1)
 end
@@ -650,7 +672,7 @@ tic("write")
 a_run = min(ZL.lt_a(LT, D_run), a_run_t)
 cfg = Dict{String,Any}("name" => (FAST ? "zoom_P17fast" : "zoom_P17"), "table" => tp, "ics" => ip, "tiers" => joinpath(wd, "ics_tiers.h5"), "Omega_m" => LT.bg.Ωc + LT.bg.Ωb, "NB" => lay.NB, "L" => lay.L_dom, "h_top" => h_top,
                        "levelmax" => lmax, "dx_fine" => dxf, "J" => J, "a_start" => a0, "a_end" => a_run, "z_end_requested" => z_run, "z_end_valid" => 1 / a_run - 1,
-                       "R_f" => R_f, "R_N" => R_T, "R_T" => R_T, "R_S" => R_S, "t" => t_, "R_L" => RL, "target_centre" => qc0, "target_nu" => tgt["nu_sigma"],
+                       "R_f" => R_f, "mask_tiers" => KMASK, "R_N" => R_T, "R_T" => R_T, "R_S" => R_S, "t" => t_, "R_L" => RL, "target_centre" => qc0, "target_nu" => tgt["nu_sigma"],
                        "n_particles" => ics_res.n, "tier_d" => [t.d for t in lay.tiers], "tier_rout" => [t.r_out for t in lay.tiers], "tier_eps" => [t.eps for t in lay.tiers], "source_mode" => "all")
 open(joinpath(wd, "run.toml"), "w") do io; TOML.print(io, cfg); end
 toc("write"); write_timing()

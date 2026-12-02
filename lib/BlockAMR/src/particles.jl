@@ -335,13 +335,16 @@ function deposit_particles_level!(hier::AMRHierarchy, l::Int, parts; mass_code)
     parts isa PSel && return _ps_deposit_level!(hier, l, parts)      # ADR-0009 S7: a streamed particle selection
     _isstreamed(lev) && return _stream_deposit!(hier, l, parts; mass_code)
     isempty(lev.live) && return nothing
+    _prof = haskey(ENV, "BAM_RGPROF"); _prof && KernelAbstractions.synchronize(lev.be); _t0 = time()
     _dm_prepare!(hier, l)
     for r in ptile_ranges(length(parts.px))               # stream: tile the deposit
         length(r) == 0 && continue
         _dm_deposit_views!(hier, l, view(parts.px, r), view(parts.py, r), view(parts.pz, r),
                            mass_code isa AbstractVector ? view(mass_code, r) : mass_code; mass_all = mass_code)
     end
+    _prof && KernelAbstractions.synchronize(lev.be); _t1 = time()
     _dm_fold!(hier, l)
+    _prof && (KernelAbstractions.synchronize(lev.be); println("  DEPOSIT l=$l n=$(length(parts.px)) live blocks=$(length(lev.live)) scatter=$(round(_t1 - _t0, digits=2)) s fold=$(round(time() - _t1, digits=2)) s tile=$(ptile_ranges(length(parts.px)) |> length) tiles"))
     return nothing
 end
 

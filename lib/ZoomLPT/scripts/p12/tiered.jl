@@ -44,23 +44,29 @@ function tiered_sources(m1, m2; q_ref, D::Real, provider, origin, rin::AbstractD
         ax = [_axis_rel(origin, a, qr[a], l, dx, st[a] .+ (0:n[a]-1)) for a in 1:3]
         hasparent = il > 1
         pax = hasparent ? [_axis_rel(origin, a, qr[a], l - 1, 2dx, (st[a] .+ (0:n[a]-1)) .>> 1) for a in 1:3] : nothing
-        sm2 = Float64(smax)^2; rl2 = Float64(rin[l])^2; rp2 = hasparent ? Float64(rin[l-1])^2 : 0.0
+        sm2 = Float64(smax)^2; rl2 = rin[l] isa Real ? Float64(rin[l])^2 : 0.0; rp2 = hasparent && rin[l-1] isa Real ? Float64(rin[l-1])^2 : 0.0
         cl(q, h) = (v = abs(q) - h; v > 0 ? v * v : 0.0)
         qrel = Float64[]; Vv = Float64[]; dd = Float64[]; ps = [Float64[] for _ in 1:order]
         idx = Tuple{Int,Int,Int}[]
-        for k in 1:n[3]
-            ck = cl(ax[3][k], dx / 2); pk = hasparent ? cl(pax[3][k], dx) : 0.0
-            for j in 1:n[2]
-                cj = cl(ax[2][j], dx / 2); pj = hasparent ? cl(pax[2][j], dx) : 0.0
-                for i in 1:n[1]
-                    a2 = cl(ax[1][i], dx / 2) + cj + ck
-                    a2 >= rl2 || continue
-                    a2 < sm2 || continue
-                    if hasparent
-                        p2 = cl(pax[1][i], dx) + pj + pk
-                        p2 >= rp2 && continue
+        if rin[l] isa ZLt.TierRegion || (hasparent && rin[l-1] isa ZLt.TierRegion)      # ic-l29: mask-shaped tiers
+            for e in ZLt.select_cells(l, rin, st, n, ax, pax, dx, hasparent, smax)
+                q0 = e - 1; push!(idx, (q0 % n[1] + 1, (q0 ÷ n[1]) % n[2] + 1, q0 ÷ (n[1] * n[2]) + 1))
+            end
+        else
+            for k in 1:n[3]
+                ck = cl(ax[3][k], dx / 2); pk = hasparent ? cl(pax[3][k], dx) : 0.0
+                for j in 1:n[2]
+                    cj = cl(ax[2][j], dx / 2); pj = hasparent ? cl(pax[2][j], dx) : 0.0
+                    for i in 1:n[1]
+                        a2 = cl(ax[1][i], dx / 2) + cj + ck
+                        a2 >= rl2 || continue
+                        a2 < sm2 || continue
+                        if hasparent
+                            p2 = cl(pax[1][i], dx) + pj + pk
+                            p2 >= rp2 && continue
+                        end
+                        push!(idx, (i, j, k))
                     end
-                    push!(idx, (i, j, k))
                 end
             end
         end

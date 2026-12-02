@@ -81,7 +81,11 @@ function tiered_geometry(m1; q_ref, origin, rin::AbstractDict, smax::Real=Inf)
         ax = [_axis_rel(origin, a, qr[a], l, dx, st[a] .+ (0:n[a]-1)) for a in 1:3]
         hasparent = il > 1
         pax = hasparent ? [_axis_rel(origin, a, qr[a], l - 1, 2dx, (st[a] .+ (0:n[a]-1)) .>> 1) for a in 1:3] : nothing
-        sm2 = Float64(smax)^2; rl2 = Float64(rin[l])^2; rp2 = hasparent ? Float64(rin[l-1])^2 : 0.0
+        if rin[l] isa ZoomLPT.TierRegion || (hasparent && rin[l-1] isa ZoomLPT.TierRegion)      # ic-l29: mask-shaped tiers (src/tiermask.jl)
+            sel = ZoomLPT.select_cells(l, rin, st, n, ax, pax, dx, hasparent, smax)
+            push!(geo, (; level=l, dx, n=Tuple(n), start=st, sel, ax=[Float64.(a) for a in ax])); continue
+        end
+        sm2 = Float64(smax)^2; rl2 = rin[l] isa Real ? Float64(rin[l])^2 : 0.0; rp2 = hasparent && rin[l-1] isa Real ? Float64(rin[l-1])^2 : 0.0
         cl(q, h) = (v = abs(q) - h; v > 0 ? v * v : 0.0)
         per = [Int[] for _ in 1:n[3]]
         Threads.@threads for k in 1:n[3]

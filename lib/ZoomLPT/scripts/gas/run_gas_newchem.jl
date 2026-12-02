@@ -30,24 +30,27 @@ gmem() = GBE === :cuda ? (CUDA.total_memory() - CUDA.available_memory()) / 2^30 
 get(ENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)      # unified-memory pools (host RAM backs what does not fit on the card)
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
+# ic-l29: mask-shaped finest tiers: the outer-rim trim of the tier-following refinement follows the mask regions (ZoomLPT.make_rim_trim); needs the non-lean particle store (BAM_PLEAN=0)
+const MASKM = h5open(h -> haskey(h, "tiermask") ? ZoomLPT.read_tier_mask(h) : nothing, cfg["tiers"], "r")
+MASKM !== nothing && get(ENV, "BAM_PLEAN", "1") != "0" && error("this IC set has mask-shaped tiers: run with BAM_PLEAN=0 (the lean particle store's device trim is spherical)")
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]
 LT = ZL.LawTime(tab.growth); bgc = LT.bg; Ωb = bgc.Ωb; Ωc_ = bgc.Ωc; fc = Ωc_ / (Ωb + Ωc_); fb = 1 - fc
 haskey(ENV, "GAS_FB") && (fb = parse(Float64, ENV["GAS_FB"]); fc = 1 - fb)      # control (c): ~0 gas mass, DM carries the matter (run-B-like)
 a0 = cfg["a_start"]; a_end = cfg["a_end"]; hlittle = hasproperty(tab, :h) ? tab.h : 0.6766
 mtier = Int8.(tier_h5.tier); tier0 = findall(==(0), tier_h5.tier); d_tier = tier_h5.d
-lstat = maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier); lmax = lstat + NDYN
+LSTATCAP = parse(Int, get(ENV, "GAS_LSTATCAP", "99"))      # ic-l29: finest static (tier-following) level; the L28 tier-0 region (1.6e8 particles) refined to the particle spacing needs ~100 GB of grid
+lstat = min(LSTATCAP, maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier)); lmax = lstat + NDYN
 say("Ωb=$Ωb Ωc=$Ωc_ f_b=$(round(fb, digits=4)) h=$hlittle lstat=$lstat lmax=$lmax T=$TT nsp=$NSP Jeans=$NJ floor=$JFL")
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(bgc, :all))
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = GBE, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
 init_base_level!(hier); build_level_tables!(hier, 0)
-# gaszoom-stream G5: GAS_PSTREAM=tile,K keeps the CDM particles in pinned host memory (tiles streamed through the device; ADR-0009 S7); BAM_PLEAN=0 is required with streamed grid levels (G6)
-PSOPT = (s_ = get(ENV, "GAS_PSTREAM", ""); isempty(s_) ? nothing : (v_ = parse.(Int, split(s_, ",")); (; tile = v_[1], K = length(v_) > 1 ? v_[2] : 3)))
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
 pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(ENV, "GAS_MASSEXP", "0")),
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(ENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
-                            jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb)
+                            jeans_ncells = get(ENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb,
+                            conf_lmin = (get(ENV, "GAS_CONFMASK", "") != "" && get(ENV, "GAS_CONFL", "") != "") ? parse(Int, ENV["GAS_CONFL"]) : typemax(Int))   # GAS_CONFMASK=<h5 with 'idx' = 0-based particle indices> GAS_CONFL=<level>: DM refinement at l >= CONFL only in the Eulerian image of the marked Lagrangian region (default off)
 say(@sprintf("n1: B = %d NB = %d hole.rl = %.4f zoom_r = %.4f (box units)", BBLK, NB, spec.hole.rl, pol.zoom_r))
 # IC AMPLITUDE (finding of the gas_smoke DM-lag diagnosis): the MUSIC ICs (tf_inside = CLASS delta_m) are the TOTAL-matter field; the two-fluid start needs
 #   delta_m = f_c delta_c + f_b delta_b = (f_c + f_b r) delta_c  =>  CDM displacement x 1/(f_c + f_b r_d), CDM velocity x 1/(f_c + f_b r_v)  (r = CLASS ratios, k = 100 h/Mpc).
@@ -73,9 +76,16 @@ end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
-                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, pstream = PSOPT, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
+                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
-BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0)
+RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out; Lbox = (hasproperty(ic, :origin) && ic.origin !== nothing ? ic.origin.boxlength : 16384.0))
+BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM, lcap = lstat, shell_slack = parse(Float64, get(ENV, "GAS_SHELL_SLACK", "0")))      # slack: with GAS_LSTATCAP the P10c shell rule (2B+1 finest cells) is measured in the capped cells; the L28 shells are 16 of 17
+if pol.conf_lmin < typemax(Int)
+    MASKM === nothing || error("GAS_CONFMASK indexes the level-24 particle set; mask-tier ICs are already confined (tier 0 = the mask): unset GAS_CONFMASK / GAS_CONFL")
+    cidx = h5open(f -> Int.(read(f, "idx")), ENV["GAS_CONFMASK"], "r") .+ 1                # 0-based (numpy) -> 1-based indices into the particle arrays
+    (minimum(cidx) >= 1 && maximum(cidx) <= length(hz.parts.px)) || error("GAS_CONFMASK idx out of range for $(length(hz.parts.px)) particles")
+    BA.set_conf_mark!(hz, cidx); say(@sprintf("Lagrangian DM confinement: %d marked particles, DM refinement at l >= %d only in their Eulerian image", length(cidx), pol.conf_lmin))
+end
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 BA.set_lattice_hole!(hz, ic.q)                               # hole removes the f_c lattice + the (full-weight) shell; the gas background is removed below with -f_b W
 # ---- gas: taper weight W(r) (smooth, 1 inside R_T - 3 dx0) and its background ---------------------------------------------------------------------
@@ -151,7 +161,7 @@ if ICMODE == "species"
         xr = ((X .- cb0[1]) .* L, (Y .- cb0[2]) .* L, (Z .- cb0[3]) .* L)
         # Lagrangian -> Eulerian (Zel'dovich) mapping of the species crops: x = q + s(q), delta_E = 1/J - 1, v attached to q.  GAS_VBC < 1 removes (1 - GAS_VBC) of the baryon-CDM offset d_b.
         xq = FOLLOW ? xr : ntuple(a -> xr[a] .+ (1 - sVBC) * SPEC.db_shift[a], 3)
-        D, V1, V2, V3 = ZL.Species.sample_levels_lag(SPEC.levels, SPEC.lamr0, min(l, lstat), xq; skey = FOLLOW ? :sm : :sb, dkey = FOLLOW ? :rm : :rb, vkey = FOLLOW ? :vm : :vb); V = [V1, V2, V3]
+        D, V1, V2, V3 = ZL.Species.sample_levels_lag(SPEC.levels, SPEC.lamr0, min(l, lstat), xq; skey = FOLLOW ? :sm : :sb, dkey = FOLLOW ? :rm : :rb, vkey = FOLLOW ? :vm : :vb, q0 = FOLLOW ? (0.0, 0.0, 0.0) : Tuple(Float64.(SPEC.db_shift))); V = [V1, V2, V3]
         ok = isfinite.(D) .& (sqrt.((X .- 0.5) .^ 2 .+ (Y .- 0.5) .^ 2 .+ (Z .- 0.5) .^ 2) .< rin_)
         vbcu = FOLLOW ? (0.0, 0.0, 0.0) : ntuple(a -> (1 - sVBC) * SPEC.vbc[a], 3)          # GAS_VBC scales the uniform stream (the fluctuating part is physics)
         return (fb .* (1 .+ boost .* ifelse.(ok, D, 0.0)), [vfac .* boost .* ifelse.(ok, V[a], 0.0) .- vfac .* vbcu[a] .* (FOLLOW ? 0 : 1) .* ok for a in 1:3]..., ok)
@@ -201,13 +211,17 @@ if ICMODE == "lpt"
                  (interp1(ctab.k, ctab.tb[izc, :] ./ ctab.tc[izc, :], k_) - 1 for k_ in (20.0, 100.0, 300.0))...))
 end
 RESTART == "" && set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 = fill(sp0[1], N^3), sp2 = fill(sp0[2], N^3), sp3 = USEHD ? fill(sp0[3], N^3) : nothing)
-RESTART == "" && lmax > 0 && for _ in 1:lmax+1; BA.tier_regrid!(hz); end
+RESTART == "" && lmax > 0 && for k_ in 1:parse(Int, get(ENV, "GAS_INITREGRID", string(lmax + 1)))      # GAS_INITREGRID: rounds of the initial cascade (lstat + 2 suffice when only the static levels exist yet)
+    BA.tier_regrid!(hz)
+    GC.gc(); CUDA.reclaim()                    # ic-l29: the per-level particle deposit/sort buffers of a 2e8-particle static selection (3.4 GB per level at L28) stay in the CUDA pool otherwise
+    get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("  initial regrid %d: %.2f GiB used; blocks/level %s", k_, (CUDA.total_memory() - CUDA.available_memory()) / 2^30, join((length(l.live) for l in hier.levels), "/")))
+end
 if species_fs !== nothing && RESTART == ""
     nset = BA.set_species_gas!(hier, species_fs; e = e0, lmax = min(lstat, length(hier.levels) - 1))
     say("species gas set on levels 1..: cells ", join(nset, "/"), " (live blocks ", join((length(l.live) for l in hier.levels), "/"), ")")
     for l in 1:min(lstat, length(hier.levels) - 1)
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm_ = Array(BA._cov_mask!(hier, l)); Dh = BA.hostpool(hier, lev, :D); Dsc_ = Array(lev.Dsc); xg = Float64[]
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); xg = Float64[]
         for sl in Array(lev.live), k in 0:lev.B-1, j in 0:lev.B-1, i in 0:lev.B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1; cm_[idx] != 0x00 && continue
             push!(xg, Float64(Dh[idx]) * Float64(Dsc_[sl]) / fb - 1)
@@ -218,8 +232,8 @@ end
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
 function measure_vbc()      # region (r < R_f about the tier-0 centroid) mean gas velocity minus tier-0 DM mean velocity, code units (p/L); level-0 composite gas
-    P = hz.parts; ux = Float64.(hostpart(hz, :px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(hostpart(hz, :cx)[tier0]) : 0.0); uy = Float64.(hostpart(hz, :py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(hostpart(hz, :cy)[tier0]) : 0.0); uz = Float64.(hostpart(hz, :pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(hostpart(hz, :cz)[tier0]) : 0.0)
-    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(hostpart(hz, (:vx, :vy, :vz)[d])[tier0])), 3)
+    P = hz.parts; ux = Float64.(Array(P.px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(Array(P.cx)[tier0]) : 0.0); uy = Float64.(Array(P.py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(Array(P.cy)[tier0]) : 0.0); uz = Float64.(Array(P.pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(Array(P.cz)[tier0]) : 0.0)
+    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(Array(getproperty(P, (:vx, :vy, :vz)[d]))[tier0])), 3)
     D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; m = falses(N^3)
     for k in 1:N, j in 1:N, i in 1:N; m[i + N * (j - 1) + N^2 * (k - 1)] = L^2 * (((i - 0.5) / N - c[1])^2 + ((j - 0.5) / N - c[2])^2 + ((k - 0.5) / N - c[3])^2) < cfg["R_f"]^2; end
     w = sum(D[m]); vg = ntuple(d -> sum(S[d][m]) / w, 3); return ntuple(d -> vg[d] - vdm[d], 3), count(m), vg, vdm
@@ -245,7 +259,7 @@ RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.
     say(@sprintf("   rms of cell-to-cell deposit: total %.4f, B-equivalent %.4f (noisy; 2LPT-free ICs); corr(total, B-equiv) = %.5f; whole-box sums: dm %.6e gas %.6e (expect %.6e = f_c*sum rho_dm_B ...)", std(tot), std(dmB), cor(tot, dmB), sum(rho_dm), sum(gasD), sum(rho_dm) + sum(gasD)))
     for l in 1:min(lstat, length(hier.levels) - 1)      # per-level gas vs DM density in the leaf cells (does the gas IC carry the sub-top-grid structure of the particles?)
         lev = hier.levels[l+1]; isempty(lev.live) && continue; isempty(lev.dm) && continue
-        cm_ = Array(BA._cov_mask!(hier, l)); Dh = BA.hostpool(hier, lev, :D); Dsc_ = Array(lev.Dsc); dmh = BA.hostpool(hier, lev, :dm); B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); dmh = Array(lev.dm); B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd
         xg = Float64[]; xd = Float64[]
         for sl in Array(lev.live), k in 0:B_-1, j in 0:B_-1, i in 0:B_-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng_) * nd_ + (j + ng_)) * nd_ + (i + ng_) + 1; cm_[idx] != 0x00 && continue
@@ -258,26 +272,21 @@ end
 REF && BA.set_gas_pinned!(gs, true)
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
-# pool(hier, lev, k): the device pool of a resident level, the HOST store (hostpool) of a streamed one -- the diagnostics below never upload a whole streamed level
-pool(hier, lev, k::Symbol) = (r = BA.poolref(hier, lev, k); r isa Symbol ? BA.hostpool(hier, lev, k) : r)
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
-# particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
-hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
-core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(hostpart(hz, k)[coreidx]) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
 function core_state(hz)
-    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
+    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
     cx, cy, cz = median(px), median(py), median(pz)
     r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
     r10 = r[max(2, length(r) ÷ 10)]; return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
 end
 function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
-    px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
+    px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
     Mdm = sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
     Mg = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for (n, sl) in enumerate(Array(lev.live)), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
@@ -288,11 +297,11 @@ function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r1
     return (; Mg_over_fb = Mg / fb, Mdm_over_fc = Mdm, conc = Mg / fb / Mdm)
 end
 function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fac*r10 of the DM core centre (each / mean fraction), and the gas centroid offset (gas-weighted, within the largest radius) from the DM core centre [r10 units, and R_L]
-    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = st.c; rmax = maximum(facs) * st.r10 / L
+    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev])); c = st.c; rmax = maximum(facs) * st.r10 / L
     mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+        cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for sl in Array(lev.live), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
@@ -309,7 +318,7 @@ cmax_out = Any[0.0, -1, 0.0, 0.0, 0.0]; cm_out = [0.0, 0.0]
 # n1: device prefilter -- live block slots whose (ghost-inclusive) max density exceeds the Jeans floor (a superset of the slots with a dense leaf cell), so the host loop skips the other ~99 % of the blocks
 function dense_slots(lev, Dsc)
     live = Array(lev.live); isempty(live) && return live
-    mx = Array(vec(maximum(reshape(pool(hier, lev, :D), lev.stride, :); dims = 1))); dsc = Array(Dsc)
+    mx = Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); dsc = Array(Dsc)
     return [s for s in live if Float64(mx[Int(s)]) * Float64(dsc[Int(s)]) > JFL * fb]
 end
 # n1: device-side leaf-cell count and mass of one level (interior cells of the live slots not covered by a finer level)
@@ -321,15 +330,14 @@ function leaf_sums(lev, cmd, Dsc, vol)
         BA.to_device(be, v, Bool)
     end
     live = Array(lev.live); isempty(live) && return 0, 0.0
-    Dm = reshape(pool(hier, lev, :D), lev.stride, :); cmr = reshape(cmd, lev.stride, :)
+    Dm = reshape(lev.D, lev.stride, :); cmr = reshape(cmd, lev.stride, :)
     leaf = pat .& (cmr .== 0x00)
     ns = Array(vec(sum(leaf; dims = 1, init = 0)))
     # chunked over blocks: the full-pool Float64 temporary (8 B x stride x cap = 0.5-2 GiB on the finest levels) OOMed the J64 / cap-19 runs at the diagnostic steps
     sm = zeros(size(Dm, 2)); CH = 2048
     for c0 in 1:CH:size(Dm, 2)
         c1 = min(c0 + CH - 1, size(Dm, 2))
-        Dc = Dm isa Array && !(leaf isa Array) ? BA.to_device(be, Array(view(Dm, :, c0:c1)), eltype(Dm)) : view(Dm, :, c0:c1)
-        sm[c0:c1] .= Array(vec(sum(ifelse.(view(leaf, :, c0:c1), Float64.(Dc), 0.0); dims = 1)))
+        sm[c0:c1] .= Array(vec(sum(ifelse.(view(leaf, :, c0:c1), Float64.(view(Dm, :, c0:c1)), 0.0); dims = 1)))
     end
     dsc = Array(Dsc)
     nleaf = 0; mass = 0.0
@@ -348,7 +356,7 @@ function contam_monitor(hz, z)
         for l in 0:length(hier.levels)-1
             lev = hier.levels[l+1]; isempty(lev.live) && continue
             r = BA.leaf_cell_densest(hier, l, N, cs, r2s, true); r === nothing && continue
-            r.rho > bρ || continue; bρ = r.rho; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); b0 = 3 * (r.slot - 1)
+            r.rho > bρ || continue; bρ = r.rho; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); b0 = 3 * (r.slot - 1)
             CONTAM_PEAK[] = ((gi0[b0+1] + gfr[b0+1] + (r.i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (r.j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (r.k + 0.5) * hl) / N)
         end
     end
@@ -369,9 +377,9 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         # n1: leaf-cell count and gas mass on the DEVICE (the host loop below visits only the blocks with a cell above the Jeans floor)
         nleaf, mass = leaf_sums(lev, cmd, Dsc, vol)
         slots = dense_slots(lev, Dsc)
-        cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :D); Ge = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :Ge); Gsc = Array(lev.Gsc)
-        s2 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp2); s1 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp1); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2)
-        gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
+        cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : Array(lev.D); Ge = isempty(slots) ? Float32[] : Array(lev.Ge); Gsc = Array(lev.Gsc)
+        s2 = isempty(slots) ? Float32[] : Array(lev.sp[2]); s1 = isempty(slots) ? Float32[] : Array(lev.sp[1]); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? Array(lev.sp[3]) : s2)
+        gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         ljmin = Inf; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in slots
             base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
@@ -431,14 +439,14 @@ HF = get(ENV, "GAS_HF", "0") == "1"; HFMON = HF || get(ENV, "GAS_HFMON", "0") ==
 HF_NH = parse(Float64, get(ENV, "GAS_HF_NH", "30")); HF_RAMP = parse(Float64, get(ENV, "GAS_HF_RAMP", "0.004")); HF_TAU = parse(Float64, get(ENV, "GAS_HF_TAU", "0.002")); HF_R = parse(Float64, get(ENV, "GAS_HF_R", "3.0")) / (1000 * L)
 hf_on = Ref(false); hf_lna0 = Ref(0.0); hf_cum = Ref((0.0, 0.0, 0.0)); hf_io = Ref{Any}(nothing)
 function dm_core_vel()      # shrinking-sphere centre of the tier-0 DM about the core, mean velocity inside HF_R (code velocity, in the window frame)
-    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
+    P = hz.parts; px = Array(P.px[coredev]); py = Array(P.py[coredev]); pz = Array(P.pz[coredev]); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
     for _ in 1:40
         rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
         count(m) < 50 && return nothing
         c = [mean(px[m]), mean(py[m]), mean(pz[m])]; rad <= HF_R && break
     end
     m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
-    return (; c, n = count(m), v = ntuple(d -> mean(core_part(hz, (:vx, :vy, :vz)[d])[m]), 3))
+    return (; c, n = count(m), v = ntuple(d -> mean(Array(getproperty(P, (:vx, :vy, :vz)[d])[coredev])[m]), 3))
 end
 function hf_step!(an)       # called before every root step a -> an
     HFMON || return nothing
@@ -458,23 +466,12 @@ function hf_step!(an)       # called before every root step a -> an
 end
 TIMERS = get(ENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
 RS = nothing
-# gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
-# (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
-# GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
-SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
-if !isempty(SLEV)
-    BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
-    PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
-end
 if RESTART != ""
-    ex = BA.restore_checkpoint!(hier, RESTART; stream = isempty(SLEV) ? nothing :
-        Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))
+    ex = BA.restore_checkpoint!(hier, RESTART)
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
-GBE === :cuda && say(@sprintf("MEMTRACE after setup/restore: %.2f GiB in use (CUDA.jl pool %s)", gmem(), isempty(SLEV) ? "device-resident" : "streamed levels " * join(SLEV, ",")))
-get(ENV, "GAS_MEMREP", "0") == "1" && try; io_ = IOBuffer(); BA.memory_report(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("MEMREP ", l_); end; catch e_; say("MEMREP failed: ", e_); end
 refresh_region!()
 bud0 = gas_budget(hier); M0, rows0 = gas_diag(hier, gc, a0)
 RS !== nothing && (bud0 = RS.bud0; M0 = RS.M0; isdefined(@__MODULE__, :dstd0) || (global dstd0 = RS.dstd0))
@@ -487,17 +484,6 @@ while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.
 st = RS === nothing ? core_state(hz) : RS.st; tgt_c[] = st.c; step = RS === nothing ? 0 : RS.step; a = RS === nothing ? a0 : RS.a; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
-function stream_new_levels!()
-    isempty(SLEV) && return nothing
-    BA._ensure_all_tables!(hier)
-    for l in SLEV
-        (l >= 1 && l < length(hier.levels) && !isempty(hier.levels[l+1].live) && !BA.is_streamed(hier, l)) || continue
-        BA.stream_level!(hier, l; chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0")))
-        say("stream_level!($l): ", length(hier.levels[l+1].live), " blocks")
-    end
-    return nothing
-end
-stream_new_levels!()
 TFF = parse(Float64, get(ENV, "GAS_TFF", "0")); rhomax_now = RS === nothing ? 0.0 : RS.rhomax_now
 # GAS_TFFMODE = peak (default, the c9c/c9d rule: t_ff of the densest cell) | jeans (t_ff of the highest-density Jeans-UNSTABLE contour, jeans_limiter.jl; GAS_JMFAC scales M(>rho) in the test)
 include(joinpath(@__DIR__, "jeans_limiter.jl"))
@@ -509,9 +495,9 @@ function dense_cells_ref(hier, gc, a)      # leaf cells above the Jeans floor: n
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); isempty(slots) && continue
-        csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = x isa Array && !(csd isa Array) ? reshape(x, lev.stride, :)[:, Array(csd)] : Array(reshape(x, lev.stride, :)[:, csd])
-        cm = gat(BA._cov_mask!(hier, l)); D = gat(pool(hier, lev, :D)); Ge = gat(pool(hier, lev, :Ge)); s1 = gat(pool(hier, lev, :sp1)); Gsc = Array(lev.Gsc)
-        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
+        csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = Array(reshape(x, lev.stride, :)[:, csd])
+        cm = gat(BA._cov_mask!(hier, l)); D = gat(lev.D); Ge = gat(lev.Ge); s1 = gat(lev.sp[1]); Gsc = Array(lev.Gsc)
+        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
         for (n, s) in enumerate(slots)
             ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -551,8 +537,8 @@ function write_snapshot_ref(tag; fn_override = nothing)
         c0 = best.c
         for l in 0:length(hier.levels)-1
             lev = hier.levels[l+1]; isempty(lev.live) && continue
-            cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); S = (BA.hostpool(hier, lev, :S1), BA.hostpool(hier, lev, :S2), BA.hostpool(hier, lev, :S3)); Ge = BA.hostpool(hier, lev, :Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc)
-            s1 = BA.hostpool(hier, lev, :sp1); s2 = BA.hostpool(hier, lev, :sp2); s3 = NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+            cm = Array(BA._cov_mask!(hier, l)); D = Array(lev.D); S = (Array(lev.S1), Array(lev.S2), Array(lev.S3)); Ge = Array(lev.Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc)
+            s1 = Array(lev.sp[1]); s2 = Array(lev.sp[2]); s3 = NSP >= 3 ? Array(lev.sp[3]) : s2; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
             hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l)
             X = Float64[]; Y = Float64[]; Z = Float64[]; R = Float32[]; Tv = Float32[]; H2 = Float32[]; HD = Float32[]; V1 = Float32[]; V2 = Float32[]; V3 = Float32[]
             for sl in Array(lev.live)
@@ -591,7 +577,7 @@ end
 # box test + per-cell arithmetic run on the gathered cells.  The data tuple is self-contained (copies), so Serialization runs on a background task while the run continues.
 const SNAP_TASKS = Task[]
 function snap_flush(); for t in SNAP_TASKS; try; wait(t); catch err; say("SNAPSHOT writer failed: ", sprint(showerror, err)); end; end; empty!(SNAP_TASKS); nothing; end
-function _gather(f, idx_d); length(idx_d) == 0 ? eltype(f)[] : (f isa Array && !(idx_d isa Array) ? vec(f)[Array(idx_d)] : Array(vec(f)[idx_d])); end
+function _gather(f, idx_d); length(idx_d) == 0 ? eltype(f)[] : Array(vec(f)[idx_d]); end
 # per-cell host arithmetic of the snapshot, threaded (cells independent => the same values as the sequential loop; the formulas are the old loop's)
 function _snap_cells_k!(R, Tv, H2, HD, V1, V2, V3, keep, slot, Dv, S1v, S2v, S3v, Gev, s1, s2, s3, Dsc, Gsc, Ssc, fhh, fbb, uv, gc)
     Threads.@threads :static for n in eachindex(keep)
@@ -610,7 +596,7 @@ function write_snapshot(tag)
     cs, r2s = _intgt_params()
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); Dsc = Array(lev.Dsc); hl = 2.0^(-l)
+        gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); Dsc = Array(lev.Dsc); hl = 2.0^(-l)
         for ins in (true, false)
             r = BA.leaf_cell_densest(hier, l, N, cs, r2s, ins); r === nothing && continue
             ρ = r.rho; ρ / fb > (ins ? best.ρ : bestout.ρ) || continue
@@ -625,9 +611,9 @@ function write_snapshot(tag)
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         sel = BA.leaf_cells_in_box(hier, l, c0, SNAPR, N); isempty(sel.idx) && continue
         id = BA.to_device(lev.be, Int32.(sel.idx), Int32)
-        Dv = _gather(pool(hier, lev, :D), id); S1v = _gather(pool(hier, lev, :S1), id); S2v = _gather(pool(hier, lev, :S2), id); S3v = _gather(pool(hier, lev, :S3), id); Gev = _gather(pool(hier, lev, :Ge), id)
-        s1 = _gather(pool(hier, lev, :sp1), id); s2 = _gather(pool(hier, lev, :sp2), id); s3 = NSP >= 3 ? _gather(pool(hier, lev, :sp3), id) : s2
-        Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
+        Dv = _gather(lev.D, id); S1v = _gather(lev.S1, id); S2v = _gather(lev.S2, id); S3v = _gather(lev.S3, id); Gev = _gather(lev.Ge, id)
+        s1 = _gather(lev.sp[1], id); s2 = _gather(lev.sp[2], id); s3 = NSP >= 3 ? _gather(lev.sp[3], id) : s2
+        Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
         keep = Int[]; X = Float64[]; Y = Float64[]; Z = Float64[]
         for q in eachindex(sel.idx)               # exact host box test (cheap, sequential: same order)
             sl = sel.slot[q]; i = sel.i[q]; j = sel.j[q]; k = sel.k[q]; b0 = 3 * (sl - 1)
@@ -691,7 +677,7 @@ try
             end
         end
         HFMON && hf_step!(an)
-        ts = time(); BA.gaszoom_step!(gs, an); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
+        ts = time(); BA.gaszoom_step!(gs, an); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
         (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")
         if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
@@ -764,7 +750,6 @@ end
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
 snap_flush()
 say("RGSTATS ", rg_report())
-isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 if TIMERS && length(tl) > 1
     nb = length(tl) - 1; tw = time() - TBENCH0 - TCK

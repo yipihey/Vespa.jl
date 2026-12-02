@@ -3,7 +3,7 @@ using Serialization, HDF5
 snap = deserialize(ARGS[1]); cells = snap.cells
 h5open(ARGS[2], "w") do f
     f["px"] = Float64.(snap.px); f["py"] = Float64.(snap.py); f["pz"] = Float64.(snap.pz); f["V"] = Float64.(snap.V)
-    for (nm, g) in (("x", c -> c.X), ("y", c -> c.Y), ("z", c -> c.Z), ("rho", c -> c.rho), ("T", c -> c.T), ("xH2", c -> c.xH2))
+    for (nm, g) in (("x", c -> c.X), ("y", c -> c.Y), ("z", c -> c.Z), ("rho", c -> c.rho), ("T", c -> c.T), ("xH2", c -> c.xH2), ("xHD", c -> c.xHD), ("vx", c -> c.vx), ("vy", c -> c.vy), ("vz", c -> c.vz))
         f["g_" * nm] = Float64.(vcat((g(c) for c in cells)...))
     end
     f["g_dx"] = vcat((fill(c.dx, length(c.X)) for c in cells)...); f["g_l"] = vcat((fill(c.l, length(c.X)) for c in cells)...)

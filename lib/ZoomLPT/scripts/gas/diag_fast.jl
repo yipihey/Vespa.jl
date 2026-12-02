@@ -184,13 +184,13 @@ function _sph_levels(hier, c, rmax, thr2)       # sums over all levels: (mg, cen
 end
 function core_conc(hier, hz, st; fac = 1.0)      # == core_conc_ref
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
-    px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
+    px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
     Mdm = sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
     mg, _, _ = _sph_levels(hier, c, rs, [rs^2]); Mgf = mg[1]      # accumulates m / fb (differs from the reference (sum m)/fb by round-off only)
     return (; Mg_over_fb = Mgf, Mdm_over_fc = Mdm, conc = Mgf / Mdm)
 end
 function gas_profile(hier, hz, st, facs)      # == gas_profile_ref
-    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev])); c = st.c; rmax = maximum(facs) * st.r10 / L
+    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = st.c; rmax = maximum(facs) * st.r10 / L
     r2p = (px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2; Vc = ic.V[coreidx]
     mdm = [sum(Vc[r2p .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]
     mg, cen, wsum = _sph_levels(hier, c, rmax, [(f * st.r10 / L)^2 for f in facs])
