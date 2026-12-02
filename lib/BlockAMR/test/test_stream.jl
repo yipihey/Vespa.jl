@@ -634,6 +634,7 @@ for BE in BACKENDS
         end
         r1, r2 = cont(nothing)
         # BAM_SLIM: the O twins are shared by the resident levels; the pool-less levels leave the shared set
+        empty!(BA._SHARED_O)                      # the shared O set is sized by the first slim level of the process (nsp)
         BA.slim_pools!(true)
         try
             BA.set_memory_mode!(:stream)
