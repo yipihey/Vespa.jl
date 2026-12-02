@@ -176,9 +176,17 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
         for q in 1:nsp; haskey(host, _spok(q)) && copyto!(host[_spok(q)], host[_spk(q)]); end
         ss_old.shared[:o_from_r] = true
     end
-    # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated
+    # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated.  The old face buffers, chunk tables and chunk Levels
+    # were left to the GC: at the first regrid they coexisted with the new ones (a transient of the size of the whole machinery, ~2.5 GiB at C5: the 11 GiB OOM)
+    KA.synchronize(be)
     get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end     # (a shared pool outlives its levels)
+    for ch in ss_old.chunks
+        _st_free_dev!((ch.nbr, ch.ximp, ch.xexp, ch.xseed, ch.cfidx, ch.cl.tabs, ch.cl.Dsc, ch.cl.Ssc, ch.cl.Esc, ch.cl.Gsc, ch.cl.live_d)); ch.resident && _st_free_dev!(ch.set)
+    end
+    _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
+    for (k, v) in ss_old.shared; k in (:pss, :lev, :pwin) || _st_free_dev!(v); end
     ss_old.host = Dict{Symbol,Any}()
+    device_reclaim!(be)
     reuse || GC.gc(false)
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go)

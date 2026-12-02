@@ -1599,6 +1599,36 @@ function _st_devbytes(x, seen = Base.IdSet{Any}())
     end
     return 0
 end
+"Explicitly free (finalize) the device arrays of an array / table / tuple / dict / vector tree (never the host `Array`s, never levels or streams)."
+function _st_free_dev!(x, seen = Base.IdSet{Any}())
+    x in seen && return nothing
+    if x isa AbstractArray && !(x isa Array)
+        push!(seen, x); (!(x isa SubArray)) && finalize(x)
+    elseif x isa RectJobTable
+        _st_free_dev!(x.jobs, seen); _st_free_dev!(x.cellstart, seen)
+    elseif x isa Tuple || x isa NamedTuple
+        for y in x; _st_free_dev!(y, seen); end
+    elseif x isa AbstractDict
+        for y in values(x); _st_free_dev!(y, seen); end
+    elseif x isa Vector && !(eltype(x) <: Number)
+        push!(seen, x); for y in x; _st_free_dev!(y, seen); end
+    end
+    return nothing
+end
+"""
+    stream_global_inventory(be) -> NamedTuple
+
+Device bytes held OUTSIDE the per-level machinery: block-sparse MG work vectors, shared scratch (chem, Γ), the shared slim O set, the shared slot-set pool.
+"""
+function stream_global_inventory(be)
+    seen = Base.IdSet{Any}()
+    mg = _st_devbytes(get(_BSMG_SCRATCH, be, Any[]), seen)
+    sc = _st_devbytes(collect(values(_SHARED_SCRATCH)), seen)
+    so = (o = get(_SHARED_O, be, nothing); o === nothing ? 0 : _st_devbytes((o.gas, o.sp), seen))
+    pool = sum((_st_devbytes((p.sets, p.oshared), seen) for (k, p) in _SLOTPOOLS if k[1] === be); init = 0)
+    return (; mg_scratch = mg, shared_scratch = sc, shared_O = so, slot_pool = pool)
+end
+
 "Device bytes of a streamed level's machinery: (slot sets, face buffers, chunk tables, chunk Level tabs, shared scratch)."
 function stream_device_inventory(lev::Level)
     ss = _stream(lev); seen = Base.IdSet{Any}()
@@ -1623,6 +1653,11 @@ function _stream_report(io, hier::AMRHierarchy)
         inv = stream_device_inventory(lev)
         @printf(io, "  stream L%d: device GiB  slot sets %.2f  face buffers %.2f  chunk job tables %.2f  chunk Level tabs %.2f  shared+level tabs %.2f\n", ss.l,
                 inv.sets * GB, inv.fb * GB, inv.chunk_tables * GB, inv.chunk_level * GB, inv.shared_and_level * GB)
+        if ss.l == minimum(l.l for l in hier.levels if _isstreamed(l))
+            gi = stream_global_inventory(lev.be)
+            @printf(io, "  stream (global): device GiB  MG work vectors %.2f  shared scratch %.2f  shared slim O %.2f  shared slot pool %.2f\n",
+                    gi.mg_scratch * GB, gi.shared_scratch * GB, gi.shared_O * GB, gi.slot_pool * GB)
+        end
         @printf(io, "  stream L%d: transferred H2D %.2f GB (%d copies), D2H %.2f GB (%d copies), %d passes\n", ss.l,
                 ss.stats[:h2d] / 1e9, Int(ss.stats[:h2d_n]), ss.stats[:d2h] / 1e9, Int(ss.stats[:d2h_n]), Int(ss.stats[:passes]))
         if ss.plan !== nothing && hasproperty(ss.plan, :rank)

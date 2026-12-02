@@ -226,6 +226,7 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
         _restore_stream_fill!(hier, l, ck.levels[l + 1])
         dbg && (@printf("load: streamed L%d (%d blocks) in %.1fs\n", l, length(hier.levels[l + 1].live), _t()-tb); flush(stdout); tb = _t())
     end
+    isempty(sl) || device_reclaim!(hier.be)            # the restore's host->device temporaries sit in the allocator cache: give them back before the first step
     return nothing
 end
 
