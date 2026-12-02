@@ -3,7 +3,7 @@
 # usage: julia -t 24 --project=../p10 dd_chain.jl <meta dir> <outdir> [lsave=20]
 using Panphasia, ZoomLPT, KernelAbstractions, FFTW, Printf, Serialization
 const P = Panphasia; const DD = ZoomLPT.DeepDisp; const ZL = ZoomLPT
-dn = ARGS[1]; out = ARGS[2]; lsave = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 20; mkpath(out); FFTW.set_num_threads(1)
+dn = ARGS[1]; out = ARGS[2]; lsave = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 20; mkpath(out); FFTW.set_num_threads(8)
 pm = P.music_meta(dn); e = P.Engine(KernelAbstractions.CPU()); L = 16384.0
 noise(l, np) = (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(e, g))
 t0 = time(); r = ZL.music_conv_fields(dn; backend=KernelAbstractions.CPU(), T=Float64, wait=false, noise, tabs=[DD.read_tf_table(joinpath(dn, "tf1.bin"))], shift=(0, 0, 0)); m = r.fields[1]

@@ -34,7 +34,7 @@ end
 function fields_region(l, lo, hi, S, kinds)       # kinds ⊂ (:psi, :T)
     n = hi .- lo .+ 1
     l == l0 && return Dict(k => base_fields(l, lo, hi, k) for k in kinds)
-    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3)
+    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3); phi = plo .+ maximum(phi .- plo)
     pf = fields_region(l - 1, plo, phi, S, kinds)
     nb = maximum(n) + 2hH; nb += mod(-nb, 4); gl = P.level_geom(pm, l); bs = base(l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
@@ -51,13 +51,13 @@ end
 function psi2_region(l, lo, hi, S)
     n = hi .- lo .+ 1
     l == l0 && return base_fields(l, lo, hi, :psi2)
-    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3)
+    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3); phi = plo .+ maximum(phi .- plo)
     lp = lowpass_interp(psi2_region(l - 1, plo, phi, S), l, lo, n, S)
     elo = lo .- H2; ehi = hi .+ H2; E = n[1] + 2H2
     T6 = fields_region(l, elo, ehi, S, [:T])[:T]; T4 = cat((permutedims(t, (3, 2, 1)) for t in T6)...; dims=4)           # (x,y,z,6)
     Sd = permutedims(DD.S_dealiased(T4), (3, 2, 1)); D = bhp(Sd, dxl(l), kmaxl(l)) .* win3(E)
     if LPD       # the LP difference b (x) (S_l - I S_{l-1}) (mode coupling of the fine band into the parent band), windowed on E
-        g = 16; qlo = ntuple(a -> fld(elo[a], 2) - 3 - g, 3); qhi = ntuple(a -> fld(ehi[a], 2) + 4 + g, 3)
+        g = 16; qlo = ntuple(a -> fld(elo[a], 2) - 3 - g, 3); qhi = ntuple(a -> fld(ehi[a], 2) + 4 + g, 3); qhi = qlo .+ maximum(qhi .- qlo)
         Tp = fields_region(l - 1, qlo, qhi, S, [:T])[:T]; Tp4 = cat((permutedims(t, (3, 2, 1)) for t in Tp)...; dims=4)
         Sp = permutedims(DD.S_dealiased(Tp4), (3, 2, 1)); np_ = qhi .- qlo .+ 1; keep = (g+1:np_[3]-g, g+1:np_[2]-g, g+1:np_[1]-g)
         Sp = Sp[keep...]; Ip = interp8(Sp, ntuple(a -> qlo[a] + g, 3), elo, (E, E, E))
