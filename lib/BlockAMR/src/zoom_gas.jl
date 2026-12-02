@@ -1086,8 +1086,21 @@ re-derives the frame W, xc, p_f, D from `a`).
 """
 function restore_gas_restart_state!(gs::GasZoom, st)
     hz = gs.hz; P = hz.parts
-    keys(P) == keys(st.parts) || error("restore_gas_restart_state!: particle fields differ")
-    for k in keys(P); copyto!(getfield(P, k), st.parts[k]); end
+    # ic-l29: a checkpoint of the compensated store (px + cx) restarts under an uncompensated one (cx folded into px, rounded to Float32) and vice versa (cx = 0)
+    cmp_ = (:cx, :cy, :cz); sk = keys(st.parts)
+    if keys(P) != sk
+        Set(k for k in keys(P) if !(k in cmp_)) == Set(k for k in sk if !(k in cmp_)) || error("restore_gas_restart_state!: particle fields differ ($(keys(P)) vs $sk)")
+    end
+    for k in keys(P)
+        if k in sk
+            copyto!(getfield(P, k), st.parts[k])
+        else                                            # cx, cy, cz absent from the checkpoint
+            fill!(getfield(P, k), zero(eltype(getfield(P, k))))
+        end
+    end
+    if !hasproperty(P, :cx) && :cx in sk
+        for (a, c) in ((:px, :cx), (:py, :cy), (:pz, :cz)); getfield(P, a) .+= to_device(hz.hier.be, Float32.(st.parts[c]), Float32); end
+    end
     hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
     o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside
     if hasproperty(st, :dyn) && st.dyn !== nothing

@@ -257,7 +257,7 @@ end
 `d_tier[j+1]` = block side of tier j (h⁻¹Mpc).  Requires `set_tiers!` first.  Returns `lj` and `lstatic`; build the policy with
 `BlockRefinementPolicy(...; dm_criterion = true, must_refine_lmax = lstatic, lmax = lstatic + ndyn)` and `hz.amr_levels = lmax`.  The existing dynamic refinement on tier 0 acts at l ≥ lstatic (via `hz.fine_idx`).
 """
-function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0, rim = nothing, lcap::Int = typemax(Int), shell_slack::Real = 0.0, selmask::Bool = get(ENV, "BAM_SELMASK", "0") == "1")
+function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2, marg_fac::Real = 3.0, rim = nothing, lcap::Int = typemax(Int), shell_slack::Real = 0.0, selmask::Bool = get(ENV, "BAM_SELMASK", "0") == "1", selbits::Bool = get(ENV, "BAM_SELBITS", "0") == "1")
     tr = get(_TIERS, hz, nothing); tr === nothing && error("set_tier_refinement!: call set_tiers! first")
     haskey(_PSTREAM, hz) && return _ps_set_tier_refinement!(hz, d_tier; rtier, r_out, nbuf, marg_fac, rim, lcap, shell_slack)    # ADR-0009 S7
     rt = rtier === nothing ? tr.tier : collect(Int8.(rtier))      # refinement tier: the radial shell a particle sits in (skin singles carry the tier of their shell)
@@ -272,6 +272,11 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
     p0 = hz.parts; m0 = hz.mass
     cache = Dict{Int,Any}(); shared = Dict{Tuple{Int,UInt},Any}()
     pxh = _orig_host(hz, p0.px); pyh = _orig_host(hz, p0.py); pzh = _orig_host(hz, p0.pz)
+    selbits && (selmask = true)
+    # the static selections are FROZEN at the IC positions (regrid.jl: the zoom mesh reproduces the IC grid and must not follow the particles; the dynamic-frame shift in `sparts` assumes IC-frame positions):
+    # the mask modes share ONE frozen copy of the positions (12 B/particle, taken here = at set-up, so a restarted run also freezes the IC positions, not the restored ones) instead of aliasing the live arrays
+    fz = selmask ? (px = copy(p0.px), py = copy(p0.py), pz = copy(p0.pz)) : nothing
+    nP = length(p0.px); hbits = selbits ? zeros(UInt8, nP) : UInt8[]; dbits = Ref{Any}(nothing)
     function sel(l)                       # particles driving the refinement of level l -> l+1: tiers with lj >= l+1
         get!(cache, l) do
             _t0s = time()
@@ -295,14 +300,23 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
             # drops nothing there: 7 copies of 1.7e8 particles x 16 B = 20 GB at L28 otherwise)
             haskey(ENV, "BAM_RGPROF") && (println("  TIERSEL l=$l ids+rim $(round(time()-_t0s, digits=2)) s n=$(length(ids))"); flush(stdout))
             skey = (length(ids), hash(ids))
+            if selbits
+                # ic-l29 BAM_SELBITS: ONE byte per particle holds the membership of all (<= 8) static levels (bit l = particle drives level l -> l+1); the per-level mass vector is
+                # built into a single shared scratch when a level's selection is consumed (the contract of the dynamic-frame shift scratch): 1 B + 4 B instead of 4 B per level
+                l < 8 || error("BAM_SELBITS: static level $l >= 8")
+                sl = _slots_of(hz, ids); bit = UInt8(1) << UInt8(l)
+                Threads.@threads for a in eachindex(sl); @inbounds hbits[sl[a]] |= bit; end
+                dbits[] === nothing ? (dbits[] = to_device(be, hbits, UInt8)) : copyto!(dbits[], hbits)
+                return (parts = fz, mass = nothing)
+            end
             get!(shared, skey) do
                 if selmask
-                    # ic-l29 BAM_SELMASK: the selection is a per-particle MASS vector over the FULL resident store (positions shared, no copy): a 4 B/particle
+                    # ic-l29: BAM_SELMASK: the selection is a per-particle MASS vector over the FULL resident store (positions shared, no copy): a 4 B/particle
                     # mass (0 = not driving) instead of a 16 B/particle gathered copy per distinct selection; a zero-mass particle adds exactly 0 to the CIC deposit
                     msk = zeros(Float32, length(p0.px)); sl = _slots_of(hz, ids)
                     Threads.@threads for a in eachindex(sl); @inbounds msk[sl[a]] = 1.0f0; end
                     md = to_device(be, msk, Float32); msk = nothing
-                    (parts = (px = p0.px, py = p0.py, pz = p0.pz), mass = m0 isa AbstractVector ? m0 .* md : Float32(m0) .* md)
+                    (parts = fz, mass = m0 isa AbstractVector ? m0 .* md : Float32(m0) .* md)
                 else
                 ix = to_device(be, Int32.(_slots_of(hz, ids)), Int32)
                 # P18: positions + mass only — the frozen selection feeds only the refinement deposit (deposit_particles_level!: px, py, pz, mass);
@@ -333,7 +347,14 @@ function set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = no
         sc.px .= Float32.(Float64.(sp.px) .+ s[1]); sc.py .= Float32.(Float64.(sp.py) .+ s[2]); sc.pz .= Float32.(Float64.(sp.pz) .+ s[3])
         return sc
     end
-    _TIERREF[hz] = TierRefinement(lj, sparts, l -> sel(l).mass, lst, rt, (cache = cache, sel = sel))
+    function smass(l)
+        r = sel(l)
+        selbits || return r.mass
+        msc = view(shared_scratch(be, :tier_selmass, Float32, nP), 1:nP); bt = UInt8(l); bd = dbits[]
+        if m0 isa AbstractVector; msc .= m0 .* Float32.((bd .>> bt) .& 0x01); else msc .= Float32(m0) .* Float32.((bd .>> bt) .& 0x01); end
+        return msc
+    end
+    _TIERREF[hz] = TierRefinement(lj, sparts, smass, lst, rt, (cache = cache, sel = sel))
     return (; lj, lstatic = lst)
 end
 

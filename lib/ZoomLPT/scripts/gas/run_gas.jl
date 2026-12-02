@@ -216,16 +216,24 @@ RESTART == "" && lmax > 0 && for k_ in 1:parse(Int, get(ENV, "GAS_INITREGRID", s
     GC.gc(); CUDA.reclaim()                    # ic-l29: the per-level particle deposit/sort buffers of a 2e8-particle static selection (3.4 GB per level at L28) stay in the CUDA pool otherwise
     get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("  initial regrid %d: %.2f GiB used; blocks/level %s", k_, (CUDA.total_memory() - CUDA.available_memory()) / 2^30, join((length(l.live) for l in hier.levels), "/")))
 end
+# ic-l29: type-stable leaf-cell index scan (the former top-level `for ... push!` loops ran at ~6 us/cell in global scope: 4.7 min at L28 level 5); same cells, same order, same arithmetic
+function leaf_cell_idx(lev, cm_)
+    B = lev.B; ng = lev.ng; nd = lev.nd; stride = lev.stride; live = Array(lev.live); out = Int[]; sizehint!(out, length(live) * B^3)
+    @inbounds for sl in live, k in 0:B-1, j in 0:B-1, i in 0:B-1
+        idx = (Int(sl) - 1) * stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1
+        cm_[idx] != 0x00 && continue
+        push!(out, idx)
+    end
+    return out
+end
+leaf_gas_density(Dh, Dsc_, ids, stride) = Float64[Float64(Dh[i]) * Float64(Dsc_[(i - 1) ÷ stride + 1]) for i in ids]
 if species_fs !== nothing && RESTART == ""
     nset = BA.set_species_gas!(hier, species_fs; e = e0, lmax = min(lstat, length(hier.levels) - 1))
     say("species gas set on levels 1..: cells ", join(nset, "/"), " (live blocks ", join((length(l.live) for l in hier.levels), "/"), ")")
     for l in 1:min(lstat, length(hier.levels) - 1)
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); xg = Float64[]
-        for sl in Array(lev.live), k in 0:lev.B-1, j in 0:lev.B-1, i in 0:lev.B-1
-            idx = (Int(sl) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1; cm_[idx] != 0x00 && continue
-            push!(xg, Float64(Dh[idx]) * Float64(Dsc_[sl]) / fb - 1)
-        end
+        cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc)
+        xg = leaf_gas_density(Dh, Dsc_, leaf_cell_idx(lev, cm_), lev.stride) ./ fb .- 1
         length(xg) > 10 && say(@sprintf("   level %d leaf cells %d: gas delta_b mean %.3e rms %.4e min %.3e max %.3e", l, length(xg), mean(xg), std(xg), minimum(xg), maximum(xg)))
     end
 end
@@ -260,11 +268,7 @@ RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.
     for l in 1:min(lstat, length(hier.levels) - 1)      # per-level gas vs DM density in the leaf cells (does the gas IC carry the sub-top-grid structure of the particles?)
         lev = hier.levels[l+1]; isempty(lev.live) && continue; isempty(lev.dm) && continue
         cm_ = Array(BA._cov_mask!(hier, l)); Dh = Array(lev.D); Dsc_ = Array(lev.Dsc); dmh = Array(lev.dm); B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd
-        xg = Float64[]; xd = Float64[]
-        for sl in Array(lev.live), k in 0:B_-1, j in 0:B_-1, i in 0:B_-1
-            idx = (Int(sl) - 1) * lev.stride + ((k + ng_) * nd_ + (j + ng_)) * nd_ + (i + ng_) + 1; cm_[idx] != 0x00 && continue
-            push!(xg, Float64(Dh[idx]) * Float64(Dsc_[sl])); push!(xd, Float64(dmh[idx]))
-        end
+        ids_ = leaf_cell_idx(lev, cm_); xg = leaf_gas_density(Dh, Dsc_, ids_, lev.stride); xd = Float64[Float64(dmh[i]) for i in ids_]
         length(xg) > 10 && say(@sprintf("   LEVEL-%d leaf cells (%d): gas mean %.4f rms/mean %.4f | DM mean %.4f rms/mean %.4f | corr %.4f  (the DM structure the gas does NOT carry => sub-top-grid IC deficit)", l, length(xg), mean(xg), std(xg) / mean(xg), mean(xd), std(xd) / mean(xd), cor(xg, xd)))
     end
     say(@sprintf("   topgrid source rhoext after hole+gas bg (r < R_T/2): mean %.3e, rms %.4f ; Phi_ext table frame |g_f| = %.4e (table built from total matter, outside r > R_T: shell weight 1)", mean(rhoext[m]), std(rhoext[m]), norm(collect(BA._frame(hz.spec, a0)[4]))))
@@ -347,6 +351,7 @@ end
 # GAS_CONTAM=1 (opt-in, log only): at every diagnostic step, distance from the densest gas cell (inside the Jeans-floor set of gas_diag) to the nearest tier >= 1 particle and the tier >= 1 mass within 300 pc proper.
 CONTAM = get(ENV, "GAS_CONTAM", "0") == "1"; const CONTAM_PEAK = Ref((0.5, 0.5, 0.5))
 const CONTAM_HI = findall(>(0), mtier)
+const CONTAM_HI_D = Dict{Symbol,Any}()
 function contam_monitor(hz, z)
     isempty(CONTAM_HI) && return say("   CONTAM: no tier >= 1 particles")
     # densest leaf cell inside the tier-0 region, found exactly as write_snapshot's pass 1 does (BA.leaf_cell_densest over all levels, first maximum); the gas_diag_ref
@@ -360,9 +365,18 @@ function contam_monitor(hz, z)
             CONTAM_PEAK[] = ((gi0[b0+1] + gfr[b0+1] + (r.i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (r.j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (r.k + 0.5) * hl) / N)
         end
     end
-    ux, uy, uz = BA._upos(hz); c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); dd = zeros(length(CONTAM_HI)); mu = Ωm * 2.775366e11 / hlittle
-    for (n, i) in enumerate(CONTAM_HI)
-        dx_ = ux[i] - c[1]; dy_ = uy[i] - c[2]; dz_ = uz[i] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); dd[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
+    c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); mu = Ωm * 2.775366e11 / hlittle
+    dd = if haskey(BA._PSORT, hz) || haskey(BA._PSTREAM, hz)
+        ux, uy, uz = BA._upos(hz); d_ = zeros(length(CONTAM_HI))
+        for (n, i) in enumerate(CONTAM_HI)
+            dx_ = ux[i] - c[1]; dy_ = uy[i] - c[2]; dz_ = uz[i] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); d_[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
+        end; d_
+    else      # ic-l29: device gather of the tier >= 1 particles only (the host path copied all 2e8 positions to Float64: ~28 s per print at L28)
+        hi_d = get!(() -> BA.to_device(be, Int32.(CONTAM_HI), Int32), CONTAM_HI_D, :hi); P_ = hz.parts; comp_ = hasproperty(P_, :cx)
+        ud(a, cc) = Float64.(a[hi_d]) .+ (comp_ ? Float64.(getproperty(P_, cc)[hi_d]) : 0.0)
+        dx_ = ud(P_.px, :cx) .- c[1]; dy_ = ud(P_.py, :cy) .- c[2]; dz_ = ud(P_.pz, :cz) .- c[3]
+        dx_ = dx_ .- round.(dx_); dy_ = dy_ .- round.(dy_); dz_ = dz_ .- round.(dz_)
+        Array(sqrt.(dx_ .^ 2 .+ dy_ .^ 2 .+ dz_ .^ 2) .* PCb)
     end
     m300 = sum(Vp[CONTAM_HI[dd .< 300.0]]) * mu; nn = argmin(dd)
     say(@sprintf("   CONTAM: densest gas cell at (%.6f %.6f %.6f); nearest tier>=1 particle (tier %d) %.1f pc proper; tier>=1 mass within 300 pc = %.4e Msun (%d particles)", c..., mtier[CONTAM_HI[nn]], dd[nn], m300, count(<(300.0), dd)))

@@ -121,3 +121,16 @@ Measured with `BAM_RGPROF=1 GAS_TIMERS=1 GAS_MEMTRACE=1` (runs L28prof3, L28fix1
   Step phases (steps 2-5): chem 34 %, gz_accel2 (level 0) 21 %, hydro 20 %, level solves 7 %, level deposits 5.5 %, lattice hole 3 %.
 * Not yet fixed: host diagnostics, ~35 s per print (periodic 36 s per 2 steps) and 4.7 min of one-time level-5 diagnostics after the init regrid (host loops over
   10 M cells, ~6 us/cell); the device-resident store is ~90 B/particle (13 x F32 state + 12 B lattice-hole copy + 4 B fine_idx + selection masks).
+
+## L28 restart path and store compaction (CPU-tested only)
+
+* **BUG in 14bdff0b (BAM_SELMASK), fixed:** the mask-mode selections aliased the LIVE `hz.parts` positions instead of a frozen IC copy, so the static
+  levels followed the particles and the dynamic-frame shift in `sparts` was applied twice. They now use one frozen copy (12 B/particle, taken at
+  `set_tier_refinement!`, so a restarted run also freezes the IC positions). Test: `lib/BlockAMR/test/test_selbits.jl` (moves the live particles, selection unchanged).
+* `BAM_SELBITS=1`: one UInt8 per particle (bit l = drives level l) + one shared mass scratch: 4 B x levels -> 1 B + 4 B. Same selections as the gathered reference (test_selbits.jl).
+* Float32 positions (`test_f32_positions.jl`): box-absolute F32 without `cx` is wrong by 1-4 spacings (tier 0), 0.25-1 (L24-L26); px+cx 2e-3 spacing; lattice-relative F32 (psi from the
+  lattice point) 7e-5. So `cx` can only go if the store becomes (lattice index, psi F32), which is the lattice-hole copy (12 B) already held: -12 B, but it touches every kernel; not done.
+* Host diagnostics: `contam_monitor` (28 s per print) now gathers only the tier >= 1 particles on the device; the level leaf-cell scans (4.7 min one-off) are type-stable functions
+  (`test_diag_equiv.jl`: identical numbers). Not GPU-timed (the card is held by L28b).
+* Checkpoint: the restart state holds every particle field by value (`px..cz, v`, no accel; the accel is re-evaluated), so a L28b checkpoint restarts unchanged; `restore_gas_restart_state!`
+  also accepts a store with/without `cx..cz` (fold / zero).
