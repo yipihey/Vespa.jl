@@ -274,3 +274,30 @@ So a path with <= 1 GPU-h and <= 400 GB exists (Phase 1 + R6 at the 0.75 rule) b
 * psi1 and velocity with sharp noise reach the dense generator's level at h = 32 (3.9e-3 vs 2.7e-3, 1.4 x); **the local psi2 scheme (psi2_parent prolonged + local Poisson of S_local - S_parent prolonged on a window of halo 24) does NOT reach the baseline (5.2e-2 vs 2.6e-2) and is insensitive to h: the error is in the psi2 construction (windowing of the non-compact source difference, S without the 3/2 dealiasing), not in the noise**; needs a better local psi2 (larger halo, dealiased S, or the parent's solution of the same-band S) before stage 3.
 * **Power deficit to document in the IC files (accepted by Tom, u0 = 0.75):** at the finest level the near-Nyquist band 0.75-1 x k_Nyquist (per axis) is removed from the noise: 2.5 % of the total delta variance (9.5 % of the HP variance; measured on L25, stage 1c).  The IC writer (`P17_BLOCKLOCAL`, stage 3, not yet implemented) must store `blocklocal=1`, `taper_u0=0.75`, `halo`, `coarse_halo`, `finest_level`, `delta_variance_deficit=0.025` as file attributes; level-dependent numbers go with the per-level halos.
 * Not done in this round: recursion (block-local parent), per-level h, the `P17_BLOCKLOCAL` integration and its L26/L27 gates, the DM-only z ~ 30 comparison and the halo-collapse A/B.
+
+### Stage 2 on the real spliced hierarchy: taper loss, sharp vs taper, local psi2 (2 Dec; `scripts/mask/real_hier_r7.jl`, `toy_psi2.jl`; levels relative to the PANPHASIA box; L9..L25 of the L28 layout, CPU)
+**Erratum:** the stage 1c text "1.2 % / 2.7 % rms" for the taper's delta loss is wrong: 2.5 % of the variance is 16 % of the rms amplitude.  Measured here (core of the interior, MUSIC delta of the level): the 0.75-1 Nyquist band is 21 % (L18), 16 % (L22), 14 % (L24), **12 % (L25) of the delta rms**.
+**(1) What the u0 = 0.75 taper removes (fraction of the level's own rms; psi = i k/k^2 delta, velocity = psi x B_v(k) with B_v = Gc/dc of CLASS normalised to its high-k value):**
+| level | psi1 | velocity | delta |
+|---|---|---|---|
+| L18 | 6.1e-3 | 6.1e-3 | 2.1e-1 |
+| L22 | 2.7e-3 | 2.7e-3 | 1.6e-1 |
+| L24 | 2.0e-3 | 1.9e-3 | 1.4e-1 |
+| **L25 (finest here)** | **1.3e-3** | **1.3e-3** | **1.2e-1** |
+(u0 = 0.5: psi 2.1e-3 at L25.)  Only the particles of the tier that uses level l lose its band, so the finest-level particles lose 1.3e-3 of the displacement/velocity rms and 12 % of the delta amplitude (the L29 equivalent is smaller still for psi, the spectrum falling ~1/k).  The toy overestimated it (1.8e-2).
+**(2) Block-local psi1 / velocity at L25 against the real spliced truth** (B = 64 block, LP = exact parent-psi b-filtered and 8-tap interpolated, HP = block build; rms(est - truth)/rms(truth total), mean removed, 2 blocks; DeepDisp baseline in the toy: 2.7e-3 psi1, 2.8e-3 velocity):
+| noise | h | psi1 vs own truth | psi1 vs sharp truth | velocity vs own | velocity vs sharp | evaluated volume / block volume (B = 128 / 256) |
+|---|---|---|---|---|---|---|
+| sharp | 32 | 8.3e-4 / 7.9e-4 | same | 7.4e-4 / 7.4e-4 | same | 3.4 x / 2.0 x |
+| sharp | 48 | 5.0e-4 / 6.7e-4 | same | 5.0e-4 / 5.0e-4 | same | 5.4 x / 2.6 x |
+| taper 0.75 | 32 | 4.6e-4 / 5.3e-4 | 3.0e-3 / 3.4e-3 | 4.3e-4 / 5.0e-4 | 2.8e-3 / 3.3e-3 | 3.4 x / 2.0 x |
+| taper 0.75 | 48 | 2.6e-4 / 2.2e-4 | 3.2e-3 / 2.7e-3 | 2.1e-4 / 2.2e-4 | 2.6e-3 / 2.8e-3 | 5.4 x / 2.6 x |
+**Options (error vs the sharp MUSIC truth, finest level):**
+| option | psi1, velocity | delta | cost (B = 128) | verdict |
+|---|---|---|---|---|
+| global taper 0.75, h = 32 | 3.0e-3 (1.3e-3 band loss + 0.5e-3 truncation + sampling), at the dense baseline | -12 % amplitude, trunc 3.3e-3 | 3.4 x | loses power in everything |
+| **sharp noise for psi and velocity, h = 32** | **8e-4 (0.3 x the dense baseline), no loss** | not produced here | 3.4 x | meets the gate without the taper |
+| sharp for psi/v, taper only for delta (h = 32) | 8e-4 | -12 % amplitude (2.5 % of variance at L25 HP), trunc 3.3e-3 of total delta | 3.4 x (one HP build serves both only with separate filters: two multiplies, one noise block) | recommended if delta is needed on the mask at all |
+| sharp, h = 48 on the finest level only | 5e-4 | sharp: 2.6e-2 -> 1.8e-2 (stage 1c) | 5.4 x only on the finest level | for psi if more margin is wanted |
+So **the taper is not needed for psi and velocity** (sharp noise h = 32 is already 3 x better than the dense generator in the toy baseline and costs no power); it matters only for delta, where the sharp noise needs h >= 64 (1.6e-2 of total delta) or the dense path.  Delta consumers on the mask (rb, table deposits) could use the tapered delta with the documented deficit, or the dense delta at low resolution.
+**(3) Local psi2** (periodic toy, exact T input so only the psi2 construction is tested; truth = 3/2-dealiased periodic; dense baseline 2.6e-2): the old construction (parent psi2 prolonged + Poisson of the windowed source difference) is limited to 4.5-5.2e-2 independent of the halo: the prolongation of the parent's psi2 itself is 9.5e-2 off (psi2 lives at the parent's Nyquist band where 8-tap interpolation fails).  **Compact split instead: psi2_l = I[b * psi2_{l-1}] + Poisson[(1 - b) * S_l] with S_l the 3/2-dealiased source of the local T on a window box E = B + 2 H2 (E <= lattice): error 1.8e-2 (H2 = 16), 1.1e-2 (24), 7.3e-3 (32), 4.1e-3 (40) of rms psi2, i.e. at or below the dense baseline from H2 = 16**; adding the exact LP difference Poisson[b (S_l - I S_{l-1})] changes nothing (1.76e-2 -> 1.76e-2), so it can be dropped.  With local T (sharp noise, h = 32) the T error (8e-4) adds in quadrature; the end-to-end psi2 on the spliced hierarchy is not yet measured.
