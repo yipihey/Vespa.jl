@@ -169,7 +169,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
         ss_old.shared[:o_from_r] = true
     end
     # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated
-    for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end
+    get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end     # (a shared pool outlives its levels)
     ss_old.host = Dict{Symbol,Any}()
     GC.gc(false)
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent

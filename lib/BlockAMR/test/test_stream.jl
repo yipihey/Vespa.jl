@@ -654,3 +654,30 @@ for BE in BACKENDS
         end
     end
 end
+
+# gaszoom-stream: one slot-set pool + engine shared by every streamed level (BAM_STREAM_SHARE) ≡ device
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: shared slot-set pool, parent-first RK2 + gravity + chem, regrid ≡ device [$BE]" begin
+        BA._ST_SHARE[] = true; empty!(BA._SLOTPOOLS)
+        try
+            refg, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+            for (levels, chunk, K) in (([2], 3, 2), ([1, 2], 4, 2), ([1, 2], 6, 3))
+                strg, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels, chunk, K, nres = 0)
+                @test all(k -> refg[k] == strg[k], keys(refg))
+            end
+            @test length(BA._SLOTPOOLS) == 1                          # one pool for both levels (RK2)
+            refc, _ = _st_run(BE, :device; grav = false, scheme = :ctu)
+            strc, _ = _st_run(BE, :stream; grav = false, scheme = :ctu, levels = [1, 2], chunk = 5, K = 2, nres = 0)
+            @test all(k -> refc[k] == strc[k], keys(refc))
+            ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+            withenv("BAM_TCMB_FLOOR" => "0") do
+                refx, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2)
+                strx, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, levels = [1, 2], chunk = 4, nres = 0)
+                @test all(k -> refx[k] == strx[k], keys(refx))
+            end
+        finally
+            BA._ST_SHARE[] = false; empty!(BA._SLOTPOOLS)
+        end
+    end
+end

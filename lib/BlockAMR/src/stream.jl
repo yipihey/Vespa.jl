@@ -89,6 +89,44 @@ mutable struct StChunk
     set    :: Any                 # dedicated slot set when resident
 end
 
+# gaszoom-stream: ONE pool of K slot sets (+ one transfer engine) per backend, shared by every streamed level (BAM_STREAM_SHARE=1).  The sets of the
+# level machinery cost K x chunk x stride x ~80 B per LEVEL (0.6 GiB at chunk 1024, K = 3); passes of different levels never overlap on the device
+# (they are serialised on the compute stream and the engine's events guard every set), so the sets can be re-bound level by level.  The pool holds the
+# UNION of the arrays any streamed level needs, each at the largest size requested so far.
+const _ST_SHARE = Ref(get(ENV, "BAM_STREAM_SHARE", "0") == "1")
+mutable struct SlotPool
+    sets :: Vector{Dict{Symbol,Any}}
+    eng  :: Any
+    oshared :: Dict{Symbol,Any}
+end
+const _SLOTPOOLS = Dict{Any,SlotPool}()
+_slotpool_key(be, pack::Bool, rk2::Bool, go::Bool) = (be, rk2 ? :rk2 : pack, go)
+function _slotpool_sets!(be, nset::Int, setkeys, eltp, n::Int, nB3::Int, pk, isO, pack::Bool, rk2::Bool, go::Bool)
+    pool = get!(() -> SlotPool(Dict{Symbol,Any}[], _st_engine(be, 16), Dict{Symbol,Any}()), _SLOTPOOLS, _slotpool_key(be, pack, rk2, go))
+    nset <= 16 || error("BAM_STREAM_SHARE: at most 16 slot sets")
+    while length(pool.sets) < nset; push!(pool.sets, Dict{Symbol,Any}()); end
+    synced = false
+    function ensure!(d, key, T, len)
+        a = get(d, key, nothing)
+        (a !== nothing && length(a) >= len && eltype(a) === T) && return a
+        if !synced; _st_sync!(pool.eng); KA.synchronize(be); synced = true; end      # no pass in flight while an array is replaced
+        a === nothing || finalize(a)
+        return d[key] = device_zeros(be, T, (len,))
+    end
+    for s in 1:nset
+        d = pool.sets[s]
+        for k in setkeys
+            if isO(k) && pack && !rk2                 # compute-only O twins: ONE array for all sets (CTU, packed level)
+                ensure!(pool.oshared, k, eltp(k), n); d[k] = pool.oshared[k]
+            else
+                ensure!(d, k, eltp(k), n)
+                (pk(k) && (rk2 || !isO(k))) && ensure!(d, _pkk(k), eltp(k), nB3)
+            end
+        end
+    end
+    return pool.sets[1:nset]
+end
+
 mutable struct StreamLevel
     l        :: Int
     nb       :: Int
@@ -426,7 +464,9 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     # (stage D') keeps no resident chunks, nor does a level under a streamed parent (its parent's D' reads its host store)
     nres = (haskids || pstr) ? 0 : clamp(nresident, 0, nch)
     nstream = nch - nres
-    sets = [mkstream() for _ in 1:(nstream > 0 ? max(1, min(K, nstream)) : 0)]
+    nset = nstream > 0 ? max(1, min(K, nstream)) : 0
+    share = _ST_SHARE[] && nset > 0
+    sets = share ? _slotpool_sets!(be, nset, setkeys, eltp, cmax * stride, cmax * B^3, pk, isO, pack, rk2, go) : [mkstream() for _ in 1:nset]
     shared = Dict{Symbol,Any}(:pack => pack, :rhs => device_zeros(be, Float32, (cmax * stride,)),
                               :mx => device_zeros(be, Float32, (cmax * B^3,)),
                               :covmask => device_zeros(be, UInt8, (cmax * stride,)))
@@ -567,7 +607,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     _tpr("chunk levels")
     proxy.levels[l + 1] = lev
-    shared[:rk2] = rk2
+    shared[:rk2] = rk2; shared[:slotpool] = share
     shared[:version] = 0; shared[:pss] = pss; shared[:pwin] = wins; shared[:haskids] = haskids
     if pstr                                                    # window buffers: one set per slot set + one for resident chunks
         nwmax = maximum(w -> w.nw, wins)
@@ -587,7 +627,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     fb[:phi] = [device_zeros(be, Float32, (nxa,)), device_zeros(be, Float32, (nxa,))]
     fb[:dm] = device_zeros(be, Float32, (nxa,))
     ss = StreamLevel(l, nb, cb, stride, nsp, go, host, hostkeys, setkeys, chunks, sets, shared, fb, nx,
-                     _st_engine(be, length(sets)), proxy, device_zeros(be, Float32, (nch,)), false,
+                     share ? _SLOTPOOLS[_slotpool_key(be, pack, rk2, go)].eng : _st_engine(be, length(sets)), proxy, device_zeros(be, Float32, (nch,)), false,
                      Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0),
                      plan, _ST_DEBUG[])
     # resident chunks: their data moves once, now
