@@ -534,7 +534,7 @@ psi1, psi2 (nx,ny,nz,3), Mpc/h at D=1, frame-relative with psi_abs = psi + V, V 
 kw are passed to `deep_step` (hdeg, rfit, r1, r2, padfrac, sring_max, taper).
 `filter` (P7a, default nothing = unchanged) = k -> B_i(k): every solve multiplies by B_i, i.e. the provider returns the displacement of the scale-dependent growth component ψ^(i) (δ̂ B_i); use with `order=1`.
 """
-function deepdisp_provider(; order=2, filter=nothing, engine=nothing, kw...)
+function deepdisp_provider(; order=2, filter=nothing, engine=nothing, capture=nothing, kw...)
     state = Ref{Any}(nothing); lmin = Ref(0)
     return function (ld)
       with_engine(engine === nothing ? ENGINE[] : engine) do
@@ -555,6 +555,7 @@ function deepdisp_provider(; order=2, filter=nothing, engine=nothing, kw...)
             res = deep_step(pr, plv, lv, ld.boxlength, c; filter, filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), kw...)
         end
         state[] = (lv, res)
+        capture === nothing || capture(ld.level, lv, res)         # R7: the block-local ICs export the dense base level (default nothing: unchanged)
         return (res.ψ, order >= 2 ? res.ψ2 : nothing, copy(res.V), copy(res.V2))
       end
     end
