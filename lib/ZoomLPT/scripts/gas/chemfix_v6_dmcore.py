@@ -3,7 +3,7 @@
 # First TAG/SNAP is the primary (figures made for it).  Tier-0 = particles with the smallest weight V.  Centre = COM of n_H>nth gas (nth = 1e5 if nH,max>=1e6 else nH,max/10).
 # Per snapshot: tier-0 counts within 2/4 pc, cores (peak, M(n>1e4), M(n>1e5)), nearest tier-0 distance vs Monte Carlo (uniform random points in the 2 / 4 pc sphere against the REAL particles),
 # gas mass within 0.05/0.1 pc of each peak.  Figures (primary only): rho^2-weighted n_H projections, 3 axes, depth = width, tier-0 DM as small white dots; widths 2 and 0.5 pc.
-# Env: NMC (20000).  CPU, single process.
+# Env: NMC (20000), NOFIG=1 (skip the particle-overlay figures; use when tier-0 has >1e7 particles).  CPU, single process.
 import sys, os, h5py, numpy as np, matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy.spatial import cKDTree
@@ -115,4 +115,4 @@ def figures(D, cen, cores):
 
 if __name__ == "__main__":
     os.makedirs(out, exist_ok=True); R = []
-    for k, (tag, snap) in enumerate(pairs): R.append(analyse(tag, snap, make_figs=(k == 0)))
+    for k, (tag, snap) in enumerate(pairs): R.append(analyse(tag, snap, make_figs=(k == 0 and not os.environ.get("NOFIG"))))
