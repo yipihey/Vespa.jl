@@ -327,6 +327,22 @@ function gas_reset_field!(hier::AMRHierarchy, rfrac::Real, Dt, S1t, S2t, S3t)
     bc = hier.levels[1].tabs[:gasbc]; N0 = hier.nbase[1]
     for (l, lev) in enumerate(hier.levels)
         isempty(lev.live) && continue
+        # Exact skip: the kernel writes only cells with r^2 > rfrac^2 (box fractions about the centre). A level whose blocks (ghosts included) all lie inside rfrac is
+        # untouched by it, so skip it on the host (Int128 origins, Float64 test of each block's farthest corner). This is what keeps deep levels (period >= 2^31 at AMR >= 24
+        # with nbase 128) out of the Int32 kernel; a level that does reach beyond rfrac at such depth is an error, not a silent overflow.
+        let P = lev.P, r2 = Float64(rfrac)^2, ng = lev.ng, B = lev.B
+            far = false
+            for sl in lev.live
+                o = lev.meta[sl].origin; d2 = 0.0
+                for d in 1:3
+                    lo = (Float64(Int128(o[d]) - ng)) / P[d] - 0.5; hi = (Float64(Int128(o[d]) + B + ng)) / P[d] - 0.5
+                    d2 += max(lo^2, hi^2)
+                end
+                d2 > r2 && (far = true; break)
+            end
+            far || continue
+            maximum(P) < typemax(Int32) || error("gas_reset_field!: level $(l - 1) (period $(maximum(P))) has blocks beyond rfrac = $rfrac but its cell indices overflow the Int32 kernel")
+        end
         # LEVEL-l cell index of each block origin (`:gi0` is origin >> l, the level-0 cell, not the cell index of level l)
         org = zeros(Int32, 3 * lev.cap); for sl in lev.live, d in 1:3; org[3 * (Int(sl) - 1) + d] = Int32(lev.meta[sl].origin[d]); end
         orgd = to_device(lev.be, org, Int32)
