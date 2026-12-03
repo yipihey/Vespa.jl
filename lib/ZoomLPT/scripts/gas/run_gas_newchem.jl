@@ -510,10 +510,10 @@ end
 if RESTART != ""
     ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
             bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
-            pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), slim = BA.SLIM_POOLS[])
+            pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), chunk_blocks = (get(ENV, "GAS_STREAM_CHUNK", "auto") == "auto" ? :auto : parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096"))), slim = BA.SLIM_POOLS[])
             say(@sprintf("STREAM PLAN (budget %.1f GiB, fixed %.1f GiB): stream levels %s, resident after %.1f GiB (fits %s), host ~%.1f GiB", bud_ / 2^30, fx_ / 2^30, string(pl_.levels), pl_.resident_bytes / 2^30, string(pl_.fits), pl_.host_bytes / 2^30))
-            global SLEV = pl_.levels
-            Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = 0) for l in pl_.levels)
+            global SLEV = pl_.levels; say("STREAM PLAN chunk = ", pl_.chunk_blocks, " blocks")
+            Dict(l => (chunk_blocks = pl_.chunk_blocks, K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = 0) for l in pl_.levels)
         end) : isempty(SLEV) ? nothing :
         Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")

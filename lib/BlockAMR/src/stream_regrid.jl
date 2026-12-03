@@ -188,7 +188,6 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
     for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
     ss_old.host = Dict{Symbol,Any}()
-    device_reclaim!(be)
     reuse || GC.gc(false)
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be)
