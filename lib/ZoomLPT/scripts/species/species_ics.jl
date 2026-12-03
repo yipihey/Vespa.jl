@@ -10,6 +10,7 @@
 using ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Serialization, Dates
 using Panphasia
 const ZL = ZoomLPT; const DD = ZL.DeepDisp; const SP = ZL.Species
+DSTORE() = (d = get(ENV, "DELTA_STORE", ""); isempty(d) ? nothing : ZL.DeepDisp.ConvStore(d))      # ic-l29: DELTA_STORE=<scratch dir>: mmap-backed delta hierarchy (bit-identical to in memory)
 include(joinpath(@__DIR__, "..", "p12", "tiered.jl")); include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
 include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
 prep = ARGS[1]; dn = ARGS[2]; outdir = ARGS[3]; mkpath(outdir)
@@ -167,7 +168,7 @@ chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = D
 Vw = ic.V ./ sum(ic.V)
 for s in RUN
     length(chains) >= parse(Int, get(ENV, "SPEC_STOP_AFTER", "4")) && (phase("STOP (SPEC_STOP_AFTER chains done: profiling run)"); exit(0))
-    r_ = ZL.music_conv_fields(dn; backend=CUDABackend(), T=CT, wait=false, shift=sh, noise=NOISE, tabs=[TABS[s]]); m_ = r_.fields[1]; rt_ = r_.times; r_ = nothing
+    r_ = ZL.music_conv_fields(dn; backend=CUDABackend(), T=CT, wait=false, shift=sh, noise=NOISE, tabs=[TABS[s]], store=DSTORE()); m_ = r_.fields[1]; rt_ = r_.times; r_ = nothing
     phase("conv $s (one species hierarchy; $(join([@sprintf("%s %.0f", k, v) for (k, v) in sort(collect(rt_); by=first) if v > 5], ", ")))")
     valc[s] = Dict{Int,Array{Float32,3}}()
     for lev in m_.levels; n = lev.n; c = min.(n, 192); i0 = (n .- c) .÷ 2; valc[s][lev.level] = Float32.(lev.fields[:delta][ntuple(a -> i0[a]+1:i0[a]+c[a], 3)...]); end

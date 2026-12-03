@@ -82,8 +82,7 @@ function read_music_generic(path::AbstractString; boxlength::Real, nbnd::Integer
 end
 
 "out[x, y, z] = raw[z + nb, y + nb, x + nb] (= permutedims(raw, (3, 2, 1)) cropped by `nb` ghosts), threaded over z-planes; exact copy."
-function _crop_permute(raw::Array{T,3}, n::NTuple{3,Int}, nb::Int) where {T}
-    out = Array{T,3}(undef, n...)
+function _crop_permute(raw::AbstractArray{T,3}, n::NTuple{3,Int}, nb::Int; out = Array{T,3}(undef, n...)) where {T}
     B = 32; tx = cld(n[1], B); tz = cld(n[3], B)
     Threads.@threads for t in 0:tx*tz-1                # 32x32 (x, z) tiles: reads contiguous in z, writes contiguous in x
         x0 = (t % tx) * B; z0 = (t ÷ tx) * B

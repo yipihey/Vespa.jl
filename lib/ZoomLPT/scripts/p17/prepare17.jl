@@ -25,6 +25,9 @@ using ZoomLPT, CUDA, StreamFFT, FFTW, HDF5, TOML, Printf, Statistics, LinearAlge
 const ZL = ZoomLPT; const DD = ZL.DeepDisp
 include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); include(joinpath(@__DIR__, "..", "p12", "tiered.jl"))
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
+# R7 (ic-l29): P17_BLOCKLOCAL=1 -> dense DeepDisp up to level P17_BL_BASE (default 22), block-local psi1/psi2 above (blocklocal.jl), outside chains cut at the same level (prolonged); default OFF = unchanged
+const BLOCKLOCAL = get(ENV, "P17_BLOCKLOCAL", "0") == "1"; const BL_BASE = parse(Int, get(ENV, "P17_BL_BASE", "22"))
+if BLOCKLOCAL; include(joinpath(@__DIR__, "..", "mask", "blocklocal.jl")); using .BlockLocal; const BL = BlockLocal; end
 const FAST = get(ENV, "IC_FAST", "1") == "1"; const GEO = FAST && get(ENV, "P17_GEO", "1") == "1";   # IC-fast 2: shared tier geometry + device gather (P17_GEO=0: round-1 tiered_sources)
   const CACHE = get(ENV, "P17_CACHE", FAST ? "0" : "1") == "1"; const PADMODE = get(ENV, "P17_PADMODE", "global")
 # Panphasia GPU (docs/zoomlpt/reports/Panphasia_GPU.md): P17_NOISE_GEN = gpu: MUSIC only writes meta.txt + the kernel tables ([setup] noise_external), the
@@ -206,7 +209,7 @@ ref_ext = 2E_f / L; ref_c = Tuple(qc0 ./ L); ref_ext3 = ANISO == "1" ? Tuple(2 .
 cfg_fp() = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s lmin=%d tf=%s", pad, lmax, ref_ext, string(ref_c), levelmin, string(s8_in)) * (ANISO == "1" ? " ext3=" * string(ref_ext3) : "") * (PADMODE == "perlevel" ? " padl=" * join(padl[levelmin+1:lmax-1], ",") : "")
 # outside truncation (opt-in, P17_LCUT < lmax): NOT the default.  The outside run's finer levels are not interpolation of the coarser ones: every level adds 0.2-1 % rms of
 # long-wave content (the low-k tails of the finer PANPHASIA levels through the filtered transfer function; IC_fast.md §3), so truncating changes the outside field at ~1 %.
-LCUT = haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax
+LCUT = BLOCKLOCAL ? BL_BASE : haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax
 FAST && LCUT < lmax && lg(@sprintf("IC-fast: OUTSIDE TRUNCATED at level %d of %d (P17_LCUT; approximation: changes the outside field at the %% level)", LCUT, lmax))
 # IC-fast 3: MUSIC thread count (MUSIC reads [execution] NumThreads, not OMP_NUM_THREADS): 32 by default (the L27 noise-only run: 16 threads 420 s, 32 on 4 NUMA
 # nodes 207 s, 64 on 8 nodes 277 s: PANPHASIA's cells scale to 64, its FFTW plans and build loops slow down beyond 32; IC_fast3.md §1).  P17_MUSIC_THREADS overrides.
@@ -241,7 +244,7 @@ function music_noise()
         for f in readdir(dn); rm(joinpath(dn, f); force=true); end
         conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf=tf_in, sigma8=s8_in)
         txt = read(conf, String)
-        LCUT < lmax && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
+        LCUT < lmax && !BLOCKLOCAL && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
         add = "density_only = yes\nnoise_only = yes\nnoise_dump = $(dn)\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" *
               (NOISE_GEN == "gpu" ? "noise_external = yes\n" : "") *
               (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
@@ -259,7 +262,7 @@ function music_combined()
         for d in (d_in, d_out), f in ("ic.hdf5", "ic.hdf5.done", "layout.txt"); rm(joinpath(d, f); force=true); end
         conf = music_conf13(d_in; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf=tf_in, sigma8=s8_in)
         txt = read(conf, String)
-        add = "density_only = yes\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" * (LCUT < lmax ? error("P17_LCUT needs P17_MUSIC_COMBINED=0") : "") *
+        add = "density_only = yes\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" * (LCUT < lmax && !BLOCKLOCAL ? error("P17_LCUT needs P17_MUSIC_COMBINED=0") : "") *
               (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
         txt = replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add))
         txt = replace(txt, r"(filename\s*=.*\n)" => SubstitutionString("\\g<1>filename2    = $(joinpath(d_out, "ic.hdf5"))\n"))
@@ -297,11 +300,13 @@ function music_job(name, tf, s8)
             end
             lg(@sprintf("  noise dump started after %.1f s; device convolution as the levels arrive", time() - tw))
             sh = ZL.music_domain_shift(joinpath(d, "music.conf_log.txt"))
-            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh, noise=(NOISE_GEN == "gpu" && !PAN_FUSED) ? panphasia_noise(dn) : nothing,
-                                     noise_spec=(NOISE_GEN == "gpu" && PAN_FUSED) ? panphasia_spec(dn) : nothing)
+            r = ZL.music_conv_fields(dn; backend=CUDABackend(), T=Float64, wait=true, shift=sh, lmax_conv=(BLOCKLOCAL ? BL_BASE : nothing), noise=(NOISE_GEN == "gpu" && !PAN_FUSED) ? panphasia_noise(dn) : nothing,
+                                     noise_spec=(NOISE_GEN == "gpu" && PAN_FUSED) ? panphasia_spec(dn) : nothing,
+                                     store=(d_ = get(ENV, "DELTA_STORE", ""); isempty(d_) ? nothing : ZL.DeepDisp.ConvStore(d_)))
             NOISE_GEN == "gpu" && lg("  Panphasia: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(PAN_TIMES); by=first)], ", "))
             lg("  music_conv: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(r.times); by=first)], ", "))
             OUT_CONV[] = r.fields[2]; m = r.fields[1]
+            BLOCKLOCAL && (o_ = OUT_CONV[]; OUT_CONV[] = ZL.MusicFields(o_.levelmin, BL_BASE, o_.boxlength, o_.nbnd, o_.shift, o_.levels[1:BL_BASE-o_.levelmin+1]))      # R7: the outside hierarchy ends at the dense base level (finer levels prolonged)
         else
             m = OUT_CONV[]; OUT_CONV[] = nothing; d = joinpath(wd, "music_inside")
         end
@@ -398,11 +403,21 @@ for (il, lev) in enumerate(in1.levels)
     Gact_ax[il] = ntuple(a -> min(cl[a] - st[a], st[a] + lev.n[a] - cl[a]) * dxl, 3)        # per axis (anisotropic patches)
 end
 toc("gact"); rin0, rout0 = tier_rin(lay0, Rcov0; lmax, levelmin, G, L, used_frac=USED); rin0 = finish_rin(rin0)
+# R7: levels above the dense base carry no delta; the r_tau top-hat profile (volume-weighted spherical means) takes the delta of the base-level cell that contains the cell (the cell-scale part averages out)
+function _delta_from_base(m, lev, sel, lb, Din)
+    base = m.levels[lb - m.levelmin + 1]; A = base.fields[:delta]; bst = ZL.music_true_start(m, lb); st = ZL.music_true_start(m, lev.level); sh = lev.level - lb; n = lev.n
+    out = Vector{Float64}(undef, length(sel))
+    Threads.@threads for e in eachindex(sel)
+        s0 = sel[e] - 1; i = s0 % n[1]; j = (s0 ÷ n[1]) % n[2]; k = s0 ÷ (n[1] * n[2])
+        out[e] = A[((st[1] + i) >> sh) - bst[1] + 1, ((st[2] + j) >> sh) - bst[2] + 1, ((st[3] + k) >> sh) - bst[3] + 1] / Din
+    end
+    out
+end
 dummy = ld -> (zeros(ld.n..., 3), nothing, zeros(3), zeros(3))
 tic("rtau")
 if GEO        # the rtau profile needs only qrel, delta, V of the selection: no provider, no zero psi arrays
     geo0 = tiered_geometry(in1; q_ref, origin, rin=rin0, smax=40 * R_T0)
-    src0 = (; qrel=_qrel_cat(geo0), delta=reduce(vcat, [ZL.music_delta(lev, Din)[g.sel] for (lev, g) in zip(in1.levels, geo0)]),
+    src0 = (; qrel=_qrel_cat(geo0), delta=reduce(vcat, [haskey(lev.fields, :delta) ? ZL.music_delta(lev, Din)[g.sel] : _delta_from_base(in1, lev, g.sel, BL_BASE, Din) for (lev, g) in zip(in1.levels, geo0)]),
             V=reduce(vcat, [fill(g.dx^3, length(g.sel)) for g in geo0])); geo0 = nothing
 else
     src0 = tiered_sources(in1, nothing; q_ref, D=Din, provider=dummy, origin, rin=rin0, smax=40 * R_T0)
@@ -457,6 +472,18 @@ function mkprov_ka(lays)
                       PROV_L[(key, ld.level)] = merge(Dict(k => v - get(p0, k, 0.0) for (k, v) in w.prof), Dict("wall" => dt)); r)
     end
 end
+# R7: block-local providers (P17_BLOCKLOCAL): per chain (filter f, order o) a dense KA provider that exports its base level, wrapped by the block-local recursion above it
+const BL_PANENG = Ref{Any}(nothing)
+function mkprov_bl(lays, dn_noise)
+    BL_PANENG[] === nothing && (BL_PANENG[] = Panphasia.Engine(CUDABackend()))
+    get!(ENV, "BL_BLOCKTHREADS", "3")                          # concurrent blocks on the device (each ~1-2 GB of Float32 work arrays)
+    return function (f, o)
+        w = DD.KAWork(CUDABackend(), Float32)
+        ctx = BL.bl_context(dn_noise; l_base=BL_BASE, filt=f, order=o, S=(f === nothing ? 48 : 64), hH=32, H2=24, B=64, dev_w=w, dev_engine=BL_PANENG[])      # block recursion on the device (Float32 per-cell data)
+        p = DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32, work=w, export_level=BL_BASE, export_cb=BL.bl_capture_ka(ctx))
+        return BL.bl_provider(p, ctx)
+    end
+end
 const PROV_L = Dict{Any,Dict{String,Float64}}()
 # IC-fast 4 (P17_GC_LEVEL=1): a full GC after every chain-level step (device memory of unreachable CuArrays / CUFFT plan buffers otherwise waits for an
 # allocation failure), logged with the pool usage before and after
@@ -484,7 +511,7 @@ smax_in = R_T + 4 * h_top
 cin = joinpath(wd, "cache", "src_in.jls"); cout = joinpath(wd, "cache", "src_out.jls")
 # IC-fast 3: P17_SINGLE=1 (default on the fast GEO path): inside and outside DeepDisp in ONE sweep over the levels (tiered_sources_multi: every chain of both
 # fields per level, one shared KAWork = one set of FFT plans/buffers, the delta converted once per level and field, threaded assembly; bit-identical sources)
-const SINGLE = GEO && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)
+const SINGLE = GEO && !BLOCKLOCAL && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)
 function mkprov_shared(lays, w, fld)
     return function (f, o)
         key = "$(fld)_o$(o)_" * (f === nothing ? "unfilt" : "filt")
@@ -524,7 +551,7 @@ elseif isfile(cin); lg("loading cached src_in"); src_in = deserialize(cin)
 else
     tic("deepdisp_in")
     src_in = GEO ? (geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry"] = time() - geo_t;
-                    tiered_sources_law_geo(in1, geo_in; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), verbose=true, tm=tmc)) :
+                    tiered_sources_law_geo(in1, geo_in; q_ref, D=Din, law, make_provider=(BLOCKLOCAL ? mkprov_bl(lays_in, joinpath(wd, "music_noise")) : mkprov_ka(lays_in)), verbose=true, tm=tmc)) :
              FAST ? tiered_sources_law_fast(in1; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), origin, rin, smax=smax_in, verbose=true, tm=tmc) :
                     tiered_sources_law(in1, in1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, smax=smax_in, verbose=true)
     toc("deepdisp_in"); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
@@ -545,7 +572,7 @@ if SINGLE
 elseif isfile(cout); lg("loading cached src_out"); src_out = deserialize(cout)
 else
     tic("deepdisp_out"); empty!(tmc)
-    src_out = (GEO && out1.levelmax == lmax) ? (geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry"] = time() - geo_t;
+    src_out = (GEO && (out1.levelmax == lmax || BLOCKLOCAL)) ? (geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry"] = time() - geo_t;
                     tiered_sources_law_geo(outm, geo_out; q_ref, D=Din, law, make_provider=mkprov_out, verbose=false, tm=tmc)) :
               FAST ? tiered_sources_law_fast(outm; q_ref, D=Din, law, make_provider=mkprov_out, origin, rin, verbose=false, tm=tmc) :
                      tiered_sources_law(out1, out1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, verbose=false)
@@ -637,6 +664,7 @@ function make_ics()
     h5open(joinpath(wd, "ics_tiers.h5"), "w") do h
         h["tier"] = tier_of; h["r_out"] = [t.r_out for t in lay.tiers]; h["r_in"] = [t.r_in for t in lay.tiers]; h["d"] = [t.d for t in lay.tiers]
         MASK === nothing || (ZL.write_tier_mask(h, MASK); h["mask_centre"] = collect(qc0); h["n_mask_tiers"] = KMASK)
+        BLOCKLOCAL && (h["blocklocal"] = 1; h["blocklocal_base_level"] = BL_BASE; h["blocklocal_noise_filter"] = "sharp"; h["blocklocal_halo_fine"] = 32; h["blocklocal_halo_coarse"] = 48; h["blocklocal_halo_coarse_filtered"] = 64; h["blocklocal_restricted_levmin1"] = 1; h["blocklocal_levmax"] = lmax)
     end
     return (; n=n_, th, tw=time() - t1)
 end
