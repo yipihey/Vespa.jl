@@ -137,11 +137,18 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     B = c.B; ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
     key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
     for (e, k) in enumerate(key); push!(get!(groups, k, Int[]), e); end
-    for (k, idx) in groups
-        lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
-        f = restricted ? restricted_psi_region(c, l, lo, hi) : fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
-        for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
-            for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
+    gl = collect(groups)
+    # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
+    nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
+    nxt = Threads.Atomic{Int}(1)
+    @sync for _ in 1:min(nt, length(gl))
+        Threads.@spawn while true
+            ib = Threads.atomic_add!(nxt, 1); ib > length(gl) && break
+            k, idx = gl[ib]; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
+            f = restricted ? restricted_psi_region(c, l, lo, hi) : fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
+            for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
+                for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
+        end
     end
     (out1, out2)
 end
