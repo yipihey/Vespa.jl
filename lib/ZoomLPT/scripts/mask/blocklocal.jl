@@ -13,10 +13,11 @@ mutable struct BLCtx
     filt::Any                                  # nothing or k -> B_i(k) (growth-component filter of psi1)
     order::Int
     dev::Any                                   # nothing (host Float64 path) or a BLDev (KernelAbstractions path, Float32 arrays on the device)
+    Sr::Int; gr::Int                            # restricted LEV-1: half-width of the real-space (1-b) kernel at the coarse level and Poisson halo
     base::Dict{Int,Any}                        # level -> (lo (x,y,z lattice of element 1), psi (3 x (z,y,x)), T (6 x ..) or nothing, psi2 (3 x ..) or nothing)
 end
-function bl_context(dn; l_base, hH=32, S=48, H2=24, B=64, filt=nothing, order=2, dev_w=nothing, dev_engine=nothing)
-    pm = P.music_meta(dn); c = BLCtx(pm, P.Engine(KernelAbstractions.CPU()), DD.noise_meta(dn), DD.read_tf_table(joinpath(dn, "tf1.bin")), 16384.0, 4, hH, S, H2, B, l_base, filt, order, nothing, Dict{Int,Any}())
+function bl_context(dn; l_base, hH=32, S=48, H2=24, B=64, filt=nothing, order=2, dev_w=nothing, dev_engine=nothing, Sr=S, gr=32)
+    pm = P.music_meta(dn); c = BLCtx(pm, P.Engine(KernelAbstractions.CPU()), DD.noise_meta(dn), DD.read_tf_table(joinpath(dn, "tf1.bin")), 16384.0, 4, hH, S, H2, B, l_base, filt, order, nothing, Sr, gr, Dict{Int,Any}())
     dev_w === nothing || (c.dev = bl_dev(c, dev_w; eng=(dev_engine === nothing ? c.e : dev_engine)))
     c
 end
@@ -52,7 +53,8 @@ function hp_multi(c::BLCtx, Rb, l, kinds)
         for k in kinds
             if k == :delta; outs[k][1][a, b, cc] = w
             elseif k == :psi; wf = filt === nothing ? w : w * filt(kq); for d in 1:3; outs[k][d][a, b, cc] = abs(mv[d]) == n ÷ 2 ? 0.0im : im * kv[d] / kq2 * wf; end
-            else; for (q, (i, j)) in enumerate(TIJ); outs[k][q][a, b, cc] = kv[i] * kv[j] / kq2 * w; end; end
+            else; kvo = ntuple(d -> abs(mv[d]) == n ÷ 2 ? 0.0 : kv[d], 3)          # DeepDisp's :zero convention: odd factors vanish on the Nyquist planes (off-diagonal tide)
+                for (q, (i, j)) in enumerate(TIJ); outs[k][q][a, b, cc] = (i == j ? kv[i] * kv[j] : kvo[i] * kvo[j]) / kq2 * w; end; end
         end
     end; end
     Dict(k => [real(bfft(o)) for o in v] for (k, v) in outs)
@@ -113,17 +115,17 @@ function psi2_region(c::BLCtx, l, lo, hi)
     [lp[d] .+ permutedims(p[:, :, :, d], (3, 2, 1))[c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]] for d in 1:3]
 end
 # --- the restricted L(LEV-1) (MUSIC's music_conv_finish: in the finest footprint delta_(LEV-1) = 2x2x2 mean of delta_LEV) -----------------------------------------------------------------
-function kern_sp(c, l, spacing)         # 1-D kernel of the window b_l on a lattice of the given spacing, taps -S..S
-    N = 8192; mm = mode(N); k = 2π .* mm ./ (N * spacing); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); [kr[mod(j, N)+1] for j in -c.S:c.S]
+function kern_sp(c, l, spacing, S=c.S)         # 1-D kernel of the window b_l on a lattice of the given spacing, taps -S..S
+    N = 8192; mm = mode(N); k = 2π .* mm ./ (N * spacing); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); [kr[mod(j, N)+1] for j in -S:S]
 end
 function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns psi1 (3 x (z,y,x)) of the restricted level on the coarse box [lo, hi]
-    n = hi .- lo .+ 1; g = 32; S = c.S
+    n = hi .- lo .+ 1; g = c.gr; S = c.Sr
     elo = lo .- (g + S); ehi = hi .+ (g + S); en = ehi .- elo .+ 1                                   # coarse region on which the restricted delta is needed
     flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
     dL = fields_region(c, l + 1, flo, fhi, [:delta])[:delta][1]                                       # delta_LEV on the fine region (z,y,x)
     nf = size(dL, 1); Dres = zeros(nf ÷ 2, nf ÷ 2, nf ÷ 2)
     for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8
-    ker = kern_sp(c, l, dxl(c, l)); Dlp = conv1(conv1(conv1(Dres, 1, ker), 2, ker), 3, ker)           # b (x) D on the interior [elo+S, ehi-S] (size en - 2S, possibly padded cubic)
+    ker = kern_sp(c, l, dxl(c, l), S); Dlp = conv1(conv1(conv1(Dres, 1, ker), 2, ker), 3, ker)           # b (x) D on the interior [elo+S, ehi-S] (size en - 2S, possibly padded cubic)
     m0 = size(Dlp, 1); Dh = Dres[S+1:S+m0, S+1:S+m0, S+1:S+m0] .- Dlp                                 # (1-b) D on coarse [elo+S, ...]
     # op: i k/k^2 (filtered) on the box, windowed
     N = m0; dx = dxl(c, l); mm = mode(N); k1 = 2π .* mm ./ (N * dx); X = fft(Dh .* win3(N)); outs = [similar(X) for _ in 1:3]; filt = c.filt

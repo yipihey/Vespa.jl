@@ -19,7 +19,8 @@ _dl(be, ndr, kern, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
         elseif kind == 2                                       # T: 11 22 33 12 13 23 with (x, y, z) = (1, 2, 3)
             @inbounds begin
                 O[1][a, b, cc] = TT(kx * kx / kq2) * w; O[2][a, b, cc] = TT(ky * ky / kq2) * w; O[3][a, b, cc] = TT(kz * kz / kq2) * w
-                O[4][a, b, cc] = TT(kx * ky / kq2) * w; O[5][a, b, cc] = TT(kx * kz / kq2) * w; O[6][a, b, cc] = TT(ky * kz / kq2) * w
+                xo = mc == n ÷ 2 ? 0.0 : kx; yo = mb == n ÷ 2 ? 0.0 : ky; zo = ma == n ÷ 2 ? 0.0 : kz                  # DeepDisp's :zero convention on the Nyquist planes
+                O[4][a, b, cc] = TT(xo * yo / kq2) * w; O[5][a, b, cc] = TT(xo * zo / kq2) * w; O[6][a, b, cc] = TT(yo * zo / kq2) * w
             end
         else
             @inbounds O[1][a, b, cc] = w
@@ -134,9 +135,9 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     [lp[dd] .+ view(p[dd], c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]) for dd in 1:3]
 end
 win1(E) = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]
-kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing), KERN_CACHE, (objectid(c), -l, spacing))
+kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing, c.Sr), KERN_CACHE, (objectid(c), -l, spacing))
 function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
-    n = hi .- lo .+ 1; g = 32; S = c.S; be = d.w.backend; T = d.w.T
+    n = hi .- lo .+ 1; g = c.gr; S = c.Sr; be = d.w.backend; T = d.w.T
     elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
     dL = dev_fields_region(c, d, l + 1, flo, fhi, [:delta])[:delta][1]; nf = size(dL, 1); h = nf ÷ 2
     Dres = KAm.zeros(be, T, h, h, h)
