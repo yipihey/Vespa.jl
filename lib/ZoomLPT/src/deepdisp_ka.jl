@@ -918,6 +918,7 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
         # the chain being stepped holds device memory at the finest level
         ld === :offload && (state[] isa KAState && (state[] = _state_move(state[], Array)); return nothing)
         ld === :reload && (state[] isa KAState && (state[] = _state_move(state[], A -> _dev(w, A))); return nothing)
+        ld === :release && ((state[] isa KAState && _state_move(state[], Array)); state[] = nothing; _ka_release!(w); return nothing)      # block-local handoff: the dense chain is finished, free its footprint blocks and plan buffers
         ld.first && (lmin[] = ld.level)
         nl = Int64(2)^ld.level; f = Int64(2)^(ld.level - lmin[])
         st = ld.first ? (0, 0, 0) : ntuple(d -> Int64(mod(Int64(ld.start[d]) + Int64(ld.shift[d]) * f, nl)), 3)

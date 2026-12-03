@@ -179,9 +179,14 @@ end
 vectors V (psi at the cell containing q_ref) from the block-local recursion; needs ld.sel.
 """
 function bl_provider(inner, c::BLCtx)
+    released = Ref(false)
     return function (ld)
         ld isa Symbol && return inner(ld)                    # :offload / :reload of the dense chain state
         ld.level <= c.l_base && return inner(ld)
+        if !released[]                                       # handoff dense -> block-local: free the dense chain's device state and plans, log usage before and after
+            released[] = true; BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, before release")
+            inner(:release); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
+        end
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
         l = ld.level; n = ld.n; sel = ld.sel; ne = length(sel)
         org = c.mt.lev[l].p_abs                                                        # lattice index (x,y,z) of the first element of the level patch (stored frame)
