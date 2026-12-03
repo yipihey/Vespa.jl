@@ -21,7 +21,7 @@
 # the all-matter rank-2 ODE law (CLASS radiation-aware E(a), theta-based velocities), nested table, hybrid particles.
 #   JULIA_CUDA_HARD_MEMORY_LIMIT=20GiB julia -t 16 --project=lib/ZoomLPT/scripts/p10 prepare13.jl <workdir> <placeholder_target.toml>
 # env: P13_ZEND (17.5), P13_RF_RL (3), P13_RT_FACTOR (1.25), P13_LEVELMIN (9), P13_NTIERS, P13_STAGE (music|rtau|all)
-using ZoomLPT, CUDA, StreamFFT, FFTW, HDF5, TOML, Printf, Statistics, LinearAlgebra, DelimitedFiles, Serialization
+using ZoomLPT, CUDA, StreamFFT, FFTW, HDF5, TOML, Printf, Statistics, LinearAlgebra, DelimitedFiles, Serialization, SHA
 const ZL = ZoomLPT; const DD = ZL.DeepDisp
 include(joinpath(@__DIR__, "..", "p13b", "common13.jl")); include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); include(joinpath(@__DIR__, "..", "p12", "tiered.jl"))
 include(joinpath(@__DIR__, "..", "icfast", "fastsrc.jl"))
@@ -514,7 +514,19 @@ function log_kaprof(stage)
 end
 tmc = Dict{String,Float64}()
 smax_in = R_T + 4 * h_top
-cin = joinpath(wd, "cache", "src_in.jls"); cout = joinpath(wd, "cache", "src_out.jls")
+# Cache identity (a stale cache must be impossible by construction): the file names carry a SHA-1 of the code that produced the sources (this script, the block-local files, fastsrc, every ZoomLPT src file),
+# every P13_/P14_/P16_/P17_/BL_/DEEPDISP_/IC_FAST environment flag, and the hierarchy it was built from (MUSIC meta, transfer tables, inside ic.hdf5).  Any change gives a new name, so an old file is never reused.
+function cache_signature()
+    h = SHA.SHA1_CTX(); upd(x) = SHA.update!(h, x isa AbstractString ? Vector{UInt8}(x) : x)
+    srcdir = dirname(pathof(ZoomLPT)); files = vcat([joinpath(@__DIR__, "prepare17.jl"), joinpath(@__DIR__, "..", "mask", "blocklocal.jl"), joinpath(@__DIR__, "..", "mask", "blocklocal_dev.jl"), joinpath(@__DIR__, "..", "icfast", "fastsrc.jl")],
+                                                    [joinpath(srcdir, f) for f in sort(readdir(srcdir)) if endswith(f, ".jl")])
+    for f in files; isfile(f) && (upd(basename(f)); upd(read(f))); end
+    for (k, v) in sort(collect(ENV)); occursin(r"^(P1[3-7]_|BL_|DEEPDISP_|IC_FAST)", k) && upd(k * "=" * v * ";"); end
+    for f in (joinpath(wd, "music_noise", "meta.txt"), joinpath(wd, "music_noise", "tf1.bin"), joinpath(wd, "music_noise", "tf2.bin"), joinpath(wd, "music_inside", "ic.hdf5"), joinpath(wd, "music_outside", "ic.hdf5")); isfile(f) && (upd(basename(f)); upd(read(f))); end
+    bytes2hex(SHA.digest!(h))[1:20]
+end
+const CACHE_SIG = cache_signature(); lg("cache signature ", CACHE_SIG)
+cin = joinpath(wd, "cache", "src_in_$(CACHE_SIG).jls"); cout = joinpath(wd, "cache", "src_out_$(CACHE_SIG).jls")
 # IC-fast 3: P17_SINGLE=1 (default on the fast GEO path): inside and outside DeepDisp in ONE sweep over the levels (tiered_sources_multi: every chain of both
 # fields per level, one shared KAWork = one set of FFT plans/buffers, the delta converted once per level and field, threaded assembly; bit-identical sources)
 const SINGLE = GEO && !BLOCKLOCAL && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)

@@ -6,7 +6,7 @@ dn, lev, n = ARGS[1], parse(Int, ARGS[2]), parse(Int, ARGS[3]); backend = length
 c = BL.bl_context(dn; l_base=18, order=1); e = backend isa KernelAbstractions.CPU ? c.e : P.Engine(backend)
 gl = P.level_geom(c.pm, lev); org = c.mt.lev[lev].p_abs; N = c.mt.lev[lev].p_n; cen = ntuple(a -> org[a] + div(N[a], 2) - n ÷ 2, 3)
 gb = P.LevelGeom(gl.level, gl.level_p, (n, n, n), ntuple(a -> gl.rel[a] + (cen[a] - BL.base_idx(c, lev)[a]), 3), gl.abs0, gl.per)
-t0 = time(); R64 = Array(P.level_noise(e, gb)); t64 = time() - t0
+t0 = time(); R64 = Array(P.level_noise(c.e, gb)); t64 = time() - t0      # reference: the CPU engine, Float64, host output
 for rep in 1:2
     t0 = time(); R32 = P.level_noise(e, gb; Ts=Float32, Tw=Float32, device_out=true); KernelAbstractions.synchronize(backend); t32 = time() - t0
     rep == 2 || continue

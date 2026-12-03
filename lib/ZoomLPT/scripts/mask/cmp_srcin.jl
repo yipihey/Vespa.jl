@@ -1,0 +1,31 @@
+# R7: the CACHED production inside-tier output (src_in.jls, NestedSources) vs the CPU block-local harness at the same cells.  usage: julia -t 8 --project=../p10 cmp_srcin.jl <src_in.jls> <meta> <ddchain dir> <l0> <lt> [side=64]
+using Serialization, Printf, Statistics, Random, FFTW, ZoomLPT, Panphasia, KernelAbstractions
+include(joinpath(@__DIR__, "blocklocal.jl")); using .BlockLocal
+const BL = BlockLocal; Random.seed!(3); FFTW.set_num_threads(4)
+sfile, dn, ddir, l0, lt = ARGS[1], ARGS[2], ARGS[3], parse(Int, ARGS[4]), parse(Int, ARGS[5]); side = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 64
+s = deserialize(sfile); il = findfirst(==(lt), s.levels); o = s.level_offsets[il]; n = s.level_sizes[il]; dx = s.level_dx[il]
+ijk = floor.(Int, (s.q_ref .+ s.qrel[:, o+1:o+n]) ./ dx); lo0 = vec(minimum(ijk; dims=2)); hi0 = vec(maximum(ijk; dims=2)); nb = Tuple(hi0 .- lo0 .+ 1)
+occ = zeros(Int32, nb); for e in 1:n; occ[ijk[1, e]-lo0[1]+1, ijk[2, e]-lo0[2]+1, ijk[3, e]-lo0[3]+1] += 1; end
+C = zeros(Int32, nb .+ 1); C[2:end, 2:end, 2:end] = cumsum(cumsum(cumsum(occ; dims=1); dims=2); dims=3)
+vol(a, b) = C[b[1]+1, b[2]+1, b[3]+1] - C[a[1], b[2]+1, b[3]+1] - C[b[1]+1, a[2], b[3]+1] - C[b[1]+1, b[2]+1, a[3]] + C[a[1], a[2], b[3]+1] + C[a[1], b[2]+1, a[3]] + C[b[1]+1, a[2], a[3]] - C[a[1], a[2], a[3]]
+rng = Random.MersenneTwister(2); cube = nothing
+for trial in 1:20000; e = rand(rng, 1:n); a = [ijk[1, e] - lo0[1] + 1, ijk[2, e] - lo0[2] + 1, ijk[3, e] - lo0[3] + 1] .- side ÷ 2; b = a .+ side .- 1; (all(a .>= 1) && all(b .<= nb)) || continue; vol(a, b) == side^3 && (global cube = a; break); end
+cube === nothing && error("no populated $(side)^3 cube at L$lt")
+lo = Tuple(cube .- 1 .+ lo0); println("L$lt cube ", side, "^3 at lattice lo = ", lo)
+P = [zeros(side, side, side) for _ in 1:3]   # production psi1 (frame-relative, as stored), arrays (z, y, x)
+for e in 1:n; i = ijk[1, e] - lo[1]; j = ijk[2, e] - lo[2]; k = ijk[3, e] - lo[3]; (0 <= i < side && 0 <= j < side && 0 <= k < side) || continue; for c in 1:3; P[c][k+1, j+1, i+1] = s.psi[1][c, o+e]; end; end
+ch = BL.bl_context(dn; l_base=l0, order=1); d0 = deserialize(joinpath(ddir, @sprintf("L%02d.jls", l0)))
+ab(A, V) = [Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]; ch.base[l0] = (; lo=Tuple(Int.(ch.mt.lev[l0].p_abs)), psi=ab(d0.psi, d0.V), psi2=Vector{Array{Float64,3}}(), T=Vector{Array{Float64,3}}())
+shift = [parse(Int, x) for x in split(strip(first(l for l in readlines(joinpath(dn, "meta.txt")) if startswith(l, "shift ")))[7:end])]; lh = Tuple(lo[a] + shift[a] * 2^(lt - 9) for a in 1:3)
+println("harness lattice frame: lo + shift*2^(l-9) = ", lh, "  (shift ", shift, "; patch origin ", Tuple(ch.mt.lev[lt].p_abs), ")")
+H = BL.fields_region(ch, lt, lh, lh .+ (side - 1), [:psi])[:psi]
+mr(x) = x .- mean(x); rms(x) = sqrt(mean(abs2, x)); sc = sum(sum(mr(P[c]) .* mr(H[c])) for c in 1:3) / sum(sum(abs2, mr(H[c])) for c in 1:3)
+@printf("scale (production / harness, regression) = %.5f ; rms production %.4e, rms harness %.4e\n", sc, sqrt(sum(rms(mr(P[c]))^2 for c in 1:3)), sqrt(sum(rms(mr(H[c]))^2 for c in 1:3)))
+R = [mr(P[c]) ./ sc .- mr(H[c]) for c in 1:3]; @printf("rel diff after scale: %.3e (abs %.3e in harness units)\n", sqrt(sum(rms(r)^2 for r in R) / sum(rms(mr(H[c]))^2 for c in 1:3)), sqrt(sum(rms(r)^2 for r in R)))
+nn = side; han = [sin(π * (i - 0.5) / nn)^2 for i in 1:nn]; W = han .* reshape(han, 1, :) .* reshape(han, 1, 1, :); mm = [i <= nn ÷ 2 ? i : i - nn for i in 0:nn-1]; k1 = 2π .* mm ./ (nn * dx); kN = π / dx
+kk = [sqrt(k1[i]^2 + k1[j]^2 + k1[k]^2) for i in 1:nn, j in 1:nn, k in 1:nn]
+function hpr(f); out = 0.0; for x in f; F = fft(mr(x) .* W); F[kk .< kN / 8] .= 0; out += sum(abs2, ifft(F)) / length(F); end; sqrt(out); end
+function dv(f); F = [fft(mr(x) .* W) for x in f]; [im * (k1[c] * F[1][a, b, c] + k1[b] * F[2][a, b, c] + k1[a] * F[3][a, b, c]) for a in 1:nn, b in 1:nn, c in 1:nn]; end
+@printf("HP (k>kN/8) rms: production/scale %.3e , harness %.3e\n", hpr([p ./ sc for p in P]), hpr(H))
+Dp = dv([p ./ sc for p in P]); Dh = dv(H)
+for (lo_, hi_) in ((kN / 32, kN / 16), (kN / 16, kN / 8), (kN / 8, kN / 4), (kN / 4, kN / 2)); m = (kk .>= lo_) .& (kk .< hi_); pa = sum(abs2, Dh[m]); pb = sum(abs2, Dp[m]); pc = real(sum(Dh[m] .* conj.(Dp[m]))); @printf("  band [%.2f,%.2f) kN: P_production/P_harness %.3f , r %.4f\n", lo_ / kN, hi_ / kN, pb / pa, pc / sqrt(pa * pb)); end
