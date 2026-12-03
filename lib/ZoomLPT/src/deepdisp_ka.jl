@@ -752,7 +752,7 @@ end
     ka_level!(w, pr, lv, child, L, c; order, filter, ftab, last, hdeg, rfit, r1, r2, sring_max, padfrac, filter_B0) -> (state, ψ_host, ψ2_host)
 One `_deep_step` on the device.  `pr` = the parent's KAState (footprint blocks), `lv` = DLevel (host Float64 delta, stored frame), `child` = the next DLevel (layout only) or nothing.
 """
-function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true, sel=nothing)
+function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, ftab, hdeg=16, rfit=0.9, r1=0.7, r2=0.9, sring_max=12, padfrac=0.5, filter_B0=1.0, out_psi1=true, sel=nothing, export_full=nothing)
     w.backend isa KA.CPU || _ka_owner!()
     be = w.backend; T = w.T
     h = L / 2.0^lv.l; p = round(Int, padfrac * maximum(lv.n)); p2 = _pad2(lv.n, 2 * (p ÷ 2)); hc = 2h
@@ -803,6 +803,7 @@ function ka_level!(w::KAWork, pr::KAState, lv::DLevel, child, L, c; order=2, fta
     Vn = Float64.(Array(ψ[c..., :]))
     for d in 1:3; view(ψ, :, :, :, d) .-= T(Vn[d]); end
     _free!(pr.fpS); _free!(pr.fpδ)
+    export_full === nothing || export_full(lv, ψ, Tf, ψ2, pr.V .+ Vn, pr.V2 .+ V2n)        # R7 (opt-in): the block-local ICs read the dense base level in full
     blk = @kprof w "fpblocks" _fpblocks(w, n, lv.start, child, ψ, Tf, ψ2, S, lv.δ)
     ψh, ψ2h = @kprof w "download" (out_psi1 ? _download(w, ψ, sel) : nothing, ψ2 === nothing ? nothing : _download(w, ψ2, sel))
     for a in (ψ, Tf, ψ2, S); _free!(a); end
@@ -908,7 +909,7 @@ Device-resident counterpart of `deepdisp_provider` (same call interface `f(ld) -
 vector of (level, start_true, n) of ALL levels of the hierarchy (from the MusicFields), needed to keep only the child footprint on the device.
 `order = 1` skips ψ2/S; `out_psi1 = false` (order 2) does not return ψ1 (zeros are returned) when only ψ2 is wanted.
 """
-function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T=Float32, work=nothing, kw...)
+function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T=Float32, work=nothing, export_level::Int=0, export_cb=nothing, kw...)
     w = work === nothing ? KAWork(backend, T) : work
     state = Ref{Any}(nothing); lmin = Ref(0); ftab = Ref{Any}(nothing)
     lays = collect(levels_layout)
@@ -945,7 +946,7 @@ function deepdisp_provider_ka(levels_layout; order=2, filter=nothing, backend, T
             ftab[] = _filter_table(w, filter, 2π / ld.boxlength * 0.5, sqrt(3.0) * π / hmin * 1.01)
             s, ψh, ψ2h = ka_root!(w, lv, child, ld.boxlength, c; order, filter, ftab=ftab[], sel)
         else
-            s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), sel, kw...)
+            s, ψh, ψ2h = ka_level!(w, state[], lv, child, ld.boxlength, c; order, ftab=ftab[], filter_B0=(filter === nothing ? 1.0 : Float64(filter(0.0))), sel, export_full=(export_cb !== nothing && ld.level == export_level ? export_cb : nothing), kw...)
         end
         sel isa Array || _free!(sel)
         state[] = s

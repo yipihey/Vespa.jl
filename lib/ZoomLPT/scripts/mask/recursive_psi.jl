@@ -36,12 +36,13 @@ function conv1(A, ax, ker)          # valid convolution along array axis ax (ker
         out .+= kv .* view(A, ntuple(d -> d == ax ? (off+1:off+n-2S) : (1:size(A, d)), 3)...); end
     out
 end
-const W8 = (W = zeros(2, 8); for (r, t) in enumerate((-0.25, 0.25)), a in 1:8; W[r, a] = prod((t - (-3:4)[b]) / ((-3:4)[a] - (-3:4)[b]) for b in 1:8 if b != a); end; W)
+const TAPS = parse(Int, get(ENV, "TAPS", "8")); const TLO = TAPS ÷ 2 - 1; const THI = TAPS ÷ 2
+const W8 = (W = zeros(2, TAPS); nd = -TLO:THI; for (r, t) in enumerate((-0.25, 0.25)), a in 1:TAPS; W[r, a] = prod((t - nd[b]) / (nd[a] - nd[b]) for b in 1:TAPS if b != a); end; W)
 function interp8(C, clo, flo, fn_)    # C: coarse array (z,y,x) with first element = coarse lattice index clo (x,y,z tuple); fine region lattice [flo, flo+fn_-1] per axis (x,y,z)
     out = zeros(fn_[3], fn_[2], fn_[1])
     Threads.@threads for kz in 0:fn_[3]-1; for ky in 0:fn_[2]-1, kx in 0:fn_[1]-1
         f = (flo[1] + kx, flo[2] + ky, flo[3] + kz); j = ntuple(a -> fld(f[a], 2) - clo[a] + 1, 3); pa = ntuple(a -> mod(f[a], 2) + 1, 3); s_ = 0.0
-        for c in 1:8, b in 1:8, a in 1:8; s_ += W8[pa[1], a] * W8[pa[2], b] * W8[pa[3], c] * C[j[3]+c-4, j[2]+b-4, j[1]+a-4]; end
+        for c in 1:TAPS, b in 1:TAPS, a in 1:TAPS; s_ += W8[pa[1], a] * W8[pa[2], b] * W8[pa[3], c] * C[j[3]+c-TLO-1, j[2]+b-TLO-1, j[1]+a-TLO-1]; end
         out[kz+1, ky+1, kx+1] = s_
     end; end
     out
@@ -55,7 +56,7 @@ function psi_region(l, lo, hi, S)       # lattice box [lo, hi] (x,y,z tuples, in
         A = ddabs(l); ix = ntuple(a -> lo[a] - pabs(l)[a] + 1, 3); all(1 .<= ix) && all(ix .+ n .- 1 .<= (size(DDL[l].psi, 1), size(DDL[l].psi, 2), size(DDL[l].psi, 3))) || error("base region outside the dense patch at L$l: $ix $n")
         return [a[ix[3]:ix[3]+n[3]-1, ix[2]:ix[2]+n[2]-1, ix[1]:ix[1]+n[1]-1] for a in A]
     end
-    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + S, 3)
     ψp = psi_region(l - 1, plo, phi, S); ker = kern1(l, S)
     ψb = [conv1(conv1(conv1(a, 1, ker), 2, ker), 3, ker) for a in ψp]          # b (x) psi_parent on [plo+S, phi-S]
     clo = ntuple(a -> plo[a] + S, 3)
@@ -72,7 +73,7 @@ lo = ntuple(a -> ctr[a] - B ÷ 2 + rand(-20:20), 3); hi = lo .+ (B - 1)
 A = ddabs(LV); ix = ntuple(a -> lo[a] - pabs(LV)[a] + 1, 3); dd = [a[ix[3]:ix[3]+B-1, ix[2]:ix[2]+B-1, ix[1]:ix[1]+B-1] for a in A]
 mrm(x) = x .- mean(x)
 for S in Slist
-    t0 = time(); est = psi_region(LV, lo, hi, S); e_ = sqrt(sum(nrm(mrm(a) .- mrm(b))^2 for (a, b) in zip(est, dd)) / sum(nrm(mrm(b))^2 for b in dd))
+    t0 = time(); est = psi_region(LV, lo, hi, S); haskey(ENV, "DUMP") && serialize(ENV["DUMP"] * "_S$S.jls", (; est, dd)); e_ = sqrt(sum(nrm(mrm(a) .- mrm(b))^2 for (a, b) in zip(est, dd)) / sum(nrm(mrm(b))^2 for b in dd))
     @printf("recursion L%d -> L%d (base DeepDisp at L%d), B=%d, h=%d, b-kernel half-width S=%d coarse cells: rms(local - DeepDisp)/rms(DeepDisp) = %.3e  (%.0f s; rms psi in block %.3e)\n", l0, LV, l0, B, hH, S, e_, time() - t0, sqrt(sum(nrm(mrm(b))^2 for b in dd)))
 end
 if get(ENV, "DIAG", "0") == "1"

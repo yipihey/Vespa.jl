@@ -10,7 +10,8 @@ Ns = parse.(Int, split(ARGS[1], ",")); R = length(ARGS) >= 2 ? parse(Int, ARGS[2
 fr(N) = [i <= N ÷ 2 ? i : i - N for i in 0:N-1]
 amp_k(k) = k == 0 ? 0.0 : k^(-slope / 2) * (Nf / (2π))^(slope / 2) / Nf^1.5
 meyer1(m, kmax) = (x = abs(m) / kmax * 2π; x < 2π/3 ? 1.0 : x < 4π/3 ? cos(0.5π * clamp(3x / (2π) - 1, 0.0, 1.0)) : 0.0)
-Bf(k) = 0.9 + 0.1 / (1 + (k / (2π * Nf / 20))^2)
+const BKC = parse(Float64, get(ENV, "BKC", string(Nf / 20)))
+Bf(k) = 0.9 + 0.1 / (1 + (k / (2π * BKC))^2)
 nh = fft(randn(Nf, Nf, Nf)); mf = fr(Nf)
 TIJ = ((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3))
 struct Lev; N::Int; m::Vector{Int}; k1::Vector{Float64}; inb::Vector{Bool}; k2::Array{Float64,3}; kk::Array{Float64,3}; mask::Array{Bool,3}; end

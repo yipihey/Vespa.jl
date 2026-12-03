@@ -6,7 +6,7 @@
 module BlockLocal
 using Panphasia, ZoomLPT, KernelAbstractions, FFTW, Printf, Statistics
 const P = Panphasia; const DD = ZoomLPT.DeepDisp
-export BLCtx, bl_context, bl_capture, bl_provider
+export BLCtx, bl_context, bl_capture, bl_capture_ka, bl_provider, restricted_psi_region
 
 mutable struct BLCtx
     pm::Any; e::Any; mt::Any; tf::Any; L::Float64; m::Int; hH::Int; S::Int; H2::Int; B::Int; l_base::Int
@@ -22,7 +22,14 @@ function bl_capture(ctx::BLCtx)
     return function (level, lv, res)
         level == ctx.l_base || return nothing
         ab(A, V) = [permutedims(A[:, :, :, c] .+ V[c], (3, 2, 1)) for c in 1:3]
-        ctx.base[level] = (; lo=Tuple(Int.(lv.start)), psi=ab(res.ψ, res.V), psi2=ab(res.ψ2, res.V2), T=[permutedims(res.T[:, :, :, q], (3, 2, 1)) for q in 1:6])
+        ctx.base[level] = (; lo=Tuple(Int.(lv.start)), psi=ab(res.ψ, res.V), psi2=ab(res.ψ2, res.V2), T=[permutedims(res.T[:, :, :, q], (3, 2, 1)) for q in 1:6], delta=[permutedims(lv.δ, (3, 2, 1))])
+    end
+end
+# the same for the KA provider: opt-in `export_cb` of `deepdisp_provider_ka(...; export_level = l_base, export_cb = bl_capture_ka(ctx))` (host Float64 copies of the full-patch fields of the base level)
+function bl_capture_ka(ctx::BLCtx)
+    return function (lv, ψ, Tf, ψ2, V, V2)
+        H(A) = Float64.(Array(A)); ab(A, V_) = A === nothing ? nothing : (h = H(A); [permutedims(h[:, :, :, c] .+ V_[c], (3, 2, 1)) for c in 1:3])
+        ctx.base[lv.l] = (; lo=Tuple(Int.(lv.start)), psi=ab(ψ, V), psi2=ab(ψ2, V2), T=Tf === nothing ? nothing : (h = H(Tf); [permutedims(h[:, :, :, q], (3, 2, 1)) for q in 1:6]), delta=[permutedims(lv.δ, (3, 2, 1))])
     end
 end
 mode(n) = [i <= n ÷ 2 ? i : i - n for i in 0:n-1]
@@ -34,13 +41,14 @@ Tk(tf, k) = (u = (log(k) - tf.u0) / tf.du; i = clamp(floor(Int, u), 0, tf.n - 2)
 const TIJ = ((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3))
 function hp_multi(c::BLCtx, Rb, l, kinds)
     n = size(Rb, 1); dx = dxl(c, l); km = kmaxl(c, l); mm = mode(n); k1 = 2π .* mm ./ (n * dx); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5); X = fft(Rb); filt = c.filt
-    outs = Dict(k => [similar(X) for _ in 1:(k == :T ? 6 : 3)] for k in kinds)
+    outs = Dict(k => [similar(X) for _ in 1:(k == :T ? 6 : k == :delta ? 1 : 3)] for k in kinds)
     Threads.@threads for cc in 1:n; for b in 1:n, a in 1:n
         kz, ky, kx = k1[a], k1[b], k1[cc]; kq2 = kz^2 + ky^2 + kx^2
         if kq2 == 0; for k in kinds, o in outs[k]; o[a, b, cc] = 0; end; continue; end
         kq = sqrt(kq2); w = X[a, b, cc] * Tk(c.tf, kq) * fn * (1 - meyer(kz, km) * meyer(ky, km) * meyer(kx, km)); kv = (kx, ky, kz); mv = (mm[cc], mm[b], mm[a])
         for k in kinds
-            if k == :psi; wf = filt === nothing ? w : w * filt(kq); for d in 1:3; outs[k][d][a, b, cc] = abs(mv[d]) == n ÷ 2 ? 0.0im : im * kv[d] / kq2 * wf; end
+            if k == :delta; outs[k][1][a, b, cc] = w
+            elseif k == :psi; wf = filt === nothing ? w : w * filt(kq); for d in 1:3; outs[k][d][a, b, cc] = abs(mv[d]) == n ÷ 2 ? 0.0im : im * kv[d] / kq2 * wf; end
             else; for (q, (i, j)) in enumerate(TIJ); outs[k][q][a, b, cc] = kv[i] * kv[j] / kq2 * w; end; end
         end
     end; end
@@ -99,6 +107,30 @@ function psi2_region(c::BLCtx, l, lo, hi)
     Sd = permutedims(DD.S_dealiased(T4), (3, 2, 1)); D = bhp(c, Sd, l) .* win3(E)
     p = DD.poisson_all(permutedims(D, (3, 2, 1)), dxl(c, l); pad=0, scale=3 / 14)[1]
     [lp[d] .+ permutedims(p[:, :, :, d], (3, 2, 1))[c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]] for d in 1:3]
+end
+# --- the restricted L(LEV-1) (MUSIC's music_conv_finish: in the finest footprint delta_(LEV-1) = 2x2x2 mean of delta_LEV) -----------------------------------------------------------------
+function kern_sp(c, l, spacing)         # 1-D kernel of the window b_l on a lattice of the given spacing, taps -S..S
+    N = 8192; mm = mode(N); k = 2π .* mm ./ (N * spacing); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); [kr[mod(j, N)+1] for j in -c.S:c.S]
+end
+function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns psi1 (3 x (z,y,x)) of the restricted level on the coarse box [lo, hi]
+    n = hi .- lo .+ 1; g = 32; S = c.S
+    elo = lo .- (g + S); ehi = hi .+ (g + S); en = ehi .- elo .+ 1                                   # coarse region on which the restricted delta is needed
+    flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
+    dL = fields_region(c, l + 1, flo, fhi, [:delta])[:delta][1]                                       # delta_LEV on the fine region (z,y,x)
+    nf = size(dL, 1); Dres = zeros(nf ÷ 2, nf ÷ 2, nf ÷ 2)
+    for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8
+    ker = kern_sp(c, l, dxl(c, l)); Dlp = conv1(conv1(conv1(Dres, 1, ker), 2, ker), 3, ker)           # b (x) D on the interior [elo+S, ehi-S] (size en - 2S, possibly padded cubic)
+    m0 = size(Dlp, 1); Dh = Dres[S+1:S+m0, S+1:S+m0, S+1:S+m0] .- Dlp                                 # (1-b) D on coarse [elo+S, ...]
+    # op: i k/k^2 (filtered) on the box, windowed
+    N = m0; dx = dxl(c, l); mm = mode(N); k1 = 2π .* mm ./ (N * dx); X = fft(Dh .* win3(N)); outs = [similar(X) for _ in 1:3]; filt = c.filt
+    Threads.@threads for cc in 1:N; for b in 1:N, a in 1:N
+        kz, ky, kx = k1[a], k1[b], k1[cc]; kq2 = kz^2 + ky^2 + kx^2; kv = (kx, ky, kz); mv = (mm[cc], mm[b], mm[a])
+        for d in 1:3; outs[d][a, b, cc] = (kq2 == 0 || abs(mv[d]) == N ÷ 2) ? 0.0im : im * kv[d] / kq2 * X[a, b, cc] * (filt === nothing ? 1.0 : filt(sqrt(kq2))); end
+    end; end
+    hp = [real(ifft(o)) for o in outs]; o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
+    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3); plo, phi = cubify(plo, phi)
+    lp = lowpass(c, fields_region(c, l - 1, plo, phi, [:psi])[:psi], l, lo, n)
+    [lp[d] .+ hp[d][o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]] for d in 1:3]
 end
 # --- gather at selected cells (3 x ne lattice indices), absolute psi1 / psi2 ------------------------------------------------------------------------------------------------------
 function gather(c::BLCtx, l, cells)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
