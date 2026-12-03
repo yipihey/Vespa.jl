@@ -148,7 +148,8 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
     BL_FREEMEM_HOOK[] !== nothing && (nt = max(1, min(nt, Int(floor((BL_FREEMEM_HOOK[]() - 8 * 2.0^30) / (BL_BLOCK_GIB * 2.0^30))))); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather: block tasks = $nt"))      # concurrent blocks bounded by measured free device memory
-    nxt = Threads.Atomic{Int}(1)
+    nxt = Threads.Atomic{Int}(1); ndone = Threads.Atomic{Int}(0); tg0 = time(); step = max(1, length(gl) ÷ 20)
+    println("[BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
     @sync for _ in 1:min(nt, length(gl))
         Threads.@spawn while true
             ib = Threads.atomic_add!(nxt, 1); ib > length(gl) && break
@@ -161,6 +162,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
         end
             for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
                 for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
+            nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
         end
     end
     (out1, out2)

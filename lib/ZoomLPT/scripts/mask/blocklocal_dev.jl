@@ -186,7 +186,9 @@ function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
 end
 # --- PANPHASIA cell-field cache: the nine cell fields (random access, deterministic) of 64^3 level-l tiles, evaluated once in Float64 and stored in Float32 on the device (9 x 64^3 x 4 B = 9.4 MB per tile),
 # LRU-evicted (BL_CELLTILES tiles, default 384 = 3.6 GB).  The noise blocks of neighbouring blocks overlap heavily on the coarse levels (stride 8-32 cells, region ~190^3); every cell is evaluated once instead of once per block.
-const BL_RECLAIM = Ref{Function}(() -> nothing)     # set by the driver to (GC.gc(); CUDA.reclaim())
+const BL_RECLAIM = Ref{Function}(() -> nothing)     # set by the driver to (GC.gc(); CUDA.reclaim()): full, only at provider boundaries
+const LAST_SOFT = Ref(0.0)
+soft_reclaim!() = (time() - LAST_SOFT[] > 20.0 && (LAST_SOFT[] = time(); BL_RECLAIM[]()); nothing)       # at most one full GC per 20 s
 function dev_release!(d::BLDev)
     lock(DEVLOCK) do; for (k, v) in collect(d.ker)
         k isa Tuple || continue
@@ -218,11 +220,14 @@ function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
     st = get!(() -> (; tiles=Dict{NTuple{3,Int},Any}(), stamp=Dict{NTuple{3,Int},Int}(), ctr=Ref(0)), d.ker, (:ctiles, l)); st.ctr[] += 1
     t = get(st.tiles, key, nothing)
     if t === nothing
-        let fm = BL_FREEMEM[]()
-            while fm < CELL_RESERVE[] && sum(length(v.tiles) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles; init=0) > 0      # device memory short: drop LRU tiles
-                bk = nothing; bs_ = typemax(Int)
-                for (k, v) in d.ker; (k isa Tuple && k[1] === :ctiles) || continue; for (tk_, sv) in v.stamp; sv < bs_ && (bs_ = sv; bk = (k, tk_)); end; end
-                bk === nothing && break; v = d.ker[bk[1]]; delete!(v.tiles, bk[2]); delete!(v.stamp, bk[2]); BL_RECLAIM[](); fm = BL_FREEMEM[]()
+        let fm = BL_FREEMEM[]()                                           # cheap query (driver free + pool cache); NO GC here (a full GC of the 40 GB host heap per tile miss starved the GPU)
+            if fm < CELL_RESERVE[]                                         # device memory short: drop the least recently used tiles in ONE pass, then a throttled GC
+                ent = [(sv, k, tk_) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles for (tk_, sv) in v.stamp]
+                if !isempty(ent)
+                    sort!(ent; by=x -> x[1]); nd = min(length(ent), max(16, ceil(Int, (CELL_RESERVE[] - fm) / (9 * CTILE^3 * 4)) + 16))
+                    for (_, k, tk_) in ent[1:nd]; v = d.ker[k]; delete!(v.tiles, tk_); delete!(v.stamp, tk_); end
+                    soft_reclaim!()
+                end
             end
         end
         total = sum(length(v.tiles) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles; init=0)
