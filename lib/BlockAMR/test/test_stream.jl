@@ -665,7 +665,7 @@ end
 for BE in BACKENDS
     BE === :metal && continue
     @testset "stream: shared slot-set pool, parent-first RK2 + gravity + chem, regrid ≡ device [$BE]" begin
-        BA._ST_SHARE[] = true; empty!(BA._SLOTPOOLS)
+        BA._ST_SHARE[] = true; empty!(BA._SLOTPOOLS); empty!(BA._WINPOOLS)
         try
             refg, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
             for (levels, chunk, K) in (([2], 3, 2), ([1, 2], 4, 2), ([1, 2], 6, 3))
@@ -673,6 +673,7 @@ for BE in BACKENDS
                 @test all(k -> refg[k] == strg[k], keys(refg))
             end
             @test length(BA._SLOTPOOLS) == 1                          # one pool for both levels (RK2)
+            @test length(BA._WINPOOLS) == 1 && length(BA._WINPOOLS[first(keys(BA._WINPOOLS))].sets) >= 2   # the parent-window buffers are shared too
             refc, _ = _st_run(BE, :device; grav = false, scheme = :ctu)
             strc, _ = _st_run(BE, :stream; grav = false, scheme = :ctu, levels = [1, 2], chunk = 5, K = 2, nres = 0)
             @test all(k -> refc[k] == strc[k], keys(refc))

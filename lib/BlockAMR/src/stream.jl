@@ -127,6 +127,29 @@ function _slotpool_sets!(be, nset::Int, setkeys, eltp, n::Int, nB3::Int, pk, isO
     return pool.sets[1:nset]
 end
 
+# the parent-WINDOW buffers (K + 1 sets of nwmax parent blocks x all window classes, 0.4-0.8 GiB per streamed child level at C5) are shared like the slot sets:
+# set s of any level is guarded by the same engine events as slot set s; the last set serves resident chunks
+mutable struct WinPool
+    sets :: Vector{Dict{Symbol,Any}}
+    res  :: Dict{Symbol,Any}
+end
+const _WINPOOLS = Dict{Any,WinPool}()
+function _winpool_sets!(be, pss, nwmax::Int, plev, nset::Int)
+    pool = get!(() -> WinPool(Dict{Symbol,Any}[], Dict{Symbol,Any}()), _WINPOOLS, be)
+    while length(pool.sets) < nset; push!(pool.sets, Dict{Symbol,Any}()); end
+    T = eltype(plev.D); synced = false
+    for d in vcat(pool.sets[1:nset], [pool.res]), k in _st_wkeys(pss)
+        ET = (k in _ST_GAS || k in _ST_GASO) ? T : startswith(String(k), "sp") ? UInt16 : Float32
+        len = max(nwmax, 1) * plev.stride
+        a = get(d, k, nothing)
+        (a !== nothing && length(a) >= len && eltype(a) === ET) && continue
+        if !synced; for lev_ in values(_SLOTPOOLS); _st_sync!(lev_.eng); end; KA.synchronize(be); synced = true; end
+        a === nothing || finalize(a)
+        d[k] = device_zeros(be, ET, (len,))
+    end
+    return vcat(pool.sets[1:nset], [pool.res])
+end
+
 mutable struct StreamLevel
     l        :: Int
     nb       :: Int
@@ -611,7 +634,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     shared[:version] = 0; shared[:pss] = pss; shared[:pwin] = wins; shared[:haskids] = haskids
     if pstr                                                    # window buffers: one set per slot set + one for resident chunks
         nwmax = maximum(w -> w.nw, wins)
-        shared[:wsets] = [_st_win_buffers(pss, nwmax, plev) for _ in 1:(length(sets) + 1)]
+        shared[:wsets] = share ? _winpool_sets!(be, pss, nwmax, plev, length(sets)) : [_st_win_buffers(pss, nwmax, plev) for _ in 1:(length(sets) + 1)]
         _ST_DEBUG[] && for d in shared[:wsets], a in values(d); _st_poison!(a); end
     end
     fb = Dict{Symbol,Any}()

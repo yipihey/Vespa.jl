@@ -184,7 +184,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
         _st_free_dev!((ch.nbr, ch.ximp, ch.xexp, ch.xseed, ch.cfidx, ch.cl.tabs, ch.cl.Dsc, ch.cl.Ssc, ch.cl.Esc, ch.cl.Gsc, ch.cl.live_d)); ch.resident && _st_free_dev!(ch.set)
     end
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
-    for (k, v) in ss_old.shared; k in (:pss, :lev, :pwin) || _st_free_dev!(v); end
+    for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
     ss_old.host = Dict{Symbol,Any}()
     device_reclaim!(be)
     reuse || GC.gc(false)
