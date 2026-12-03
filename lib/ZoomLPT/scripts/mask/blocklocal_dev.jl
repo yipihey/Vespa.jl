@@ -200,7 +200,18 @@ end
 const NTILE_MISS = Ref(0)
 const CELL_CACHE = Ref(get(ENV, "BL_CELLCACHE", "1") == "1")
 const CTILE = 64
-const CELL_TILES_MAX = Ref(parse(Int, get(ENV, "BL_CELLTILES", "192")))
+const CELL_TILES_MAX = Ref(parse(Int, get(ENV, "BL_CELLTILES", "1500")))          # device tiles (LRU, further bounded by free memory)
+# Host backing store (pageable Float32, shared by all contexts/tiers of a run): a tile is evaluated once; a device miss costs one 9.4 MB upload (about 1 ms) instead of 13 ms of Float64 octree evaluation.
+# The psi2 and restricted working sets are 600-2600 tiles per block (6-25 GB), more than the device cache holds.  BL_HOST_TILES = 12000 tiles = 113 GB.
+const HOST_TILES = Dict{Any,Any}(); const HOST_STAMP = Dict{Any,Int}(); const HOST_CTR = Ref(0)
+const HOST_TILES_MAX = Ref(parse(Int, get(ENV, "BL_HOST_TILES", "12000")))
+hostkey(c, l, key) = ((c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L), l, key)
+function host_put!(hk, ht)
+    HOST_TILES[hk] = ht; HOST_STAMP[hk] = (HOST_CTR[] += 1)
+    if length(HOST_TILES) > HOST_TILES_MAX[]
+        ks = sort!(collect(keys(HOST_STAMP)); by=k -> HOST_STAMP[k]); for k in ks[1:max(1, length(ks) ÷ 20)]; delete!(HOST_TILES, k); delete!(HOST_STAMP, k); end
+    end
+end
 const CELL_RESERVE = Ref(parse(Float64, get(ENV, "BL_RESERVE_GIB", "8")) * 2^30)       # keep this much device memory free (cuFFT workspaces, dense chain): tiles are evicted below it
 dev_cell_tile(c::BLCtx, d::BLDev, l, key) = lock(() -> _dev_cell_tile(c, d, l, key), DEVLOCK)
 function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
@@ -222,9 +233,15 @@ function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
         end
         be = d.w.backend; gl = P.level_geom(c.pm, l); bs = base_idx(c, l); tlo = key .* CTILE
         gt = P.LevelGeom(gl.level, gl.level_p, (CTILE, CTILE, CTILE), ntuple(a -> gl.rel[a] + (tlo[a] - bs[a]), 3), gl.abs0, gl.per)
-        t = _tm("cell tiles evaluated (cache misses)", be) do
-            F = [KAm.allocate(be, Float64, CTILE, CTILE, CTILE) for _ in 1:9]; P.cell_fields!(F, d.eng, gt, 0, CTILE); NTILE_MISS[] += 1
-            Tuple(begin A = KAm.allocate(be, Float32, CTILE, CTILE, CTILE); A .= f; KAm.unsafe_free!(f); A end for f in F)
+        hk = hostkey(c, l, key); ht = get(HOST_TILES, hk, nothing)
+        if ht !== nothing
+            t = _tm("cell tiles uploaded (host cache)", be) do; HOST_STAMP[hk] = (HOST_CTR[] += 1); Tuple(begin A = KAm.allocate(be, Float32, CTILE, CTILE, CTILE); copyto!(A, h); A end for h in ht); end
+        else
+            t = _tm("cell tiles evaluated (cache misses)", be) do
+                F = [KAm.allocate(be, Float64, CTILE, CTILE, CTILE) for _ in 1:9]; P.cell_fields!(F, d.eng, gt, 0, CTILE); NTILE_MISS[] += 1
+                Tuple(begin A = KAm.allocate(be, Float32, CTILE, CTILE, CTILE); A .= f; KAm.unsafe_free!(f); A end for f in F)
+            end
+            host_put!(hk, Tuple(Array(a) for a in t))
         end; st.tiles[key] = t
     end
     st.stamp[key] = st.ctr[]; t
