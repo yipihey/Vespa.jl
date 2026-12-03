@@ -244,7 +244,7 @@ function music_noise()
         for f in readdir(dn); rm(joinpath(dn, f); force=true); end
         conf = music_conf13(d; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf=tf_in, sigma8=s8_in)
         txt = read(conf, String)
-        LCUT < lmax && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
+        LCUT < lmax && !BLOCKLOCAL && error("P17_LCUT needs P17_MUSIC_COMBINED=0")
         add = "density_only = yes\nnoise_only = yes\nnoise_dump = $(dn)\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" *
               (NOISE_GEN == "gpu" ? "noise_external = yes\n" : "") *
               (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
@@ -262,7 +262,7 @@ function music_combined()
         for d in (d_in, d_out), f in ("ic.hdf5", "ic.hdf5.done", "layout.txt"); rm(joinpath(d, f); force=true); end
         conf = music_conf13(d_in; levelmin, levelmax=lmax, ref_center=ref_c, ref_extent=ref_ext3, padding=pad, tf=tf_in, sigma8=s8_in)
         txt = read(conf, String)
-        add = "density_only = yes\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" * (LCUT < lmax ? error("P17_LCUT needs P17_MUSIC_COMBINED=0") : "") *
+        add = "density_only = yes\ndensity_tf2_file = $(tf_out)\ndensity_tf2_sigma8 = $(repr(s8_out))\n" * (LCUT < lmax && !BLOCKLOCAL ? error("P17_LCUT needs P17_MUSIC_COMBINED=0") : "") *
               (PADMODE == "perlevel" ? "padding_per_level = " * join(padl[levelmin+1:lmax-1], ",") * "\n" : "")
         txt = replace(txt, r"(\[setup\]\n)" => SubstitutionString("\\1" * add))
         txt = replace(txt, r"(filename\s*=.*\n)" => SubstitutionString("\\g<1>filename2    = $(joinpath(d_out, "ic.hdf5"))\n"))
