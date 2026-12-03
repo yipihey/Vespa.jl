@@ -12,10 +12,13 @@ mutable struct BLCtx
     pm::Any; e::Any; mt::Any; tf::Any; L::Float64; m::Int; hH::Int; S::Int; H2::Int; B::Int; l_base::Int
     filt::Any                                  # nothing or k -> B_i(k) (growth-component filter of psi1)
     order::Int
+    dev::Any                                   # nothing (host Float64 path) or a BLDev (KernelAbstractions path, Float32 arrays on the device)
     base::Dict{Int,Any}                        # level -> (lo (x,y,z lattice of element 1), psi (3 x (z,y,x)), T (6 x ..) or nothing, psi2 (3 x ..) or nothing)
 end
-function bl_context(dn; l_base, hH=32, S=48, H2=24, B=64, filt=nothing, order=2)
-    pm = P.music_meta(dn); BLCtx(pm, P.Engine(KernelAbstractions.CPU()), DD.noise_meta(dn), DD.read_tf_table(joinpath(dn, "tf1.bin")), 16384.0, 4, hH, S, H2, B, l_base, filt, order, Dict{Int,Any}())
+function bl_context(dn; l_base, hH=32, S=48, H2=24, B=64, filt=nothing, order=2, dev_w=nothing, dev_engine=nothing)
+    pm = P.music_meta(dn); c = BLCtx(pm, P.Engine(KernelAbstractions.CPU()), DD.noise_meta(dn), DD.read_tf_table(joinpath(dn, "tf1.bin")), 16384.0, 4, hH, S, H2, B, l_base, filt, order, nothing, Dict{Int,Any}())
+    dev_w === nothing || (c.dev = bl_dev(c, dev_w; eng=(dev_engine === nothing ? c.e : dev_engine)))
+    c
 end
 # --- the provider's `capture` hook: store the dense base level as absolute fields (z,y,x arrays) -----------------------------------------------------------------------------
 function bl_capture(ctx::BLCtx)
@@ -62,6 +65,7 @@ function conv1(A, ax, ker)
     for (j, kv) in enumerate(ker); off = j - 1; out .+= kv .* view(A, ntuple(d -> d == ax ? (off+1:off+n-2S) : (1:size(A, d)), 3)...); end
     out
 end
+const TAPS = 8; const TLO = 3; const THI = 4
 const W8 = (W = zeros(2, 8); for (r, t) in enumerate((-0.25, 0.25)), a in 1:8; W[r, a] = prod((t - (-3:4)[b]) / ((-3:4)[a] - (-3:4)[b]) for b in 1:8 if b != a); end; W)
 function interp8(C, clo, flo, fn_)
     out = zeros(fn_[3], fn_[2], fn_[1])
@@ -145,7 +149,12 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
         Threads.@spawn while true
             ib = Threads.atomic_add!(nxt, 1); ib > length(gl) && break
             k, idx = gl[ib]; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
+            if c.dev !== nothing
+            f = [dev_down(a) for a in (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi])]; f2 = c.order >= 2 ? [dev_down(a) for a in dev_psi2(c, c.dev, l, lo, hi)] : nothing
+            f = [Float64.(a) for a in f]; f2 === nothing || (f2 = [Float64.(a) for a in f2])
+        else
             f = restricted ? restricted_psi_region(c, l, lo, hi) : fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
+        end
             for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
                 for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
         end
@@ -174,4 +183,5 @@ function bl_provider(inner, c::BLCtx)
         return (a1 .- V, a2 === nothing ? nothing : a2 .- V2, V, V2)
     end
 end
+include(joinpath(@__DIR__, "blocklocal_dev.jl"))
 end # module

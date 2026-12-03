@@ -473,10 +473,13 @@ function mkprov_ka(lays)
     end
 end
 # R7: block-local providers (P17_BLOCKLOCAL): per chain (filter f, order o) a dense KA provider that exports its base level, wrapped by the block-local recursion above it
+const BL_PANENG = Ref{Any}(nothing)
 function mkprov_bl(lays, dn_noise)
+    BL_PANENG[] === nothing && (BL_PANENG[] = Panphasia.Engine(CUDABackend()))
+    get!(ENV, "BL_BLOCKTHREADS", "3")                          # concurrent blocks on the device (each ~1-2 GB of Float32 work arrays)
     return function (f, o)
-        ctx = BL.bl_context(dn_noise; l_base=BL_BASE, filt=f, order=o, S=(f === nothing ? 48 : 64), hH=32, H2=24, B=64)
         w = DD.KAWork(CUDABackend(), Float32)
+        ctx = BL.bl_context(dn_noise; l_base=BL_BASE, filt=f, order=o, S=(f === nothing ? 48 : 64), hH=32, H2=24, B=64, dev_w=w, dev_engine=BL_PANENG[])      # block recursion on the device (Float32 per-cell data)
         p = DD.deepdisp_provider_ka(lays; order=o, filter=f, backend=CUDABackend(), T=Float32, work=w, export_level=BL_BASE, export_cb=BL.bl_capture_ka(ctx))
         return BL.bl_provider(p, ctx)
     end

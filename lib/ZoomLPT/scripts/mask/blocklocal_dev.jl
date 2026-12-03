@@ -1,0 +1,153 @@
+# R7: KernelAbstractions (CPU / CUDA) implementation of the block-local recursion (psi1, T, psi2, restricted LEV-1): same algorithm and conventions as blocklocal.jl, arrays on the backend of `c.dev.w`
+# (Float32 per-cell data, Float64 per-mode scalar math).  Included inside module BlockLocal.  Activated by `bl_context(...; dev = KAWork(backend, Float32))`.  Validated against the host version in test_bl_dev.jl.
+using KernelAbstractions: @kernel, @index, @Const
+const KAm = KernelAbstractions
+_dl(be, ndr, kern, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
+@kernel function _hpd_k!(O, @Const(X), n::Int, kind::Int, dx::Float64, fn::Float64, km::Float64, @Const(lt), u0::Float64, du::Float64, ntab::Int, @Const(flt), fu0::Float64, fdu::Float64, nfl::Int, hasf::Bool)
+    a, b, cc = @index(Global, NTuple)                         # X: (n/2+1, n, n) half spectrum, axes (z, y, x)
+    ma = a - 1; mb = b - 1 > n ÷ 2 ? b - 1 - n : b - 1; mc = cc - 1 > n ÷ 2 ? cc - 1 - n : cc - 1
+    f = 2π / (n * dx); kz = f * ma; ky = f * mb; kx = f * mc; kq2 = kz * kz + ky * ky + kx * kx
+    TT = typeof(real(X[1]))
+    if kq2 == 0
+        for d in 1:length(O); @inbounds O[d][a, b, cc] = zero(eltype(O[d])); end
+    else
+        kq = sqrt(kq2); w = X[a, b, cc] * TT(DD._tk_interp(lt, u0, du, ntab, kq) * fn * (1 - DD._meyer(kz, km) * DD._meyer(ky, km) * DD._meyer(kx, km)))
+        if kind == 1                                           # psi (x, y, z) ; the filter multiplies
+            wf = hasf ? w * TT(DD._tk_interp(flt, fu0, fdu, nfl, kq)) : w
+            m1 = (mc == n ÷ 2) ? zero(TT) : TT(kx / kq2); m2 = (mb == n ÷ 2) ? zero(TT) : TT(ky / kq2); m3 = (ma == n ÷ 2) ? zero(TT) : TT(kz / kq2)
+            @inbounds O[1][a, b, cc] = im * m1 * wf; O[2][a, b, cc] = im * m2 * wf; O[3][a, b, cc] = im * m3 * wf
+        elseif kind == 2                                       # T: 11 22 33 12 13 23 with (x, y, z) = (1, 2, 3)
+            @inbounds begin
+                O[1][a, b, cc] = TT(kx * kx / kq2) * w; O[2][a, b, cc] = TT(ky * ky / kq2) * w; O[3][a, b, cc] = TT(kz * kz / kq2) * w
+                O[4][a, b, cc] = TT(kx * ky / kq2) * w; O[5][a, b, cc] = TT(kx * kz / kq2) * w; O[6][a, b, cc] = TT(ky * kz / kq2) * w
+            end
+        else
+            @inbounds O[1][a, b, cc] = w
+        end
+    end
+end
+@kernel function _opd_k!(O, @Const(X), n::Int, dx::Float64, @Const(flt), fu0::Float64, fdu::Float64, nfl::Int, hasf::Bool, scale::Float64)      # psi = scale i k/k^2 [filter] X  (periodic box, Nyquist planes zero)
+    a, b, cc = @index(Global, NTuple)
+    ma = a - 1; mb = b - 1 > n ÷ 2 ? b - 1 - n : b - 1; mc = cc - 1 > n ÷ 2 ? cc - 1 - n : cc - 1
+    f = 2π / (n * dx); kz = f * ma; ky = f * mb; kx = f * mc; kq2 = kz * kz + ky * ky + kx * kx; TT = typeof(real(X[1]))
+    if kq2 == 0
+        @inbounds O[1][a, b, cc] = zero(eltype(O[1])); O[2][a, b, cc] = zero(eltype(O[1])); O[3][a, b, cc] = zero(eltype(O[1]))
+    else
+        w = X[a, b, cc] * TT(scale * (hasf ? DD._tk_interp(flt, fu0, fdu, nfl, sqrt(kq2)) : 1.0))
+        m1 = (mc == n ÷ 2) ? zero(TT) : TT(kx / kq2); m2 = (mb == n ÷ 2) ? zero(TT) : TT(ky / kq2); m3 = (ma == n ÷ 2) ? zero(TT) : TT(kz / kq2)
+        @inbounds O[1][a, b, cc] = im * m1 * w; O[2][a, b, cc] = im * m2 * w; O[3][a, b, cc] = im * m3 * w
+    end
+end
+@kernel function _bhp_k!(X, n::Int, dx::Float64, km::Float64, keep_hp::Bool)       # X *= (1 - b) or b on the half spectrum of a periodic box
+    a, b, cc = @index(Global, NTuple)
+    ma = a - 1; mb = b - 1 > n ÷ 2 ? b - 1 - n : b - 1; mc = cc - 1 > n ÷ 2 ? cc - 1 - n : cc - 1
+    f = 2π / (n * dx); bw = DD._meyer(f * ma, km) * DD._meyer(f * mb, km) * DD._meyer(f * mc, km); TT = typeof(real(X[1]))
+    @inbounds X[a, b, cc] *= TT(keep_hp ? 1 - bw : bw)
+end
+@kernel function _conv1d_k!(out, @Const(A), @Const(ker), ax::Int, S2::Int)
+    i, j, k = @index(Global, NTuple)
+    s = zero(eltype(out))
+    @inbounds for t in 1:S2+1
+        o = t - 1; s += ker[t] * A[ax == 1 ? i + o : i, ax == 2 ? j + o : j, ax == 3 ? k + o : k]
+    end
+    @inbounds out[i, j, k] = s
+end
+@kernel function _interp_d_k!(out, @Const(C), @Const(W), c1::Int, c2::Int, c3::Int, f1::Int, f2::Int, f3::Int, tlo::Int, taps::Int)     # out(z,y,x) at fine lattice (f1,f2,f3) + (x,y,z) offsets; C coarse (z,y,x) with first element = coarse lattice (c1,c2,c3)
+    kz, ky, kx = @index(Global, NTuple)
+    fx = f1 + kx - 1; fy = f2 + ky - 1; fz = f3 + kz - 1
+    jx = fld(fx, 2) - c1 + 1; jy = fld(fy, 2) - c2 + 1; jz = fld(fz, 2) - c3 + 1; px = mod(fx, 2) + 1; py = mod(fy, 2) + 1; pz = mod(fz, 2) + 1
+    s = zero(eltype(out))
+    @inbounds for c in 1:taps, b in 1:taps, a in 1:taps
+        s += eltype(out)(W[px, a] * W[py, b] * W[pz, c]) * C[jz + c - tlo - 1, jy + b - tlo - 1, jx + a - tlo - 1]
+    end
+    @inbounds out[kz, ky, kx] = s
+end
+@kernel function _scale_win_k!(A, @Const(w1), @Const(w2), @Const(w3))
+    i, j, k = @index(Global, NTuple); @inbounds A[i, j, k] *= eltype(A)(w1[i] * w2[j] * w3[k])
+end
+
+struct BLDev; w::Any; eng::Any; ker::Dict{Any,Any}; lt::Any; flt::Any; fu0::Float64; fdu::Float64; nfl::Int; W::Any; end
+function bl_dev(c::BLCtx, w; eng=c.e)
+    be = w.backend; T = w.T; ltd = DD._dev(w, Float64.(c.tf.lt)); Wd = DD._dev(w, W8)
+    if c.filt === nothing; fl = DD._dev(w, [0.0, 0.0]); fu0 = 0.0; fdu = 1.0; nfl = 2
+    else; lk = collect(range(log(1e-3), log(1e5); length=4096)); fu0 = lk[1]; fdu = lk[2] - lk[1]; nfl = length(lk); fl = DD._dev(w, [log(max(c.filt(exp(x)), 1e-300)) for x in lk]); end
+    BLDev(w, eng, Dict{Any,Any}(), ltd, fl, fu0, fdu, nfl, Wd)
+end
+dev_up(d::BLDev, A) = (B = KAm.allocate(d.w.backend, d.w.T, size(A)...); copyto!(B, A); B)
+dev_down(A) = Array(A)
+function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n) noise (z,y,x); returns Dict kind -> device arrays
+    n = size(Rb, 1); be = d.w.backend; T = d.w.T; dx = dxl(c, l); km = kmaxl(c, l); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5)
+    X = rfft(Rb); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
+    for k in kinds
+        no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
+        O = ntuple(_ -> KAm.zeros(be, Complex{T}, nz, n, n), no)
+        _dl(be, size(X), _hpd_k!, O, X, n, kind, dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing)
+        res[k] = [brfft(o, n) for o in O]
+    end
+    res
+end
+function dev_conv3(d::BLDev, A, ker_h)      # separable valid convolution on the three axes
+    be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h)); kd = get!(() -> DD._dev(d.w, ker_h), d.ker, key)
+    for ax in 1:3
+        sz = size(A); osz = ntuple(a -> a == ax ? sz[a] - S2 : sz[a], 3); O = KAm.allocate(be, d.w.T, osz...)
+        _dl(be, osz, _conv1d_k!, O, A, kd, ax, S2); A = O
+    end
+    A
+end
+function dev_interp(c::BLCtx, d::BLDev, Cc, clo, flo, n)
+    be = d.w.backend; O = KAm.allocate(be, d.w.T, n[3], n[2], n[1])
+    _dl(be, size(O), _interp_d_k!, O, Cc, d.W, Int(clo[1]), Int(clo[2]), Int(clo[3]), Int(flo[1]), Int(flo[2]), Int(flo[3]), TLO, TAPS); O
+end
+kernh(c, l) = get!(() -> kern1(c, l), KERN_CACHE, (objectid(c), l))
+const KERN_CACHE = Dict{Any,Vector{Float64}}()
+function dev_lowpass(c::BLCtx, d::BLDev, ps, l, lo, n)
+    ker = kernh(c, l); plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3)
+    [dev_interp(c, d, dev_conv3(d, a, ker), ntuple(a -> plo[a] + c.S, 3), lo, n) for a in ps]
+end
+function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
+    Dict(k => [dev_up(d, a) for a in base_slice(c, l, lo, hi, k)] for k in kinds)
+end
+function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
+    n = hi .- lo .+ 1
+    l == c.l_base && return dev_base(c, d, l, lo, hi, kinds)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
+    pf = dev_fields_region(c, d, l - 1, plo, phi, kinds)
+    nb = maximum(n) + 2c.hH; nb += mod(-nb, 4); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
+    gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
+    Rb = P.level_noise(d.eng, gb); Rb = Rb isa Array ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : d.w.T.(Rb))
+    hb = dev_hp(c, d, Rb, l, kinds); o = ntuple(a -> lo[a] - cen[a], 3)
+    Dict(k => [lp .+ view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]) for (lp, h) in zip(dev_lowpass(c, d, pf[k], l, lo, n), hb[k])] for k in kinds)
+end
+function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
+    n = hi .- lo .+ 1; be = d.w.backend; T = d.w.T
+    l == c.l_base && return [dev_up(d, a) for a in base_slice(c, l, lo, hi, :psi2)]
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
+    lp = dev_lowpass(c, d, dev_psi2(c, d, l - 1, plo, phi), l, lo, n)
+    elo = lo .- c.H2; ehi = hi .+ c.H2; E = n[1] + 2c.H2
+    T6 = dev_fields_region(c, d, l, elo, ehi, [:T])[:T]; T4 = KAm.allocate(be, T, E, E, E, 6); for q in 1:6; copyto!(view(T4, :, :, :, q), T6[q]); end
+    S = DD._S_dealiased_ka(d.w, T4)[:, :, :, 1]; Dx = KAm.allocate(be, T, E, E, E); copyto!(Dx, S)
+    X = rfft(Dx); _dl(be, size(X), _bhp_k!, X, E, dxl(c, l), kmaxl(c, l), true); Dh = irfft(X, E)
+    w1 = dev_up(d, win1(E)); _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1)
+    Xs = rfft(Dh); nz = E ÷ 2 + 1; O = ntuple(_ -> KAm.zeros(be, Complex{T}, nz, E, E), 3)
+    _dl(be, size(Xs), _opd_k!, O, Xs, E, dxl(c, l), d.flt, 0.0, 1.0, 2, false, 3 / 14)
+    p = [irfft(o, E) for o in O]                                  # comps along array axes (z, y, x) -> (x, y, z)
+    [lp[dd] .+ view(p[dd], c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]) for dd in 1:3]
+end
+win1(E) = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]
+kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing), KERN_CACHE, (objectid(c), -l, spacing))
+function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
+    n = hi .- lo .+ 1; g = 32; S = c.S; be = d.w.backend; T = d.w.T
+    elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
+    dL = dev_fields_region(c, d, l + 1, flo, fhi, [:delta])[:delta][1]; nf = size(dL, 1); h = nf ÷ 2
+    Dres = KAm.zeros(be, T, h, h, h)
+    for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8
+    Dlp = dev_conv3(d, Dres, kernsp_h(c, l, dxl(c, l))); m0 = size(Dlp, 1)
+    Dh = view(Dres, S+1:S+m0, S+1:S+m0, S+1:S+m0) .- Dlp
+    w1 = dev_up(d, win1(m0)); Dh = copy(Dh); _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1)
+    Xs = rfft(Dh); O = ntuple(_ -> KAm.zeros(be, Complex{T}, m0 ÷ 2 + 1, m0, m0), 3)
+    _dl(be, size(Xs), _opd_k!, O, Xs, m0, dxl(c, l), d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing, 1.0)
+    hp = [irfft(o, m0) for o in O]; o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + S, 3); plo, phi = cubify(plo, phi)
+    lp = dev_lowpass(c, d, dev_fields_region(c, d, l - 1, plo, phi, [:psi])[:psi], l, lo, n)
+    [lp[dd] .+ view(hp[dd], o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]) for dd in 1:3]
+end
