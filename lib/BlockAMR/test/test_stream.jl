@@ -726,6 +726,9 @@ end
     @test p.fits && isempty(p.levels)                               # fits: no streaming
     p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB)
     @test p.fits && p.levels == [4, 5]                              # the static grid goes to the host, every hot level stays on the device
+    pa = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB, chunk_blocks = :auto)
+    pb = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 5GiB, fixed = 2GiB, chunk_blocks = :auto)
+    @test pa.fits && pa.chunk_blocks >= pb.chunk_blocks && 5 in pa.levels && !(18 in pa.levels)       # a bigger budget buys bigger chunks; the hot levels stay resident
     big = vcat(bl[1:6], [100_000, 200_000, 300_000, 400_000, 300_000, 200_000, 150_000, 100_000, 80_000, 60_000, 40_000, 30_000, 20_000])
     nsb = vcat(ns[1:6], [1, 1, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
     q = BA.stream_plan_levels(big, nsb; B = 8, ng = 3, nsp = 3, budget = 30GiB, fixed = 8GiB, chunk_blocks = 4096)
