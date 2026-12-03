@@ -138,8 +138,16 @@ function dev_lowpass(c::BLCtx, d::BLDev, ps, l, lo, n)
     ker = kernh(c, l); plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3)
     [dev_interp(c, d, dev_conv3(d, a, ker), ntuple(a -> plo[a] + c.S, 3), lo, n) for a in ps]
 end
+const BASE_DEV = Ref(get(ENV, "BL_BASE_DEV", "1") == "1")      # base-level fields uploaded once per provider call (device Float32) instead of per block
 function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
-    Dict(k => [dev_up(d, a) for a in base_slice(c, l, lo, hi, k)] for k in kinds)
+    BASE_DEV[] || return Dict(k => [dev_up(d, a) for a in base_slice(c, l, lo, hi, k)] for k in kinds)
+    b = c.base[l]; n = hi .- lo .+ 1; ix = ntuple(a -> lo[a] - b.lo[a] + 1, 3)
+    Dict(k => [begin
+        key = (:base, l, k, i); full = get(d.ker, key, nothing)
+        if full === nothing; full = _tm(() -> dev_up(d, getfield(b, k)[i]), "h2d copy", d.w.backend); d.ker[key] = full; end
+        sz = size(full); all(1 .<= ix) && all(ix .+ n .- 1 .<= (sz[3], sz[2], sz[1])) || error("BlockLocal: region outside the dense base patch at L$l")
+        copy(view(full, ix[3]:ix[3]+n[3]-1, ix[2]:ix[2]+n[2]-1, ix[1]:ix[1]+n[1]-1))
+    end for i in 1:length(getfield(b, k))] for k in kinds)
 end
 # --- PANPHASIA cell-field cache: the nine cell fields (random access, deterministic) of 64^3 level-l tiles, evaluated once in Float64 and stored in Float32 on the device (9 x 64^3 x 4 B = 9.4 MB per tile),
 # LRU-evicted (BL_CELLTILES tiles, default 384 = 3.6 GB).  The noise blocks of neighbouring blocks overlap heavily on the coarse levels (stride 8-32 cells, region ~190^3); every cell is evaluated once instead of once per block.
@@ -149,6 +157,7 @@ function dev_release!(d::BLDev)
         k isa Tuple || continue
         if k[1] === :ctiles; foreach(t -> foreach(x -> KAm.unsafe_free!(x), t), values(v.tiles)); delete!(d.ker, k)
         elseif k[1] === :dtile; foreach(x -> KAm.unsafe_free!(x), values(v)); delete!(d.ker, k)
+        elseif k[1] === :base; KAm.unsafe_free!(v); delete!(d.ker, k)
         elseif k[1] in (:dtile_order, :prfft, :pbrfft); delete!(d.ker, k); end
     end
     BL_RECLAIM[](); nothing
