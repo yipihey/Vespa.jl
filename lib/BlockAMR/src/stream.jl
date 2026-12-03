@@ -1644,6 +1644,21 @@ function device_bytes_tree(x, seen = Base.IdSet{Any}(), depth::Int = 0)
     end
     return t
 end
+"Device bytes per key of `lev.tabs` and per field of the StreamLevel (the finer audit of one streamed level), largest first."
+function stream_level_audit(lev::Level)
+    rows = Tuple{String,Int}[]
+    for (k, v) in lev.tabs
+        k === :stream && continue
+        push!(rows, ("tabs[:$k]", device_bytes_tree(v)))
+    end
+    if _isstreamed(lev)
+        ss = _stream(lev)
+        push!(rows, ("ss.fb", device_bytes_tree(ss.fb)))
+        for (k, v) in ss.shared; k in (:pss, :lev) || push!(rows, ("ss.shared[:$k]", device_bytes_tree(v))); end
+        push!(rows, ("chunks (tables, chunk Levels)", device_bytes_tree(ss.chunks)))
+    end
+    return sort(rows; by = r -> -r[2])
+end
 "Named audit lines `(name, bytes)` of the device state of a GasZoom run: each hierarchy level, the HybridZoom, tier refinement, streamed machinery, global scratch."
 function stream_mem_audit(hier::AMRHierarchy, extra = ())
     seen = Base.IdSet{Any}(); rows = Tuple{String,Int}[]

@@ -531,6 +531,7 @@ get(ENV, "GAS_MEMREP", "0") == "1" && try
                             ("gs (GasZoom)", gs), ("hz tier/dm scratch dicts", (get(BA._DYNFRAME, hz, nothing), get(BA._TIERS, hz, nothing)))]
     rows_ = BA.stream_mem_audit(hier, ex_); tot_ = sum(r[2] for r in rows_)
     for (n_, b_) in sort(rows_; by = r -> -r[2]); b_ > 2^26 && say(@sprintf("MEMAUDIT %-52s %8.3f GiB", n_, b_ / 2^30)); end
+    for l_ in SLEV; (l_ >= 1 && l_ < length(hier.levels)) || continue; for (n_, b_) in BA.stream_level_audit(hier.levels[l_ + 1])[1:min(6, end)]; b_ > 2^24 && say(@sprintf("MEMAUDIT   L%d %-34s %8.3f GiB", l_, n_, b_ / 2^30)); end; end
     say(@sprintf("MEMAUDIT total reachable %.3f GiB (driver %.2f GiB, pool used %.2f GiB)", tot_ / 2^30, gmem(), CUDA.used_memory() / 2^30))
 catch e_; say("MEMAUDIT failed: ", sprint(showerror, e_)); end
 get(ENV, "GAS_MEMREP", "0") == "1" && try; io_ = IOBuffer(); BA.memory_report(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("MEMREP ", l_); end; catch e_; say("MEMREP failed: ", e_); end
