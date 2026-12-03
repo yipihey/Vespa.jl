@@ -138,10 +138,28 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
 end
 win1(E) = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]
 kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing, c.Sr), KERN_CACHE, (objectid(c), -l, spacing, c.Sr))
+# --- delta_LEV tile cache for the restricted LEV-1: tiles of TILE^3 fine cells (each evaluated with its own h=32 noise halo), FIFO-evicted (z-slab ordered gather => a slab at a time)
+const TILE = 128
+const DELTA_TILES = Ref(get(ENV, "BL_DELTA_TILES", "0") == "1")
+const TILE_MAX = Ref(parse(Int, get(ENV, "BL_TILEMAX", "96")))
+function dev_delta_tiled(c::BLCtx, d::BLDev, l, flo, fhi)        # delta at level l on the cubic box [flo, fhi] (x,y,z), array (z,y,x)
+    n = fhi .- flo .+ 1; be = d.w.backend; out = KAm.zeros(be, d.w.T, n[3], n[2], n[1])
+    cache = get!(() -> Dict{NTuple{3,Int},Any}(), d.ker, (:dtile, l)); order = get!(() -> NTuple{3,Int}[], d.ker, (:dtile_order, l))
+    for tz in fld(flo[3], TILE):fld(fhi[3], TILE), ty in fld(flo[2], TILE):fld(fhi[2], TILE), tx in fld(flo[1], TILE):fld(fhi[1], TILE)
+        key = (tx, ty, tz); t = get(cache, key, nothing)
+        if t === nothing
+            tlo = (tx * TILE, ty * TILE, tz * TILE); t = dev_fields_region(c, d, l, tlo, tlo .+ (TILE - 1), [:delta])[:delta][1]; cache[key] = t; push!(order, key)
+        end
+        lo_ = (tx * TILE, ty * TILE, tz * TILE); a = max.(lo_, flo); b = min.(lo_ .+ (TILE - 1), fhi)
+        copyto!(view(out, a[3]-flo[3]+1:b[3]-flo[3]+1, a[2]-flo[2]+1:b[2]-flo[2]+1, a[1]-flo[1]+1:b[1]-flo[1]+1), view(t, a[3]-lo_[3]+1:b[3]-lo_[3]+1, a[2]-lo_[2]+1:b[2]-lo_[2]+1, a[1]-lo_[1]+1:b[1]-lo_[1]+1))
+    end
+    while length(order) > TILE_MAX[]; delete!(cache, popfirst!(order)); end
+    out
+end
 function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
     n = hi .- lo .+ 1; g = c.gr; S = c.Sr; be = d.w.backend; T = d.w.T
     elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
-    dL = dev_fields_region(c, d, l + 1, flo, fhi, [:delta])[:delta][1]; nf = size(dL, 1); h = nf ÷ 2
+    dL = DELTA_TILES[] ? dev_delta_tiled(c, d, l + 1, flo, fhi) : dev_fields_region(c, d, l + 1, flo, fhi, [:delta])[:delta][1]; nf = size(dL, 1); h = nf ÷ 2
     Dres = KAm.zeros(be, T, h, h, h)
     for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8
     Dlp = dev_conv3(d, Dres, kernsp_h(c, l, dxl(c, l))); m0 = size(Dlp, 1)
