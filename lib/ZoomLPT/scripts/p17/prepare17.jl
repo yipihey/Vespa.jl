@@ -477,7 +477,8 @@ const BL_PANENG = Ref{Any}(nothing)
 function mkprov_bl(lays, dn_noise)
     BL_PANENG[] === nothing && (BL_PANENG[] = Panphasia.Engine(CUDABackend()))
     BL.BL_RECLAIM[] = () -> (GC.gc(); CUDA.reclaim())
-    BL.BL_FREEMEM[] = () -> Int(CUDA.available_memory()) + Int(CUDA.cached_memory())      # cheap: driver-free + pool-cached bytes (no GC)
+    BL.BL_FREEMEM[] = () -> (hard = CUDA.memory_limits()[2]; fr = Int(CUDA.available_memory()) + Int(CUDA.cached_memory());      # cheap (no GC): driver-free + pool-cached bytes, bounded by the HARD memory limit of the pool
+                             hard == 0 ? fr : min(fr, Int(hard) - Int(CUDA.used_memory())))
     BL.BL_FREEMEM_HOOK[] = BL.BL_FREEMEM[]
     BL.BL_MEMLOG[] = tag -> println("[BL mem] ", tag, ": free ", round(CUDA.available_memory() / 2^30; digits=2), " GiB, pool used ", round(CUDA.used_memory() / 2^30; digits=2), " GiB")
     BL.BL_MEMLOG_HOOK[] = BL.BL_MEMLOG[]
