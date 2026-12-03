@@ -19,6 +19,10 @@ ab(A, V) = [Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for
 shift = [parse(Int, x) for x in split(strip(first(l for l in readlines(joinpath(dn, "meta.txt")) if startswith(l, "shift ")))[7:end])]; lh = Tuple(lo[a] + shift[a] * 2^(lt - 9) for a in 1:3)
 println("harness lattice frame: lo + shift*2^(l-9) = ", lh, "  (shift ", shift, "; patch origin ", Tuple(ch.mt.lev[lt].p_abs), ")")
 H = BL.fields_region(ch, lt, lh, lh .+ (side - 1), [:psi])[:psi]
+plo = ntuple(a -> fld(lh[a], 2) - 3 - ch.S, 3); phi = ntuple(a -> fld(lh[a] + side - 1, 2) + 4 + ch.S, 3); plo, phi = BL.cubify(plo, phi)
+pf = BL.fields_region(ch, lt - 1, plo, phi, [:psi])[:psi]; LPF = BL.lowpass(ch, pf, lt, lh, (side, side, side))            # the block-local low-pass of the parent alone: psi_l = LP + HP
+dl = deserialize(joinpath(ddir, @sprintf("L%02d.jls", lt - 1))); Dl = [Float64.(permutedims(dl.psi[:, :, :, c] .+ Float32(dl.V[c]), (3, 2, 1))) for c in 1:3]
+org1 = ch.mt.lev[lt-1].p_abs; i0 = ntuple(a -> fld(lh[a], 2) - org1[a] + 1, 3); DLB = [x[i0[3]:i0[3]+side÷2, i0[2]:i0[2]+side÷2, i0[1]:i0[1]+side÷2] for x in Dl]      # dense parent level over the cube footprint (for the piecewise-constant prolongation)
 mr(x) = x .- mean(x); rms(x) = sqrt(mean(abs2, x)); sc = sum(sum(mr(P[c]) .* mr(H[c])) for c in 1:3) / sum(sum(abs2, mr(H[c])) for c in 1:3)
 @printf("scale (production / harness, regression) = %.5f ; rms production %.4e, rms harness %.4e\n", sc, sqrt(sum(rms(mr(P[c]))^2 for c in 1:3)), sqrt(sum(rms(mr(H[c]))^2 for c in 1:3)))
 R = [mr(P[c]) ./ sc .- mr(H[c]) for c in 1:3]; @printf("rel diff after scale: %.3e (abs %.3e in harness units)\n", sqrt(sum(rms(r)^2 for r in R) / sum(rms(mr(H[c]))^2 for c in 1:3)), sqrt(sum(rms(r)^2 for r in R)))
@@ -29,3 +33,12 @@ function dv(f); F = [fft(mr(x) .* W) for x in f]; [im * (k1[c] * F[1][a, b, c] +
 @printf("HP (k>kN/8) rms: production/scale %.3e , harness %.3e\n", hpr([p ./ sc for p in P]), hpr(H))
 Dp = dv([p ./ sc for p in P]); Dh = dv(H)
 for (lo_, hi_) in ((kN / 32, kN / 16), (kN / 16, kN / 8), (kN / 8, kN / 4), (kN / 4, kN / 2)); m = (kk .>= lo_) .& (kk .< hi_); pa = sum(abs2, Dh[m]); pb = sum(abs2, Dp[m]); pc = real(sum(Dh[m] .* conj.(Dp[m]))); @printf("  band [%.2f,%.2f) kN: P_production/P_harness %.3f , r %.4f\n", lo_ / kN, hi_ / kN, pb / pa, pc / sqrt(pa * pb)); end
+Pn = [mr(p) ./ sc for p in P]; relto(X) = sqrt(sum(rms(Pn[c] .- mr(X[c]))^2 for c in 1:3) / sum(rms(mr(X[c]))^2 for c in 1:3))
+@printf("src_in (scaled) vs: (a) full harness/dense psi_L = LP+HP: rel diff %.3e ; (b) LP only (HP dropped): rel diff %.3e ; HP-only part: |src_in - LP| rms %.3e vs |dense - LP| rms %.3e\n", relto(H), relto(LPF), sqrt(sum(rms(Pn[c] .- mr(LPF[c]))^2 for c in 1:3)), sqrt(sum(rms(mr(H[c]) .- mr(LPF[c]))^2 for c in 1:3)))
+# (c) piecewise-constant prolongation of the dense parent (order-0): src_in vs it
+PC = [zeros(side, side, side) for _ in 1:3]; for c in 1:3, k in 1:side, j in 1:side, i in 1:side; ii = (lh[1] + i - 1) - 2 * (fld(lh[1], 2)) ; PC[c][k, j, i] = 0.0; end
+# pure base chain: the same recursion with ZERO HP noise at every level above the base (b-windowed L22 field prolonged to the level)
+BL.NOHP[] = true; H0 = BL.fields_region(ch, lt, lh, lh .+ (side - 1), [:psi])[:psi]; BL.NOHP[] = false
+@printf("src_in (scaled) vs pure base chain (HP=0 at all levels): rel diff %.3e ; vs full harness %.3e ; harness vs pure base chain %.3e\n", relto(H0), relto(H), sqrt(sum(rms(mr(H[c]) .- mr(H0[c]))^2 for c in 1:3) / sum(rms(mr(H[c]))^2 for c in 1:3)))
+D0 = dv(H0)
+for (lo_, hi_) in ((kN / 32, kN / 16), (kN / 16, kN / 8), (kN / 8, kN / 4), (kN / 4, kN / 2)); m = (kk .>= lo_) .& (kk .< hi_); pa = sum(abs2, D0[m]); pb = sum(abs2, Dp[m]); pc = real(sum(D0[m] .* conj.(Dp[m]))); pd = sum(abs2, Dh[m]); @printf("  band [%.2f,%.2f) kN: P_src/P_basechain %.3f , r(src, basechain) %.4f   (P_basechain/P_dense %.3f)\n", lo_ / kN, hi_ / kN, pb / pa, pc / sqrt(pa * pb), pa / pd); end

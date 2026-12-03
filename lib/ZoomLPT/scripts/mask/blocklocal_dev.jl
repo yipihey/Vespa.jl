@@ -30,6 +30,7 @@ function _tm(f, name, be)
     p = BL_PROF[]; p === nothing && return f()
     KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); lock(DEVLOCK) do; p[name] = get(p, name, 0.0) + time() - t0; end; r
 end
+const HPLOG = Ref(get(ENV, "BL_HPLOG", "0") == "1"); const HPLOG_N = Ref(0)
 const NOISE32 = Ref(get(ENV, "BL_NOISE32", "1") == "1")      # PANPHASIA noise on the device in Float32 (cells stay Float64), no host round trip
 const FFTCACHE = Ref(get(ENV, "BL_FFTCACHE", "1") == "1")      # cached cuFFT plans per (size, type), 6 T components in one batched brfft
 _dl(be, ndr, kern, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
@@ -285,6 +286,11 @@ function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     Rb = _tm(() -> (NOISE32[] && d.w.T == Float32 ? P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true, cells=(CELL_CACHE[] ? dev_cells_provider(c, d, l, cen, nb) : nothing)) : P.level_noise(d.eng, gb)), "PANPHASIA noise (cells+FFT)", d.w.backend)
     Rb = Rb isa Array && !(d.w.backend isa KernelAbstractions.CPU) ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : _tm(() -> d.w.T.(Rb), "h2d copy", d.w.backend))
     hb = dev_hp(c, d, Rb, l, kinds); o = ntuple(a -> lo[a] - cen[a], 3)
+    if HPLOG[] && HPLOG_N[] < 40                                  # diagnostics (BL_HPLOG=1): rms of the noise block and of the HP contribution of this block, per level
+        lock(DEVLOCK) do; HPLOG_N[] += 1; end
+        k1_ = first(kinds); hh = hb[k1_][1]; rn = sqrt(sum(abs2, Float64.(Array(Rb))) / length(Rb)); rh = sqrt(sum(abs2, Float64.(Array(hh))) / length(hh))
+        println("[BL hp] level ", l, " block lo=", lo, ": noise block rms ", rn, " (n=", size(Rb, 1), "), HP comp1 rms ", rh, ", noise32=", NOISE32[], " cells=", CELL_CACHE[]); flush(stdout)
+    end
     lps = Dict(k => dev_lowpass(c, d, pf[k], l, lo, n) for k in kinds)
     _tm("assembly (lp + hp add)", d.w.backend) do; Dict(k => [lp .+ view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]) for (lp, h) in zip(lps[k], hb[k])] for k in kinds); end
 end

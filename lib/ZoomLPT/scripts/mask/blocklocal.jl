@@ -93,9 +93,10 @@ function fields_region(c::BLCtx, l, lo, hi, kinds)          # kinds ⊂ (:psi, :
     pf = fields_region(c, l - 1, plo, phi, kinds)
     nb = maximum(n) + 2c.hH; nb += mod(-nb, 4); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
-    hb = hp_multi(c, P.level_noise(c.e, gb), l, kinds); o = ntuple(a -> lo[a] - cen[a], 3)
+    hb = hp_multi(c, P.level_noise(c.e, gb), l, kinds); NOHP[] && foreach(v -> foreach(x -> x .= 0, v), values(hb)); o = ntuple(a -> lo[a] - cen[a], 3)
     Dict(k => [lp .+ h[o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]] for (lp, h) in zip(lowpass(c, pf[k], l, lo, n), hb[k])] for k in kinds)
 end
+const NOHP = Ref(false)      # diagnostics: drop the HP noise contribution of every level (the pure base chain)
 sf(t) = t <= 0 ? 0.0 : exp(-1 / t); stp(t) = (a = sf(1 - t); a / (a + sf(t)))
 win3(E) = (w = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]; w .* reshape(w, 1, :) .* reshape(w, 1, 1, :))
 function bhp(c, D, l)
