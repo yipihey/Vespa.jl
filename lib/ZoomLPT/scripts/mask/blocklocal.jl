@@ -182,6 +182,7 @@ function bl_provider(inner, c::BLCtx)
         nlev = Int64(2)^l; fsh = Int64(2)^(l - c.mt.levelmin); gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nlev), 3); gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * fsh, nlev), 3)
         rc = reshape(Int64[gs[1], gs[2], gs[3]], 3, 1); Vr1, Vr2 = gather(c, l, rc; restricted=restr)
         V = Vr1[:, 1]; V2 = c.order >= 2 ? Vr2[:, 1] : zeros(3)
+        c.dev === nothing || dev_release!(c.dev)                                       # free the cell-tile / FFT-plan caches (device memory is shared with the dense chain of the next tier)
         return (a1 .- V, a2 === nothing ? nothing : a2 .- V2, V, V2)
     end
 end

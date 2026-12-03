@@ -476,6 +476,7 @@ end
 const BL_PANENG = Ref{Any}(nothing)
 function mkprov_bl(lays, dn_noise)
     BL_PANENG[] === nothing && (BL_PANENG[] = Panphasia.Engine(CUDABackend()))
+    BL.BL_RECLAIM[] = () -> (GC.gc(); CUDA.reclaim())
     get!(ENV, "BL_BLOCKTHREADS", "3")                          # concurrent blocks on the device (each ~1-2 GB of Float32 work arrays)
     return function (f, o)
         w = DD.KAWork(CUDABackend(), Float32)

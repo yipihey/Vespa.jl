@@ -143,6 +143,16 @@ function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
 end
 # --- PANPHASIA cell-field cache: the nine cell fields (random access, deterministic) of 64^3 level-l tiles, evaluated once in Float64 and stored in Float32 on the device (9 x 64^3 x 4 B = 9.4 MB per tile),
 # LRU-evicted (BL_CELLTILES tiles, default 384 = 3.6 GB).  The noise blocks of neighbouring blocks overlap heavily on the coarse levels (stride 8-32 cells, region ~190^3); every cell is evaluated once instead of once per block.
+const BL_RECLAIM = Ref{Function}(() -> nothing)     # set by the driver to (GC.gc(); CUDA.reclaim())
+function dev_release!(d::BLDev)
+    for (k, v) in collect(d.ker)
+        k isa Tuple || continue
+        if k[1] === :ctiles; foreach(t -> foreach(x -> KAm.unsafe_free!(x), t), values(v.tiles)); delete!(d.ker, k)
+        elseif k[1] === :dtile; foreach(x -> KAm.unsafe_free!(x), values(v)); delete!(d.ker, k)
+        elseif k[1] in (:dtile_order, :prfft, :pbrfft); delete!(d.ker, k); end
+    end
+    BL_RECLAIM[](); nothing
+end
 const CELL_CACHE = Ref(get(ENV, "BL_CELLCACHE", "1") == "1")
 const CTILE = 64
 const CELL_TILES_MAX = Ref(parse(Int, get(ENV, "BL_CELLTILES", "384")))
