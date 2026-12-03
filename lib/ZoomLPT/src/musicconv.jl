@@ -241,7 +241,7 @@ The density hierarchies (one per transfer function) from MUSIC's noise dump: `da
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
 `.done` file (MUSIC still running).  `noise = (l, np) -> Array{Float64,3}`: generate each level's noise instead of reading noise_LXX.bin (Panphasia GPU).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing, alloc=nothing)
+function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing, alloc=nothing, lmax_conv=nothing)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
     # species set (docs/zoomlpt/reports/gas_smoke.md, species ICs): `tabs` = any number of kernel tables (u0, du, lt, n) (e.g. ZoomLPT.Species.kernel_table), all convolved with the SAME noise
@@ -255,7 +255,7 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
     coarse = Any[nothing for _ in 1:nT]; coarse_n = nothing
     times = Dict{String,Float64}()
     tadd(k, t0) = (times[k] = get(times, k, 0.0) + time() - t0)
-    for l in lmin:meta.levelmax
+    for l in lmin:(lmax_conv === nothing ? meta.levelmax : lmax_conv)          # R7: lmax_conv < levelmax = the block-local ICs convolve only the dense levels
         lv = meta.lev[l]
         np = l == lmin ? lv.tf_n : lv.tf_n .+ 2m                       # padded patch (MUSIC x, y, z)
         jn0 = (np[3], np[2], np[1]); np_prev0 = l == lmin ? (0, 0, 0) : (l == lmin + 1 ? meta.lev[lmin].tf_n : meta.lev[l-1].tf_n .+ 2m)
@@ -368,13 +368,13 @@ end
 
 MUSIC's coarsen_density(rh_Poisson, f, false, true) + normalize_density on one hierarchy (TF grids, Julia (z, y, x) order) -> the Poisson-grid levels.
 """
-function music_conv_finish(meta, d; alloc=nothing)
-    lmin = meta.levelmin; lmax = meta.levelmax; lev = meta.lev
+function music_conv_finish(meta, d; alloc=nothing, lmax_data=nothing)
+    lmin = meta.levelmin; lmax = lmax_data === nothing ? meta.levelmax : lmax_data; lev = meta.lev          # R7: lmax_data < levelmax: no restriction of the (absent) finest level; levels <= lmax - 1 are those of the full hierarchy for lmax <= levelmax - 1
     g = d                                                                # (consumed: the TF-grid arrays are modified / replaced in place)
     off = Dict(l => lev[l].tf_off for l in lmin:lmax)                  # current relative offsets (MUSIC x, y, z) of level l in its parent
     absf = Dict(l => lev[l].tf_abs for l in lmin:lmax)
     # restrict the finest level onto lmax - 1 (mg_straight: 0.125 x the 8 children, MUSIC's summation order)
-    let v = g[lmax], V = g[lmax-1], o = off[lmax], n = size(v)          # n = (nz, ny, nx)
+    lmax_data === nothing && let v = g[lmax], V = g[lmax-1], o = off[lmax], n = size(v)          # n = (nz, ny, nx)
         Threads.@threads for i in 0:n[3]÷2-1
             i2 = 2i
             @inbounds for j in 0:n[2]÷2-1, k in 0:n[1]÷2-1

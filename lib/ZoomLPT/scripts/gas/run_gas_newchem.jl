@@ -294,7 +294,7 @@ function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r1
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for (n, sl) in enumerate(Array(lev.live)), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
-            x = (gi0[3*(Int(sl)-1)+1] + gfr[3*(Int(sl)-1)+1] + (i + 0.5) * hl) / N; y = (gi0[3*(Int(sl)-1)+2] + gfr[3*(Int(sl)-1)+2] + (j + 0.5) * hl) / N; z = (gi0[3*(Int(sl)-1)+3] + gfr[3*(Int(sl)-1)+3] + (k + 0.5) * hl) / N
+            x = ((Float64(gi0[3*(Int(sl)-1)+1]) + Float64(gfr[3*(Int(sl)-1)+1])) + (i + 0.5) * hl) / N; y = ((Float64(gi0[3*(Int(sl)-1)+2]) + Float64(gfr[3*(Int(sl)-1)+2])) + (j + 0.5) * hl) / N; z = ((Float64(gi0[3*(Int(sl)-1)+3]) + Float64(gfr[3*(Int(sl)-1)+3])) + (k + 0.5) * hl) / N
             (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2 < rs^2 && (Mg += Float64(D[idx]) * Float64(Dsc[sl]) * vol)
         end
     end
@@ -309,7 +309,7 @@ function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fa
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for sl in Array(lev.live), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
-            x = (gi0[3*(Int(sl)-1)+1] + gfr[3*(Int(sl)-1)+1] + (i + 0.5) * hl) / N; y = (gi0[3*(Int(sl)-1)+2] + gfr[3*(Int(sl)-1)+2] + (j + 0.5) * hl) / N; z = (gi0[3*(Int(sl)-1)+3] + gfr[3*(Int(sl)-1)+3] + (k + 0.5) * hl) / N
+            x = ((Float64(gi0[3*(Int(sl)-1)+1]) + Float64(gfr[3*(Int(sl)-1)+1])) + (i + 0.5) * hl) / N; y = ((Float64(gi0[3*(Int(sl)-1)+2]) + Float64(gfr[3*(Int(sl)-1)+2])) + (j + 0.5) * hl) / N; z = ((Float64(gi0[3*(Int(sl)-1)+3]) + Float64(gfr[3*(Int(sl)-1)+3])) + (k + 0.5) * hl) / N
             r2 = (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2; r2 < rmax^2 || continue; m = Float64(D[idx]) * Float64(Dsc[sl]) * vol
             for (n_, f) in enumerate(facs); r2 < (f * st.r10 / L)^2 && (mg[n_] += m / fb); end
             wsum += m; cen .+= m .* (x - c[1], y - c[2], z - c[3])
@@ -362,7 +362,7 @@ function contam_monitor(hz, z)
             lev = hier.levels[l+1]; isempty(lev.live) && continue
             r = BA.leaf_cell_densest(hier, l, N, cs, r2s, true); r === nothing && continue
             r.rho > bρ || continue; bρ = r.rho; gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); b0 = 3 * (r.slot - 1)
-            CONTAM_PEAK[] = ((gi0[b0+1] + gfr[b0+1] + (r.i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (r.j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (r.k + 0.5) * hl) / N)
+            CONTAM_PEAK[] = (((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (r.i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (r.j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (r.k + 0.5) * hl) / N)
         end
     end
     c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); mu = Ωm * 2.775366e11 / hlittle
@@ -401,9 +401,9 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
                 idx = base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1
                 cm[idx] != 0x00 && continue
                 ρ = Float64(D[idx]) * ds; ρ > JFL * fb || continue
-                if ρ > JFL * fb && JCONF > 0 && !intgt((gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N)
+                if ρ > JFL * fb && JCONF > 0 && !intgt(((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N)
                     # dense gas OUTSIDE the tier-0 region: not in any diagnostic/limiter, tracked separately (contamination warning)
-                    if ρ / fb > cmax_out[1]; cmax_out[1] = ρ / fb; cmax_out[2] = l; cmax_out[3] = (gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N; cmax_out[4] = (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N; cmax_out[5] = (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N; end
+                    if ρ / fb > cmax_out[1]; cmax_out[1] = ρ / fb; cmax_out[2] = l; cmax_out[3] = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N; cmax_out[4] = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N; cmax_out[5] = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N; end
                     ρ > JFL * fb && (cm_out[1] += ρ * vol; ρ / fb > 100 && (cm_out[2] += ρ * vol))
                 elseif ρ > JFL * fb
                     e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
@@ -411,7 +411,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
                     ljmin = min(ljmin, sqrt(jcoef_a * e / ρ) / dx)          # lambda_J / dx (the Jeans criterion's own formula: lambda_J^2 = jcoef e / rho)
                     ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe; hdmax = hd)
-                    CONTAM && ρ > cpk_ρ && (cpk_ρ = ρ; cpk_c = ((gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N))   # GAS_CONTAM monitor only
+                    CONTAM && ρ > cpk_ρ && (cpk_ρ = ρ; cpk_c = (((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N))   # GAS_CONTAM monitor only
                 end
             end
         end
@@ -517,7 +517,7 @@ function dense_cells_ref(hier, gc, a)      # leaf cells above the Jeans floor: n
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
                 idx = ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx, n] != 0x00 && continue
                 ρ = Float64(D[idx, n]) * ds; ρ > JFL * fb || continue
-                JCONF > 0 && !intgt((gi0[b0+1] + gfr[b0+1] + (i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (k + 0.5) * hl) / N) && continue      # only the uncontaminated fine region feeds the Jeans limiter
+                JCONF > 0 && !intgt(((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N) && continue      # only the uncontaminated fine region feeds the Jeans limiter
                 e = Float64(Ge[idx, n]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx, n]) / fh
                 push!(nHv, nHm * ρ / fb); push!(Tv, BA.gas_T_of_e(gc, e * u.v^2, xe)); push!(mv, ρ * vol * Mu)
             end
@@ -556,7 +556,7 @@ function write_snapshot_ref(tag; fn_override = nothing)
             hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l)
             X = Float64[]; Y = Float64[]; Z = Float64[]; R = Float32[]; Tv = Float32[]; H2 = Float32[]; HD = Float32[]; V1 = Float32[]; V2 = Float32[]; V3 = Float32[]
             for sl in Array(lev.live)
-                b0 = (3 * (Int(sl) - 1)); xb = gi0[b0+1] + gfr[b0+1]; yb = gi0[b0+2] + gfr[b0+2]; zb = gi0[b0+3] + gfr[b0+3]
+                b0 = (3 * (Int(sl) - 1)); xb = (Float64(gi0[b0+1]) + Float64(gfr[b0+1])); yb = (Float64(gi0[b0+2]) + Float64(gfr[b0+2])); zb = (Float64(gi0[b0+3]) + Float64(gfr[b0+3]))
                 pass == 2 && (abs((xb + B * hl / 2) / N - c0[1]) > SNAPR + B * hl / N || abs((yb + B * hl / 2) / N - c0[2]) > SNAPR + B * hl / N || abs((zb + B * hl / 2) / N - c0[3]) > SNAPR + B * hl / N) && continue
                 base = (Int(sl) - 1) * lev.stride; ds = Float64(Dsc[sl]); gs_ = Float64(Gsc[sl]); ss_ = Float64(Ssc[sl])
                 for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -615,7 +615,7 @@ function write_snapshot(tag)
             r = BA.leaf_cell_densest(hier, l, N, cs, r2s, ins); r === nothing && continue
             ρ = r.rho; ρ / fb > (ins ? best.ρ : bestout.ρ) || continue
             b0 = 3 * (r.slot - 1)
-            c = ((gi0[b0+1] + gfr[b0+1] + (r.i + 0.5) * hl) / N, (gi0[b0+2] + gfr[b0+2] + (r.j + 0.5) * hl) / N, (gi0[b0+3] + gfr[b0+3] + (r.k + 0.5) * hl) / N)
+            c = (((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (r.i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (r.j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (r.k + 0.5) * hl) / N)
             ins ? (best = (ρ = ρ / fb, c = c)) : (bestout = (ρ = ρ / fb, c = c))
         end
     end
@@ -631,7 +631,7 @@ function write_snapshot(tag)
         keep = Int[]; X = Float64[]; Y = Float64[]; Z = Float64[]
         for q in eachindex(sel.idx)               # exact host box test (cheap, sequential: same order)
             sl = sel.slot[q]; i = sel.i[q]; j = sel.j[q]; k = sel.k[q]; b0 = 3 * (sl - 1)
-            xb = gi0[b0+1] + gfr[b0+1]; yb = gi0[b0+2] + gfr[b0+2]; zb = gi0[b0+3] + gfr[b0+3]
+            xb = (Float64(gi0[b0+1]) + Float64(gfr[b0+1])); yb = (Float64(gi0[b0+2]) + Float64(gfr[b0+2])); zb = (Float64(gi0[b0+3]) + Float64(gfr[b0+3]))
             x = (xb + (i + 0.5) * hl) / N; y = (yb + (j + 0.5) * hl) / N; zc = (zb + (k + 0.5) * hl) / N
             (abs(x - c0[1]) > SNAPR || abs(y - c0[2]) > SNAPR || abs(zc - c0[3]) > SNAPR) && continue
             push!(keep, q); push!(X, x); push!(Y, y); push!(Z, zc)

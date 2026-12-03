@@ -133,13 +133,13 @@ function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns ps
     [lp[d] .+ hp[d][o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]] for d in 1:3]
 end
 # --- gather at selected cells (3 x ne lattice indices), absolute psi1 / psi2 ------------------------------------------------------------------------------------------------------
-function gather(c::BLCtx, l, cells)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
+function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = c.B; ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
     key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
     for (e, k) in enumerate(key); push!(get!(groups, k, Int[]), e); end
     for (k, idx) in groups
         lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
-        f = fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
+        f = restricted ? restricted_psi_region(c, l, lo, hi) : fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
         for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
             for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
     end
@@ -152,15 +152,17 @@ vectors V (psi at the cell containing q_ref) from the block-local recursion; nee
 """
 function bl_provider(inner, c::BLCtx)
     return function (ld)
+        ld isa Symbol && return inner(ld)                    # :offload / :reload of the dense chain state
         ld.level <= c.l_base && return inner(ld)
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
         l = ld.level; n = ld.n; sel = ld.sel; ne = length(sel)
         org = c.mt.lev[l].p_abs                                                        # lattice index (x,y,z) of the first element of the level patch (stored frame)
         cells = Matrix{Int64}(undef, 3, ne)
         for (e, s) in enumerate(sel); s0 = s - 1; cells[1, e] = org[1] + s0 % n[1]; cells[2, e] = org[2] + (s0 ÷ n[1]) % n[2]; cells[3, e] = org[3] + s0 ÷ (n[1] * n[2]); end
-        a1, a2 = gather(c, l, cells)
+        restr = l == c.mt.levelmax - 1                                                 # MUSIC restricts the finest level onto L(LEV-1): psi1 there from the box mean of delta_LEV
+        a1, a2 = gather(c, l, cells; restricted=restr)
         nlev = Int64(2)^l; fsh = Int64(2)^(l - c.mt.levelmin); gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nlev), 3); gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * fsh, nlev), 3)
-        rc = reshape(Int64[gs[1], gs[2], gs[3]], 3, 1); Vr1, Vr2 = gather(c, l, rc)
+        rc = reshape(Int64[gs[1], gs[2], gs[3]], 3, 1); Vr1, Vr2 = gather(c, l, rc; restricted=restr)
         V = Vr1[:, 1]; V2 = c.order >= 2 ? Vr2[:, 1] : zeros(3)
         return (a1 .- V, a2 === nothing ? nothing : a2 .- V2, V, V2)
     end
