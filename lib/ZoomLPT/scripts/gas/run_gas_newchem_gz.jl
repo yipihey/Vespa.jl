@@ -283,7 +283,8 @@ pool(hier, lev, k::Symbol) = (r = BA.poolref(hier, lev, k); r isa Symbol ? BA.ho
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
 # particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
 hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
-core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(hostpart(hz, k)[coreidx]) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
+hz_ps_host_() = haskey(BA._PSTREAM, hz) ? BA._PSTREAM[hz].main.host : Dict{Symbol,Any}()
+core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(BA.hz_gather_host(hz, k, coreidx)) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
 function core_state(hz)
     P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
     cx, cy, cz = median(px), median(py), median(pz)
@@ -374,7 +375,14 @@ function contam_monitor(hz, z)
         end
     end
     c = CONTAM_PEAK[]; PCb = L * 1e6 / (hlittle * (1 + z)); mu = Ωm * 2.775366e11 / hlittle
-    dd = if haskey(BA._PSORT, hz) || haskey(BA._PSTREAM, hz)
+    dd = if haskey(BA._PSTREAM, hz)           # gaszoom-stream: gather the tier >= 1 particles from the host store (O(n_hi), not the 2e8-particle Float64 copy of _upos)
+        ux = Float64.(BA.hz_gather_host(hz, :px, CONTAM_HI)); uy = Float64.(BA.hz_gather_host(hz, :py, CONTAM_HI)); uz = Float64.(BA.hz_gather_host(hz, :pz, CONTAM_HI))
+        if haskey(hz_ps_host_(), :cx); ux .+= Float64.(BA.hz_gather_host(hz, :cx, CONTAM_HI)); uy .+= Float64.(BA.hz_gather_host(hz, :cy, CONTAM_HI)); uz .+= Float64.(BA.hz_gather_host(hz, :cz, CONTAM_HI)); end
+        d_ = zeros(length(CONTAM_HI))
+        for n in eachindex(CONTAM_HI)
+            dx_ = ux[n] - c[1]; dy_ = uy[n] - c[2]; dz_ = uz[n] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); d_[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
+        end; d_
+    elseif haskey(BA._PSORT, hz)
         ux, uy, uz = BA._upos(hz); d_ = zeros(length(CONTAM_HI))
         for (n, i) in enumerate(CONTAM_HI)
             dx_ = ux[i] - c[1]; dy_ = uy[i] - c[2]; dz_ = uz[i] - c[3]; dx_ -= round(dx_); dy_ -= round(dy_); dz_ -= round(dz_); d_[n] = sqrt(dx_^2 + dy_^2 + dz_^2) * PCb
@@ -491,13 +499,22 @@ RS = nothing
 # gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
 # (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
 # GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
-SLEV = (s_ = get(ENV, "GAS_STREAM", ""); isempty(s_) ? Int[] : sort(parse.(Int, split(s_, ","))))
+# GAS_STREAM=auto:<budget GiB>: the multi-level residency plan (`BA.stream_plan_levels`, evaluated on the restart checkpoint's level census; lowest touches per byte go to the host first)
+GSTR = get(ENV, "GAS_STREAM", ""); AUTOSTREAM = startswith(GSTR, "auto")
+SLEV = (AUTOSTREAM || isempty(GSTR)) ? Int[] : sort(parse.(Int, split(GSTR, ",")))
+AUTOSTREAM && (SLEV = [-1])       # placeholder: replaced by the planner's levels inside the restore
 if !isempty(SLEV)
     BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end
 if RESTART != ""
-    ex = BA.restore_checkpoint!(hier, RESTART; stream = isempty(SLEV) ? nothing :
+    ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
+            bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
+            pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), slim = BA.SLIM_POOLS[])
+            say(@sprintf("STREAM PLAN (budget %.1f GiB, fixed %.1f GiB): stream levels %s, resident after %.1f GiB (fits %s), host ~%.1f GiB", bud_ / 2^30, fx_ / 2^30, string(pl_.levels), pl_.resident_bytes / 2^30, string(pl_.fits), pl_.host_bytes / 2^30))
+            global SLEV = pl_.levels
+            Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = 0) for l in pl_.levels)
+        end) : isempty(SLEV) ? nothing :
         Dict(l => (chunk_blocks = parse(Int, get(ENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(ENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(ENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
@@ -794,7 +811,7 @@ end
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
 snap_flush()
 say("RGSTATS ", rg_report())
-isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
+isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say("STREAMREPORT re-streams: host stores reused ", BA._ST_RESTREAM[:reuse], ", migrated ", BA._ST_RESTREAM[:migrate]); say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 if TIMERS && length(tl) > 1
     nb = length(tl) - 1; tw = time() - TBENCH0 - TCK

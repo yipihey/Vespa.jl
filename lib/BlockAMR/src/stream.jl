@@ -1585,8 +1585,9 @@ end
 # device bytes held by the streaming machinery of a level, by category (gaszoom-stream memory work)
 function _st_devbytes(x, seen = Base.IdSet{Any}())
     x in seen && return 0
-    if x isa AbstractArray && !(x isa Array{<:Any,0}) && !(eltype(x) <: AbstractArray) && !(eltype(x) <: Tuple)
-        (x isa Array && !isbitstype(eltype(x))) && return 0
+    if x isa Array && !isbitstype(eltype(x))                       # a host container of device things (Vector{Any}, Vector{Dict}, ...): recurse
+        return sum((_st_devbytes(y, seen) for y in x); init = 0)
+    elseif x isa AbstractArray && !(x isa Array{<:Any,0}) && !(eltype(x) <: AbstractArray) && !(eltype(x) <: Tuple)
         push!(seen, x); return length(x) * sizeof(eltype(x))
     elseif x isa RectJobTable
         return _st_devbytes(x.jobs, seen) + _st_devbytes(x.cellstart, seen)
@@ -1615,6 +1616,49 @@ function _st_free_dev!(x, seen = Base.IdSet{Any}())
     end
     return nothing
 end
+"""
+    device_bytes_tree(x, seen = IdSet()) -> Int
+
+Device bytes reachable from `x` through fields, containers and closure captures (each array counted once per `seen`): the audit that finds what the per-level inventory does not see.
+"""
+function device_bytes_tree(x, seen = Base.IdSet{Any}(), depth::Int = 0)
+    depth > 40 && return 0
+    (x isa Number || x isa Symbol || x isa AbstractString || x isa Type || x isa Module || x isa Function && sizeof(x) == 0 || x === nothing || x isa Ptr) && return 0
+    if x isa AbstractArray
+        x in seen && return 0
+        push!(seen, x)
+        if x isa Array
+            isbitstype(eltype(x)) && return 0
+            return sum((device_bytes_tree(y, seen, depth + 1) for y in x); init = 0)
+        end
+        return parent(x) === x ? length(x) * sizeof(eltype(x)) : device_bytes_tree(parent(x), seen, depth + 1)
+    end
+    ismutable(x) && (x in seen ? (return 0) : push!(seen, x))
+    x isa AbstractDict && return sum((device_bytes_tree(y, seen, depth + 1) for y in values(x)); init = 0)
+    (x isa Tuple || x isa NamedTuple) && return sum((device_bytes_tree(y, seen, depth + 1) for y in x); init = 0)
+    isstructtype(typeof(x)) || return 0
+    t = 0
+    for f in fieldnames(typeof(x))
+        isdefined(x, f) || continue
+        t += device_bytes_tree(getfield(x, f), seen, depth + 1)
+    end
+    return t
+end
+"Named audit lines `(name, bytes)` of the device state of a GasZoom run: each hierarchy level, the HybridZoom, tier refinement, streamed machinery, global scratch."
+function stream_mem_audit(hier::AMRHierarchy, extra = ())
+    seen = Base.IdSet{Any}(); rows = Tuple{String,Int}[]
+    for (l, lev) in enumerate(hier.levels)
+        push!(rows, ("level $(l - 1) pools+tabs", device_bytes_tree(lev, seen)))
+    end
+    for (name, x) in extra; push!(rows, (name, device_bytes_tree(x, seen))); end
+    push!(rows, ("global: MG scratch", device_bytes_tree(get(_BSMG_SCRATCH, hier.be, Any[]), seen)))
+    push!(rows, ("global: shared scratch", device_bytes_tree(collect(values(_SHARED_SCRATCH)), seen)))
+    push!(rows, ("global: shared slim O", device_bytes_tree(get(_SHARED_O, hier.be, nothing), seen)))
+    push!(rows, ("global: slot pools", device_bytes_tree(collect(values(_SLOTPOOLS)), seen)))
+    push!(rows, ("global: max-signal / misc buffers", device_bytes_tree(collect(values(_MXBUF)), seen)))
+    return rows
+end
+
 """
     stream_global_inventory(be) -> NamedTuple
 

@@ -520,7 +520,19 @@ if RESTART != ""
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
+GBE === :cuda && get(ENV, "GAS_MEMREP", "0") == "1" && try
+    say(@sprintf("MEMTRACE after restore, BEFORE reclaim: driver %.2f GiB in use; pool used %.2f cached %.2f GiB", gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
+    BA.device_reclaim!(be); CUDA.reclaim()
+    say(@sprintf("MEMTRACE after restore, AFTER reclaim:  driver %.2f GiB in use; pool used %.2f cached %.2f GiB", gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
+catch e_; say("MEMTRACE reclaim probe failed: ", e_); end
 GBE === :cuda && say(@sprintf("MEMTRACE after setup/restore: %.2f GiB in use (CUDA.jl pool %s)", gmem(), isempty(SLEV) ? "device-resident" : "streamed levels " * join(SLEV, ",")))
+get(ENV, "GAS_MEMREP", "0") == "1" && try
+    ex_ = Tuple{String,Any}[("hz (HybridZoom fields: particles, grids, masses)", hz), ("tier refinement closure", get(BA._TIERREF, hz, nothing)), ("hz particle stream", get(BA._PSTREAM, hz, nothing)),
+                            ("gs (GasZoom)", gs), ("hz tier/dm scratch dicts", (get(BA._DYNFRAME, hz, nothing), get(BA._TIERS, hz, nothing)))]
+    rows_ = BA.stream_mem_audit(hier, ex_); tot_ = sum(r[2] for r in rows_)
+    for (n_, b_) in sort(rows_; by = r -> -r[2]); b_ > 2^26 && say(@sprintf("MEMAUDIT %-52s %8.3f GiB", n_, b_ / 2^30)); end
+    say(@sprintf("MEMAUDIT total reachable %.3f GiB (driver %.2f GiB, pool used %.2f GiB)", tot_ / 2^30, gmem(), CUDA.used_memory() / 2^30))
+catch e_; say("MEMAUDIT failed: ", sprint(showerror, e_)); end
 get(ENV, "GAS_MEMREP", "0") == "1" && try; io_ = IOBuffer(); BA.memory_report(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("MEMREP ", l_); end; catch e_; say("MEMREP failed: ", e_); end
 refresh_region!()
 bud0 = gas_budget(hier); M0, rows0 = gas_diag(hier, gc, a0)
