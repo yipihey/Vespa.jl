@@ -477,6 +477,10 @@ const BL_PANENG = Ref{Any}(nothing)
 function mkprov_bl(lays, dn_noise)
     BL_PANENG[] === nothing && (BL_PANENG[] = Panphasia.Engine(CUDABackend()))
     BL.BL_RECLAIM[] = () -> (GC.gc(); CUDA.reclaim())
+    BL.BL_FREEMEM[] = () -> (GC.gc(false); CUDA.reclaim(); Int(CUDA.available_memory()))
+    BL.BL_FREEMEM_HOOK[] = BL.BL_FREEMEM[]
+    BL.BL_MEMLOG[] = tag -> println("[BL mem] ", tag, ": free ", round(CUDA.available_memory() / 2^30; digits=2), " GiB, pool used ", round(CUDA.used_memory() / 2^30; digits=2), " GiB")
+    BL.BL_MEMLOG_HOOK[] = BL.BL_MEMLOG[]
     get!(ENV, "BL_BLOCKTHREADS", "3")                          # concurrent blocks on the device (each ~1-2 GB of Float32 work arrays)
     return function (f, o)
         w = DD.KAWork(CUDABackend(), Float32)

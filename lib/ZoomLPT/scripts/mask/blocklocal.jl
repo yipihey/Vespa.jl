@@ -139,6 +139,7 @@ function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns ps
     [lp[d] .+ hp[d][o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]] for d in 1:3]
 end
 # --- gather at selected cells (3 x ne lattice indices), absolute psi1 / psi2 ------------------------------------------------------------------------------------------------------
+const BL_FREEMEM_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_MEMLOG_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_BLOCK_GIB = parse(Float64, get(ENV, "BL_BLOCK_GIB", "2.0"))
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = c.B; ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
     key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
@@ -146,6 +147,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     gl = sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1]))      # z-slab order (restricted tile cache reuse)
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
+    BL_FREEMEM_HOOK[] !== nothing && (nt = max(1, min(nt, Int(floor((BL_FREEMEM_HOOK[]() - 8 * 2.0^30) / (BL_BLOCK_GIB * 2.0^30))))); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather: block tasks = $nt"))      # concurrent blocks bounded by measured free device memory
     nxt = Threads.Atomic{Int}(1)
     @sync for _ in 1:min(nt, length(gl))
         Threads.@spawn while true
