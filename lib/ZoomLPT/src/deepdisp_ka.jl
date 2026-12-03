@@ -1011,12 +1011,18 @@ function prolong_provider(inner, lcut::Int, levels_layout; backend, T=Float32, m
         nl = Int64(2)^ld.level; f = Int64(2)^(ld.level - lmin[])
         st = ld.first ? (0, 0, 0) : ntuple(d -> Int64(mod(Int64(ld.start[d]) + Int64(ld.shift[d]) * f, nl)), 3)
         lv = DLevel(ld.level, st, ld.n, zeros(0, 0, 0))
-        if ld.level <= lcut
+        sel = haskey(ld, :sel) && ld.sel !== nothing ? ld.sel : nothing                 # tiered_sources_geo asks for 3 x ne gathered blocks (ld.sel); the prolongation needs the full level at lcut
+        selg(A) = A === nothing ? nothing : (M = reshape(A, :, size(A, ndims(A))); permutedims(M[sel, :]))
+        if ld.level < lcut || (ld.level == lcut && sel === nothing)
             r = inner(ld)
             if ld.level == lcut
                 cur[] = (lv, _devT(w, r[1]), r[2] === nothing ? nothing : _devT(w, r[2]), Float64.(r[3]), Float64.(r[4]))
             end
             return r
+        elseif ld.level == lcut                                                              # selection requested: full fields for the prolongation, gathered blocks returned
+            rf = inner(merge(ld, (; sel=nothing)))
+            cur[] = (lv, _devT(w, rf[1]), rf[2] === nothing ? nothing : _devT(w, rf[2]), Float64.(rf[3]), Float64.(rf[4]))
+            return (selg(rf[1]), selg(rf[2]), rf[3], rf[4])
         end
         plv, pψ, pψ2, V, V2 = cur[]
         plv.l == ld.level - 1 || error("prolong_provider: levels must come in order (have $(plv.l), got $(ld.level))")
@@ -1032,6 +1038,7 @@ function prolong_provider(inner, lcut::Int, levels_layout; backend, T=Float32, m
         _free!(pψ); _free!(pψ2)
         cur[] = (lv, ψ, ψ2, V .+ Vn, V2 .+ V2n)
         out = (Array{Float64}(Array(ψ)), ψ2 === nothing ? nothing : Array{Float64}(Array(ψ2)), V .+ Vn, V2 .+ V2n)
+        sel === nothing || (out = (selg(out[1]), selg(out[2]), out[3], out[4]))
         ld.level == lays[end][1] && (_free!(ψ); _free!(ψ2); cur[] = nothing)
         return out
     end
