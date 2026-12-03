@@ -12,7 +12,7 @@ stage() { local name=$1 mm=$2 gate=$3; shift 3; log "STAGE $name (MemAvailable >
 g_default() { /home/tabel/.local/share/anaconda3/bin/python3 -I $HERE/h5cmp_ic.py $W/l26 $W/l26_dflt; }      # datasets bit-identical (HDF5 file bytes carry timestamps); table far/alm within the GPU-atomics tolerance of h5cmp_ic.py
 g_bl26() { cd $HERE && julia --project=../p10 bl_gate.jl $W/l26/run.toml $W/l26bl/run.toml $W/l26bl/bl_gate.txt && julia --project=../p10 ic_validate.jl $W/l26/run.toml $W/l26bl/run.toml $M3 $W/l26bl/validate.txt; }
 g_bl27() { cd $HERE && julia --project=../p10 bl_gate.jl $W/l27/run.toml $W/l27bl/run.toml $W/l27bl/bl_gate.txt && julia --project=../p10 ic_validate.jl $W/l27/run.toml $W/l27bl/run.toml $M3 $W/l27bl/validate.txt; }
-export DEEPDISP_OOC_GROUP=1; export P17_PREP_GIB=${P17_PREP_GIB:-40}
+export DEEPDISP_OOC_GROUP=1; export P17_PREP_GIB=${P17_PREP_GIB:-40}; export P17_CACHE=${P17_CACHE:-1}
 [ -f $W/l26_dflt/ics.h5 ] && [ "${FORCE_DEFAULT:-0}" != 1 ] && { log "l26_default exists: re-gating only"; g_default || { log "STOP: gate l26_default FAILED"; exit 21; }; } || stage l26_default 100 g_default env P17_WD=$W/l26_dflt $HERE/prep_mask.sh 26 $W/l26_dflt $M3
 stage l26_bl 100 g_bl26 env P17_BLOCKLOCAL=1 P17_BL_BASE=${BL_BASE:-22} P17_WD=$W/l26bl $HERE/prep_mask.sh 26 $W/l26bl $M3
 stage l27_bl 150 g_bl27 env P17_BLOCKLOCAL=1 P17_BL_BASE=${BL_BASE:-22} P17_WD=$W/l27bl $HERE/prep_mask.sh 27 $W/l27bl $M3

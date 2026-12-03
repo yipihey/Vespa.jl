@@ -561,6 +561,7 @@ else
              FAST ? tiered_sources_law_fast(in1; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), origin, rin, smax=smax_in, verbose=true, tm=tmc) :
                     tiered_sources_law(in1, in1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, smax=smax_in, verbose=true)
     toc("deepdisp_in"); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
+    BLOCKLOCAL && (CUDA.synchronize(); lg("CUDA sync after deepdisp_in: OK (no pending device fault from the block-local tier)"))
 end
 SINGLE || lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
 SINGLE || (tic("music_outside"); global out1 = music_job("outside", tf_out, s8_out); toc("music_outside"))
