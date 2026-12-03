@@ -200,6 +200,13 @@ function dev_release!(d::BLDev)
     BL_RECLAIM[](); nothing
 end
 const NTILE_MISS = Ref(0)
+function dev_trim!(d::BLDev, need::Real)           # evict LRU cell tiles (then one full GC) until `need` bytes of device memory are free: called at gather start, before the block tasks allocate
+    BL_FREEMEM[]() >= need && return nothing
+    ent = [(sv, k, tk_) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles for (tk_, sv) in v.stamp]
+    sort!(ent; by=x -> x[1]); nd = min(length(ent), ceil(Int, (need - BL_FREEMEM[]()) / (9 * CTILE^3 * 4)) + 16)
+    for (_, k, tk_) in ent[1:nd]; v = d.ker[k]; delete!(v.tiles, tk_); delete!(v.stamp, tk_); end
+    BL_RECLAIM[](); nothing
+end
 const CELL_CACHE = Ref(get(ENV, "BL_CELLCACHE", "1") == "1")
 const CTILE = 64
 const CELL_TILES_MAX = Ref(parse(Int, get(ENV, "BL_CELLTILES", "1500")))          # device tiles (LRU, further bounded by free memory)

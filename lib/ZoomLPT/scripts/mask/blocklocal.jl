@@ -147,7 +147,8 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     gl = sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1]))      # z-slab order (restricted tile cache reuse)
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
-    BL_FREEMEM_HOOK[] !== nothing && (nt = max(1, min(nt, Int(floor((BL_FREEMEM_HOOK[]() - 8 * 2.0^30) / (BL_BLOCK_GIB * 2.0^30))))); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather: block tasks = $nt"))      # concurrent blocks bounded by measured free device memory
+    c.dev === nothing || dev_trim!(c.dev, (restricted ? 24.0 : 14.0) * 2.0^30)            # make room for the block tasks (the tile cache fills whatever is free)
+    BL_FREEMEM_HOOK[] !== nothing && (nt = max(1, min(nt, Int(floor((BL_FREEMEM_HOOK[]() - 8 * 2.0^30) / ((restricted ? 6.0 : 1.0) * BL_BLOCK_GIB * 2.0^30))))); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather: block tasks = $nt"))      # concurrent blocks bounded by measured free device memory
     nxt = Threads.Atomic{Int}(1); ndone = Threads.Atomic{Int}(0); tg0 = time(); step = max(1, length(gl) ÷ 20)
     println("[BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
     @sync for _ in 1:min(nt, length(gl))
