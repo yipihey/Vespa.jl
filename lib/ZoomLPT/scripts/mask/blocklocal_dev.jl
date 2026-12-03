@@ -2,9 +2,11 @@
 # (Float32 per-cell data, Float64 per-mode scalar math).  Included inside module BlockLocal.  Activated by `bl_context(...; dev = KAWork(backend, Float32))`.  Validated against the host version in test_bl_dev.jl.
 using KernelAbstractions: @kernel, @index, @Const
 const KAm = KernelAbstractions
+_kv(::Val{K}) where {K} = K
 _dl(be, ndr, kern, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
-@kernel function _hpd_k!(O, @Const(X), n::Int, kind::Int, dx::Float64, fn::Float64, km::Float64, @Const(lt), u0::Float64, du::Float64, ntab::Int, @Const(flt), fu0::Float64, fdu::Float64, nfl::Int, hasf::Bool)
+@kernel function _hpd_k!(O, @Const(X), n::Int, kindv::Val, dx::Float64, fn::Float64, km::Float64, @Const(lt), u0::Float64, du::Float64, ntab::Int, @Const(flt), fu0::Float64, fdu::Float64, nfl::Int, hasf::Bool)
     a, b, cc = @index(Global, NTuple)                         # X: (n/2+1, n, n) half spectrum, axes (z, y, x)
+    kind = _kv(kindv)                                         # compile-time kind: dead branches (O[4:6] on a 3-tuple) are eliminated
     ma = a - 1; mb = b - 1 > n ÷ 2 ? b - 1 - n : b - 1; mc = cc - 1 > n ÷ 2 ? cc - 1 - n : cc - 1
     f = 2π / (n * dx); kz = f * ma; ky = f * mb; kx = f * mc; kq2 = kz * kz + ky * ky + kx * kx
     TT = typeof(real(X[1]))
@@ -82,7 +84,7 @@ function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n)
     for k in kinds
         no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
         O = ntuple(_ -> KAm.zeros(be, Complex{T}, nz, n, n), no)
-        _dl(be, size(X), _hpd_k!, O, X, n, kind, dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing)
+        _dl(be, size(X), _hpd_k!, O, X, n, Val(kind), dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing)
         res[k] = [brfft(o, n) for o in O]
     end
     res
