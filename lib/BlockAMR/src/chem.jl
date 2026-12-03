@@ -39,7 +39,8 @@ lev_nsp(hier::AMRHierarchy) = hier.levels[1].nsp
                Float32(Ge[idx]) * Gsc[slot] > ecap * max(ρ, 1.0f-30)
         # covered cells (child-restriction targets) skip chem the same way —
         # their results are overwritten by restriction (leaf-only chem)
-        (ehot | (cov[idx] != 0x00)) && (ρ = 0.0f0)
+        skip = ehot | (cov[idx] != 0x00)
+        skip && (ρ = 0.0f0)
         rho32[Int32(t)] = ρ
         # Representability gate: a cell whose STORED density is below the f16
         # normal range (2^-14; 0, subnormal, or NaN) has ≤10 mantissa bits —
@@ -47,7 +48,9 @@ lev_nsp(hier::AMRHierarchy) = hier.levels[1].nsp
         # then "bounds" it at 1e9 K ⇒ cs ~ 3000× the real signal, re-seeded
         # every step (the bamr256L10 chem-powered blast).  Such cells enter
         # chem as COLD vacuum (e=0 → solver evolves from its tiny floor).
-        e32[Int32(t)]   = d16 > 6.103515625f-5 ?
+        # skipped cells (covered / hot) enter as rho = 0, e = 0 as documented above: Ge*Gsc/ρ with the zeroed ρ was +Inf/NaN
+        # (an Inf-energy cell is inactive, its result is discarded by the scatter, but it must not poison a device launch)
+        e32[Int32(t)]   = (d16 > 6.103515625f-5 && !skip) ?
                           Float32(Ge[idx]) * Gsc[slot] / ρ : 0.0f0
         # x_HII floor (codec units): a cell can reach the solver with e = 0 (its
         # stored-f16 Ge underflows in a block whose Ge window is set by a hot
