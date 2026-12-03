@@ -112,7 +112,22 @@ function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n)
     end
     res
 end
+const CONV_SPEC = Ref(get(ENV, "BL_CONV_SPEC", "1") == "1")      # spectral multiply (circular conv on the block, wrapped cells cropped) instead of three 97-tap direct passes
+@kernel function _kmul3_k!(X, @Const(kz), @Const(ky), @Const(kx))
+    i, j, k = @index(Global, NTuple); @inbounds X[i, j, k] *= kz[i] * ky[j] * kx[k]
+end
+function dev_conv3_spec(d::BLDev, A, ker_h)      # valid conv = circular correlation on the full cubic block (even kernel: = convolution), the S2 wrapped cells at the far end cropped
+    be = d.w.backend; T = d.w.T; n = size(A, 1); K = length(ker_h); S2 = K - 1
+    ks = get!(d.ker, (:kspec, objectid(ker_h), K, n)) do
+        kp = zeros(n); kp[1:K] .= ker_h; kf = conj.(fft(kp)); (DD._dev(d.w, Complex{T}.(kf[1:n÷2+1] ./ Float64(n)^3)), DD._dev(d.w, Complex{T}.(kf)), DD._dev(d.w, Complex{T}.(kf)))
+    end
+    X = _tm(() -> get!(() -> plan_rfft(A), d.ker, (:prfft, n, T, typeof(A))) * A, "fft (rfft incl. plan)", be)
+    _tm(() -> _dl(be, size(X), _kmul3_k!, X, ks[1], ks[2], ks[3]), "kernel conv", be)
+    Y = _tm(() -> get!(() -> plan_brfft(X, n), d.ker, (:pbrfft1, n, T, typeof(X))) * X, "fft (brfft incl. plan)", be)
+    copy(view(Y, 1:n-S2, 1:n-S2, 1:n-S2))
+end
 function dev_conv3(d::BLDev, A, ker_h)      # separable valid convolution on the three axes
+    CONV_SPEC[] && size(A, 1) == size(A, 2) == size(A, 3) && size(A, 1) > 2 * length(ker_h) && return dev_conv3_spec(d, A, ker_h)
     be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h), length(ker_h)); kd = get!(() -> DD._dev(d.w, ker_h), d.ker, key)
     for ax in 1:3
         sz = size(A); osz = ntuple(a -> a == ax ? sz[a] - S2 : sz[a], 3); O = KAm.allocate(be, d.w.T, osz...)
@@ -158,7 +173,7 @@ function dev_release!(d::BLDev)
         if k[1] === :ctiles; foreach(t -> foreach(x -> KAm.unsafe_free!(x), t), values(v.tiles)); delete!(d.ker, k)
         elseif k[1] === :dtile; foreach(x -> KAm.unsafe_free!(x), values(v)); delete!(d.ker, k)
         elseif k[1] === :base; KAm.unsafe_free!(v); delete!(d.ker, k)
-        elseif k[1] in (:dtile_order, :prfft, :pbrfft); delete!(d.ker, k); end
+        elseif k[1] in (:dtile_order, :prfft, :pbrfft, :pbrfft1, :kspec); delete!(d.ker, k); end
     end
     BL_RECLAIM[](); nothing
 end
