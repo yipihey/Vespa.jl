@@ -134,7 +134,7 @@ function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns ps
         for d in 1:3; outs[d][a, b, cc] = (kq2 == 0 || abs(mv[d]) == N ÷ 2) ? 0.0im : im * kv[d] / kq2 * X[a, b, cc] * (filt === nothing ? 1.0 : filt(sqrt(kq2))); end
     end; end
     hp = [real(ifft(o)) for o in outs]; o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
-    plo = ntuple(a -> fld(lo[a], 2) - 3 - S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + S, 3); plo, phi = cubify(plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - 3 - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + c.S, 3); plo, phi = cubify(plo, phi)
     lp = lowpass(c, fields_region(c, l - 1, plo, phi, [:psi])[:psi], l, lo, n)
     [lp[d] .+ hp[d][o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]] for d in 1:3]
 end

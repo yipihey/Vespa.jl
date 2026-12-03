@@ -88,7 +88,7 @@ function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n)
     res
 end
 function dev_conv3(d::BLDev, A, ker_h)      # separable valid convolution on the three axes
-    be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h)); kd = get!(() -> DD._dev(d.w, ker_h), d.ker, key)
+    be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h), length(ker_h)); kd = get!(() -> DD._dev(d.w, ker_h), d.ker, key)
     for ax in 1:3
         sz = size(A); osz = ntuple(a -> a == ax ? sz[a] - S2 : sz[a], 3); O = KAm.allocate(be, d.w.T, osz...)
         _dl(be, osz, _conv1d_k!, O, A, kd, ax, S2); A = O
@@ -135,7 +135,7 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     [lp[dd] .+ view(p[dd], c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]) for dd in 1:3]
 end
 win1(E) = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]
-kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing, c.Sr), KERN_CACHE, (objectid(c), -l, spacing))
+kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing, c.Sr), KERN_CACHE, (objectid(c), -l, spacing, c.Sr))
 function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
     n = hi .- lo .+ 1; g = c.gr; S = c.Sr; be = d.w.backend; T = d.w.T
     elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
@@ -148,7 +148,7 @@ function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of 
     Xs = rfft(Dh); O = ntuple(_ -> KAm.zeros(be, Complex{T}, m0 ÷ 2 + 1, m0, m0), 3)
     _dl(be, size(Xs), _opd_k!, O, Xs, m0, dxl(c, l), d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing, 1.0)
     hp = [irfft(o, m0) for o in O]; o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + S, 3); plo, phi = cubify(plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
     lp = dev_lowpass(c, d, dev_fields_region(c, d, l - 1, plo, phi, [:psi])[:psi], l, lo, n)
     [lp[dd] .+ view(hp[dd], o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]) for dd in 1:3]
 end
