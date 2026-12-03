@@ -3,6 +3,14 @@
 using KernelAbstractions: @kernel, @index, @Const
 const KAm = KernelAbstractions
 _kv(::Val{K}) where {K} = K
+# optional stage profiler (device-synchronised): BL_PROF[] = Dict{String,Float64}() enables it; _tm(name, backend, f) times f() between syncs
+const BL_PROF = Ref{Union{Nothing,Dict{String,Float64}}}(nothing)
+function _tm(f, name, be)
+    p = BL_PROF[]; p === nothing && return f()
+    KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); p[name] = get(p, name, 0.0) + time() - t0; r
+end
+const NOISE32 = Ref(get(ENV, "BL_NOISE32", "1") == "1")      # PANPHASIA noise on the device in Float32 (cells stay Float64), no host round trip
+const FFTCACHE = Ref(get(ENV, "BL_FFTCACHE", "1") == "1")      # cached cuFFT plans per (size, type), 6 T components in one batched brfft
 _dl(be, ndr, kern, args...) = (kern(be, 256)(args...; ndrange=ndr); nothing)
 @kernel function _hpd_k!(O, @Const(X), n::Int, kindv::Val, dx::Float64, fn::Float64, km::Float64, @Const(lt), u0::Float64, du::Float64, ntab::Int, @Const(flt), fu0::Float64, fdu::Float64, nfl::Int, hasf::Bool)
     a, b, cc = @index(Global, NTuple)                         # X: (n/2+1, n, n) half spectrum, axes (z, y, x)
@@ -65,6 +73,18 @@ end
     end
     @inbounds out[kz, ky, kx] = s
 end
+@kernel function _interp1_k!(out, @Const(C), @Const(W), ax::Int, c1::Int, f1::Int, tlo::Int, taps::Int)      # separable 1-D prolongation along array axis ax (3 = x, 2 = y, 1 = z): out(fine idx) = sum_a W[parity, a] C[coarse idx + a - tlo - 1]
+    i, j, k = @index(Global, NTuple)
+    idx = ax == 1 ? i : ax == 2 ? j : k
+    fx = f1 + idx - 1; jx = fld(fx, 2) - c1 + 1; px = mod(fx, 2) + 1
+    s = zero(eltype(out))
+    @inbounds for a in 1:taps
+        o = jx + a - tlo - 1
+        s += eltype(out)(W[px, a]) * C[ax == 1 ? o : i, ax == 2 ? o : j, ax == 3 ? o : k]
+    end
+    @inbounds out[i, j, k] = s
+end
+const INTERP_SEP = Ref(get(ENV, "BL_INTERP_SEP", "1") == "1")      # separable 3 x 8-tap prolongation (about 14 vs 512 MACs per fine cell)
 @kernel function _scale_win_k!(A, @Const(w1), @Const(w2), @Const(w3))
     i, j, k = @index(Global, NTuple); @inbounds A[i, j, k] *= eltype(A)(w1[i] * w2[j] * w3[k])
 end
@@ -76,16 +96,19 @@ function bl_dev(c::BLCtx, w; eng=c.e)
     else; lk = collect(range(log(1e-3), log(1e5); length=4096)); fu0 = lk[1]; fdu = lk[2] - lk[1]; nfl = length(lk); fl = DD._dev(w, [log(max(c.filt(exp(x)), 1e-300)) for x in lk]); end
     BLDev(w, eng, Dict{Any,Any}(), ltd, fl, fu0, fdu, nfl, Wd)
 end
-dev_up(d::BLDev, A) = (B = KAm.allocate(d.w.backend, d.w.T, size(A)...); copyto!(B, A); B)
+dev_up(d::BLDev, A) = _tm("h2d copy", d.w.backend) do; B = KAm.allocate(d.w.backend, d.w.T, size(A)...); copyto!(B, A); B; end
 dev_down(A) = Array(A)
 function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n) noise (z,y,x); returns Dict kind -> device arrays
     n = size(Rb, 1); be = d.w.backend; T = d.w.T; dx = dxl(c, l); km = kmaxl(c, l); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5)
-    X = rfft(Rb); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
+    X = _tm(() -> FFTCACHE[] ? (get!(() -> plan_rfft(Rb), d.ker, (:prfft, n, T, typeof(Rb))) * Rb) : rfft(Rb), "fft (rfft incl. plan)", be); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
     for k in kinds
         no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
-        O = ntuple(_ -> KAm.zeros(be, Complex{T}, nz, n, n), no)
-        _dl(be, size(X), _hpd_k!, O, X, n, Val(kind), dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing)
-        res[k] = [brfft(o, n) for o in O]
+        Oall = KAm.zeros(be, Complex{T}, nz, n, n, no); O = ntuple(q -> view(Oall, :, :, :, q), no)
+        _tm(() -> _dl(be, size(X), _hpd_k!, O, X, n, Val(kind), dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing), "kernel hpd", be)
+        res[k] = _tm("fft (brfft incl. plan)", be) do
+            if FFTCACHE[]; Y = get!(() -> plan_brfft(Oall, n, (1, 2, 3)), d.ker, (:pbrfft, n, T, no)) * Oall; [view(Y, :, :, :, q) for q in 1:no]
+            else; [brfft(o, n) for o in O]; end
+        end
     end
     res
 end
@@ -93,13 +116,21 @@ function dev_conv3(d::BLDev, A, ker_h)      # separable valid convolution on the
     be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h), length(ker_h)); kd = get!(() -> DD._dev(d.w, ker_h), d.ker, key)
     for ax in 1:3
         sz = size(A); osz = ntuple(a -> a == ax ? sz[a] - S2 : sz[a], 3); O = KAm.allocate(be, d.w.T, osz...)
-        _dl(be, osz, _conv1d_k!, O, A, kd, ax, S2); A = O
+        _tm(() -> _dl(be, osz, _conv1d_k!, O, A, kd, ax, S2), "kernel conv", be); A = O
     end
     A
 end
 function dev_interp(c::BLCtx, d::BLDev, Cc, clo, flo, n)
-    be = d.w.backend; O = KAm.allocate(be, d.w.T, n[3], n[2], n[1])
-    _dl(be, size(O), _interp_d_k!, O, Cc, d.W, Int(clo[1]), Int(clo[2]), Int(clo[3]), Int(flo[1]), Int(flo[2]), Int(flo[3]), TLO, TAPS); O
+    be = d.w.backend
+    if INTERP_SEP[]
+        return _tm("kernel interp", be) do
+            cz, cy, cx = size(Cc); T1 = KAm.allocate(be, d.w.T, cz, cy, n[1]); _dl(be, size(T1), _interp1_k!, T1, Cc, d.W, 3, Int(clo[1]), Int(flo[1]), TLO, TAPS)
+            T2 = KAm.allocate(be, d.w.T, cz, n[2], n[1]); _dl(be, size(T2), _interp1_k!, T2, T1, d.W, 2, Int(clo[2]), Int(flo[2]), TLO, TAPS)
+            O = KAm.allocate(be, d.w.T, n[3], n[2], n[1]); _dl(be, size(O), _interp1_k!, O, T2, d.W, 1, Int(clo[3]), Int(flo[3]), TLO, TAPS); O
+        end
+    end
+    O = KAm.allocate(be, d.w.T, n[3], n[2], n[1])
+    _tm(() -> _dl(be, size(O), _interp_d_k!, O, Cc, d.W, Int(clo[1]), Int(clo[2]), Int(clo[3]), Int(flo[1]), Int(flo[2]), Int(flo[3]), TLO, TAPS), "kernel interp", be); O
 end
 kernh(c, l) = get!(() -> kern1(c, l), KERN_CACHE, (objectid(c), l))
 const KERN_CACHE = Dict{Any,Vector{Float64}}()
@@ -110,6 +141,40 @@ end
 function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     Dict(k => [dev_up(d, a) for a in base_slice(c, l, lo, hi, k)] for k in kinds)
 end
+# --- PANPHASIA cell-field cache: the nine cell fields (random access, deterministic) of 64^3 level-l tiles, evaluated once in Float64 and stored in Float32 on the device (9 x 64^3 x 4 B = 9.4 MB per tile),
+# LRU-evicted (BL_CELLTILES tiles, default 384 = 3.6 GB).  The noise blocks of neighbouring blocks overlap heavily on the coarse levels (stride 8-32 cells, region ~190^3); every cell is evaluated once instead of once per block.
+const CELL_CACHE = Ref(get(ENV, "BL_CELLCACHE", "1") == "1")
+const CTILE = 64
+const CELL_TILES_MAX = Ref(parse(Int, get(ENV, "BL_CELLTILES", "384")))
+function dev_cell_tile(c::BLCtx, d::BLDev, l, key)
+    st = get!(() -> (; tiles=Dict{NTuple{3,Int},Any}(), stamp=Dict{NTuple{3,Int},Int}(), ctr=Ref(0)), d.ker, (:ctiles, l)); st.ctr[] += 1
+    t = get(st.tiles, key, nothing)
+    if t === nothing
+        total = sum(length(v.tiles) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles; init=0)
+        if total >= CELL_TILES_MAX[]                                    # evict the least recently used tile of any level
+            bk = nothing; bs_ = typemax(Int)
+            for (k, v) in d.ker; (k isa Tuple && k[1] === :ctiles) || continue; for (tk, sv) in v.stamp; sv < bs_ && (bs_ = sv; bk = (k, tk)); end; end
+            if bk !== nothing; v = d.ker[bk[1]]; foreach(x -> KAm.unsafe_free!(x), v.tiles[bk[2]]); delete!(v.tiles, bk[2]); delete!(v.stamp, bk[2]); end
+        end
+        be = d.w.backend; gl = P.level_geom(c.pm, l); bs = base_idx(c, l); tlo = key .* CTILE
+        gt = P.LevelGeom(gl.level, gl.level_p, (CTILE, CTILE, CTILE), ntuple(a -> gl.rel[a] + (tlo[a] - bs[a]), 3), gl.abs0, gl.per)
+        F = [KAm.allocate(be, Float64, CTILE, CTILE, CTILE) for _ in 1:9]; P.cell_fields!(F, d.eng, gt, 0, CTILE)
+        t = Tuple(begin A = KAm.allocate(be, Float32, CTILE, CTILE, CTILE); A .= f; KAm.unsafe_free!(f); A end for f in F); st.tiles[key] = t
+    end
+    st.stamp[key] = st.ctr[]; t
+end
+function dev_cells_provider(c::BLCtx, d::BLDev, l, cen, nb)       # (F, x0, s): fill the nine (nb, nb, s) arrays with the cached cells of block-local x in [x0, x0+s)
+    (F, x0, s) -> begin
+        ax = (cen[1] + x0, cen[2], cen[3]); bx = ntuple(a -> a == 1 ? ax[1] + s - 1 : cen[a] + nb - 1, 3)
+        for tz in fld(ax[3], CTILE):fld(bx[3], CTILE), ty in fld(ax[2], CTILE):fld(bx[2], CTILE), tx in fld(ax[1], CTILE):fld(bx[1], CTILE)
+            t = dev_cell_tile(c, d, l, (tx, ty, tz)); tlo = (tx, ty, tz) .* CTILE
+            a = max.(tlo, ax); b = min.(tlo .+ (CTILE - 1), bx)
+            for f in 1:9
+                view(F[f], a[3]-cen[3]+1:b[3]-cen[3]+1, a[2]-cen[2]+1:b[2]-cen[2]+1, a[1]-ax[1]+1:b[1]-ax[1]+1) .= view(t[f], a[3]-tlo[3]+1:b[3]-tlo[3]+1, a[2]-tlo[2]+1:b[2]-tlo[2]+1, a[1]-tlo[1]+1:b[1]-tlo[1]+1)
+            end
+        end
+    end
+end
 function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     n = hi .- lo .+ 1
     l == c.l_base && return dev_base(c, d, l, lo, hi, kinds)
@@ -117,9 +182,11 @@ function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     pf = dev_fields_region(c, d, l - 1, plo, phi, kinds)
     nb = maximum(n) + 2c.hH; nb += mod(-nb, 4); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
-    Rb = P.level_noise(d.eng, gb); Rb = Rb isa Array ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : d.w.T.(Rb))
+    Rb = _tm(() -> (NOISE32[] && d.w.T == Float32 ? P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true, cells=(CELL_CACHE[] ? dev_cells_provider(c, d, l, cen, nb) : nothing)) : P.level_noise(d.eng, gb)), "PANPHASIA noise (cells+FFT)", d.w.backend)
+    Rb = Rb isa Array && !(d.w.backend isa KernelAbstractions.CPU) ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : _tm(() -> d.w.T.(Rb), "h2d copy", d.w.backend))
     hb = dev_hp(c, d, Rb, l, kinds); o = ntuple(a -> lo[a] - cen[a], 3)
-    Dict(k => [lp .+ view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]) for (lp, h) in zip(dev_lowpass(c, d, pf[k], l, lo, n), hb[k])] for k in kinds)
+    lps = Dict(k => dev_lowpass(c, d, pf[k], l, lo, n) for k in kinds)
+    _tm("assembly (lp + hp add)", d.w.backend) do; Dict(k => [lp .+ view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]) for (lp, h) in zip(lps[k], hb[k])] for k in kinds); end
 end
 function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     n = hi .- lo .+ 1; be = d.w.backend; T = d.w.T

@@ -125,11 +125,12 @@ _hostbytes(n, nspec=3, Ts=Float64) = nspec * (n ÷ 2 + 1) * Float64(n) * n * 2 *
     level_noise(e::Engine, g::LevelGeom; storage=:auto, nspec=3, sx=0, nb=0, device_gib=30, out=nothing, timer=nothing) -> Array{Float64,3}
 
 The PANPHASIA white noise of one MUSIC level (fill_grid output R, Julia order (z, y, x), no r2c padding) on the backend of `e`.
+`Tw = Float32` (device noise, approved by T. Abel): the cell coefficients stay Float64 (same draws, same octree), the Legendre projection / FFTs / combination run in `Tw`; `cells = (F, x0, sx) -> ...` replaces the cell evaluation of the x-slab [x0, x0+sx) (fills the nine (n, n, sx) arrays F; used for cached cell fields); `device_out = true` returns the noise as a `Tw` device array (no host round trip).
 `storage = :device | :host | :auto` (spectra on the device if they fit in `device_gib`); `nspec = 3` (A0, A1, G held at once) or 2 (the independent
 field in a second sweep: two thirds of the memory, the cells evaluated twice; same result bits); `sx` slab thickness, `nb` ky-block (0: by size).
 """
 function level_noise(e::Engine, g::LevelGeom; storage::Symbol=:auto, nspec::Int=3, sx::Int=0, nb::Int=0, device_gib::Real=30, out=nothing, timer=nothing,
-                     Ts::Type{<:AbstractFloat}=Float64, invx::Bool=true)
+                     Ts::Type{<:AbstractFloat}=Float64, invx::Bool=true, Tw::Type{<:AbstractFloat}=Float64, device_out::Bool=false, cells=nothing)
     be = e.backend
     n = g.n[1]
     g.n == (n, n, n) || error("Panphasia: non-cubic patch")
@@ -147,19 +148,19 @@ function level_noise(e::Engine, g::LevelGeom; storage::Symbol=:auto, nspec::Int=
     A0 = alloc(); A1 = alloc()
     if nspec == 3
         AG = alloc()
-        t0 = time(); _pass1!(e, g, (A0, A1, AG), Pny, fac, sx, dev, timer, :all); tt("pass1", t0)
-        t0 = time(); _pass2!(be, (A0, A1, AG), Pny, fac, n, nb, dev, :all; invx); tt("pass2", t0)
+        t0 = time(); _pass1!(e, g, (A0, A1, AG), Pny, fac, sx, dev, timer, :all, Tw, cells); tt("pass1", t0)
+        t0 = time(); _pass2!(be, (A0, A1, AG), Pny, fac, n, nb, dev, :all, Tw; invx); tt("pass2", t0)
         dev && (_free(A1); _free(AG)); A1 = nothing; AG = nothing
     else
-        t0 = time(); _pass1!(e, g, (A0, A1, nothing), Pny, fac, sx, dev, timer, :legendre); tt("pass1", t0)
-        t0 = time(); _pass2!(be, (A0, A1, nothing), Pny, fac, n, nb, dev, :legendre); tt("pass2", t0)
-        t0 = time(); _pass1!(e, g, (nothing, nothing, A1), Pny, fac, sx, dev, timer, :indep); tt("pass1b", t0)
-        t0 = time(); _pass2!(be, (A0, nothing, A1), Pny, fac, n, nb, dev, :indep; invx); tt("pass2b", t0)
+        t0 = time(); _pass1!(e, g, (A0, A1, nothing), Pny, fac, sx, dev, timer, :legendre, Tw, cells); tt("pass1", t0)
+        t0 = time(); _pass2!(be, (A0, A1, nothing), Pny, fac, n, nb, dev, :legendre, Tw); tt("pass2", t0)
+        t0 = time(); _pass1!(e, g, (nothing, nothing, A1), Pny, fac, sx, dev, timer, :indep, Tw, cells); tt("pass1b", t0)
+        t0 = time(); _pass2!(be, (A0, nothing, A1), Pny, fac, n, nb, dev, :indep, Tw; invx); tt("pass2b", t0)
         dev && _free(A1); A1 = nothing
     end
     _free(Pny)
     invx || return A0                                   # IC-fast 5 hand-off: the spectrum N(kz, ky, kx) itself (see level_spectrum)
-    t0 = time(); R = _pass3!(be, A0, n, sx, dev, out); tt("pass3", t0)
+    t0 = time(); R = _pass3!(be, A0, n, sx, dev, out, Tw, device_out); tt("pass3", t0)
     dev && _free(A0)
     return R
 end
@@ -175,22 +176,22 @@ level_spectrum(e::Engine, g::LevelGeom; nspec::Int=3, sx::Int=0, nb::Int=0, time
     level_noise(e, g; storage=:device, nspec, sx, nb, timer, Ts=Float64, invx=false)
 
 # pass 1: x-slabs -> the (kz, ky)-spectra; which = :all (A0, A1, G), :legendre (A0, A1, Pny), :indep (G only)
-function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which)
-    be = e.backend; n = g.n[1]; nh = n ÷ 2 + 1; T = ComplexF64
+function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which, Tw::Type=Float64, cells=nothing)
+    be = e.backend; n = g.n[1]; nh = n ÷ 2 + 1; T = Complex{Tw}
     dfz, dgz, dfn, dgn = fac
     mk(s) = (F = [KA.allocate(be, Float64, n, n, s) for _ in 1:9], W = KA.allocate(be, T, nh, n, s),
              S = [As[k] === nothing ? nothing : KA.allocate(be, T, nh, n, s) for k in 1:3],
-             pf = plan_rfft(KA.allocate(be, Float64, n, n, s), (1, 2)))
+             Fw = Tw == Float64 ? nothing : KA.allocate(be, Tw, n, n, s), pf = plan_rfft(KA.allocate(be, Tw, n, n, s), (1, 2)))
     B = mk(sx); tcell = 0.0; tfft = 0.0
     fs = which == :all ? (1:9) : which == :legendre ? (1:8) : (9:9)
     for x0 in 0:sx:n-1
         s = min(sx, n - x0)
         s != size(B.W, 3) && (B = mk(s))
-        tc = time(); cell_fields!(B.F, e, g, x0, s); KA.synchronize(be); tcell += time() - tc
+        tc = time(); cells === nothing ? cell_fields!(B.F, e, g, x0, s) : cells(B.F, x0, s); KA.synchronize(be); tcell += time() - tc
         S0 = something(B.S[1], B.W); S1 = something(B.S[2], B.W); SG = something(B.S[3], B.W)
         tf = time()
         for f in fs
-            mul!(B.W, B.pf, B.F[f])
+            if B.Fw === nothing; mul!(B.W, B.pf, B.F[f]); else; B.Fw .= B.F[f]; mul!(B.W, B.pf, B.Fw); end
             _acc_k!(be)(S0, S1, SG, B.W, f, dfz, dgz, dfn, dgn, n; ndrange=size(B.W))
             f == 1 && _pny_k!(be)(Pny, B.W, x0, s; ndrange=(nh, n))
         end
@@ -206,8 +207,8 @@ function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which)
     return nothing
 end
 # pass 2: ky-blocks, FFT over x and the combination; which = :all, :legendre (A0 <- f_x A0 + sqrt3 g_x A1, kx spectral), :indep (A0 += K G, inverse over x)
-function _pass2!(be, As, Pny, fac, n, nb, dev, which; invx::Bool=true)
-    nh = n ÷ 2 + 1; T = ComplexF64
+function _pass2!(be, As, Pny, fac, n, nb, dev, which, Tw::Type=Float64; invx::Bool=true)
+    nh = n ÷ 2 + 1; T = Complex{Tw}
     dfz, dgz, dfn, dgn = fac
     use = [As[k] !== nothing for k in 1:3]
     Ts = eltype(something(As...))
@@ -240,10 +241,10 @@ function _pass2!(be, As, Pny, fac, n, nb, dev, which; invx::Bool=true)
     return nothing
 end
 # pass 3: x-slabs, inverse FFT over (z, y), times 1/n^3
-function _pass3!(be, A0, n, sx, dev, out)
-    nh = n ÷ 2 + 1; T = ComplexF64
-    R = out === nothing ? pin!(be, Array{Float64,3}(undef, n, n, n)) : out
-    mk(s) = (S = KA.allocate(be, T, nh, n, s), Y = KA.allocate(be, Float64, n, n, s),
+function _pass3!(be, A0, n, sx, dev, out, Tw::Type=Float64, device_out::Bool=false)
+    nh = n ÷ 2 + 1; T = Complex{Tw}
+    R = out !== nothing ? out : device_out ? KA.allocate(be, Tw, n, n, n) : pin!(be, Array{Tw,3}(undef, n, n, n))
+    mk(s) = (S = KA.allocate(be, T, nh, n, s), Y = KA.allocate(be, Tw, n, n, s),
 )
     B = mk(sx); pb = plan_brfft(B.S, n, (1, 2))
     nrm = 1.0 / (Float64(n)^3)
