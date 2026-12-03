@@ -4,10 +4,15 @@ using KernelAbstractions: @kernel, @index, @Const
 const KAm = KernelAbstractions
 _kv(::Val{K}) where {K} = K
 # optional stage profiler (device-synchronised): BL_PROF[] = Dict{String,Float64}() enables it; _tm(name, backend, f) times f() between syncs
+# Concurrency: block tasks (BL_BLOCKTHREADS) share the BLDev caches.  Every cache access goes through DEVLOCK (reentrant); cuFFT plans are kept per task (a plan's stream/workspace is not safe to run concurrently);
+# evicted arrays are dropped to the GC (never freed explicitly while another task may still be reading them); explicit frees happen only in dev_release! (no block task running).
+const DEVLOCK = ReentrantLock()
+cached(f, d, key) = lock(() -> get!(f, d.ker, key), DEVLOCK)
+tkey() = objectid(current_task())
 const BL_PROF = Ref{Union{Nothing,Dict{String,Float64}}}(nothing)
 function _tm(f, name, be)
     p = BL_PROF[]; p === nothing && return f()
-    KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); p[name] = get(p, name, 0.0) + time() - t0; r
+    KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); lock(DEVLOCK) do; p[name] = get(p, name, 0.0) + time() - t0; end; r
 end
 const NOISE32 = Ref(get(ENV, "BL_NOISE32", "1") == "1")      # PANPHASIA noise on the device in Float32 (cells stay Float64), no host round trip
 const FFTCACHE = Ref(get(ENV, "BL_FFTCACHE", "1") == "1")      # cached cuFFT plans per (size, type), 6 T components in one batched brfft
@@ -100,13 +105,13 @@ dev_up(d::BLDev, A) = _tm("h2d copy", d.w.backend) do; B = KAm.allocate(d.w.back
 dev_down(A) = Array(A)
 function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n) noise (z,y,x); returns Dict kind -> device arrays
     n = size(Rb, 1); be = d.w.backend; T = d.w.T; dx = dxl(c, l); km = kmaxl(c, l); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5)
-    X = _tm(() -> FFTCACHE[] ? (get!(() -> plan_rfft(Rb), d.ker, (:prfft, n, T, typeof(Rb))) * Rb) : rfft(Rb), "fft (rfft incl. plan)", be); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
+    X = _tm(() -> FFTCACHE[] ? (cached(() -> plan_rfft(Rb), d, (:prfft, n, T, typeof(Rb), tkey())) * Rb) : rfft(Rb), "fft (rfft incl. plan)", be); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
     for k in kinds
         no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
         Oall = KAm.zeros(be, Complex{T}, nz, n, n, no); O = ntuple(q -> view(Oall, :, :, :, q), no)
         _tm(() -> _dl(be, size(X), _hpd_k!, O, X, n, Val(kind), dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing), "kernel hpd", be)
         res[k] = _tm("fft (brfft incl. plan)", be) do
-            if FFTCACHE[]; Y = get!(() -> plan_brfft(Oall, n, (1, 2, 3)), d.ker, (:pbrfft, n, T, no)) * Oall; [view(Y, :, :, :, q) for q in 1:no]
+            if FFTCACHE[]; Y = cached(() -> plan_brfft(Oall, n, (1, 2, 3)), d, (:pbrfft, n, T, no, tkey())) * Oall; [view(Y, :, :, :, q) for q in 1:no]
             else; [brfft(o, n) for o in O]; end
         end
     end
@@ -118,17 +123,17 @@ const CONV_SPEC = Ref(get(ENV, "BL_CONV_SPEC", "1") == "1")      # spectral mult
 end
 function dev_conv3_spec(d::BLDev, A, ker_h)      # valid conv = circular correlation on the full cubic block (even kernel: = convolution), the S2 wrapped cells at the far end cropped
     be = d.w.backend; T = d.w.T; n = size(A, 1); K = length(ker_h); S2 = K - 1
-    ks = get!(d.ker, (:kspec, objectid(ker_h), K, n)) do
+    ks = cached(d, (:kspec, objectid(ker_h), K, n)) do
         kp = zeros(n); kp[1:K] .= ker_h; kf = conj.(fft(kp)); (DD._dev(d.w, Complex{T}.(kf[1:n÷2+1] ./ Float64(n)^3)), DD._dev(d.w, Complex{T}.(kf)), DD._dev(d.w, Complex{T}.(kf)))
     end
-    X = _tm(() -> get!(() -> plan_rfft(A), d.ker, (:prfft, n, T, typeof(A))) * A, "fft (rfft incl. plan)", be)
+    X = _tm(() -> cached(() -> plan_rfft(A), d, (:prfft, n, T, typeof(A), tkey())) * A, "fft (rfft incl. plan)", be)
     _tm(() -> _dl(be, size(X), _kmul3_k!, X, ks[1], ks[2], ks[3]), "kernel conv", be)
-    Y = _tm(() -> get!(() -> plan_brfft(X, n), d.ker, (:pbrfft1, n, T, typeof(X))) * X, "fft (brfft incl. plan)", be)
+    Y = _tm(() -> cached(() -> plan_brfft(X, n), d, (:pbrfft1, n, T, typeof(X), tkey())) * X, "fft (brfft incl. plan)", be)
     copy(view(Y, 1:n-S2, 1:n-S2, 1:n-S2))
 end
 function dev_conv3(d::BLDev, A, ker_h)      # separable valid convolution on the three axes
     CONV_SPEC[] && size(A, 1) == size(A, 2) == size(A, 3) && size(A, 1) > 2 * length(ker_h) && return dev_conv3_spec(d, A, ker_h)
-    be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h), length(ker_h)); kd = get!(() -> DD._dev(d.w, ker_h), d.ker, key)
+    be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h), length(ker_h)); kd = cached(() -> DD._dev(d.w, ker_h), d, key)
     for ax in 1:3
         sz = size(A); osz = ntuple(a -> a == ax ? sz[a] - S2 : sz[a], 3); O = KAm.allocate(be, d.w.T, osz...)
         _tm(() -> _dl(be, osz, _conv1d_k!, O, A, kd, ax, S2), "kernel conv", be); A = O
@@ -147,7 +152,7 @@ function dev_interp(c::BLCtx, d::BLDev, Cc, clo, flo, n)
     O = KAm.allocate(be, d.w.T, n[3], n[2], n[1])
     _tm(() -> _dl(be, size(O), _interp_d_k!, O, Cc, d.W, Int(clo[1]), Int(clo[2]), Int(clo[3]), Int(flo[1]), Int(flo[2]), Int(flo[3]), TLO, TAPS), "kernel interp", be); O
 end
-kernh(c, l) = get!(() -> kern1(c, l), KERN_CACHE, (objectid(c), l))
+kernh(c, l) = lock(() -> get!(() -> kern1(c, l), KERN_CACHE, (objectid(c), l)), DEVLOCK)
 const KERN_CACHE = Dict{Any,Vector{Float64}}()
 function dev_lowpass(c::BLCtx, d::BLDev, ps, l, lo, n)
     ker = kernh(c, l); plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3)
@@ -158,8 +163,7 @@ function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     BASE_DEV[] || return Dict(k => [dev_up(d, a) for a in base_slice(c, l, lo, hi, k)] for k in kinds)
     b = c.base[l]; n = hi .- lo .+ 1; ix = ntuple(a -> lo[a] - b.lo[a] + 1, 3)
     Dict(k => [begin
-        key = (:base, l, k, i); full = get(d.ker, key, nothing)
-        if full === nothing; full = _tm(() -> dev_up(d, getfield(b, k)[i]), "h2d copy", d.w.backend); d.ker[key] = full; end
+        key = (:base, l, k, i); full = lock(DEVLOCK) do; get!(() -> _tm(() -> dev_up(d, getfield(b, k)[i]), "h2d copy", d.w.backend), d.ker, key); end
         sz = size(full); all(1 .<= ix) && all(ix .+ n .- 1 .<= (sz[3], sz[2], sz[1])) || error("BlockLocal: region outside the dense base patch at L$l")
         copy(view(full, ix[3]:ix[3]+n[3]-1, ix[2]:ix[2]+n[2]-1, ix[1]:ix[1]+n[1]-1))
     end for i in 1:length(getfield(b, k))] for k in kinds)
@@ -168,19 +172,20 @@ end
 # LRU-evicted (BL_CELLTILES tiles, default 384 = 3.6 GB).  The noise blocks of neighbouring blocks overlap heavily on the coarse levels (stride 8-32 cells, region ~190^3); every cell is evaluated once instead of once per block.
 const BL_RECLAIM = Ref{Function}(() -> nothing)     # set by the driver to (GC.gc(); CUDA.reclaim())
 function dev_release!(d::BLDev)
-    for (k, v) in collect(d.ker)
+    lock(DEVLOCK) do; for (k, v) in collect(d.ker)
         k isa Tuple || continue
         if k[1] === :ctiles; foreach(t -> foreach(x -> KAm.unsafe_free!(x), t), values(v.tiles)); delete!(d.ker, k)
         elseif k[1] === :dtile; foreach(x -> KAm.unsafe_free!(x), values(v)); delete!(d.ker, k)
         elseif k[1] === :base; KAm.unsafe_free!(v); delete!(d.ker, k)
         elseif k[1] in (:dtile_order, :prfft, :pbrfft, :pbrfft1, :kspec); delete!(d.ker, k); end
-    end
+    end; end
     BL_RECLAIM[](); nothing
 end
 const CELL_CACHE = Ref(get(ENV, "BL_CELLCACHE", "1") == "1")
 const CTILE = 64
 const CELL_TILES_MAX = Ref(parse(Int, get(ENV, "BL_CELLTILES", "384")))
-function dev_cell_tile(c::BLCtx, d::BLDev, l, key)
+dev_cell_tile(c::BLCtx, d::BLDev, l, key) = lock(() -> _dev_cell_tile(c, d, l, key), DEVLOCK)
+function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
     st = get!(() -> (; tiles=Dict{NTuple{3,Int},Any}(), stamp=Dict{NTuple{3,Int},Int}(), ctr=Ref(0)), d.ker, (:ctiles, l)); st.ctr[] += 1
     t = get(st.tiles, key, nothing)
     if t === nothing
@@ -188,7 +193,7 @@ function dev_cell_tile(c::BLCtx, d::BLDev, l, key)
         if total >= CELL_TILES_MAX[]                                    # evict the least recently used tile of any level
             bk = nothing; bs_ = typemax(Int)
             for (k, v) in d.ker; (k isa Tuple && k[1] === :ctiles) || continue; for (tk, sv) in v.stamp; sv < bs_ && (bs_ = sv; bk = (k, tk)); end; end
-            if bk !== nothing; v = d.ker[bk[1]]; foreach(x -> KAm.unsafe_free!(x), v.tiles[bk[2]]); delete!(v.tiles, bk[2]); delete!(v.stamp, bk[2]); end
+            if bk !== nothing; v = d.ker[bk[1]]; delete!(v.tiles, bk[2]); delete!(v.stamp, bk[2]); end
         end
         be = d.w.backend; gl = P.level_geom(c.pm, l); bs = base_idx(c, l); tlo = key .* CTILE
         gt = P.LevelGeom(gl.level, gl.level_p, (CTILE, CTILE, CTILE), ntuple(a -> gl.rel[a] + (tlo[a] - bs[a]), 3), gl.abs0, gl.per)
@@ -238,12 +243,13 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     [lp[dd] .+ view(p[dd], c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]) for dd in 1:3]
 end
 win1(E) = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]
-kernsp_h(c, l, spacing) = get!(() -> kern_sp(c, l, spacing, c.Sr), KERN_CACHE, (objectid(c), -l, spacing, c.Sr))
+kernsp_h(c, l, spacing) = lock(() -> get!(() -> kern_sp(c, l, spacing, c.Sr), KERN_CACHE, (objectid(c), -l, spacing, c.Sr)), DEVLOCK)
 # --- delta_LEV tile cache for the restricted LEV-1: tiles of TILE^3 fine cells (each evaluated with its own h=32 noise halo), FIFO-evicted (z-slab ordered gather => a slab at a time)
 const TILE = 128
 const DELTA_TILES = Ref(get(ENV, "BL_DELTA_TILES", "0") == "1")
 const TILE_MAX = Ref(parse(Int, get(ENV, "BL_TILEMAX", "96")))
-function dev_delta_tiled(c::BLCtx, d::BLDev, l, flo, fhi)        # delta at level l on the cubic box [flo, fhi] (x,y,z), array (z,y,x)
+dev_delta_tiled(c::BLCtx, d::BLDev, l, flo, fhi) = lock(() -> _dev_delta_tiled(c, d, l, flo, fhi), DEVLOCK)
+function _dev_delta_tiled(c::BLCtx, d::BLDev, l, flo, fhi)        # delta at level l on the cubic box [flo, fhi] (x,y,z), array (z,y,x)
     n = fhi .- flo .+ 1; be = d.w.backend; out = KAm.zeros(be, d.w.T, n[3], n[2], n[1])
     cache = get!(() -> Dict{NTuple{3,Int},Any}(), d.ker, (:dtile, l)); order = get!(() -> NTuple{3,Int}[], d.ker, (:dtile_order, l))
     for tz in fld(flo[3], TILE):fld(fhi[3], TILE), ty in fld(flo[2], TILE):fld(fhi[2], TILE), tx in fld(flo[1], TILE):fld(fhi[1], TILE)
