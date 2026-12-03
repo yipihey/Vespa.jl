@@ -200,6 +200,11 @@ function dev_release!(d::BLDev)
     BL_RECLAIM[](); nothing
 end
 const NTILE_MISS = Ref(0)
+function dev_cache_report(d::BLDev)      # device bytes held by this context's caches (for the memory log)
+    ntile = sum(length(v.tiles) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles; init=0)
+    base = sum(sizeof(v) for (k, v) in d.ker if k isa Tuple && k[1] === :base; init=0)
+    string("caches: ", ntile, " cell tiles (", round(ntile * 9 * CTILE^3 * 4 / 2^30; digits=2), " GiB), base fields ", round(base / 2^30; digits=2), " GiB")
+end
 function dev_trim!(d::BLDev, need::Real)           # evict LRU cell tiles (then one full GC) until `need` bytes of device memory are free: called at gather start, before the block tasks allocate
     BL_FREEMEM[]() >= need && return nothing
     ent = [(sv, k, tk_) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles for (tk_, sv) in v.stamp]
