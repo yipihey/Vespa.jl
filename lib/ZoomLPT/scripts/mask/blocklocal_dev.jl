@@ -121,7 +121,7 @@ end
 dev_up(d::BLDev, A) = _tm("h2d copy", d.w.backend) do; B = KAm.allocate(d.w.backend, d.w.T, size(A)...); copyto!(B, A); B; end
 dev_down(A) = Array(A)
 function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n) noise (z,y,x); returns Dict kind -> device arrays
-    n = size(Rb, 1); be = d.w.backend; T = d.w.T; dx = dxl(c, l); km = kmaxl(c, l); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5)
+    n = size(Rb, 1); be = d.w.backend; T = d.w.T; dx = dxl(c, l); km = kmaxl(c, l); fn = HPSCALE[] * (2π)^1.5 / ((n * dx)^1.5 * n^1.5)
     X = _tm(() -> FFTCACHE[] ? fftx(d, (:prfft, n, T, typeof(Rb)), () -> plan_rfft(Rb), Rb) : rfft(Rb), "fft (rfft incl. plan)", be); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
     for k in kinds
         no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
@@ -292,7 +292,12 @@ function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
         println("[BL hp] level ", l, " block lo=", lo, ": noise block rms ", rn, " (n=", size(Rb, 1), "), HP comp1 rms ", rh, ", noise32=", NOISE32[], " cells=", CELL_CACHE[]); flush(stdout)
     end
     lps = Dict(k => dev_lowpass(c, d, pf[k], l, lo, n) for k in kinds)
-    _tm("assembly (lp + hp add)", d.w.backend) do; Dict(k => [lp .+ view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]) for (lp, h) in zip(lps[k], hb[k])] for k in kinds); end
+    res = _tm("assembly (lp + hp add)", d.w.backend) do; Dict(k => [lp .+ view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]) for (lp, h) in zip(lps[k], hb[k])] for k in kinds); end
+    if HPLOG[] && HPLOG_N[] <= 40 && l >= c.l_base + 1
+        k1_ = first(kinds); a1_ = Float64.(Array(res[k1_][1])); l1_ = Float64.(Array(lps[k1_][1])); r_ = x -> sqrt(sum(abs2, x .- sum(x) / length(x)) / length(x))
+        println("[BL asm] level ", l, " ", string(k1_), " comp1 block ", lo, ": rms(out) ", r_(a1_), ", rms(lowpass) ", r_(l1_), ", rms(out - lowpass) ", sqrt(sum(abs2, a1_ .- l1_) / length(a1_)), ", ; Laplacian-rms of (out-lowpass) = ", (D_ = a1_ .- l1_; sqrt(sum(abs2, D_[1:end-2, 2:end-1, 2:end-1] .+ D_[3:end, 2:end-1, 2:end-1] .+ D_[2:end-1, 1:end-2, 2:end-1] .+ D_[2:end-1, 3:end, 2:end-1] .+ D_[2:end-1, 2:end-1, 1:end-2] .+ D_[2:end-1, 2:end-1, 3:end] .- 6 .* D_[2:end-1, 2:end-1, 2:end-1]) / ((size(D_, 1) - 2) * (size(D_, 2) - 2) * (size(D_, 3) - 2)))), " (n=", n, ")"); flush(stdout)
+    end
+    res
 end
 function dev_S_dealiased(d::BLDev, T6)            # DD._S_dealiased_ka with per-task cached plans and timed
     w = d.w; be = w.backend; TT = w.T; N = size(T6, 1); M = 3N ÷ 2; tk = tkey()

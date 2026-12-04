@@ -4,6 +4,7 @@
 # Validated at the provider interface against the dense chain (test_bl_provider.jl).  CPU Float64 reference implementation; the GPU port reuses the same blocks.
 # Not yet here: the restricted L(LEV-1) path (MUSIC's music_conv_finish) and the GPU base export (T of the KA state).
 module BlockLocal
+using Serialization, Printf
 using Panphasia, ZoomLPT, KernelAbstractions, FFTW, Printf, Statistics
 const P = Panphasia; const DD = ZoomLPT.DeepDisp
 export BLCtx, bl_context, bl_capture, bl_capture_ka, bl_provider, restricted_psi_region
@@ -44,7 +45,7 @@ base_idx(c, l) = c.mt.lev[l].tf_abs .- c.m
 Tk(tf, k) = (u = (log(k) - tf.u0) / tf.du; i = clamp(floor(Int, u), 0, tf.n - 2); f = u - i; exp((1 - f) * tf.lt[i+1] + f * tf.lt[i+2]))
 const TIJ = ((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3))
 function hp_multi(c::BLCtx, Rb, l, kinds)
-    n = size(Rb, 1); dx = dxl(c, l); km = kmaxl(c, l); mm = mode(n); k1 = 2π .* mm ./ (n * dx); fn = (2π)^1.5 / ((n * dx)^1.5 * n^1.5); X = fft(Rb); filt = c.filt
+    n = size(Rb, 1); dx = dxl(c, l); km = kmaxl(c, l); mm = mode(n); k1 = 2π .* mm ./ (n * dx); fn = HPSCALE[] * (2π)^1.5 / ((n * dx)^1.5 * n^1.5); X = fft(Rb); filt = c.filt
     outs = Dict(k => [similar(X) for _ in 1:(k == :T ? 6 : k == :delta ? 1 : 3)] for k in kinds)
     Threads.@threads for cc in 1:n; for b in 1:n, a in 1:n
         kz, ky, kx = k1[a], k1[b], k1[cc]; kq2 = kz^2 + ky^2 + kx^2
@@ -96,6 +97,10 @@ function fields_region(c::BLCtx, l, lo, hi, kinds)          # kinds ⊂ (:psi, :
     hb = hp_multi(c, P.level_noise(c.e, gb), l, kinds); NOHP[] && foreach(v -> foreach(x -> x .= 0, v), values(hb)); o = ntuple(a -> lo[a] - cen[a], 3)
     Dict(k => [lp .+ h[o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]] for (lp, h) in zip(lowpass(c, pf[k], l, lo, n), hb[k])] for k in kinds)
 end
+# Amplitude convention of the dense chain: the tiered drivers hand the providers delta/D (music_delta(lev, D) = MUSIC rho / D), so the dense levels (and the exported base) are psi/D, T/D, psi2/D^2.
+# The block-local HP noise is built from the MUSIC-normalised kernel T(k); HPSCALE = 1/D puts it on the same footing (set by bl_provider from ld.D; 1 for the D = 1 chains of the harness).  Without it the HP was
+# 1/D (about 158 at the real run's D = 6.34e-3) too small next to the low-pass: psi = low-pass chain only.
+const HPSCALE = Ref(1.0)
 const NOHP = Ref(false)      # diagnostics: drop the HP noise contribution of every level (the pure base chain)
 sf(t) = t <= 0 ? 0.0 : exp(-1 / t); stp(t) = (a = sf(1 - t); a / (a + sf(t)))
 win3(E) = (w = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]; w .* reshape(w, 1, :) .* reshape(w, 1, 1, :))
@@ -141,6 +146,7 @@ function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns ps
 end
 # --- gather at selected cells (3 x ne lattice indices), absolute psi1 / psi2 ------------------------------------------------------------------------------------------------------
 const BL_FREEMEM_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_MEMLOG_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_BLOCK_GIB = parse(Float64, get(ENV, "BL_BLOCK_GIB", "4.0"))
+const GATHLOG_N = Ref(0); const GATHDUMP_N = Ref(0)
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = c.B; ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
     key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
@@ -169,6 +175,19 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
         end
             for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
                 for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
+            if c.dev !== nothing && HPLOG[] && GATHDUMP_N[] < 4 && !restricted && !isempty(get(ENV, "BL_DUMP", ""))      # diagnostics: dump block field f and the gathered values of the same block for an offline check
+                lock(DEVLOCK) do; GATHDUMP_N[] += 1; end
+                Serialization.serialize(joinpath(ENV["BL_DUMP"], @sprintf("blk_L%d_%d_%d_%d.jls", l, lo[1], lo[2], lo[3])), (; level=l, lo, f=[Float32.(x) for x in f], cells=cells[:, idx], out1=out1[:, idx], order=c.order))
+            end
+            if c.dev !== nothing && HPLOG[] && GATHLOG_N[] < 12 && !restricted           # diagnostics: Laplacian-power proxy of the block field f vs of the gathered values of the same block
+                lock(DEVLOCK) do; GATHLOG_N[] += 1; end
+                lap(x, i, j, k) = x[k+1, j, i] + x[k-1, j, i] + x[k, j+1, i] + x[k, j-1, i] + x[k, j, i+1] + x[k, j, i-1] - 6 * x[k, j, i]
+                sf_ = 0.0; nf_ = 0; for i in 2:B-1, j in 2:B-1, k in 2:B-1; sf_ += lap(f[1], i, j, k)^2; nf_ += 1; end
+                pos = Dict{NTuple{3,Int},Int}(); for e in idx; pos[(cells[1, e], cells[2, e], cells[3, e])] = e; end
+                sg_ = 0.0; ng_ = 0; for e in idx; x_, y_, z_ = cells[1, e], cells[2, e], cells[3, e]; nb_ = (get(pos, (x_ + 1, y_, z_), 0), get(pos, (x_ - 1, y_, z_), 0), get(pos, (x_, y_ + 1, z_), 0), get(pos, (x_, y_ - 1, z_), 0), get(pos, (x_, y_, z_ + 1), 0), get(pos, (x_, y_, z_ - 1), 0)); any(==(0), nb_) && continue
+                    sg_ += (sum(out1[1, q] for q in nb_) - 6 * out1[1, e])^2; ng_ += 1; end
+                println("[BL gather] level ", l, " block ", lo, ": Laplacian rms of f (whole block) ", sqrt(sf_ / max(nf_, 1)), " ; of the gathered values (", ng_, " cells with full neighbours) ", ng_ > 0 ? sqrt(sg_ / ng_) : NaN, " ; f(z,y,x) rms ", sqrt(sum(abs2, f[1]) / length(f[1]))); flush(stdout)
+            end
             nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
         end
     end
@@ -189,6 +208,7 @@ function bl_provider(inner, c::BLCtx)
             inner(:release); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
         end
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
+        HPSCALE[] = 1.0 / Float64(ld.D)                        # the dense levels carry psi/D (delta/D input): the HP of the block-local levels must too
         l = ld.level; n = ld.n; sel = ld.sel; ne = length(sel)
         org = c.mt.lev[l].p_abs                                                        # lattice index (x,y,z) of the first element of the level patch (stored frame)
         cells = Matrix{Int64}(undef, 3, ne)

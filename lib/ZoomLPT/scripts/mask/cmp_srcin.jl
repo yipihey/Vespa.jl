@@ -42,3 +42,15 @@ BL.NOHP[] = true; H0 = BL.fields_region(ch, lt, lh, lh .+ (side - 1), [:psi])[:p
 @printf("src_in (scaled) vs pure base chain (HP=0 at all levels): rel diff %.3e ; vs full harness %.3e ; harness vs pure base chain %.3e\n", relto(H0), relto(H), sqrt(sum(rms(mr(H[c]) .- mr(H0[c]))^2 for c in 1:3) / sum(rms(mr(H[c]))^2 for c in 1:3)))
 D0 = dv(H0)
 for (lo_, hi_) in ((kN / 32, kN / 16), (kN / 16, kN / 8), (kN / 8, kN / 4), (kN / 4, kN / 2)); m = (kk .>= lo_) .& (kk .< hi_); pa = sum(abs2, D0[m]); pb = sum(abs2, Dp[m]); pc = real(sum(D0[m] .* conj.(Dp[m]))); pd = sum(abs2, Dh[m]); @printf("  band [%.2f,%.2f) kN: P_src/P_basechain %.3f , r(src, basechain) %.4f   (P_basechain/P_dense %.3f)\n", lo_ / kN, hi_ / kN, pb / pa, pc / sqrt(pa * pb), pa / pd); end
+# --- chain slot check: src_in.psi[2] (the filtered chain B_2, S=64) vs the unfiltered and the filtered harness ---
+using HDF5
+tb = h5open("/zpool/nvme/data/tabel_scratch/deepzoom/gas/maskic/l26bl/table.h5", "r"); Bk = read(tb["growth"]["Bk"]); Bt = read(tb["growth"]["B"]); close(tb)
+B2(k) = (u = log(clamp(k, Bk[1], Bk[end])); x = log.(Bk); i = clamp(searchsortedlast(x, u), 1, length(x) - 1); f = (u - x[i]) / (x[i+1] - x[i]); (1 - f) * Bt[i, 2] + f * Bt[i+1, 2])
+println("B_2(k): k=1e-3 ", B2(1e-3), " k=100 ", B2(100.0), " k=400 ", B2(400.0), " k=3000 ", B2(3000.0), " k=2e4 ", B2(2e4))
+chf = BL.bl_context(dn; l_base=l0, order=1, filt=B2, S=64); chf.base[l0] = ch.base[l0]       # NOTE: base psi is the unfiltered dense L22 (the filtered dense base would differ by B_2 at the base level only)
+Hf = BL.fields_region(chf, lt, lh, lh .+ (side - 1), [:psi])[:psi]
+P2 = [zeros(side, side, side) for _ in 1:3]; for e in 1:n; i = ijk[1, e] - lo[1]; j = ijk[2, e] - lo[2]; k = ijk[3, e] - lo[3]; (0 <= i < side && 0 <= j < side && 0 <= k < side) || continue; for c in 1:3; P2[c][k+1, j+1, i+1] = s.psi[2][c, o+e]; end; end
+sc2 = sum(sum(mr(P2[c]) .* mr(Hf[c])) for c in 1:3) / sum(sum(abs2, mr(Hf[c])) for c in 1:3); P2n = [mr(p) ./ sc2 for p in P2]; rt(X, Y) = sqrt(sum(rms(X[c] .- mr(Y[c]))^2 for c in 1:3) / sum(rms(mr(Y[c]))^2 for c in 1:3))
+@printf("slot 1 (unity, unfiltered) scaled: rel diff to harness-unfiltered %.3e, to harness-filtered %.3e\n", relto(H), rt(Pn, Hf))
+@printf("slot 2 (B_2 filtered) scale %.3f scaled: rel diff to harness-filtered %.3e, to harness-unfiltered %.3e ; slot2 vs slot1 directly: %.3e\n", sc2, rt(P2n, Hf), rt(P2n, H), sqrt(sum(rms(P2n[c] .- Pn[c])^2 for c in 1:3) / sum(rms(Pn[c])^2 for c in 1:3)))
+println("HP (k>kN/8) rms: slot1 ", hpr(Pn), " slot2 ", hpr(P2n), " harness-unfiltered ", hpr(H), " harness-filtered ", hpr(Hf))

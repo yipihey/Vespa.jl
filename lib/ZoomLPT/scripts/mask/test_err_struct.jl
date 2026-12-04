@@ -3,9 +3,10 @@ using Serialization, Printf, Statistics, Random, ZoomLPT, Panphasia, KernelAbstr
 include(joinpath(@__DIR__, "blocklocal.jl")); using .BlockLocal
 const BL = BlockLocal; Random.seed!(9); FFTW.set_num_threads(4)
 dn, ddir, l0, lt = ARGS[1], ARGS[2], parse(Int, ARGS[3]), parse(Int, ARGS[4]); nbl = length(ARGS) >= 5 ? parse(Int, ARGS[5]) : 6; offs = parse(Int, get(ENV, "OFFS", "40"))
+DS = parse(Float64, get(ENV, "DSCALE", "1")); BL.HPSCALE[] = parse(Float64, get(ENV, "HPS", string(DS)))      # emulate the production convention: dense psi = DSCALE x psi(D=1); HPS = HP scale used
 ch = BL.bl_context(dn; l_base=l0, order=1, hH=parse(Int, get(ENV, "HH", "32")), S=parse(Int, get(ENV, "SS", "48")))
 d0 = deserialize(joinpath(ddir, @sprintf("L%02d.jls", l0))); dd = deserialize(joinpath(ddir, @sprintf("L%02d.jls", lt)))
-ab(A, V) = [Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]
+ab(A, V) = [DS .* Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]
 ch.base[l0] = (; lo=Tuple(Int.(ch.mt.lev[l0].p_abs)), psi=ab(d0.psi, d0.V), psi2=Vector{Array{Float64,3}}(), T=Vector{Array{Float64,3}}())
 org = ch.mt.lev[lt].p_abs; n = dd.n; refall = ab(dd.psi, dd.V); rms(x) = sqrt(mean(abs2, x)); println("patch n=", n, " L", lt, " org=", org, "; base L", l0, " n=", d0.n, " org=", Tuple(ch.mt.lev[l0].p_abs))
 res = Dict{Int,Vector{Float64}}(); tot = Float64[]; absr = Float64[]; psr = Float64[]; sm = Float64[]
