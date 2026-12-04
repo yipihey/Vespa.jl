@@ -18,6 +18,7 @@ for ib in 1:nbl
     hpr = [ref[c] .- lp[c] for c in 1:3]; hpe = [est[c] .- lp[c] for c in 1:3]; hpr = [x .- mean(x) for x in hpr]; hpe = [x .- mean(x) for x in hpe]
     cor = sum(sum(a .* b) for (a, b) in zip(hpr, hpe)) / sqrt(sum(sum(abs2, a) for a in hpr) * sum(sum(abs2, b) for b in hpe))
     @printf("block %d: HP part (psi - lowpass of parent): rms dense %.3e, rms block-local %.3e, rms difference %.3e, correlation %.4f\n", ib, sqrt(sum(rms(a)^2 for a in hpr)), sqrt(sum(rms(a)^2 for a in hpe)), sqrt(sum(rms(a .- b)^2 for (a, b) in zip(hpr, hpe))), cor)
+    @printf("block %d: MEAN (rigid) error est-ref per comp [D=1 units x DSCALE]: %s\n", ib, join([@sprintf("%+.3e", mean(est[c] .- ref[c]) / DS) for c in 1:3], " "))
     E = [est[c] .- ref[c] for c in 1:3]; E = [e .- mean(e) for e in E]; R = [r .- mean(r) for r in ref]
     push!(tot, sqrt(sum(rms(e)^2 for e in E) / sum(rms(r)^2 for r in R))); push!(absr, sqrt(sum(rms(e)^2 for e in E))); push!(psr, sqrt(sum(rms(r)^2 for r in R)))
     fd = [min(i - 1, 64 - i, j - 1, 64 - j, k - 1, 64 - k) for i in 1:64, j in 1:64, k in 1:64]

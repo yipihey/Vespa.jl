@@ -61,7 +61,7 @@ function hp_multi(c::BLCtx, Rb, l, kinds)
     Dict(k => [real(bfft(o)) for o in v] for (k, v) in outs)
 end
 function kern1(c, l)
-    N = 8192; dxc = 2dxl(c, l); mm = mode(N); k = 2π .* mm ./ (N * dxc); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); [kr[mod(j, N)+1] for j in -c.S:c.S]
+    N = 8192; dxc = 2dxl(c, l); mm = mode(N); k = 2π .* mm ./ (N * dxc); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); ker = [kr[mod(j, N)+1] for j in -c.S:c.S]; NORMK[] ? ker ./ sum(ker) : ker       # NORMK: the DC gain of the truncated kernel is exactly 1 (it was 1 + 5.4e-5 per axis at S = 48: bulk psi grew by 1.6e-4 per level)
 end
 function conv1(A, ax, ker)
     S = (length(ker) - 1) ÷ 2; n = size(A, ax); out = zeros(ntuple(d -> d == ax ? n - 2S : size(A, d), 3))
@@ -101,6 +101,7 @@ end
 # The block-local HP noise is built from the MUSIC-normalised kernel T(k); HPSCALE = 1/D puts it on the same footing (set by bl_provider from ld.D; 1 for the D = 1 chains of the harness).  Without it the HP was
 # 1/D (about 158 at the real run's D = 6.34e-3) too small next to the low-pass: psi = low-pass chain only.
 const HPSCALE = Ref(1.0)
+const NORMK = Ref(get(ENV, "BL_NORMK", "1") == "1")      # normalise the b-window kernels to unit DC gain
 const NOHP = Ref(false)      # diagnostics: drop the HP noise contribution of every level (the pure base chain)
 sf(t) = t <= 0 ? 0.0 : exp(-1 / t); stp(t) = (a = sf(1 - t); a / (a + sf(t)))
 win3(E) = (w = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]; w .* reshape(w, 1, :) .* reshape(w, 1, 1, :))
@@ -122,7 +123,7 @@ function psi2_region(c::BLCtx, l, lo, hi)
 end
 # --- the restricted L(LEV-1) (MUSIC's music_conv_finish: in the finest footprint delta_(LEV-1) = 2x2x2 mean of delta_LEV) -----------------------------------------------------------------
 function kern_sp(c, l, spacing, S=c.S)         # 1-D kernel of the window b_l on a lattice of the given spacing, taps -S..S
-    N = 8192; mm = mode(N); k = 2π .* mm ./ (N * spacing); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); [kr[mod(j, N)+1] for j in -S:S]
+    N = 8192; mm = mode(N); k = 2π .* mm ./ (N * spacing); w = [meyer(x, kmaxl(c, l)) for x in k]; kr = real(ifft(w)); ker = [kr[mod(j, N)+1] for j in -S:S]; NORMK[] ? ker ./ sum(ker) : ker
 end
 function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns psi1 (3 x (z,y,x)) of the restricted level on the coarse box [lo, hi]
     n = hi .- lo .+ 1; g = c.gr; S = c.Sr
