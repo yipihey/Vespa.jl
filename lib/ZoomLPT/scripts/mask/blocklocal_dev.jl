@@ -138,7 +138,7 @@ function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n)
         Oall = KAm.zeros(be, Complex{T}, nz, n, n, no); O = ntuple(q -> view(Oall, :, :, :, q), no)
         _tm(() -> _dl(be, size(X), _hpd_k!, O, X, n, Val(kind), dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing), "kernel hpd", be)
         res[k] = _tm("fft (brfft incl. plan)", be) do
-            if FFTCACHE[]; Y = fftx(d, (:pbrfft, n, T, no), () -> plan_brfft(Oall, n, (1, 2, 3)), Oall); [view(Y, :, :, :, q) for q in 1:no]
+            if FFTCACHE[]; Y = fftx(d, (:pbrfft, n, T, no), () -> plan_brfft(Oall, n, (1, 2, 3)), Oall); KAm.unsafe_free!(Oall); [view(Y, :, :, :, q) for q in 1:no]
             else; [brfft(o, n) for o in O]; end
         end
     end
@@ -211,6 +211,7 @@ function dev_release!(d::BLDev)
     BL_RECLAIM[](); nothing
 end
 const NTILE_MISS = Ref(0)
+dev_cache_bytes(d::BLDev) = lock(DEVLOCK) do; ntile = sum(length(v.tiles) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles; init=0); base = sum(sizeof(v) for (k, v) in d.ker if k isa Tuple && k[1] === :base; init=0); Int(ntile) * 9 * CTILE^3 * 4 + base; end
 function dev_cache_report(d::BLDev)      # device bytes held by this context's caches (for the memory log)
     ntile = sum(length(v.tiles) for (k, v) in d.ker if k isa Tuple && k[1] === :ctiles; init=0)
     base = sum(sizeof(v) for (k, v) in d.ker if k isa Tuple && k[1] === :base; init=0)

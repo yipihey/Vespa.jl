@@ -480,6 +480,7 @@ function mkprov_bl(lays, dn_noise)
     BL.BL_FREEMEM[] = () -> (hard = CUDA.memory_limits()[2]; fr = Int(CUDA.available_memory()) + Int(CUDA.cached_memory());      # cheap (no GC): driver-free + pool-cached bytes, bounded by the HARD memory limit of the pool
                              hard == 0 ? fr : min(fr, Int(hard) - Int(CUDA.used_memory())))
     BL.BL_FREEMEM_HOOK[] = BL.BL_FREEMEM[]
+    BL.BL_USED_HOOK[] = () -> Int(CUDA.used_memory())
     BL.BL_MEMLOG[] = tag -> println("[BL mem] ", tag, ": free ", round(CUDA.available_memory() / 2^30; digits=2), " GiB, pool used ", round(CUDA.used_memory() / 2^30; digits=2), " GiB")
     BL.BL_MEMLOG_HOOK[] = BL.BL_MEMLOG[]
     get!(ENV, "BL_BLOCKTHREADS", "3")                          # concurrent blocks on the device (each ~1-2 GB of Float32 work arrays)

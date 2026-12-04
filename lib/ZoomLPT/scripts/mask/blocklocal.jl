@@ -107,12 +107,13 @@ function nicefft(n)
     m = n + mod(-n, 4)
     while true; k = m; for p in (2, 3, 5, 7); while k % p == 0; k ÷= p; end; end; k == 1 && return m; m += 4; end
 end
-# device bytes of one block task (peak, with 30 % margin), as a function of the block size: psi1 about 56 B per noise-block cell, psi2 (T chain + S dealiased) about 100 B per cell of its noise block plus 30 B per cell
-# of the 3/2-padded source, restricted about 40 B per cell of its (2 (B + 2 (g + S)) + 64)^3 noise block; at least 2 GiB.  Measured on the GPU in the next window; BL_BLOCK_GIB overrides.
+# device bytes of one block task (peak, with 30 % margin), as a function of the block size.  First estimate (56/100/40 B per cell) was 2.6x too low: B = 192 with 3 tasks reached a pool use of 35.4 GiB (11.6 GiB per task) and ran out of memory.
+# Now psi1 150 B per noise-block cell, psi2 (T chain + S dealiased) 270 B per cell of its noise block plus 80 B per cell of the 3/2-padded source, restricted 70 B per cell of its (2 (B + 2 (g + S)) + 64)^3 noise block
+# (3 restricted tasks of B_r = 64 fitted in the L26e run); at least 2 GiB.  BL_BLOCK_GIB overrides.
 function blk_bytes(B, restricted, order)
     haskey(ENV, "BL_BLOCK_GIB") && return parse(Float64, ENV["BL_BLOCK_GIB"]) * 2.0^30
-    if restricted; nb = nicefft(2 * (B + 160) + 64); return max(2.0 * 2.0^30, 1.3 * 40 * Float64(nb)^3); end
-    b1 = 56 * Float64(nicefft(B + 64))^3; b2 = order >= 2 ? 100 * Float64(nicefft(B + 48 + 64))^3 + 30 * (1.5 * (B + 48))^3 : 0.0
+    if restricted; nb = nicefft(2 * (B + 160) + 64); return max(2.0 * 2.0^30, 1.3 * 70 * Float64(nb)^3); end
+    b1 = 150 * Float64(nicefft(B + 64))^3; b2 = order >= 2 ? 270 * Float64(nicefft(B + 48 + 64))^3 + 80 * (1.5 * (B + 48))^3 : 0.0
     return max(2.0 * 2.0^30, 1.3 * max(b1, b2))
 end
 const NOHP = Ref(false)      # diagnostics: drop the HP noise contribution of every level (the pure base chain)
@@ -161,6 +162,9 @@ end
 # --- gather at selected cells (3 x ne lattice indices), absolute psi1 / psi2 ------------------------------------------------------------------------------------------------------
 const BL_FREEMEM_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_MEMLOG_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_BLOCK_GIB = parse(Float64, get(ENV, "BL_BLOCK_GIB", "4.0"))
 const PROFLOG = Ref(get(ENV, "BL_PROFLOG", "1") == "1")      # per-gather stage profile (device-synced timers add small overhead)
+const FAKE_OOM = Ref(parse(Int, get(ENV, "BL_FAKE_OOM", "0"))); const FAKE_OOM_N = Threads.Atomic{Int}(parse(Int, get(ENV, "BL_FAKE_OOM", "0")))      # test hook: the first N block attempts fail as if out of device memory
+const BLOCK_PEAK = Dict{Tuple{Int,Bool,Int},Float64}()      # measured device peak per block task, by (block size, restricted, order)
+const BL_USED_HOOK = Ref{Union{Nothing,Function}}(nothing)   # driver hook: bytes in use in the device pool
 const GATHLOG_N = Ref(0); const GATHDUMP_N = Ref(0)
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = restricted ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B))); ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
@@ -181,10 +185,13 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     tg_start = time(); c.dev !== nothing && PROFLOG[] && (BL_PROF[] = Dict{String,Float64}())
     nxt = Threads.Atomic{Int}(1); ndone = Threads.Atomic{Int}(0); tg0 = time(); step = max(1, length(gl) ÷ 20)
     println("[BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
-    @sync for _ in 1:min(nt, length(gl))
-        Threads.@spawn while true
-            ib = Threads.atomic_add!(nxt, 1); ib > length(gl) && break
-            k, idx = gl[ib]; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
+    # blocks run as tasks from a queue.  The first block of every (block size, kind) runs ALONE as a probe: a sampler records the peak of the device pool minus the shared caches (tiles, base fields), and the concurrency of
+    # the remaining blocks follows from that measured peak (1.25 x margin), not from an estimate.  A task that still runs out of device memory puts its block back, lowers the allowed concurrency and retries (OOM cannot kill the stage).
+    queue = Channel{Int}(length(gl) + 8); for i in 1:length(gl); put!(queue, i); end
+    remaining = Threads.Atomic{Int}(length(gl)); active = Threads.Atomic{Int}(0); allowed = Threads.Atomic{Int}(1); oomn = Threads.Atomic{Int}(0); taken = Threads.Atomic{Int}(0); stopafter = Threads.Atomic{Int}(typemax(Int))
+    doblock(ib) = begin
+        FAKE_OOM[] > 0 && haskey(BLOCK_PEAK, (B, restricted, c.order)) && Threads.atomic_sub!(FAKE_OOM_N, 1) > 0 && error("Out of GPU memory (injected test failure)")
+        k, idx = gl[ib]; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
             if c.dev !== nothing
             f1d = wt(restricted ? "block: dev_restricted (inclusive)" : "block: dev_fields_region psi1 (inclusive)") do; (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi]); end
             f = wt("block: dev_down psi1 (D2H)") do; [dev_down(a) for a in f1d]; end
@@ -210,9 +217,43 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
                     sg_ += (sum(out1[1, q] for q in nb_) - 6 * out1[1, e])^2; ng_ += 1; end
                 println("[BL gather] level ", l, " block ", lo, ": Laplacian rms of f (whole block) ", sqrt(sf_ / max(nf_, 1)), " ; of the gathered values (", ng_, " cells with full neighbours) ", ng_ > 0 ? sqrt(sg_ / ng_) : NaN, " ; f(z,y,x) rms ", sqrt(sum(abs2, f[1]) / length(f[1]))); flush(stdout)
             end
-            nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
+        nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
+    end
+    isoom(e) = occursin("Out of GPU memory", sprint(showerror, e)) || occursin("OutOfGPUMemory", string(typeof(e)))
+    function worker()
+        while remaining[] > 0
+            taken[] >= stopafter[] && return
+            if active[] >= allowed[]; sleep(0.02); continue; end
+            ib = isready(queue) ? (try; take!(queue); catch; 0; end) : 0
+            ib == 0 && (sleep(0.02); continue)
+            Threads.atomic_add!(taken, 1); Threads.atomic_add!(active, 1)
+            try
+                doblock(ib); Threads.atomic_sub!(remaining, 1)
+            catch e
+                if c.dev !== nothing && isoom(e) && (allowed[] > 1 || active[] > 1)
+                    put!(queue, ib); Threads.atomic_sub!(taken, 1); Threads.atomic_sub!(allowed, 1); allowed[] < 1 && (allowed[] = 1); Threads.atomic_add!(oomn, 1)
+                    println("[BL oom] level ", l, ": device memory exhausted, block ", ib, " goes back to the queue, concurrency now ", allowed[]); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(0.5)
+                else; rethrow(); end
+            finally; Threads.atomic_sub!(active, 1); end
         end
     end
+    pkey = (B, restricted, c.order); ntasks = min(nt, length(gl))
+    if c.dev !== nothing && BL_USED_HOOK[] !== nothing && !haskey(BLOCK_PEAK, pkey) && length(gl) > 0
+        allowed[] = 1; stop = Threads.Atomic{Bool}(false); base0 = BL_USED_HOOK[]() - dev_cache_bytes(c.dev); pk = Threads.Atomic{Float64}(0.0)
+        smp = Threads.@spawn while !stop[]; v = Float64(BL_USED_HOOK[]() - dev_cache_bytes(c.dev) - base0); v > pk[] && (pk[] = v); sleep(0.004); end
+        t_p = time(); stopafter[] = 1; wp = Threads.@spawn worker(); wait(wp); stop[] = true; wait(smp); stopafter[] = typemax(Int)
+        BLOCK_PEAK[pkey] = max(pk[], 0.25 * 2.0^30)
+        println("[BL probe] level ", l, restricted ? " (restricted)" : "", " B=", B, ": one block alone took ", round(time() - t_p; digits=1), " s, device peak of the task (pool minus tile and base caches) ", round(pk[] / 2.0^30; digits=2), " GiB (estimate was ", round(blk / 2.0^30; digits=2), " GiB)"); flush(stdout)
+    end
+    if haskey(BLOCK_PEAK, pkey) && BL_FREEMEM_HOOK[] !== nothing
+        blk = 1.25 * BLOCK_PEAK[pkey] + 0.25 * 2.0^30
+        nt = max(1, min(parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads())))), Int(floor((BL_FREEMEM_HOOK[]() - 3 * 2.0^30) / blk)))); ntasks = min(nt, length(gl))
+        c.dev === nothing || (CELL_RESERVE[] = nt * blk + 3 * 2.0^30)
+        BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather level $l: measured task peak " * string(round(BLOCK_PEAK[pkey] / 2.0^30; digits=2)) * " GiB -> block tasks = $nt")
+    end
+    allowed[] = max(1, ntasks)
+    @sync for _ in 1:max(1, ntasks); Threads.@spawn worker(); end
+    oomn[] > 0 && (println("[BL oom] level ", l, ": ", oomn[], " blocks were retried after out-of-memory"); flush(stdout))
     if c.dev !== nothing && PROFLOG[] && BL_PROF[] !== nothing
         p = BL_PROF[]; BL_PROF[] = nothing; wall = time() - tg_start
         println("[BL prof] level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " tasks, gather wall ", round(wall; digits=1), " s (", round(wall / length(gl); digits=2), " s/block); memory guard before the tasks (trim + free-memory query) ", round(t_guard; digits=2), " s; stage times are SUMS over the block tasks (device-synced; nested entries inclusive):")
