@@ -479,7 +479,7 @@ function mkprov_bl(lays, dn_noise)
     BL.DEV_SYNC[] = be -> (s = CUDA.stream(); while !CUDA.isdone(s); GC.safepoint(); end)       # spin on the task's own stream: scheduler-wake synchronize costs 25-100 ms per call at -t 32 (micro_sync2.jl)
     BL.NOISE_PIN[] = R -> CUDA.pin(R)
     BL.NOISE_COPY3D[] = (B, R, ix, nb) -> CUDA.unsafe_copy3d!(pointer(B), CUDA.DeviceMemory, pointer(R), CUDA.HostMemory, nb, nb, nb; srcPos=(ix[3], ix[2], ix[1]), srcPitch=size(R, 1) * 4, srcHeight=size(R, 2), dstPitch=nb * 4, dstHeight=nb, async=true)
-        const CF = CUDA.CUFFT
+        CF = CUDA.CUFFT
     BL.PLAN_RFFT[] = X -> (T = eltype(X); h = CF.cufftGetPlan(complex(T), T, size(X), (1, 2, 3)); yd = (size(X, 1) ÷ 2 + 1, size(X, 2), size(X, 3)); CF.CuFFTPlan{complex(T),T,CF.CUFFT_FORWARD,false,3,3,Nothing}(h, size(X), yd, (1, 2, 3), nothing))
     BL.PLAN_BRFFT[] = (X, d) -> (T = eltype(X); yd = (d, size(X, 2), size(X, 3)); h = CF.cufftGetPlan(real(T), T, yd, (1, 2, 3)); CF.CuFFTPlan{real(T),T,CF.CUFFT_INVERSE,false,3,3,Nothing}(h, size(X), yd, (1, 2, 3), nothing))      # no output/input buffers (those are for ldiv!)
     BL.PLAN_EXEC[] = (p, X) -> (p isa CF.CuFFTPlan && p.buffer === nothing && typeof(p).parameters[1] <: Real ? (Y = CuArray{typeof(p).parameters[1]}(undef, p.output_size...); CF.unsafe_execute_trailing!(p, X, Y); Y) : p * X)
