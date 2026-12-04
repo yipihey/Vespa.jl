@@ -215,7 +215,7 @@ end
 kernh(c, l) = lock(() -> get!(() -> kern1(c, l), KERN_CACHE, (objectid(c), l)), DEVLOCK)
 const KERN_CACHE = Dict{Any,Vector{Float64}}()
 function dev_lowpass(c::BLCtx, d::BLDev, ps, l, lo, n)
-    ker = kernh(c, l); plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3)
+    ker = kernh(c, l); plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3)
     [(Cc = dev_conv3(d, a, ker); gm("lowpass: after conv3"); r = dev_interp(c, d, Cc, ntuple(a -> plo[a] + c.S, 3), lo, n); dfree(Cc); r) for a in ps]
 end
 const BASE_DEV = Ref(get(ENV, "BL_BASE_DEV", "1") == "1")      # base-level fields uploaded once per provider call (device Float32) instead of per block
@@ -330,6 +330,8 @@ end
 # --- host noise store (BL_NOISE_STORE=1, default): the white noise of every level over the bounding box of ALL the noise blocks of a gather is generated ONCE on the CPU (bit-exact FP64 PANPHASIA cells, Float32 Legendre/FFT pipeline,
 # same numerics as the device path) and kept as one host Float32 array per level; a block takes its nb^3 sub-cube with one host-to-device copy.  No per-tile evaluation, tile cache or lock on the GPU path.  Blocks (or levels) not
 # covered by a store fall back to the device path.  The stores outlive the gather (both chains and the restricted level share them) and are freed by dev_release!/noise_store_free!.
+const PLAN_SMAX = Ref(0)                       # plan_all!: plan with the largest halo S of any chain of the run (the filtered chain uses S=64, the unfiltered 48), so one store serves both
+Seff(c) = max(c.S, PLAN_SMAX[])
 const NOISE_STORE = Ref(get(ENV, "BL_NOISE_STORE", "1") == "1")
 struct NStore; lo::NTuple{3,Int}; n::Int; R::Array{Float32,3}; end            # lo: lattice corner (x,y,z) of R[1,1,1]; R in Julia order (z, y, x)
 const NOISE_COPY3D = Ref{Any}(nothing); const NOISE_PIN = Ref{Any}(nothing)      # set by the driver (CUDA): (B, R, ix, nb) -> async 3D copy of R[ix .. ix+nb-1] into B; R -> pinned
@@ -340,16 +342,16 @@ noise_geom(c, l, lo, n) = (nb = nicefft(maximum(n) + 2c.hH); (nb, ntuple(a -> lo
 function _nreq!(acc, c, l, lo, hi)                                              # dev_fields_region
     l <= c.l_base && return
     n = hi .- lo .+ 1; nb, cen = noise_geom(c, l, lo, n); _nacc!(acc, l, cen, cen .+ (nb - 1))
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
 end
 function _nreq2!(acc, c, l, lo, hi)                                             # dev_psi2
     l <= c.l_base && return
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq2!(acc, c, l - 1, plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi); _nreq2!(acc, c, l - 1, plo, phi)
     _nreq!(acc, c, l, lo .- c.H2, hi .+ c.H2)
 end
 function _nreqr!(acc, c, l, lo, hi)                                             # dev_restricted
     g = c.gr; S = c.Sr; elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi); _nreq!(acc, c, l + 1, flo, fhi)
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
 end
 _nacc!(acc, l, mn, mx) = (o = get(acc, l, nothing); acc[l] = o === nothing ? (mn, mx) : (min.(o[1], mn), max.(o[2], mx)); nothing)
 function noise_plan(c::BLCtx, l, regions, restricted)                          # regions: (lo, hi) of every block of the gather
@@ -414,7 +416,7 @@ end
 function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     n = hi .- lo .+ 1
     l == c.l_base && return dev_base(c, d, l, lo, hi, kinds)
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi)
     pf = dev_fields_region(c, d, l - 1, plo, phi, kinds)
     nb, cen = noise_geom(c, l, lo, n); gl = P.level_geom(c.pm, l); bs = base_idx(c, l)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
@@ -460,7 +462,7 @@ end
 function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     n = hi .- lo .+ 1; be = d.w.backend; T = d.w.T
     l == c.l_base && return [dev_up(d, a) for a in base_slice(c, l, lo, hi, :psi2)]
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi)
     lp = wt("psi2: parent psi2 recursion + lowpass (inclusive)") do; pp = dev_psi2(c, d, l - 1, plo, phi); r = dev_lowpass(c, d, pp, l, lo, n); foreach(KAm.unsafe_free!, pp); r; end
     elo = lo .- c.H2; ehi = hi .+ c.H2; E = n[1] + 2c.H2
     T6 = wt("psi2: T chain dev_fields_region(:T) (inclusive)") do; dev_fields_region(c, d, l, elo, ehi, [:T])[:T]; end
@@ -521,7 +523,7 @@ function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of 
     Xs = _tm(() -> dev_rfft(d, Dh), "fft (rfft incl. plan)", be); KAm.unsafe_free!(Dh); O = ntuple(_ -> KAm.zeros(be, Complex{T}, m0 ÷ 2 + 1, m0, m0), 3)
     _tm(() -> _dl(be, size(Xs), _opd_k!, O, Xs, m0, dxl(c, l), d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing, 1.0), "kernel restricted (op)", be); KAm.unsafe_free!(Xs)
     hp = _tm(() -> [(r = dev_irfft(d, o, m0); KAm.unsafe_free!(o); r) for o in O], "fft (brfft incl. plan)", be); o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
-    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi)
     pp = dev_fields_region(c, d, l - 1, plo, phi, [:psi])[:psi]; lp = dev_lowpass(c, d, pp, l, lo, n); foreach(KAm.unsafe_free!, pp)
     [(lp[dd] .+= view(hp[dd], o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]); KAm.unsafe_free!(hp[dd]); lp[dd]) for dd in 1:3]
 end

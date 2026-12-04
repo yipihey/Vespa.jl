@@ -188,7 +188,7 @@ end
 const PLAN_GEO = Ref{Any}(nothing); const PLANNED = Set{Any}()           # driver hook: the tier geometry (level, n, sel per level) of the whole provider run, to plan every level's noise store up front
 function plan_all!(c::BLCtx)
     geo = PLAN_GEO[]; (geo === nothing || c.dev === nothing || !(NOISE_STORE[] && NOISE32[] && c.dev.w.T == Float32)) && return
-    pk = nskey(c, 0)[1:3]; pk in PLANNED && return; push!(PLANNED, pk); acc = Dict{Int,Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+    pk = nskey(c, 0)[1:3]; pk in PLANNED && return; push!(PLANNED, pk); PLAN_SMAX[] = parse(Int, get(ENV, "BL_PLAN_SMAX", "64")); acc = Dict{Int,Tuple{NTuple{3,Int},NTuple{3,Int}}}()
     for g in geo
         l = g.level; l <= c.l_base && continue; restr = l == c.mt.levelmax - 1; B = restr ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B)))
         org = c.mt.lev[l].p_abs; n = g.n; sel = g.sel; ne = length(sel); nth = Threads.nthreads(); parts = Vector{Any}(undef, nth)
@@ -204,7 +204,7 @@ function plan_all!(c::BLCtx)
         regs = [block_region(k, B, v[1], v[2], (org, n)) for (k, v) in agg]
         for (lv, (mn, mx)) in noise_plan(c, l, regs, restr); _nacc!(acc, lv, mn, mx); end
     end
-    noise_store_ensure!(c, acc)
+    PLAN_SMAX[] = 0; noise_store_ensure!(c, acc)
 end
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = restricted ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B))); ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
