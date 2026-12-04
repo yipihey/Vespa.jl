@@ -174,6 +174,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
     t_g0 = time()
+    c.dev !== nothing && NOISE_STORE[] && NOISE32[] && c.dev.w.T == Float32 && noise_store_ensure!(c, noise_plan(c, l, first.(gl), B, restricted))      # white noise of all needed levels over the blocks' bounding boxes, once, on the CPU
     c.dev === nothing || dev_trim!(c.dev, (restricted ? 24.0 : 14.0) * 2.0^30)            # make room for the block tasks (the tile cache fills whatever is free)
     blk = blk_bytes(B, restricted, c.order)                                        # device bytes budgeted per concurrent block (measured peaks are lower; 512^3 noise for restricted)
     if BL_FREEMEM_HOOK[] !== nothing

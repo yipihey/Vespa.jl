@@ -298,14 +298,89 @@ function dev_cells_provider(c::BLCtx, d::BLDev, l, cen, nb)       # (F, x0, s): 
         end
     end
 end
+# --- host noise store (BL_NOISE_STORE=1, default): the white noise of every level over the bounding box of ALL the noise blocks of a gather is generated ONCE on the CPU (bit-exact FP64 PANPHASIA cells, Float32 Legendre/FFT pipeline,
+# same numerics as the device path) and kept as one host Float32 array per level; a block takes its nb^3 sub-cube with one host-to-device copy.  No per-tile evaluation, tile cache or lock on the GPU path.  Blocks (or levels) not
+# covered by a store fall back to the device path.  The stores outlive the gather (both chains and the restricted level share them) and are freed by dev_release!/noise_store_free!.
+const NOISE_STORE = Ref(get(ENV, "BL_NOISE_STORE", "1") == "1")
+struct NStore; lo::NTuple{3,Int}; n::Int; R::Array{Float32,3}; end            # lo: lattice corner (x,y,z) of R[1,1,1]; R in Julia order (z, y, x)
+const NSTORES = Dict{Any,NStore}(); const NSTORE_GIB = parse(Float64, get(ENV, "BL_NOISE_STORE_GIB", "600"))
+nskey(c, l) = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l)      # content key: both chains / tiers of one hierarchy share the stores
+noise_geom(c, l, lo, n) = (nb = nicefft(maximum(n) + 2c.hH); (nb, ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)))
+# the noise boxes (level -> (min corner, max corner), inclusive) requested by one block: the exact recursion geometry of dev_fields_region / dev_psi2 / dev_restricted
+function _nreq!(acc, c, l, lo, hi)                                              # dev_fields_region
+    l <= c.l_base && return
+    n = hi .- lo .+ 1; nb, cen = noise_geom(c, l, lo, n); _nacc!(acc, l, cen, cen .+ (nb - 1))
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
+end
+function _nreq2!(acc, c, l, lo, hi)                                             # dev_psi2
+    l <= c.l_base && return
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq2!(acc, c, l - 1, plo, phi)
+    _nreq!(acc, c, l, lo .- c.H2, hi .+ c.H2)
+end
+function _nreqr!(acc, c, l, lo, hi)                                             # dev_restricted
+    g = c.gr; S = c.Sr; elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi); _nreq!(acc, c, l + 1, flo, fhi)
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
+end
+_nacc!(acc, l, mn, mx) = (o = get(acc, l, nothing); acc[l] = o === nothing ? (mn, mx) : (min.(o[1], mn), max.(o[2], mx)); nothing)
+function noise_plan(c::BLCtx, l, blocks, B, restricted)                        # blocks: lattice block keys (kx, ky, kz)
+    acc = Dict{Int,Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+    for k in blocks; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
+        restricted ? _nreqr!(acc, c, l, lo, hi) : _nreq!(acc, c, l, lo, hi); c.order >= 2 && _nreq2!(acc, c, l, lo, hi)
+    end
+    acc
+end
+# The GPU stage runs bound to NUMA node 6 (8 cores); the noise generation may use other cores: BL_NOISE_CPUS="0-47,64-111" widens the affinity of every Julia thread for the duration of the build (and restores it afterwards).
+function _affinity_all!(spec::AbstractString)
+    mask = zeros(UInt8, 128)
+    for part in split(spec, ','); r = split(part, '-'); a = parse(Int, r[1]); z = length(r) > 1 ? parse(Int, r[2]) : a; for cpu in a:z; mask[cpu ÷ 8 + 1] |= UInt8(1) << (cpu % 8); end; end
+    old = Vector{Vector{UInt8}}(undef, Threads.nthreads())
+    Threads.@threads :static for t in 1:Threads.nthreads()
+        o = zeros(UInt8, 128); ccall(:sched_getaffinity, Cint, (Cint, Csize_t, Ptr{UInt8}), 0, 128, o); old[t] = o
+        ccall(:sched_setaffinity, Cint, (Cint, Csize_t, Ptr{UInt8}), 0, 128, mask)
+    end
+    old
+end
+function _affinity_restore!(old)
+    Threads.@threads :static for t in 1:Threads.nthreads(); ccall(:sched_setaffinity, Cint, (Cint, Csize_t, Ptr{UInt8}), 0, 128, old[t]); end
+end
+function noise_store_ensure!(c::BLCtx, acc)
+    for (lv, (mn, mx)) in sort!(collect(acc); by=first)
+        key = nskey(c, lv); old = get(NSTORES, key, nothing)
+        if old !== nothing && all(old.lo .<= mn) && all(mx .<= old.lo .+ (old.n - 1)); continue; end
+        old === nothing || (mn = min.(mn, old.lo); mx = max.(mx, old.lo .+ (old.n - 1)))
+        nh = nicefft(maximum(mx .- mn .+ 1)); gl = P.level_geom(c.pm, lv); bs = base_idx(c, lv)
+        gb = P.LevelGeom(gl.level, gl.level_p, (nh, nh, nh), ntuple(a -> gl.rel[a] + (mn[a] - bs[a]), 3), gl.abs0, gl.per)
+        cpus = get(ENV, "BL_NOISE_CPUS", ""); oldaff = isempty(cpus) ? nothing : _affinity_all!(cpus)
+        t0 = time(); R = P.level_noise(c.e, gb; Ts=Float32, Tw=Float32); dt = time() - t0; oldaff === nothing || _affinity_restore!(oldaff)
+        R isa Array{Float32,3} || (R = Array{Float32,3}(R))
+        lock(DEVLOCK) do; NSTORES[key] = NStore(mn, nh, R); while sum(sizeof(v.R) for v in values(NSTORES)) > NSTORE_GIB * 2.0^30 && length(NSTORES) > 1; delete!(NSTORES, first(k for k in keys(NSTORES) if k != key)); end; end
+        println("[BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", Threads.nthreads(), " threads)"); flush(stdout)
+    end
+    nothing
+end
+noise_store_free!(c::BLCtx) = lock(DEVLOCK) do; for k in collect(keys(NSTORES)); k[1:3] == nskey(c, 0)[1:3] && delete!(NSTORES, k); end; nothing; end
+function noise_block(c::BLCtx, d::BLDev, l, cen, nb)                            # the (nb, nb, nb) Float32 noise sub-cube on the device, or nothing (not covered)
+    (NOISE_STORE[] && NOISE32[] && d.w.T == Float32) || return nothing
+    st = get(NSTORES, nskey(c, l), nothing); st === nothing && return nothing
+    ix = cen .- st.lo .+ 1; (all(ix .>= 1) && all(ix .+ (nb - 1) .<= st.n)) || return nothing
+    be = d.w.backend; B = KAm.allocate(be, Float32, nb, nb, nb)
+    _tm("noise store -> device", be) do
+        stg = Array{Float32,3}(undef, nb, nb, 16)                              # x-slabs of 16 planes through a host staging buffer
+        for x0 in 0:16:nb-1; s = min(16, nb - x0); stg_ = view(stg, :, :, 1:s)
+            copyto!(stg_, view(st.R, ix[3]:ix[3]+nb-1, ix[2]:ix[2]+nb-1, ix[1]+x0:ix[1]+x0+s-1)); copyto!(view(B, :, :, x0+1:x0+s), stg_)
+        end
+    end
+    B
+end
 function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     n = hi .- lo .+ 1
     l == c.l_base && return dev_base(c, d, l, lo, hi, kinds)
     plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
     pf = dev_fields_region(c, d, l - 1, plo, phi, kinds)
-    nb = nicefft(maximum(n) + 2c.hH); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
+    nb, cen = noise_geom(c, l, lo, n); gl = P.level_geom(c.pm, l); bs = base_idx(c, l)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
-    Rb = _tm(() -> (NOISE32[] && d.w.T == Float32 ? P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true, cells=(CELL_CACHE[] ? dev_cells_provider(c, d, l, cen, nb) : nothing)) : P.level_noise(d.eng, gb)), "PANPHASIA noise (cells+FFT)", d.w.backend)
+    Rb = noise_block(c, d, l, cen, nb)
+    Rb !== nothing || (Rb = _tm(() -> (NOISE32[] && d.w.T == Float32 ? P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true, cells=(CELL_CACHE[] ? dev_cells_provider(c, d, l, cen, nb) : nothing)) : P.level_noise(d.eng, gb)), "PANPHASIA noise (cells+FFT)", d.w.backend))
     Rb = Rb isa Array && !(d.w.backend isa KernelAbstractions.CPU) ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : _tm(() -> d.w.T.(Rb), "h2d copy", d.w.backend))
     hb = dev_hp(c, d, Rb, l, kinds); o = ntuple(a -> lo[a] - cen[a], 3)
     if HPLOG[] && HPLOG_N[] < 40                                  # diagnostics (BL_HPLOG=1): rms of the noise block and of the HP contribution of this block, per level
