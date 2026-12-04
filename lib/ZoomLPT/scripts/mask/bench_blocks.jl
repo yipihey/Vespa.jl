@@ -6,6 +6,8 @@ const BL = BlockLocal; const DD = ZoomLPT.DeepDisp; Random.seed!(5); FFTW.set_nu
 dn, ddir, lt, ext = ARGS[1], ARGS[2], parse(Int, ARGS[3]), parse(Int, ARGS[4]); restr = length(ARGS) >= 5 && ARGS[5] == "1"; reps = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 2
 DS = 157.7502; BL.HPSCALE[] = DS; be = CUDABackend()
 BL.DEV_SYNC[] = be -> (s = CUDA.stream(); while !CUDA.isdone(s); GC.safepoint(); end)
+BL.NOISE_PIN[] = R -> CUDA.pin(R)
+BL.NOISE_COPY3D[] = (B, R, ix, nb) -> CUDA.unsafe_copy3d!(pointer(B), CUDA.DeviceMemory, pointer(R), CUDA.HostMemory, nb, nb, nb; srcPos=(ix[3], ix[2], ix[1]), srcPitch=size(R, 1) * 4, srcHeight=size(R, 2), dstPitch=nb * 4, dstHeight=nb, async=true)
 BL.BL_RECLAIM[] = () -> (GC.gc(); CUDA.reclaim())
 BL.BL_FREEMEM[] = () -> (hard = CUDA.memory_limits()[2]; fr = Int(CUDA.available_memory()) + Int(CUDA.cached_memory()); hard == 0 ? fr : min(fr, Int(hard) - Int(CUDA.used_memory())))
 BL.BL_FREEMEM_HOOK[] = BL.BL_FREEMEM[]; BL.BL_USED_HOOK[] = () -> Int(CUDA.used_memory())

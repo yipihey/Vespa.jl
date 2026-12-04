@@ -307,6 +307,7 @@ end
 # covered by a store fall back to the device path.  The stores outlive the gather (both chains and the restricted level share them) and are freed by dev_release!/noise_store_free!.
 const NOISE_STORE = Ref(get(ENV, "BL_NOISE_STORE", "1") == "1")
 struct NStore; lo::NTuple{3,Int}; n::Int; R::Array{Float32,3}; end            # lo: lattice corner (x,y,z) of R[1,1,1]; R in Julia order (z, y, x)
+const NOISE_COPY3D = Ref{Any}(nothing); const NOISE_PIN = Ref{Any}(nothing)      # set by the driver (CUDA): (B, R, ix, nb) -> async 3D copy of R[ix .. ix+nb-1] into B; R -> pinned
 const NSTORES = Dict{Any,NStore}(); const NSTORE_GIB = parse(Float64, get(ENV, "BL_NOISE_STORE_GIB", "600"))
 nskey(c, l) = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l)      # content key: both chains / tiers of one hierarchy share the stores
 noise_geom(c, l, lo, n) = (nb = nicefft(maximum(n) + 2c.hH); (nb, ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)))
@@ -358,6 +359,7 @@ function noise_store_ensure!(c::BLCtx, acc)
         fth = FFTW.get_num_threads(); FFTW.set_num_threads(min(Threads.nthreads(), parse(Int, get(ENV, "BL_NOISE_FFTW", "32"))))          # the CPU FFT passes of the noise pipeline (cuFFT is unaffected)
         t0 = time(); R = P.level_noise(c.e, gb; Ts=Float32, Tw=Float32); dt = time() - t0; FFTW.set_num_threads(fth); oldaff === nothing || _affinity_restore!(oldaff)
         R isa Array{Float32,3} || (R = Array{Float32,3}(R))
+        NOISE_PIN[] === nothing || NOISE_PIN[](R)
         lock(DEVLOCK) do; NSTORES[key] = NStore(mn, nh, R); while sum(sizeof(v.R) for v in values(NSTORES)) > NSTORE_GIB * 2.0^30 && length(NSTORES) > 1; delete!(NSTORES, first(k for k in keys(NSTORES) if k != key)); end; end
         println("[BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", Threads.nthreads(), " threads)"); flush(stdout)
     end
@@ -369,6 +371,10 @@ function noise_block(c::BLCtx, d::BLDev, l, cen, nb)                            
     st = get(NSTORES, nskey(c, l), nothing); st === nothing && return nothing
     ix = cen .- st.lo .+ 1; (all(ix .>= 1) && all(ix .+ (nb - 1) .<= st.n)) || return nothing
     be = d.w.backend; B = KAm.allocate(be, Float32, nb, nb, nb)
+    if NOISE_COPY3D[] !== nothing                                               # driver hook: one pinned 3D copy straight from the registered store (about 25 GB/s) instead of host staging
+        _tm("noise store -> device", be) do; NOISE_COPY3D[](B, st.R, ix, nb); dsync(be); end
+        return B
+    end
     _tm("noise store -> device", be) do
         stg = Array{Float32,3}(undef, nb, nb, 16); Bs = KAm.allocate(be, Float32, nb, nb, 16)             # x-slabs of 16 planes: host staging (contiguous) -> device slab -> device sub-range
         for x0 in 0:16:nb-1; s = min(16, nb - x0)

@@ -477,6 +477,8 @@ const BL_PANENG = Ref{Any}(nothing)
 function mkprov_bl(lays, dn_noise)
     BL_PANENG[] === nothing && (BL_PANENG[] = Panphasia.Engine(CUDABackend()))
     BL.DEV_SYNC[] = be -> (s = CUDA.stream(); while !CUDA.isdone(s); GC.safepoint(); end)       # spin on the task's own stream: scheduler-wake synchronize costs 25-100 ms per call at -t 32 (micro_sync2.jl)
+    BL.NOISE_PIN[] = R -> CUDA.pin(R)
+    BL.NOISE_COPY3D[] = (B, R, ix, nb) -> CUDA.unsafe_copy3d!(pointer(B), CUDA.DeviceMemory, pointer(R), CUDA.HostMemory, nb, nb, nb; srcPos=(ix[3], ix[2], ix[1]), srcPitch=size(R, 1) * 4, srcHeight=size(R, 2), dstPitch=nb * 4, dstHeight=nb, async=true)
     BL.BL_RECLAIM[] = () -> (GC.gc(); CUDA.reclaim())
     BL.BL_FREEMEM[] = () -> (hard = CUDA.memory_limits()[2]; fr = Int(CUDA.available_memory()) + Int(CUDA.cached_memory());      # cheap (no GC): driver-free + pool-cached bytes, bounded by the HARD memory limit of the pool
                              hard == 0 ? fr : min(fr, Int(hard) - Int(CUDA.used_memory())))
