@@ -8,7 +8,22 @@ _kv(::Val{K}) where {K} = K
 # Concurrency: block tasks (BL_BLOCKTHREADS) share the BLDev caches.  Every cache access goes through DEVLOCK (reentrant); cuFFT plans are kept per task (a plan's stream/workspace is not safe to run concurrently);
 # evicted arrays are dropped to the GC (never freed explicitly while another task may still be reading them); explicit frees happen only in dev_release! (no block task running).
 const DEVLOCK = ReentrantLock()
-cached(f, d, key) = tlock(() -> get!(f, d.ker, key), DEVLOCK, "DEVLOCK (plans, kernels)")
+# cuFFT plans allocate a private work area each (0.06-1 GiB per plan at these sizes, outside the CUDA.jl pool: about 10-30 GiB over the plans of a run).  Executions are serialised by FFTLOCK + a sync, so one shared work area
+# suffices: the driver hook PLAN_HOOK[] points every new plan at it (cufftSetWorkArea frees the plan's own).
+# CUDA.jl plans carry a buffer the size of their output/input (for ldiv!, unused here) on top of the cuFFT work area: at 648^3 that is 1 GiB + 1 GiB + 1 GiB per plan, 10-20 GiB over the plans of a run.  The driver installs
+# buffer-free constructors (PLAN_RFFT / PLAN_BRFFT); the default is the stock plan_rfft / plan_brfft.
+const GC_STAGES = Ref(get(ENV, "BL_GC_STAGES", "0") == "1")      # diagnostic: young-generation GC at stage boundaries (finds device arrays that are garbage but not freed explicitly)
+gcs() = (GC_STAGES[] && GC.gc(false); nothing)
+gm(label) = (_gc_each(label); nothing)       # diagnostic marker (BL_GC_EACH=1): garbage released here was created since the previous marker/stage
+const PLAN_RFFT = Ref{Any}(nothing); const PLAN_BRFFT = Ref{Any}(nothing)
+const PLAN_EXEC = Ref{Any}(nothing); const PLAN_EXECM = Ref{Any}(nothing)      # buffer-free plans: inverse real-output executions overwrite their input (no protective copy)
+_pmul(p, X) = PLAN_EXEC[] === nothing ? p * X : PLAN_EXEC[](p, X)
+_pmul!(Y, p, X) = PLAN_EXECM[] === nothing ? mul!(Y, p, X) : PLAN_EXECM[](Y, p, X)
+prfft(x) = PLAN_RFFT[] === nothing ? plan_rfft(x) : PLAN_RFFT[](x)
+pbrfft(X, n) = PLAN_BRFFT[] === nothing ? plan_brfft(X, n) : PLAN_BRFFT[](X, n)
+const PLAN_HOOK = Ref{Any}(nothing)
+_newplan(f) = (r = f(); PLAN_HOOK[] === nothing || PLAN_HOOK[](r); r)
+cached(f, d, key) = tlock(() -> get!(() -> _newplan(f), d.ker, key), DEVLOCK, "DEVLOCK (plans, kernels)")
 tkey() = objectid(current_task())
 # cuFFT plans: ONE shared plan per (size, type) -- a plan's workspace is device memory, so per-task plans multiply it by the number of block tasks (CUFFT_INTERNAL_ERROR = out of device memory in cufftMakePlan).
 # Executions are serialised by FFTLOCK and stream-synchronised before the lock is released (plan stream/workspace are not safe to run concurrently); FFTs are ~10 % of the block time.
@@ -21,24 +36,32 @@ const DEV_SYNC = Ref{Any}(nothing)
 dsync(be) = (f = DEV_SYNC[]; f === nothing ? KernelAbstractions.synchronize(be) : f(be))
 function fftx(d, key, mk, X)
     tlock(FFTLOCK, "FFTLOCK") do
-        p = lock(DEVLOCK) do; get!(() -> (BL_MEMLOG[]("plan " * string(key[1:2])); mk()), d.ker, key); end
-        r = p * X; dsync(d.w.backend); r
+        p = lock(DEVLOCK) do; get!(() -> (BL_MEMLOG[]("plan " * string(key[1:2])); _newplan(mk)), d.ker, key); end
+        r = _pmul(p, X); dsync(d.w.backend); r
     end
 end
-dev_rfft(d, A) = fftx(d, (:prfft, size(A, 1), d.w.T, typeof(A)), () -> plan_rfft(A), A)
+dev_rfft(d, A) = fftx(d, (:prfft, size(A, 1), d.w.T, typeof(A)), () -> prfft(A), A)
 function dev_irfft(d, X, n)                                    # inverse of dev_rfft on a cubic box (c2r plans destroy their input)
-    Y = fftx(d, (:pbrfft1, n, d.w.T, typeof(X)), () -> plan_brfft(X, n), X); Y .*= d.w.T(1 / Float64(n)^3); Y
+    Y = fftx(d, (:pbrfft1, n, d.w.T, typeof(X)), () -> pbrfft(X, n), X); Y .*= d.w.T(1 / Float64(n)^3); Y
 end
 const BL_PROF = Ref{Union{Nothing,Dict{String,Float64}}}(nothing)
 const PROFLOCK = ReentrantLock()
 prof_add!(name, dt) = (p = BL_PROF[]; p === nothing || lock(PROFLOCK) do; p[name] = get(p, name, 0.0) + dt; p["#" * name] = get(p, "#" * name, 0.0) + 1; end; nothing)
+const CURSTAGE = Ref("")            # innermost stage label (probe diagnostics: which stage the device-memory peak is in; meaningful for the single probe task)
+const GC_EACH = Ref(get(ENV, "BL_GC_EACH", "0") == "1"); const GARB = Dict{String,Float64}()      # diagnostic (single task): garbage (unreachable, not freed explicitly) released by a young GC after each stage
+function _gc_each(name)
+    GC_EACH[] || return; u1 = BL_USED_HOOK[]() ; GC.gc(false); u2 = BL_USED_HOOK[](); GARB[name] = get(GARB, name, 0.0) + max(0.0, Float64(u1 - u2))
+end
 function _tm(f, name, be)           # device-synced stage time (sum over the block tasks; nested names are inclusive)
-    BL_PROF[] === nothing && return f()
-    dsync(be); t0 = time(); r = f(); dsync(be); prof_add!(name, time() - t0); r
+    prev = CURSTAGE[]; CURSTAGE[] = name
+    GC_EACH[] && return (r = (BL_PROF[] === nothing ? f() : (dsync(be); t0 = time(); r_ = f(); dsync(be); prof_add!(name, time() - t0); r_)); CURSTAGE[] = prev; _gc_each(name); r)
+    BL_PROF[] === nothing && (r = f(); CURSTAGE[] = prev; return r)
+    dsync(be); t0 = time(); r = f(); dsync(be); prof_add!(name, time() - t0); CURSTAGE[] = prev; r
 end
 function wt(f, name)                # un-synced wall time of a region, summed over the block tasks (inclusive)
-    BL_PROF[] === nothing && return f()
-    t0 = time(); r = f(); prof_add!(name, time() - t0); r
+    prev = CURSTAGE[]; CURSTAGE[] = name
+    BL_PROF[] === nothing && (r = f(); CURSTAGE[] = prev; return r)
+    t0 = time(); r = f(); prof_add!(name, time() - t0); CURSTAGE[] = prev; r
 end
 function tlock(f, l, name)           # lock with the wait time recorded
     BL_PROF[] === nothing && return lock(f, l)
@@ -136,7 +159,7 @@ dev_up(d::BLDev, A) = _tm("h2d copy", d.w.backend) do; B = KAm.allocate(d.w.back
 dev_down(A) = Array(A)
 function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n) noise (z,y,x); returns Dict kind -> device arrays
     n = size(Rb, 1); be = d.w.backend; T = d.w.T; dx = dxl(c, l); km = kmaxl(c, l); fn = HPSCALE[] * (2π)^1.5 / ((n * dx)^1.5 * n^1.5)
-    X = _tm(() -> FFTCACHE[] ? fftx(d, (:prfft, n, T, typeof(Rb)), () -> plan_rfft(Rb), Rb) : rfft(Rb), "fft (rfft incl. plan)", be); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
+    X = _tm(() -> FFTCACHE[] ? fftx(d, (:prfft, n, T, typeof(Rb)), () -> prfft(Rb), Rb) : rfft(Rb), "fft (rfft incl. plan)", be); res = Dict{Symbol,Any}(); nz = n ÷ 2 + 1
     for k in kinds
         no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
         Os = ntuple(q -> KAm.zeros(be, Complex{T}, nz, n, n), no)          # separate half-spectra: each is freed right after its brfft (peak no+1 units, not 2no)
@@ -144,7 +167,7 @@ function dev_hp(c::BLCtx, d::BLDev, Rb, l, kinds)      # Rb: device real (n,n,n)
         res[k] = _tm("fft (brfft incl. plan)", be) do
             out = Any[]
             for o in Os
-                push!(out, FFTCACHE[] ? fftx(d, (:pbrfft1, n, T, typeof(o)), () -> plan_brfft(o, n), o) : brfft(o, n)); KAm.unsafe_free!(o)
+                push!(out, FFTCACHE[] ? fftx(d, (:pbrfft1, n, T, typeof(o)), () -> pbrfft(o, n), o) : brfft(o, n)); KAm.unsafe_free!(o)
             end
             out
         end
@@ -156,16 +179,18 @@ const CONV_SPEC = Ref(get(ENV, "BL_CONV_SPEC", "1") == "1")      # spectral mult
 @kernel function _kmul3_k!(X, @Const(kz), @Const(ky), @Const(kx))
     i, j, k = @index(Global, NTuple); @inbounds X[i, j, k] *= kz[i] * ky[j] * kx[k]
 end
-function dev_conv3_spec(d::BLDev, A, ker_h)      # valid conv = circular correlation on the full cubic block (even kernel: = convolution), the S2 wrapped cells at the far end cropped
-    be = d.w.backend; T = d.w.T; n = size(A, 1); K = length(ker_h); S2 = K - 1
-    ks = cached(d, (:kspec, objectid(ker_h), K, n)) do
-        kp = zeros(n); kp[1:K] .= ker_h; kf = conj.(fft(kp)); (DD._dev(d.w, Complex{T}.(kf[1:n÷2+1] ./ Float64(n)^3)), DD._dev(d.w, Complex{T}.(kf)), DD._dev(d.w, Complex{T}.(kf)))
+function dev_conv3_spec(d::BLDev, A, ker_h)      # valid conv = circular correlation on the zero-padded cubic block (even kernel: = convolution), the S2 wrapped cells at the far end cropped (returned as a view of the FFT output)
+    be = d.w.backend; T = d.w.T; n = size(A, 1); K = length(ker_h); S2 = K - 1; np = nicefft(n)          # padded to a 7-smooth size: parent regions have arbitrary sizes (Bluestein / prime factors 37, 43 cost 2-5x)
+    ks = cached(d, (:kspec, objectid(ker_h), K, np)) do
+        kp = zeros(np); kp[1:K] .= ker_h; kf = conj.(fft(kp)); (DD._dev(d.w, Complex{T}.(kf[1:np÷2+1] ./ Float64(np)^3)), DD._dev(d.w, Complex{T}.(kf)), DD._dev(d.w, Complex{T}.(kf)))
     end
-    X = _tm(() -> fftx(d, (:prfft, n, T, typeof(A)), () -> plan_rfft(A), A), "fft (rfft incl. plan)", be)
+    Ap = A; if np != n; Ap = KAm.zeros(be, T, np, np, np); view(Ap, 1:n, 1:n, 1:n) .= A; end
+    X = _tm(() -> fftx(d, (:prfft, np, T, typeof(Ap)), () -> prfft(Ap), Ap), "fft (rfft incl. plan)", be); np != n && KAm.unsafe_free!(Ap)
     _tm(() -> _dl(be, size(X), _kmul3_k!, X, ks[1], ks[2], ks[3]), "kernel conv", be)
-    Y = _tm(() -> fftx(d, (:pbrfft1, n, T, typeof(X)), () -> plan_brfft(X, n), X), "fft (brfft incl. plan)", be)
-    R = copy(view(Y, 1:n-S2, 1:n-S2, 1:n-S2)); KAm.unsafe_free!(Y); KAm.unsafe_free!(X); R
+    Y = _tm(() -> fftx(d, (:pbrfft1, np, T, typeof(X)), () -> pbrfft(X, np), X), "fft (brfft incl. plan)", be); KAm.unsafe_free!(X)
+    view(Y, 1:n-S2, 1:n-S2, 1:n-S2)
 end
+dfree(a) = (a isa SubArray ? KAm.unsafe_free!(parent(a)) : KAm.unsafe_free!(a); nothing)
 function dev_conv3(d::BLDev, A, ker_h)      # separable valid convolution on the three axes
     CONV_SPEC[] && size(A, 1) == size(A, 2) == size(A, 3) && size(A, 1) > 2 * length(ker_h) && return dev_conv3_spec(d, A, ker_h)
     be = d.w.backend; S2 = length(ker_h) - 1; key = (:ker, objectid(ker_h), length(ker_h)); kd = cached(() -> DD._dev(d.w, ker_h), d, key)
@@ -191,7 +216,7 @@ kernh(c, l) = lock(() -> get!(() -> kern1(c, l), KERN_CACHE, (objectid(c), l)), 
 const KERN_CACHE = Dict{Any,Vector{Float64}}()
 function dev_lowpass(c::BLCtx, d::BLDev, ps, l, lo, n)
     ker = kernh(c, l); plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3)
-    [(Cc = dev_conv3(d, a, ker); r = dev_interp(c, d, Cc, ntuple(a -> plo[a] + c.S, 3), lo, n); KAm.unsafe_free!(Cc); r) for a in ps]
+    [(Cc = dev_conv3(d, a, ker); gm("lowpass: after conv3"); r = dev_interp(c, d, Cc, ntuple(a -> plo[a] + c.S, 3), lo, n); dfree(Cc); r) for a in ps]
 end
 const BASE_DEV = Ref(get(ENV, "BL_BASE_DEV", "1") == "1")      # base-level fields uploaded once per provider call (device Float32) instead of per block
 function dev_base(c::BLCtx, d::BLDev, l, lo, hi, kinds)
@@ -396,16 +421,17 @@ function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     Rb = noise_block(c, d, l, cen, nb)
     Rb !== nothing || (Rb = _tm(() -> (NOISE32[] && d.w.T == Float32 ? P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true, cells=(CELL_CACHE[] ? dev_cells_provider(c, d, l, cen, nb) : nothing)) : P.level_noise(d.eng, gb)), "PANPHASIA noise (cells+FFT)", d.w.backend))
     Rb = Rb isa Array && !(d.w.backend isa KernelAbstractions.CPU) ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : _tm(() -> d.w.T.(Rb), "h2d copy", d.w.backend))
-    hb = dev_hp(c, d, Rb, l, kinds); o = ntuple(a -> lo[a] - cen[a], 3)
+    gm("fr: before hp"); hb = dev_hp(c, d, Rb, l, kinds); gm("fr: after hp"); o = ntuple(a -> lo[a] - cen[a], 3)
     if HPLOG[] && HPLOG_N[] < 40                                  # diagnostics (BL_HPLOG=1): rms of the noise block and of the HP contribution of this block, per level
         lock(DEVLOCK) do; HPLOG_N[] += 1; end
         k1_ = first(kinds); hh = hb[k1_][1]; rn = sqrt(sum(abs2, Float64.(Array(Rb))) / length(Rb)); rh = sqrt(sum(abs2, Float64.(Array(hh))) / length(hh))
         println("[BL hp] level ", l, " block lo=", lo, ": noise block rms ", rn, " (n=", size(Rb, 1), "), HP comp1 rms ", rh, ", noise32=", NOISE32[], " cells=", CELL_CACHE[]); flush(stdout)
     end
-    KAm.unsafe_free!(Rb)
-    lps = Dict(k => dev_lowpass(c, d, pf[k], l, lo, n) for k in kinds); for k in kinds; foreach(KAm.unsafe_free!, pf[k]); end
+    KAm.unsafe_free!(Rb); gm("fr: after Rb free")
+    lps = Dict(k => dev_lowpass(c, d, pf[k], l, lo, n) for k in kinds); gm("fr: after lowpass"); for k in kinds; foreach(KAm.unsafe_free!, pf[k]); end; gm("fr: after pf free")
     lps0 = HPLOG[] ? Dict(k => [copy(x) for x in lps[k]] for k in kinds) : lps          # diagnostics keep the pure lowpass (the assembly adds in place)
     res = _tm("assembly (lp + hp add)", d.w.backend) do; Dict(k => [(lp .+= view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]); KAm.unsafe_free!(h); lp) for (lp, h) in zip(lps[k], hb[k])] for k in kinds); end
+    gcs()
     if HPLOG[] && HPLOG_N[] <= 40 && l >= c.l_base + 1
         k1_ = first(kinds); a1_ = Float64.(Array(res[k1_][1])); l1_ = Float64.(Array(lps0[k1_][1])); r_ = x -> sqrt(sum(abs2, x .- sum(x) / length(x)) / length(x))
         println("[BL asm] level ", l, " ", string(k1_), " comp1 block ", lo, ": rms(out) ", r_(a1_), ", rms(lowpass) ", r_(l1_), ", rms(out - lowpass) ", sqrt(sum(abs2, a1_ .- l1_) / length(a1_)), ", ; Laplacian-rms of (out-lowpass) = ", (D_ = a1_ .- l1_; sqrt(sum(abs2, D_[1:end-2, 2:end-1, 2:end-1] .+ D_[3:end, 2:end-1, 2:end-1] .+ D_[2:end-1, 1:end-2, 2:end-1] .+ D_[2:end-1, 3:end, 2:end-1] .+ D_[2:end-1, 2:end-1, 1:end-2] .+ D_[2:end-1, 2:end-1, 3:end] .- 6 .* D_[2:end-1, 2:end-1, 2:end-1]) / ((size(D_, 1) - 2) * (size(D_, 2) - 2) * (size(D_, 3) - 2)))), " (n=", n, ")"); flush(stdout)
@@ -415,20 +441,20 @@ end
 function dev_S_dealiased(d::BLDev, T6)            # DD._S_dealiased_ka with per-task cached plans and timed
     w = d.w; be = w.backend; TT = w.T; N = size(T6[1], 1); M = 3N ÷ 2; tk = tkey()
     xs = KAm.allocate(be, TT, N, N, N); Xs = KAm.allocate(be, Complex{TT}, N ÷ 2 + 1, N, N)
-    pfN = cached(() -> plan_rfft(xs), d, (:pS, :fN, N, TT)); pbN = cached(() -> plan_brfft(Xs, N), d, (:pS, :bN, N, TT))
-    U = KAm.allocate(be, TT, M, M, M); Yb = KAm.zeros(be, Complex{TT}, M ÷ 2 + 1, M, M); pbM = cached(() -> plan_brfft(Yb, M), d, (:pS, :bM, M, TT))
+    pfN = cached(() -> prfft(xs), d, (:pS, :fN, N, TT)); pbN = cached(() -> pbrfft(Xs, N), d, (:pS, :bN, N, TT))
+    U = KAm.allocate(be, TT, M, M, M); Yb = KAm.zeros(be, Complex{TT}, M ÷ 2 + 1, M, M); pbM = cached(() -> pbrfft(Yb, M), d, (:pS, :bM, M, TT))
     _tm("S dealiased (3/2 pad, 12 FFTs)", be) do; lock(FFTLOCK) do
         # one padded field at a time: SM = t^2 - q, t = u1+u2+u3, q = u1^2+u2^2+u3^2 + 2(u4^2+u5^2+u6^2)  (== DD._S6_k!, 3 M^3 instead of 7)
         SM = KAm.zeros(be, TT, M, M, M); Q = KAm.zeros(be, TT, M, M, M)
         for q in 1:6
             copyto!(xs, T6[q]); KAm.unsafe_free!(T6[q]); mul!(Xs, pfN, xs); fill!(Yb, zero(Complex{TT}))
-            DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, true, 1.0 / N^3); mul!(U, pbM, Yb)
+            DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, true, 1.0 / N^3); _pmul!(U, pbM, Yb)
             if q <= 3; SM .+= U; Q .+= U .* U; else Q .+= TT(2) .* U .* U; end
         end
         KAm.unsafe_free!(U); SM .= SM .* SM .- Q; KAm.unsafe_free!(Q)
-        pfM = cached(() -> plan_rfft(SM), d, (:pS, :fM, M, TT)); mul!(Yb, pfM, SM); KAm.unsafe_free!(SM)
+        pfM = cached(() -> prfft(SM), d, (:pS, :fM, M, TT)); mul!(Yb, pfM, SM); KAm.unsafe_free!(SM)
         DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, false, 1.0 / M^3)
-        S = KAm.allocate(be, TT, N, N, N); mul!(S, pbN, Xs); dsync(be); KAm.unsafe_free!(Yb); KAm.unsafe_free!(Xs); KAm.unsafe_free!(xs); S
+        S = KAm.allocate(be, TT, N, N, N); _pmul!(S, pbN, Xs); dsync(be); KAm.unsafe_free!(Yb); KAm.unsafe_free!(Xs); KAm.unsafe_free!(xs); S
     end; end
 end
 function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
@@ -438,7 +464,7 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     lp = wt("psi2: parent psi2 recursion + lowpass (inclusive)") do; pp = dev_psi2(c, d, l - 1, plo, phi); r = dev_lowpass(c, d, pp, l, lo, n); foreach(KAm.unsafe_free!, pp); r; end
     elo = lo .- c.H2; ehi = hi .+ c.H2; E = n[1] + 2c.H2
     T6 = wt("psi2: T chain dev_fields_region(:T) (inclusive)") do; dev_fields_region(c, d, l, elo, ehi, [:T])[:T]; end
-    Dx = dev_S_dealiased(d, T6)                                   # consumes (frees) the six T fields one at a time
+    Dx = dev_S_dealiased(d, T6); gcs()                            # consumes (frees) the six T fields one at a time
     X = _tm(() -> dev_rfft(d, Dx), "fft (rfft incl. plan)", be); KAm.unsafe_free!(Dx); _tm(() -> _dl(be, size(X), _bhp_k!, X, E, dxl(c, l), kmaxl(c, l), true), "kernel psi2 (bhp/win/opd)", be); Dh = _tm(() -> dev_irfft(d, X, E), "fft (brfft incl. plan)", be); KAm.unsafe_free!(X)
     w1 = dev_up(d, win1(E)); _tm(() -> _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1), "kernel psi2 (bhp/win/opd)", be)
     Xs = _tm(() -> dev_rfft(d, Dh), "fft (rfft incl. plan)", be); KAm.unsafe_free!(Dh); nz = E ÷ 2 + 1; O = ntuple(_ -> KAm.zeros(be, Complex{T}, nz, E, E), 3)
@@ -486,7 +512,7 @@ function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of 
         Dres = KAm.zeros(be, T, h, h, h)
         _tm("restricted: 2x2x2 box mean", be) do; for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8; end; KAm.unsafe_free!(dL)
         Dlp = dev_conv3(d, Dres, kernsp_h(c, l, dxl(c, l))); m0 = size(Dlp, 1)
-        Dh = view(Dres, S+1:S+m0, S+1:S+m0, S+1:S+m0) .- Dlp; KAm.unsafe_free!(Dlp); KAm.unsafe_free!(Dres)
+        Dh = view(Dres, S+1:S+m0, S+1:S+m0, S+1:S+m0) .- Dlp; dfree(Dlp); KAm.unsafe_free!(Dres)
         w1 = dev_up(d, win1(m0)); _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1)
         if RESTR_SHARE[]
             hostDh = Array(Dh); lock(DEVLOCK) do; RESTR_CACHE[key] = hostDh; push!(RESTR_ORDER, key); while length(RESTR_ORDER) > RESTR_MAX[]; delete!(RESTR_CACHE, popfirst!(RESTR_ORDER)); end; end
