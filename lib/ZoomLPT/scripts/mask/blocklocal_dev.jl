@@ -321,14 +321,16 @@ function dev_S_dealiased(d::BLDev, T6)            # DD._S_dealiased_ka with per-
     w = d.w; be = w.backend; TT = w.T; N = size(T6, 1); M = 3N ÷ 2; tk = tkey()
     xs = KAm.allocate(be, TT, N, N, N); Xs = KAm.allocate(be, Complex{TT}, N ÷ 2 + 1, N, N)
     pfN = cached(() -> plan_rfft(xs), d, (:pS, :fN, N, TT)); pbN = cached(() -> plan_brfft(Xs, N), d, (:pS, :bN, N, TT))
-    U = [KAm.allocate(be, TT, M, M, M) for _ in 1:6]; Yb = KAm.zeros(be, Complex{TT}, M ÷ 2 + 1, M, M); pbM = cached(() -> plan_brfft(Yb, M), d, (:pS, :bM, M, TT))
+    U = KAm.allocate(be, TT, M, M, M); Yb = KAm.zeros(be, Complex{TT}, M ÷ 2 + 1, M, M); pbM = cached(() -> plan_brfft(Yb, M), d, (:pS, :bM, M, TT))
     _tm("S dealiased (3/2 pad, 12 FFTs)", be) do; lock(FFTLOCK) do
+        # one padded field at a time: SM = t^2 - q, t = u1+u2+u3, q = u1^2+u2^2+u3^2 + 2(u4^2+u5^2+u6^2)  (== DD._S6_k!, 3 M^3 instead of 7)
+        SM = KAm.zeros(be, TT, M, M, M); Q = KAm.zeros(be, TT, M, M, M)
         for q in 1:6
             copyto!(xs, view(T6, :, :, :, q)); mul!(Xs, pfN, xs); fill!(Yb, zero(Complex{TT}))
-            DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, true, 1.0 / N^3); mul!(U[q], pbM, Yb)
+            DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, true, 1.0 / N^3); mul!(U, pbM, Yb)
+            if q <= 3; SM .+= U; Q .+= U .* U; else Q .+= TT(2) .* U .* U; end
         end
-        SM = KAm.allocate(be, TT, M, M, M); DD._launch!(DD._S6_k!, be, length(SM), SM, U...)
-        for u in U; KAm.unsafe_free!(u); end
+        KAm.unsafe_free!(U); SM .= SM .* SM .- Q; KAm.unsafe_free!(Q)
         pfM = cached(() -> plan_rfft(SM), d, (:pS, :fM, M, TT)); mul!(Yb, pfM, SM); KAm.unsafe_free!(SM)
         DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, false, 1.0 / M^3)
         S = KAm.allocate(be, TT, N, N, N); mul!(S, pbN, Xs); KAm.synchronize(be); KAm.unsafe_free!(Yb); KAm.unsafe_free!(Xs); KAm.unsafe_free!(xs); S
