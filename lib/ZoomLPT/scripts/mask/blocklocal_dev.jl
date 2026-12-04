@@ -350,7 +350,7 @@ function _nreq2!(acc, c, l, lo, hi)                                             
     _nreq!(acc, c, l, lo .- c.H2, hi .+ c.H2)
 end
 function _nreqr!(acc, c, l, lo, hi)                                             # dev_restricted
-    g = c.gr; S = c.Sr; elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi); _nreq!(acc, c, l + 1, flo, fhi)
+    g = c.gr; S = max(c.Sr, PLAN_SMAX[]); elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi); _nreq!(acc, c, l + 1, flo, fhi)
     plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
 end
 _nacc!(acc, l, mn, mx) = (o = get(acc, l, nothing); acc[l] = o === nothing ? (mn, mx) : (min.(o[1], mn), max.(o[2], mx)); nothing)
