@@ -163,12 +163,12 @@ end
 const BL_FREEMEM_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_MEMLOG_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_BLOCK_GIB = parse(Float64, get(ENV, "BL_BLOCK_GIB", "4.0"))
 const PROFLOG = Ref(get(ENV, "BL_PROFLOG", "1") == "1")      # per-gather stage profile (device-synced timers add small overhead)
 const FAKE_OOM = Ref(parse(Int, get(ENV, "BL_FAKE_OOM", "0"))); const FAKE_OOM_N = Threads.Atomic{Int}(parse(Int, get(ENV, "BL_FAKE_OOM", "0")))      # test hook: the first N block attempts fail as if out of device memory
-const BLOCK_PEAK = Dict{Tuple{Int,Bool,Int},Float64}()      # measured device peak per block task, by (block size, restricted, order)
+const BLOCK_PEAK = Dict{Tuple{Int,Bool,Int,Int},Float64}()      # measured device peak per block task, by (block size, restricted, order)
 const BL_USED_HOOK = Ref{Union{Nothing,Function}}(nothing)   # driver hook: bytes in use in the device pool
 const GATHLOG_N = Ref(0); const GATHDUMP_N = Ref(0)
 # Block regions.  BL_SHRINK=1 (default): the region of a lattice block is the cubic cover (side rounded up to BL_QUANT) of the cells actually selected in it, anchored at their minimum corner: sparse mask blocks and
 # small tier patches cost what they need, and a B=384 block never reaches outside the (small) coarse patches.  BL_SHRINK=0: the full lattice block [k B, k B + B - 1].
-const BL_SHRINK = Ref(get(ENV, "BL_SHRINK", "1") == "1"); const BL_QUANT = parse(Int, get(ENV, "BL_QUANT", "8"))
+const BL_SHRINK = Ref(get(ENV, "BL_SHRINK", "1") == "1"); const BL_QUANT = parse(Int, get(ENV, "BL_QUANT", "64"))
 function block_region(k, B, cmin, cmax)
     BL_SHRINK[] || (lo = (k[1] * B, k[2] * B, k[3] * B); return lo, lo .+ (B - 1))
     m = min(B, cld(maximum(cmax .- cmin .+ 1), BL_QUANT) * BL_QUANT); lo = (cmin[1], cmin[2], cmin[3]); lo, lo .+ (m - 1)
@@ -225,10 +225,11 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     println("[BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
     # blocks run as tasks from a queue.  The first block of every (block size, kind) runs ALONE as a probe: a sampler records the peak of the device pool minus the shared caches (tiles, base fields), and the concurrency of
     # the remaining blocks follows from that measured peak (1.25 x margin), not from an estimate.  A task that still runs out of device memory puts its block back, lowers the allowed concurrency and retries (OOM cannot kill the stage).
-    queue = Channel{Int}(length(gl) + 8); for i in 1:length(gl); put!(queue, i); end
+    ord = sortperm([-maximum(r[2] .- r[1] .+ 1) for r in regs]; alg=MergeSort)                  # the probe block is the largest one: its measured peak bounds the rest; equal sizes keep the z-slab order
+    queue = Channel{Int}(length(gl) + 8); for i in ord; put!(queue, i); end
     remaining = Threads.Atomic{Int}(length(gl)); active = Threads.Atomic{Int}(0); allowed = Threads.Atomic{Int}(1); oomn = Threads.Atomic{Int}(0); taken = Threads.Atomic{Int}(0); stopafter = Threads.Atomic{Int}(typemax(Int))
     doblock(ib) = begin
-        FAKE_OOM[] > 0 && haskey(BLOCK_PEAK, (B, restricted, c.order)) && Threads.atomic_sub!(FAKE_OOM_N, 1) > 0 && error("Out of GPU memory (injected test failure)")
+        FAKE_OOM[] > 0 && haskey(BLOCK_PEAK, (B, restricted, c.order, l)) && Threads.atomic_sub!(FAKE_OOM_N, 1) > 0 && error("Out of GPU memory (injected test failure)")
         k, idx = gl[ib]; lo, hi = regs[ib]
             if c.dev !== nothing
             f1d = wt(restricted ? "block: dev_restricted (inclusive)" : "block: dev_fields_region psi1 (inclusive)") do; (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi]); end
@@ -257,7 +258,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
             end
         nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
     end
-    isoom(e) = occursin("Out of GPU memory", sprint(showerror, e)) || occursin("OutOfGPUMemory", string(typeof(e)))
+    isoom(e) = (s_ = sprint(showerror, e); occursin("Out of GPU memory", s_) || occursin("OutOfGPUMemory", string(typeof(e))) || occursin("CUFFT_INTERNAL_ERROR", s_) || occursin("CUFFT_ALLOC_FAILED", s_))
     function worker()
         while remaining[] > 0
             taken[] >= stopafter[] && return
@@ -275,7 +276,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
             finally; Threads.atomic_sub!(active, 1); end
         end
     end
-    pkey = (B, restricted, c.order); ntasks = min(nt, length(gl))
+    pkey = (B, restricted, c.order, l); ntasks = min(nt, length(gl))
     if c.dev !== nothing && BL_USED_HOOK[] !== nothing && !haskey(BLOCK_PEAK, pkey) && length(gl) > 0
         allowed[] = 1; stop = Threads.Atomic{Bool}(false); base0 = BL_USED_HOOK[]() - dev_cache_bytes(c.dev); pk = Threads.Atomic{Float64}(0.0)
         smp = Threads.@spawn while !stop[]; v = Float64(BL_USED_HOOK[]() - dev_cache_bytes(c.dev) - base0); v > pk[] && (pk[] = v); sleep(0.004); end

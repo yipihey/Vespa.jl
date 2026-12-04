@@ -240,11 +240,17 @@ end
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
 const _TIER0_D = Dict{Symbol,Any}()
-function measure_vbc()      # region (r < R_f about the tier-0 centroid) mean gas velocity minus tier-0 DM mean velocity, code units (p/L); level-0 composite gas
+function measure_vbc(; fast = false)      # fast = true (periodic LOG line only): Float64 device reductions of the tier-0 means (last-digit round-off vs the host pairwise sums; the start-up call that sets the frame stays exact)
     P = hz.parts; t0d = get!(() -> BA.to_device(be, Int32.(tier0), Int32), _TIER0_D, :t0)      # gather the tier-0 particles on the device (the old code copied all 2e8 particles of each array to the host); same values, same order
     g(a) = Float64.(Array(a[t0d]))
-    ux = g(P.px) .+ (hasproperty(P, :cx) ? g(P.cx) : 0.0); uy = g(P.py) .+ (hasproperty(P, :cy) ? g(P.cy) : 0.0); uz = g(P.pz) .+ (hasproperty(P, :cz) ? g(P.cz) : 0.0)
-    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(g(getproperty(P, (:vx, :vy, :vz)[d]))), 3)
+    if fast
+        nt = length(tier0); dsum(a) = Float64(sum(x -> Float64(x), a[t0d]))
+        cm(a, cc) = (dsum(getproperty(P, a)) + (hasproperty(P, cc) ? dsum(getproperty(P, cc)) : 0.0)) / nt
+        c = (cm(:px, :cx), cm(:py, :cy), cm(:pz, :cz)); vdm = ntuple(d -> dsum(getproperty(P, (:vx, :vy, :vz)[d])) / nt, 3)
+    else
+        ux = g(P.px) .+ (hasproperty(P, :cx) ? g(P.cx) : 0.0); uy = g(P.py) .+ (hasproperty(P, :cy) ? g(P.cy) : 0.0); uz = g(P.pz) .+ (hasproperty(P, :cz) ? g(P.cz) : 0.0)
+        c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(g(getproperty(P, (:vx, :vy, :vz)[d]))), 3)
+    end
     D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; m = falses(N^3)
     for k in 1:N, j in 1:N, i in 1:N; m[i + N * (j - 1) + N^2 * (k - 1)] = L^2 * (((i - 0.5) / N - c[1])^2 + ((j - 0.5) / N - c[2])^2 + ((k - 0.5) / N - c[3])^2) < cfg["R_f"]^2; end
     w = sum(D[m]); vg = ntuple(d -> sum(S[d][m]) / w, 3); return ntuple(d -> vg[d] - vdm[d], 3), count(m), vg, vdm
@@ -542,7 +548,7 @@ function jeans_update!(hier, gc, a)
     rho_ff_now[] = nff / nHm; jinfo[] = (nff, Mab, MJ, Tw); jdiag[] = (M3, T3, T3 > 0 ? be_mass_msun(1e3, T3) : 0.0)
     return nothing
 end
-const limstep = Ref(-1); const tdiag = zeros(6); const tsec = zeros(6)     # tsec: periodic-diag sections [budget, gas_diag, core_conc, gas_profile, dstd+vprof, other]
+const limstep = Ref(-1); const tdiag = zeros(7); const tsec = zeros(6)     # tsec: periodic-diag sections [budget, gas_diag, core_conc, gas_profile, dstd+vprof, other]
 #     # n1: host-side diagnostic wall [limiter, periodic diag, probe, core_state]
 DIAGX = parse(Int, get(ENV, "GAS_DIAGX", "4")); ndiagp = Ref(0)
 LIMNH = parse(Float64, get(ENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(ENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(ENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(ENV, "GAS_PROBEN", "5"))
@@ -691,7 +697,7 @@ try
             dl = min(dl, max(TFF * 0.44 / sqrt(rhomax_now), 1e-6))
         end
         gs.dlnamax = dl
-        an, _ = BA.gas_timestep(gs); an = min(an, amax); nzd <= length(zdiag) && (an = min(an, 1 / (1 + zdiag[nzd])))
+        tgt0 = time(); an, _ = BA.gas_timestep(gs); tdiag[7] += time() - tgt0; an = min(an, amax); nzd <= length(zdiag) && (an = min(an, 1 / (1 + zdiag[nzd])))
         if get(ENV, "GAS_TSMEAS", "0") == "1"
             let cz = BA.levelstep_census(gs; dt_dm = gs.gc.drift(a, a * exp(dlna_dm(a, st))), dt_cur = gs.gc.drift(a, an), dt_root_cap = gs.gc.drift(a, a * exp(DMAX)))
                 say(@sprintf("TSMEAS step %d z=%.3f dt2 %.4e dt_root(Enzo) %.4e | cells/dt: 2:1 %.4e Enzo %.4e (lit %.4e) -> x%.2f ; GAS-ONLY var-ratio @root dt2: %.4e -> x%.2f n_g=%s ; particles/dt 2:1(global) %.4e Enzo %.4e -> x%.2f", step, 1 / a - 1, cz.dt2, cz.root, cz.work2, cz.worke, cz.worke_lit, cz.work2 / cz.worke, cz.work_gv, cz.work2 / cz.work_gv, join(cz.n_g, "/"), cz.pw2g, cz.pwe, cz.pw2g / cz.pwe))
@@ -725,7 +731,7 @@ try
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))
             tsec[4] += time() - ts0; ts0 = time()
             xdiag && let (sd, mn) = gas_dstd(hier); isdefined(@__MODULE__, :dstd0) || (global dstd0 = sd); say(@sprintf("   gas delta_b (r < R_T/2, level 0): rms %.4e (x%.3f since a0; linear D(a)/D(a0) = %.3f; CDM-like), mean %.2e", sd, sd / dstd0, ZL.lt_D(LT, a) / ZL.lt_D(LT, a0), mn)); end
-            BARYON && let bs = BA.baryon_frame_state(gs, a); vm_, _, vg_, vd_ = measure_vbc(); say(@sprintf("   BARYONFRAME: p_d - p_f = (%.4e %.4e %.4e) ; window drift x_d - x_c,table = (%.3f %.3f %.3f) ckpc/h = %.3f ; <v_gas> = %.3f km/s, <v_DM> = %.3f km/s (R_f means in the window); VEC window gas (%.3f %.3f %.3f) DM (%.3f %.3f %.3f) offset p_d-p_f (%.3f %.3f %.3f) km/s; v_gas - v_DM = %.4f km/s (a/a0 x v = %.4f; expect v_bc a0/a = %.4f)", bs.dp..., (1000 .* bs.drift)..., 1000 * norm(bs.drift), norm(BA.gas_kms(gc, a, vg_)), norm(BA.gas_kms(gc, a, vd_)), BA.gas_kms(gc, a, vg_)..., BA.gas_kms(gc, a, vd_)..., (100 .* bs.dp ./ a)..., norm(BA.gas_kms(gc, a, vm_)), norm(BA.gas_kms(gc, a, vm_)) * a / a0, norm(VBC0) * a0 / a)) end
+            BARYON && let bs = BA.baryon_frame_state(gs, a); vm_, _, vg_, vd_ = measure_vbc(; fast = true); say(@sprintf("   BARYONFRAME: p_d - p_f = (%.4e %.4e %.4e) ; window drift x_d - x_c,table = (%.3f %.3f %.3f) ckpc/h = %.3f ; <v_gas> = %.3f km/s, <v_DM> = %.3f km/s (R_f means in the window); VEC window gas (%.3f %.3f %.3f) DM (%.3f %.3f %.3f) offset p_d-p_f (%.3f %.3f %.3f) km/s; v_gas - v_DM = %.4f km/s (a/a0 x v = %.4f; expect v_bc a0/a = %.4f)", bs.dp..., (1000 .* bs.drift)..., 1000 * norm(bs.drift), norm(BA.gas_kms(gc, a, vg_)), norm(BA.gas_kms(gc, a, vd_)), BA.gas_kms(gc, a, vg_)..., BA.gas_kms(gc, a, vd_)..., (100 .* bs.dp ./ a)..., norm(BA.gas_kms(gc, a, vm_)), norm(BA.gas_kms(gc, a, vm_)) * a / a0, norm(VBC0) * a0 / a)) end
             xdiag && say("   v_gas - stream [km/s] by shell (R_f, R_T/2, R_T, 0.6L, out): ", join((@sprintf("(%.3f %.3f %.3f)", v...) for v in vprof(hier, gc, a)), " "))
             tsec[5] += time() - ts0
             let ns = copy(hier.nstep); d = global_nsprev[] === nothing ? ns : ns .- global_nsprev[]; global_nsprev[] = ns
@@ -754,7 +760,7 @@ try
             nanflag && error("NaN in gas budget")
             tdiag[2] += time() - tmd
             say("   RGSTATS ", rg_report())
-            say(@sprintf("   HOSTDIAG cumulative s: limiter %.0f, periodic %.0f, probe %.0f, core_state %.0f, hf %.0f, pre-step %.0f | hydro %.0f | wall %.0f | unaccounted %.0f | periodic sections budget %.0f gas_diag %.0f core_conc %.0f profile %.0f dstd+vprof %.0f", tdiag..., sum(tl), time() - T00, time() - T00 - sum(tl) - sum(tdiag) - TCK, tsec[1], tsec[2], tsec[3], tsec[4], tsec[5]))
+            say(@sprintf("   HOSTDIAG cumulative s: limiter %.0f, periodic %.0f, probe %.0f, core_state %.0f, hf %.0f, pre-step %.0f (of which gas_timestep %.0f) | hydro %.0f | wall %.0f | unaccounted %.0f | periodic sections budget %.0f gas_diag %.0f core_conc %.0f profile %.0f dstd+vprof %.0f", tdiag..., sum(tl), time() - T00, time() - T00 - sum(tl) - sum(tdiag[1:6]) - TCK, tsec[1], tsec[2], tsec[3], tsec[4], tsec[5]))
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
         if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone) && (nH_now > 10 || step % PROBEN == 0)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)

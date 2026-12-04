@@ -15,10 +15,14 @@ tkey() = objectid(current_task())
 const FFTLOCK = ReentrantLock()
 const BL_MEMLOG = Ref{Function}(tag -> nothing)         # driver hook: logs device free/used memory
 const BL_FREEMEM = Ref{Function}(() -> typemax(Int))    # driver hook: reclaim + free device bytes
+# Device synchronisation.  KernelAbstractions/CUDA.jl `synchronize` wakes the waiting task through the Julia scheduler: with many Julia threads that costs 25-100 ms per call (measured: micro_sync2.jl, -t 32, A6000, 256^3 rfft + sync:
+# 26 ms for one task, 88 ms with three, against 0.83 ms for a spin on the stream).  The driver installs a spin-wait on the task's own stream (BL.DEV_SYNC); the default is KernelAbstractions.synchronize.
+const DEV_SYNC = Ref{Any}(nothing)
+dsync(be) = (f = DEV_SYNC[]; f === nothing ? KernelAbstractions.synchronize(be) : f(be))
 function fftx(d, key, mk, X)
     tlock(FFTLOCK, "FFTLOCK") do
         p = lock(DEVLOCK) do; get!(() -> (BL_MEMLOG[]("plan " * string(key[1:2])); mk()), d.ker, key); end
-        r = p * X; KernelAbstractions.synchronize(d.w.backend); r
+        r = p * X; dsync(d.w.backend); r
     end
 end
 dev_rfft(d, A) = fftx(d, (:prfft, size(A, 1), d.w.T, typeof(A)), () -> plan_rfft(A), A)
@@ -30,7 +34,7 @@ const PROFLOCK = ReentrantLock()
 prof_add!(name, dt) = (p = BL_PROF[]; p === nothing || lock(PROFLOCK) do; p[name] = get(p, name, 0.0) + dt; p["#" * name] = get(p, "#" * name, 0.0) + 1; end; nothing)
 function _tm(f, name, be)           # device-synced stage time (sum over the block tasks; nested names are inclusive)
     BL_PROF[] === nothing && return f()
-    KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); prof_add!(name, time() - t0); r
+    dsync(be); t0 = time(); r = f(); dsync(be); prof_add!(name, time() - t0); r
 end
 function wt(f, name)                # un-synced wall time of a region, summed over the block tasks (inclusive)
     BL_PROF[] === nothing && return f()
@@ -418,7 +422,7 @@ function dev_S_dealiased(d::BLDev, T6)            # DD._S_dealiased_ka with per-
         KAm.unsafe_free!(U); SM .= SM .* SM .- Q; KAm.unsafe_free!(Q)
         pfM = cached(() -> plan_rfft(SM), d, (:pS, :fM, M, TT)); mul!(Yb, pfM, SM); KAm.unsafe_free!(SM)
         DD._launch!(DD._resize_k!, be, size(Xs), Yb, Xs, N, M, false, 1.0 / M^3)
-        S = KAm.allocate(be, TT, N, N, N); mul!(S, pbN, Xs); KAm.synchronize(be); KAm.unsafe_free!(Yb); KAm.unsafe_free!(Xs); KAm.unsafe_free!(xs); S
+        S = KAm.allocate(be, TT, N, N, N); mul!(S, pbN, Xs); dsync(be); KAm.unsafe_free!(Yb); KAm.unsafe_free!(Xs); KAm.unsafe_free!(xs); S
     end; end
 end
 function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
