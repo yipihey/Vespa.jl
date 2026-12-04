@@ -275,15 +275,26 @@ function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
     st.stamp[key] = st.ctr[]; t
 end
 function dev_cells_provider(c::BLCtx, d::BLDev, l, cen, nb)       # (F, x0, s): fill the nine (nb, nb, s) arrays with the cached cells of block-local x in [x0, x0+s)
+    # the whole nb^3 block of cell fields is assembled ONCE from the tiles (one DEVLOCK acquisition for all tile fetches, one copy per tile and field);
+    # the pass-1 slabs of level_noise then copy thin slabs from it (before: a lock acquisition per tile and slab, and 9 tiny kernel launches per tile and slab)
+    Fall = Ref{Any}(nothing); be = d.w.backend
     (F, x0, s) -> begin
-        ax = (cen[1] + x0, cen[2], cen[3]); bx = ntuple(a -> a == 1 ? ax[1] + s - 1 : cen[a] + nb - 1, 3)
-        for tz in fld(ax[3], CTILE):fld(bx[3], CTILE), ty in fld(ax[2], CTILE):fld(bx[2], CTILE), tx in fld(ax[1], CTILE):fld(bx[1], CTILE)
-            t = dev_cell_tile(c, d, l, (tx, ty, tz)); tlo = (tx, ty, tz) .* CTILE
-            a = max.(tlo, ax); b = min.(tlo .+ (CTILE - 1), bx)
-            for f in 1:9
-                view(F[f], a[3]-cen[3]+1:b[3]-cen[3]+1, a[2]-cen[2]+1:b[2]-cen[2]+1, a[1]-ax[1]+1:b[1]-ax[1]+1) .= view(t[f], a[3]-tlo[3]+1:b[3]-tlo[3]+1, a[2]-tlo[2]+1:b[2]-tlo[2]+1, a[1]-tlo[1]+1:b[1]-tlo[1]+1)
+        if Fall[] === nothing
+            hi = cen .+ (nb - 1)
+            keys = [(tx, ty, tz) for tz in fld(cen[3], CTILE):fld(hi[3], CTILE), ty in fld(cen[2], CTILE):fld(hi[2], CTILE), tx in fld(cen[1], CTILE):fld(hi[1], CTILE)]
+            tiles = tlock(() -> [_dev_cell_tile(c, d, l, k) for k in keys], DEVLOCK, "DEVLOCK (cell tiles)")
+            FA = [KAm.allocate(be, Float32, nb, nb, nb) for _ in 1:9]
+            wt("cell block assembly (tile -> block copies)") do
+                for (k, t) in zip(keys, tiles)
+                    tlo = k .* CTILE; a = max.(tlo, cen); b = min.(tlo .+ (CTILE - 1), hi)
+                    for f in 1:9
+                        view(FA[f], a[3]-cen[3]+1:b[3]-cen[3]+1, a[2]-cen[2]+1:b[2]-cen[2]+1, a[1]-cen[1]+1:b[1]-cen[1]+1) .= view(t[f], a[3]-tlo[3]+1:b[3]-tlo[3]+1, a[2]-tlo[2]+1:b[2]-tlo[2]+1, a[1]-tlo[1]+1:b[1]-tlo[1]+1)
+                    end
+                end
             end
+            Fall[] = FA
         end
+        for f in 1:9; view(F[f], :, :, 1:s) .= view(Fall[][f], :, :, x0+1:x0+s); end
     end
 end
 function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
@@ -362,15 +373,28 @@ function _dev_delta_tiled(c::BLCtx, d::BLDev, l, flo, fhi)        # delta at lev
     while length(order) > TILE_MAX[]; delete!(cache, popfirst!(order)); end
     out
 end
+# The (1-b) delta_LEV block of the restricted level does not depend on the growth filter: both chains (unfiltered and B_2) need the same 448^3 noise-to-delta work per block.  The windowed (1-b)D box is cached on the host
+# (about 45 MB per block, FIFO) under a key that covers everything it depends on, so the second chain skips the dominant cost (23 s per block of the first chain's 27).
+const RESTR_SHARE = Ref(get(ENV, "BL_RESTR_SHARE", "1") == "1"); const RESTR_CACHE = Dict{Any,Any}(); const RESTR_ORDER = Any[]; const RESTR_MAX = Ref(parse(Int, get(ENV, "BL_RESTR_MAX", "400")))
 function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
     n = hi .- lo .+ 1; g = c.gr; S = c.Sr; be = d.w.backend; T = d.w.T
-    elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
-    dL = _tm("restricted: delta_LEV block (inclusive)", d.w.backend) do; DELTA_TILES[] ? dev_delta_tiled(c, d, l + 1, flo, fhi) : dev_fields_region(c, d, l + 1, flo, fhi, [:delta])[:delta][1]; end; nf = size(dL, 1); h = nf ÷ 2
-    Dres = KAm.zeros(be, T, h, h, h)
-    _tm("restricted: 2x2x2 box mean", be) do; for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8; end
-    Dlp = dev_conv3(d, Dres, kernsp_h(c, l, dxl(c, l))); m0 = size(Dlp, 1)
-    Dh = view(Dres, S+1:S+m0, S+1:S+m0, S+1:S+m0) .- Dlp
-    w1 = dev_up(d, win1(m0)); Dh = copy(Dh); _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1)
+    elo = lo .- (g + S); ehi = hi .+ (g + S)
+    key = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l, lo, hi, S, g, HPSCALE[], NORMK[], T, NOISE32[])
+    hit = RESTR_SHARE[] ? lock(() -> get(RESTR_CACHE, key, nothing), DEVLOCK) : nothing
+    if hit !== nothing
+        Dh = wt("restricted: shared (1-b)D box (host -> device)") do; dev_up(d, hit); end; m0 = size(Dh, 1)
+    else
+        flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
+        dL = _tm("restricted: delta_LEV block (inclusive)", d.w.backend) do; DELTA_TILES[] ? dev_delta_tiled(c, d, l + 1, flo, fhi) : dev_fields_region(c, d, l + 1, flo, fhi, [:delta])[:delta][1]; end; nf = size(dL, 1); h = nf ÷ 2
+        Dres = KAm.zeros(be, T, h, h, h)
+        _tm("restricted: 2x2x2 box mean", be) do; for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8; end
+        Dlp = dev_conv3(d, Dres, kernsp_h(c, l, dxl(c, l))); m0 = size(Dlp, 1)
+        Dh = view(Dres, S+1:S+m0, S+1:S+m0, S+1:S+m0) .- Dlp
+        w1 = dev_up(d, win1(m0)); Dh = copy(Dh); _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1)
+        if RESTR_SHARE[]
+            hostDh = Array(Dh); lock(DEVLOCK) do; RESTR_CACHE[key] = hostDh; push!(RESTR_ORDER, key); while length(RESTR_ORDER) > RESTR_MAX[]; delete!(RESTR_CACHE, popfirst!(RESTR_ORDER)); end; end
+        end
+    end
     Xs = _tm(() -> dev_rfft(d, Dh), "fft (rfft incl. plan)", be); O = ntuple(_ -> KAm.zeros(be, Complex{T}, m0 ÷ 2 + 1, m0, m0), 3)
     _tm(() -> _dl(be, size(Xs), _opd_k!, O, Xs, m0, dxl(c, l), d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing, 1.0), "kernel restricted (op)", be)
     hp = _tm(() -> [dev_irfft(d, o, m0) for o in O], "fft (brfft incl. plan)", be); o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
