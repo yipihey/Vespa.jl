@@ -147,6 +147,7 @@ function restricted_psi_region(c::BLCtx, l, lo, hi)      # l = LEV-1; returns ps
 end
 # --- gather at selected cells (3 x ne lattice indices), absolute psi1 / psi2 ------------------------------------------------------------------------------------------------------
 const BL_FREEMEM_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_MEMLOG_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_BLOCK_GIB = parse(Float64, get(ENV, "BL_BLOCK_GIB", "4.0"))
+const PROFLOG = Ref(get(ENV, "BL_PROFLOG", "1") == "1")      # per-gather stage profile (device-synced timers add small overhead)
 const GATHLOG_N = Ref(0); const GATHDUMP_N = Ref(0)
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = c.B; ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
@@ -155,6 +156,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     gl = sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1]))      # z-slab order (restricted tile cache reuse)
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
+    t_g0 = time()
     c.dev === nothing || dev_trim!(c.dev, (restricted ? 24.0 : 14.0) * 2.0^30)            # make room for the block tasks (the tile cache fills whatever is free)
     blk = (restricted ? 10.0 : BL_BLOCK_GIB) * 2.0^30                                        # device bytes budgeted per concurrent block (measured peaks are lower; 512^3 noise for restricted)
     if BL_FREEMEM_HOOK[] !== nothing
@@ -162,6 +164,8 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
         c.dev === nothing || (CELL_RESERVE[] = nt * blk + 3 * 2.0^30)                       # the tile cache must leave room for the running blocks
         BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather level $l: block tasks = $nt; " * (c.dev === nothing ? "" : dev_cache_report(c.dev)))      # concurrent blocks bounded by measured free device memory
     end
+    t_guard = time() - t_g0
+    tg_start = time(); c.dev !== nothing && PROFLOG[] && (BL_PROF[] = Dict{String,Float64}())
     nxt = Threads.Atomic{Int}(1); ndone = Threads.Atomic{Int}(0); tg0 = time(); step = max(1, length(gl) ÷ 20)
     println("[BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
     @sync for _ in 1:min(nt, length(gl))
@@ -169,13 +173,17 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
             ib = Threads.atomic_add!(nxt, 1); ib > length(gl) && break
             k, idx = gl[ib]; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
             if c.dev !== nothing
-            f = [dev_down(a) for a in (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi])]; f2 = c.order >= 2 ? [dev_down(a) for a in dev_psi2(c, c.dev, l, lo, hi)] : nothing
+            f1d = wt(restricted ? "block: dev_restricted (inclusive)" : "block: dev_fields_region psi1 (inclusive)") do; (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi]); end
+            f = wt("block: dev_down psi1 (D2H)") do; [dev_down(a) for a in f1d]; end
+            f2 = c.order >= 2 ? (f2d = wt("block: dev_psi2 (inclusive)") do; dev_psi2(c, c.dev, l, lo, hi); end; wt("block: dev_down psi2 (D2H)") do; [dev_down(a) for a in f2d]; end) : nothing
             f = [Float64.(a) for a in f]; f2 === nothing || (f2 = [Float64.(a) for a in f2])
         else
             f = restricted ? restricted_psi_region(c, l, lo, hi) : fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
         end
+            wt("block: Float64 convert + index copy (host)") do
             for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
                 for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
+            end
             if c.dev !== nothing && HPLOG[] && GATHDUMP_N[] < 4 && !restricted && !isempty(get(ENV, "BL_DUMP", ""))      # diagnostics: dump block field f and the gathered values of the same block for an offline check
                 lock(DEVLOCK) do; GATHDUMP_N[] += 1; end
                 Serialization.serialize(joinpath(ENV["BL_DUMP"], @sprintf("blk_L%d_%d_%d_%d.jls", l, lo[1], lo[2], lo[3])), (; level=l, lo, f=[Float32.(x) for x in f], cells=cells[:, idx], out1=out1[:, idx], order=c.order))
@@ -191,6 +199,12 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
             end
             nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
         end
+    end
+    if c.dev !== nothing && PROFLOG[] && BL_PROF[] !== nothing
+        p = BL_PROF[]; BL_PROF[] = nothing; wall = time() - tg_start
+        println("[BL prof] level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " tasks, gather wall ", round(wall; digits=1), " s (", round(wall / length(gl); digits=2), " s/block); memory guard before the tasks (trim + free-memory query) ", round(t_guard; digits=2), " s; stage times are SUMS over the block tasks (device-synced; nested entries inclusive):")
+        for (k, v) in sort([(k, v) for (k, v) in p if !startswith(k, "#")]; by=x -> -x[2])[1:min(16, count(!startswith(first(x), "#") for x in p))]; println("[BL prof]    ", rpad(k, 58), @sprintf("%9.1f s  %6.2f s/block  x%d", v, v / length(gl), round(Int, get(p, "#" * k, 0)))); end
+        flush(stdout)
     end
     (out1, out2)
 end

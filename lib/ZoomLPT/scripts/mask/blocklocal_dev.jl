@@ -8,7 +8,7 @@ _kv(::Val{K}) where {K} = K
 # Concurrency: block tasks (BL_BLOCKTHREADS) share the BLDev caches.  Every cache access goes through DEVLOCK (reentrant); cuFFT plans are kept per task (a plan's stream/workspace is not safe to run concurrently);
 # evicted arrays are dropped to the GC (never freed explicitly while another task may still be reading them); explicit frees happen only in dev_release! (no block task running).
 const DEVLOCK = ReentrantLock()
-cached(f, d, key) = lock(() -> get!(f, d.ker, key), DEVLOCK)
+cached(f, d, key) = tlock(() -> get!(f, d.ker, key), DEVLOCK, "DEVLOCK (plans, kernels)")
 tkey() = objectid(current_task())
 # cuFFT plans: ONE shared plan per (size, type) -- a plan's workspace is device memory, so per-task plans multiply it by the number of block tasks (CUFFT_INTERNAL_ERROR = out of device memory in cufftMakePlan).
 # Executions are serialised by FFTLOCK and stream-synchronised before the lock is released (plan stream/workspace are not safe to run concurrently); FFTs are ~10 % of the block time.
@@ -16,7 +16,7 @@ const FFTLOCK = ReentrantLock()
 const BL_MEMLOG = Ref{Function}(tag -> nothing)         # driver hook: logs device free/used memory
 const BL_FREEMEM = Ref{Function}(() -> typemax(Int))    # driver hook: reclaim + free device bytes
 function fftx(d, key, mk, X)
-    lock(FFTLOCK) do
+    tlock(FFTLOCK, "FFTLOCK") do
         p = lock(DEVLOCK) do; get!(() -> (BL_MEMLOG[]("plan " * string(key[1:2])); mk()), d.ker, key); end
         r = p * X; KernelAbstractions.synchronize(d.w.backend); r
     end
@@ -26,9 +26,19 @@ function dev_irfft(d, X, n)                                    # inverse of dev_
     Y = fftx(d, (:pbrfft1, n, d.w.T, typeof(X)), () -> plan_brfft(X, n), X); Y .*= d.w.T(1 / Float64(n)^3); Y
 end
 const BL_PROF = Ref{Union{Nothing,Dict{String,Float64}}}(nothing)
-function _tm(f, name, be)
-    p = BL_PROF[]; p === nothing && return f()
-    KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); lock(DEVLOCK) do; p[name] = get(p, name, 0.0) + time() - t0; end; r
+const PROFLOCK = ReentrantLock()
+prof_add!(name, dt) = (p = BL_PROF[]; p === nothing || lock(PROFLOCK) do; p[name] = get(p, name, 0.0) + dt; p["#" * name] = get(p, "#" * name, 0.0) + 1; end; nothing)
+function _tm(f, name, be)           # device-synced stage time (sum over the block tasks; nested names are inclusive)
+    BL_PROF[] === nothing && return f()
+    KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); prof_add!(name, time() - t0); r
+end
+function wt(f, name)                # un-synced wall time of a region, summed over the block tasks (inclusive)
+    BL_PROF[] === nothing && return f()
+    t0 = time(); r = f(); prof_add!(name, time() - t0); r
+end
+function tlock(f, l, name)           # lock with the wait time recorded
+    BL_PROF[] === nothing && return lock(f, l)
+    t0 = time(); lock(l); try; prof_add!("wait: " * name, time() - t0); return f(); finally; unlock(l); end
 end
 const HPLOG = Ref(get(ENV, "BL_HPLOG", "0") == "1"); const HPLOG_N = Ref(0)
 const NOISE32 = Ref(get(ENV, "BL_NOISE32", "1") == "1")      # PANPHASIA noise on the device in Float32 (cells stay Float64), no host round trip
@@ -228,7 +238,7 @@ function host_put!(hk, ht)
     end
 end
 const CELL_RESERVE = Ref(parse(Float64, get(ENV, "BL_RESERVE_GIB", "8")) * 2^30)       # keep this much device memory free (cuFFT workspaces, dense chain): tiles are evicted below it
-dev_cell_tile(c::BLCtx, d::BLDev, l, key) = lock(() -> _dev_cell_tile(c, d, l, key), DEVLOCK)
+dev_cell_tile(c::BLCtx, d::BLDev, l, key) = tlock(() -> _dev_cell_tile(c, d, l, key), DEVLOCK, "DEVLOCK (cell tiles)")
 function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
     st = get!(() -> (; tiles=Dict{NTuple{3,Int},Any}(), stamp=Dict{NTuple{3,Int},Int}(), ctr=Ref(0)), d.ker, (:ctiles, l)); st.ctr[] += 1
     t = get(st.tiles, key, nothing)
@@ -320,9 +330,9 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     n = hi .- lo .+ 1; be = d.w.backend; T = d.w.T
     l == c.l_base && return [dev_up(d, a) for a in base_slice(c, l, lo, hi, :psi2)]
     plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
-    lp = dev_lowpass(c, d, dev_psi2(c, d, l - 1, plo, phi), l, lo, n)
+    lp = wt("psi2: parent psi2 recursion + lowpass (inclusive)") do; dev_lowpass(c, d, dev_psi2(c, d, l - 1, plo, phi), l, lo, n); end
     elo = lo .- c.H2; ehi = hi .+ c.H2; E = n[1] + 2c.H2
-    T6 = dev_fields_region(c, d, l, elo, ehi, [:T])[:T]; T4 = KAm.allocate(be, T, E, E, E, 6); for q in 1:6; copyto!(view(T4, :, :, :, q), T6[q]); end
+    T6 = wt("psi2: T chain dev_fields_region(:T) (inclusive)") do; dev_fields_region(c, d, l, elo, ehi, [:T])[:T]; end; T4 = KAm.allocate(be, T, E, E, E, 6); for q in 1:6; copyto!(view(T4, :, :, :, q), T6[q]); end
     Dx = dev_S_dealiased(d, T4)
     X = _tm(() -> dev_rfft(d, Dx), "fft (rfft incl. plan)", be); _tm(() -> _dl(be, size(X), _bhp_k!, X, E, dxl(c, l), kmaxl(c, l), true), "kernel psi2 (bhp/win/opd)", be); Dh = _tm(() -> dev_irfft(d, X, E), "fft (brfft incl. plan)", be)
     w1 = dev_up(d, win1(E)); _tm(() -> _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1), "kernel psi2 (bhp/win/opd)", be)
