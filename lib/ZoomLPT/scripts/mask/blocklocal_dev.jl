@@ -369,7 +369,8 @@ function noise_block(c::BLCtx, d::BLDev, l, cen, nb)                            
         stg = Array{Float32,3}(undef, nb, nb, 16); Bs = KAm.allocate(be, Float32, nb, nb, 16)             # x-slabs of 16 planes: host staging (contiguous) -> device slab -> device sub-range
         for x0 in 0:16:nb-1; s = min(16, nb - x0)
             s == 16 || (stg = Array{Float32,3}(undef, nb, nb, s); KAm.unsafe_free!(Bs); Bs = KAm.allocate(be, Float32, nb, nb, s))
-            copyto!(stg, view(st.R, ix[3]:ix[3]+nb-1, ix[2]:ix[2]+nb-1, ix[1]+x0:ix[1]+x0+s-1)); copyto!(Bs, stg); view(B, :, :, x0+1:x0+s) .= Bs
+            Threads.@threads for q in 1:s; copyto!(view(stg, :, :, q), view(st.R, ix[3]:ix[3]+nb-1, ix[2]:ix[2]+nb-1, ix[1]+x0+q-1)); end      # strided host gather, one plane per thread
+            copyto!(Bs, stg); view(B, :, :, x0+1:x0+s) .= Bs
         end
         KAm.unsafe_free!(Bs)
     end
