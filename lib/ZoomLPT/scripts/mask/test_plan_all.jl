@@ -9,7 +9,7 @@ c.base[22] = (; lo=Tuple(Int.(c.mt.lev[22].p_abs)), psi=ab(d0.psi, d0.V), psi2=V
 org = c.mt.lev[lt].p_abs; ctr = ntuple(a -> org[a] + 225, 3); ne = 3000; cells = hcat([[ctr[1] - 64 + rand(0:127), ctr[2] - 64 + rand(0:127), ctr[3] - 64 + rand(0:127)] for _ in 1:ne]...)
 # plan_all!: stores planned from the whole geometry up front (levels 23..lt); the gathers must then not rebuild anything, and shrink on/off must agree to the block-size level
 n = c.mt.lev[lt].p_n; sel = [(cells[1, e] - org[1] + 1) + n[1] * ((cells[2, e] - org[2]) + n[2] * (cells[3, e] - org[3])) for e in 1:ne]
-BL.PLAN_GEO[] = [(; level=lt, n=Tuple(n), sel=sel)]; BL.plan_all!(c); ids = Dict(k => objectid(v.R) for (k, v) in BL.NSTORES)
+BL.PLAN_GEO[] = [(; level=lt, n=Tuple(n), sel=sel)]; BL.start_plan_async!(c); BL.wait_store(lt); wait(BL.PLAN_TASK[]); ids = Dict(k => objectid(v.R) for (k, v) in BL.NSTORES)
 a0, _ = BL.gather(c, lt, cells); same = all(objectid(BL.NSTORES[k].R) == v for (k, v) in ids); println("stores rebuilt by the gather: ", !same, " ; levels planned: ", sort([k[4] for k in keys(ids)]))
 BL.BL_SHRINK[] = false; a1, _ = BL.gather(c, lt, cells); BL.BL_SHRINK[] = true
 rms(x) = sqrt(sum(abs2, x) / length(x)); @printf("shrunk blocks vs full lattice blocks: rel rms difference of psi1 = %.2e\n", rms(a0 .- a1) / rms(a1))

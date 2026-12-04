@@ -23,7 +23,7 @@ T0=$(date +%s.%N)
 echo "MUSIC stage: nodes $MN, ${P17_MUSIC_THREADS:-32} threads" > $W/music_nodes.txt
 ( JULIA_CUDA_HARD_MEMORY_LIMIT=2GiB P13_STAGE=music P17_MUSIC_THREADS=${P17_MUSIC_THREADS:-32} numactl --cpunodebind=$MN --membind=$MN /usr/bin/time -v $HOME/.juliaup/bin/julia -t 16 --project=../p10 prepare17.jl $W $TGT > $W/stage_music.out 2>&1; echo "===== EXIT $? =====" >> $W/stage_music.out ) &
 MPID=$!
-JULIA_CUDA_HARD_MEMORY_LIMIT=${P17_PREP_GIB:-40}GiB P13_STAGE=all flock /zpool/nvme/data/tabel_scratch/gpu.lock numactl --cpunodebind=6 $GPUMEM /usr/bin/time -v $HOME/.juliaup/bin/julia -t ${P17_GPU_THREADS:-16} --project=../p10 prepare17.jl $W $TGT > $W/stage_gpu.out 2>&1
+JULIA_CUDA_HARD_MEMORY_LIMIT=${P17_PREP_GIB:-40}GiB P13_STAGE=all flock /zpool/nvme/data/tabel_scratch/gpu.lock numactl --cpunodebind=${P17_GPU_NODES:-6} $GPUMEM /usr/bin/time -v $HOME/.juliaup/bin/julia -t ${P17_GPU_THREADS:-16} --project=../p10 prepare17.jl $W $TGT > $W/stage_gpu.out 2>&1
 echo "===== EXIT $? =====" >> $W/stage_gpu.out
 wait $MPID
 T1=$(date +%s.%N); echo "wall $(echo "$T1 - $T0" | bc) s" > $W/wall.txt

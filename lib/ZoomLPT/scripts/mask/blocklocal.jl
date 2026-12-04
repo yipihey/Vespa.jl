@@ -186,19 +186,28 @@ function block_extents(cells, B)             # lattice block key -> (min corner,
     ext
 end
 const PLAN_GEO = Ref{Any}(nothing); const PLANNED = Set{Any}()           # driver hook: the tier geometry (level, n, sel per level) of the whole provider run, to plan every level's noise store up front
+const PLAN_TASK = Ref{Any}(nothing)
+start_plan_async!(c::BLCtx) = (PLAN_TASK[] === nothing && (PLAN_TASK[] = Threads.@spawn plan_all!(c)); nothing)      # build the noise stores in the background while the dense chain runs on the GPU
+function wait_store(l)                  # the stores of every level <= l are ready (or the background builder has finished / failed)
+    t = PLAN_TASK[]; t === nothing && return
+    while !istaskdone(t) && LEVELS_DONE[] < l; sleep(0.05); end
+    istaskfailed(t) && wait(t); nothing
+end
 function plan_all!(c::BLCtx)
     geo = PLAN_GEO[]; (geo === nothing || c.dev === nothing || !(NOISE_STORE[] && NOISE32[] && c.dev.w.T == Float32)) && return
     pk = nskey(c, 0)[1:3]; pk in PLANNED && return; push!(PLANNED, pk); PLAN_SMAX[] = parse(Int, get(ENV, "BL_PLAN_SMAX", "64")); acc = Dict{Int,Tuple{NTuple{3,Int},NTuple{3,Int}}}()
     for g in geo
         l = g.level; l <= c.l_base && continue; restr = l == c.mt.levelmax - 1; B = restr ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B)))
         org = c.mt.lev[l].p_abs; n = g.n; sel = g.sel; ne = length(sel); nth = Threads.nthreads(); parts = Vector{Any}(undef, nth)
-        Threads.@threads :static for t in 1:nth
-            my = Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}()
-            for e in t:nth:ne
-                s0 = sel[e] - 1; x = org[1] + s0 % n[1]; y = org[2] + (s0 ÷ n[1]) % n[2]; z = org[3] + s0 ÷ (n[1] * n[2]); k = (fld(x, B), fld(y, B), fld(z, B)); o = get(my, k, nothing)
-                my[k] = o === nothing ? ((x, y, z), (x, y, z)) : (min.(o[1], (x, y, z)), max.(o[2], (x, y, z)))
+        @sync for t in 1:nth                      # explicit tasks (not @threads :static: this runs in the background next to the main task)
+            Threads.@spawn begin
+                my = Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+                for e in t:nth:ne
+                    s0 = sel[e] - 1; x = org[1] + s0 % n[1]; y = org[2] + (s0 ÷ n[1]) % n[2]; z = org[3] + s0 ÷ (n[1] * n[2]); k = (fld(x, B), fld(y, B), fld(z, B)); o = get(my, k, nothing)
+                    my[k] = o === nothing ? ((x, y, z), (x, y, z)) : (min.(o[1], (x, y, z)), max.(o[2], (x, y, z)))
+                end
+                parts[t] = my
             end
-            parts[t] = my
         end
         agg = parts[1]; for t in 2:nth; for (k, v) in parts[t]; o = get(agg, k, nothing); agg[k] = o === nothing ? v : (min.(o[1], v[1]), max.(o[2], v[2])); end; end
         regs = [block_region(k, B, v[1], v[2], (org, n)) for (k, v) in agg]
@@ -329,7 +338,7 @@ function bl_provider(inner, c::BLCtx)
             inner(:release); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
         end
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
-        plan_all!(c)                                          # noise stores of every level over the blocks of the whole run (once per hierarchy)
+        PLAN_TASK[] === nothing ? plan_all!(c) : wait_store(ld.level)       # noise stores of every level over the blocks of the whole run (once per hierarchy; built in the background when start_plan_async! ran)
         HPSCALE[] = 1.0 / Float64(ld.D)                        # the dense levels carry psi/D (delta/D input): the HP of the block-local levels must too
         l = ld.level; n = ld.n; sel = ld.sel; ne = length(sel)
         org = c.mt.lev[l].p_abs                                                        # lattice index (x,y,z) of the first element of the level patch (stored frame)

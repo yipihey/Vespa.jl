@@ -577,7 +577,7 @@ if SINGLE
 elseif isfile(cin); lg("loading cached src_in"); src_in = deserialize(cin)
 else
     tic("deepdisp_in")
-    src_in = GEO ? (geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry"] = time() - geo_t; BLOCKLOCAL && (BL.PLAN_GEO[] = geo_in);          # block-local noise stores are planned from the whole tier geometry before the first gather
+    src_in = GEO ? (geo_t = time(); geo_in = tiered_geometry(in1; q_ref, origin, rin, smax=smax_in); tmc["geometry"] = time() - geo_t; BLOCKLOCAL && (BL.PLAN_GEO[] = geo_in; BL.start_plan_async!(BL.bl_context(joinpath(wd, "music_noise"); l_base=BL_BASE, filt=nothing, order=2, S=48, hH=32, H2=24, B=64, dev_w=DD.KAWork(CUDABackend(), Float32), dev_engine=BL_PANENG[] === nothing ? (BL_PANENG[] = Panphasia.Engine(CUDABackend())) : BL_PANENG[])));          # block-local noise stores are planned from the whole tier geometry before the first gather
                     tiered_sources_law_geo(in1, geo_in; q_ref, D=Din, law, make_provider=(BLOCKLOCAL ? mkprov_bl(lays_in, joinpath(wd, "music_noise")) : mkprov_ka(lays_in)), verbose=true, tm=tmc)) :
              FAST ? tiered_sources_law_fast(in1; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), origin, rin, smax=smax_in, verbose=true, tm=tmc) :
                     tiered_sources_law(in1, in1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, smax=smax_in, verbose=true)
