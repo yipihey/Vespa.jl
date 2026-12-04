@@ -7,6 +7,7 @@ BE() = USECU ? CUDABackend() : KernelAbstractions.CPU()
 include(joinpath(@__DIR__, "blocklocal.jl")); using .BlockLocal
 const BL = BlockLocal; const P = Panphasia; const DD = ZoomLPT.DeepDisp; const ZL = ZoomLPT; Random.seed!(11); FFTW.set_num_threads(4)
 dn = ARGS[1]; lb = parse(Int, ARGS[2]); nsel = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 300000; filtd = length(ARGS) >= 4 && ARGS[4] == "1"; order = length(ARGS) >= 5 ? parse(Int, ARGS[5]) : 2
+DIN = parse(Float64, get(ENV, "DIN", "0.00633891"))      # production growth ratio: providers are fed delta/D (D = 1 reproduces the old test)
 L = 16384.0; pm = P.music_meta(dn); e = P.Engine(KernelAbstractions.CPU())
 noise(l, np) = (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(e, g))
 r = ZL.music_conv_fields(dn; backend=KernelAbstractions.CPU(), T=Float64, wait=false, noise, tabs=[DD.read_tf_table(joinpath(dn, "tf1.bin"))], shift=(0, 0, 0)); m = r.fields[1]
@@ -45,13 +46,15 @@ end
 for (il, lev) in enumerate(m.levels)
     l = lev.level; dx = L / 2.0^l; hw = 32; nn_ = lev.n; c0 = (nn_[1] ÷ 2, nn_[2] ÷ 2, nn_[3] ÷ 2)
     sel = l > lb ? vec([(c0[1] - hw + i) + nn_[1] * ((c0[2] - hw + j - 1) + nn_[2] * (c0[3] - hw + k - 1)) for i in 1:2hw, j in 1:2hw, k in 1:2hw]) : nothing        # a 64^3 cube at the patch centre, x fastest
-    ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=L, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=o, first=il == 1, sel)
+    ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=L, delta=ZL.music_delta(lev, DIN), q_ref, D=DIN, order=o, first=il == 1, sel)
     rb = pbl(ld)
     if l > lb
         dd = deserialize(joinpath(ddir, @sprintf("L%02d%s.jls", l, sfx))); selg(A, V) = permutedims((reshape(Float64.(A), :, 3) .+ reshape(Float64.(V), 1, 3))[sel, :])
-        s1 = selg(dd.psi, dd.V); s2 = rb[1] .+ rb[3]; n = 2hw
-        ps2 = (rb[2] === nothing || dd.psi2 === nothing) ? "n/a" : @sprintf("%.3e", rel(Float64.(rb[2]) .+ rb[4], selg(dd.psi2, dd.V2)))
+        s1 = selg(dd.psi, dd.V) ./ DIN; s2 = rb[1] .+ rb[3]; n = 2hw
+        ps2 = (rb[2] === nothing || dd.psi2 === nothing) ? "n/a" : @sprintf("%.3e", rel(Float64.(rb[2]) .+ rb[4], selg(dd.psi2, dd.V2) ./ DIN^2))
+        s12 = (rb[2] === nothing || dd.psi2 === nothing) ? nothing : (selg(dd.psi2, dd.V2) ./ DIN^2, Float64.(rb[2]) .+ rb[4])
         cube(S) = [reshape(S[c, :], n, n, n) for c in 1:3]; (hpa, hpb, bd) = bands(cube(s1), cube(s2), n, dx)
-        @printf("L%d (%s): production flow vs dense chain files, 64^3 cube: psi1 rel %.3e, psi2 rel %s, V diff %.2e | HP(k>kN/8) rms dense %.3e flow %.3e | bands P_flow/P_dense,r: %s\n", l, l == m.levelmax - 1 ? "restricted LEV-1" : "block-local", rel(s2, s1), ps2, maximum(abs.(dd.V .- rb[3])), hpa, hpb, join([@sprintf("%.3f,%.3f", a, b) for (a, b) in bd], "  "))
+        @printf("L%d (%s): production flow vs dense chain files, 64^3 cube: psi1 rel %.3e, psi2 rel %s, V diff %.2e | HP(k>kN/8) rms dense %.3e flow %.3e | bands P_flow/P_dense,r: %s\n", l, l == m.levelmax - 1 ? "restricted LEV-1" : "block-local", rel(s2, s1), ps2, maximum(abs.(dd.V ./ DIN .- rb[3])), hpa, hpb, join([@sprintf("%.3f,%.3f", a, b) for (a, b) in bd], "  "))
+        if s12 !== nothing; (h2a, h2b, bd2) = bands(cube(s12[1]), cube(s12[2]), n, dx); @printf("      psi2 (dense carries 1/D^2): HP(k>kN/8) rms dense %.3e flow %.3e (ratio %.3f) | bands P_flow/P_dense,r: %s\n", h2a, h2b, h2b / h2a, join([@sprintf("%.3f,%.3f", a, b) for (a, b) in bd2], "  ")); end
     end
 end

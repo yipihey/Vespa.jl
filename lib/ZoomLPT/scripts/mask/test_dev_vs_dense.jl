@@ -5,6 +5,7 @@ include(joinpath(@__DIR__, "blocklocal.jl")); using .BlockLocal
 const BL = BlockLocal; const DD = ZoomLPT.DeepDisp; const P = Panphasia; Random.seed!(7); FFTW.set_num_threads(4)
 dn, ddir, l0, lt = ARGS[1], ARGS[2], parse(Int, ARGS[3]), parse(Int, ARGS[4]); nbl = length(ARGS) >= 5 ? parse(Int, ARGS[5]) : 3
 backend = length(ARGS) >= 6 && ARGS[6] == "cuda" ? (using CUDA; CUDABackend()) : KernelAbstractions.CPU()
+DS = parse(Float64, get(ENV, "DSCALE", "157.7502")); BL.HPSCALE[] = DS      # production convention: the dense chain is fed delta/D, so psi is DSCALE = 1/D times the D = 1 chains' (DSCALE=1 reproduces the old D = 1 test)
 VEL = get(ENV, "VEL", "0") == "1"; filt = nothing; sfx = ""
 if VEL
     include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); const SPm = ZoomLPT.Species; bgl, ltl = load_lin13(); a0 = 0.004975124378109453
@@ -14,7 +15,7 @@ end
 Sf = VEL ? 64 : 48
 w = DD.KAWork(backend, Float32); c = BL.bl_context(dn; l_base=l0, order=1, filt=filt, S=Sf, dev_w=w, dev_engine=(backend isa KernelAbstractions.CPU ? nothing : P.Engine(backend))); ch = BL.bl_context(dn; l_base=l0, order=1, filt=filt, S=Sf)
 d0 = deserialize(joinpath(ddir, @sprintf("L%02d%s.jls", l0, sfx))); dd = deserialize(joinpath(ddir, @sprintf("L%02d%s.jls", lt, sfx)))
-ab(A, V) = [Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]
+ab(A, V) = [DS .* Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]
 bs = (; lo=Tuple(Int.(c.mt.lev[l0].p_abs)), psi=ab(d0.psi, d0.V), psi2=(d0.psi2 === nothing ? Vector{Array{Float64,3}}() : ab(d0.psi2, d0.V2)), T=Vector{Array{Float64,3}}()); c.base[l0] = bs; ch.base[l0] = bs
 org = c.mt.lev[lt].p_abs; n = dd.n
 refall = ab(dd.psi, dd.V)

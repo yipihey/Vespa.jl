@@ -3,7 +3,7 @@ using Serialization, Printf, Statistics, Random, ZoomLPT, Panphasia, KernelAbstr
 include(joinpath(@__DIR__, "blocklocal.jl")); using .BlockLocal
 const BL = BlockLocal; Random.seed!(9); FFTW.set_num_threads(4)
 dn, ddir, l0, lt = ARGS[1], ARGS[2], parse(Int, ARGS[3]), parse(Int, ARGS[4]); nbl = length(ARGS) >= 5 ? parse(Int, ARGS[5]) : 6; offs = parse(Int, get(ENV, "OFFS", "40"))
-DS = parse(Float64, get(ENV, "DSCALE", "1")); BL.HPSCALE[] = parse(Float64, get(ENV, "HPS", string(DS)))      # emulate the production convention: dense psi = DSCALE x psi(D=1); HPS = HP scale used
+DS = parse(Float64, get(ENV, "DSCALE", "157.7502")); BL.HPSCALE[] = parse(Float64, get(ENV, "HPS", string(DS)))      # emulate the production convention: dense psi = DSCALE x psi(D=1); HPS = HP scale used
 ch = BL.bl_context(dn; l_base=l0, order=1, hH=parse(Int, get(ENV, "HH", "32")), S=parse(Int, get(ENV, "SS", "48")))
 d0 = deserialize(joinpath(ddir, @sprintf("L%02d.jls", l0))); dd = deserialize(joinpath(ddir, @sprintf("L%02d.jls", lt)))
 ab(A, V) = [DS .* Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]
