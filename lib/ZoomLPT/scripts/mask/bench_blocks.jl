@@ -22,11 +22,16 @@ ab(A, V) = [DS .* Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1)
 psi = ab(d0.psi, d0.V); c.base[22] = (; lo=Tuple(Int.(c.mt.lev[22].p_abs)), psi=psi, psi2=[0.01 .* x for x in psi], T=[0.1 .* psi[1 + (q - 1) % 3] for q in 1:6])      # timing vehicle: psi2/T of the base are placeholders of the right shape
 org = c.mt.lev[lt].p_abs; n = c.mt.lev[lt].p_n; lo = ntuple(a -> org[a] + (n[a] - ext) ÷ 2, 3)
 ne = 40000; cells = hcat([[lo[1] + rand(0:ext-1), lo[2] + rand(0:ext-1), lo[3] + rand(0:ext-1)] for _ in 1:ne]...)
+let B = parse(Int, get(ENV, "BL_B", "64")), ext_ = BL.block_extents(cells, B), pat = (c.mt.lev[lt].p_abs, c.mt.lev[lt].p_n)
+    regs = [BL.block_region(k, B, v[1], v[2], pat) for (k, v) in ext_]; global VOL = sum(prod(r[2] .- r[1] .+ 1) for r in regs)
+    println("[bench] ", length(regs), " blocks, region sizes ", sort([maximum(r[2] .- r[1] .+ 1) for r in regs]), ", total cells ", VOL)
+end
 for r in 1:reps
     r > 1 && get(ENV, "REPROBE", "0") == "1" && empty!(BL.BLOCK_PEAK)
     println("==== rep $r (", r == 1 ? "cold" : "warm", ") level $lt ext $ext restricted=$restr B=", get(ENV, "BL_B", "?")); flush(stdout)
     g0 = Base.gc_num(); t0 = time(); hold = Ref{Any}(nothing); rg() = (hold[] = BL.gather(c, lt, cells; restricted=restr); nothing)
     if r == reps && get(ENV, "PROFILE", "0") == "1"; pr = CUDA.@profile rg(); show(stdout, pr); println(); elseif r == reps && get(ENV, "PROFILE", "0") == "2"; Profile.@profile rg(); Profile.print(stdout; format=:flat, sortedby=:count, mincount=40, noisefloor=2.0, C=false, groupby=:thread); else; rg(); end
     a = hold[][1]; dt = time() - t0; gd = Base.GC_Diff(Base.gc_num(), g0)
+    @printf("rep %d: %.1f ns per region cell -> full 192^3 block %.2f s, 384^3 block %.2f s\n", r, 1e9 * dt / VOL, dt / VOL * 192^3, dt / VOL * 384^3)
     @printf("rep %d wall %.1f s ; GC %.1f s (%d collections, %.1f GB allocated on the host) ; psi1 rms %.4e\n", r, dt, gd.total_time / 1e9, gd.pause, gd.allocd / 1e9, sqrt(sum(abs2, a) / length(a))); flush(stdout)
 end

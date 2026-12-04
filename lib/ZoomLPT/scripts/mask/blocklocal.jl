@@ -232,6 +232,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     ord = sortperm([-maximum(r[2] .- r[1] .+ 1) for r in regs]; alg=MergeSort)                  # the probe block is the largest one: its measured peak bounds the rest; equal sizes keep the z-slab order
     queue = Channel{Int}(length(gl) + 8); for i in ord; put!(queue, i); end
     remaining = Threads.Atomic{Int}(length(gl)); active = Threads.Atomic{Int}(0); allowed = Threads.Atomic{Int}(1); oomn = Threads.Atomic{Int}(0); taken = Threads.Atomic{Int}(0); stopafter = Threads.Atomic{Int}(typemax(Int))
+    tries = Dict{Int,Int}()
     doblock(ib) = begin
         FAKE_OOM[] > 0 && haskey(BLOCK_PEAK, (B, restricted, c.order, l)) && Threads.atomic_sub!(FAKE_OOM_N, 1) > 0 && error("Out of GPU memory (injected test failure)")
         k, idx = gl[ib]; lo, hi = regs[ib]
@@ -273,7 +274,10 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
             try
                 doblock(ib); Threads.atomic_sub!(remaining, 1)
             catch e
-                if c.dev !== nothing && isoom(e) && (allowed[] > 1 || active[] > 1)
+                if c.dev !== nothing && isoom(e) && allowed[] == 1 && active[] == 1 && get!(tries, ib, 0) < 2        # single task: reclaim (full GC + pool trim) and retry the block
+                    tries[ib] += 1; put!(queue, ib); Threads.atomic_sub!(taken, 1); Threads.atomic_add!(oomn, 1)
+                    println("[BL oom] level ", l, ": out of device memory with one task, block ", ib, " retried after a full GC"); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(0.2)
+                elseif c.dev !== nothing && isoom(e) && (allowed[] > 1 || active[] > 1)
                     put!(queue, ib); Threads.atomic_sub!(taken, 1); Threads.atomic_sub!(allowed, 1); allowed[] < 1 && (allowed[] = 1); Threads.atomic_add!(oomn, 1)
                     println("[BL oom] level ", l, ": device memory exhausted, block ", ib, " goes back to the queue, concurrency now ", allowed[]); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(0.5)
                 else; println("[BL error] level ", l, " block ", ib, ": ", sprint(showerror, e, catch_backtrace())[1:min(end, 3000)]); flush(stdout); rethrow(); end
