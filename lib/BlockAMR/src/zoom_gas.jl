@@ -842,18 +842,21 @@ function tier0_envelope(hz; q::Real = 0.99)
     for r in chunks; rl = relc(r); for d in 1:3; msum[d] += Float64(sum(x -> Float64(x), rl[d])); end; end
     mrel = msum ./ n
     r2c(r) = (rl = relc(r); (rl[1] .- Float32(mrel[1])) .^ 2 .+ (rl[2] .- Float32(mrel[2])) .^ 2 .+ (rl[3] .- Float32(mrel[3])) .^ 2)
-    hi = 0.0f0
-    for r in chunks; hi = max(hi, Float32(maximum(r2c(r)))); end
+    # r2 is evaluated ONCE into a Float32 buffer (4 B x n: 0.64 GB at 1.6e8) and the bisection counts on it: the old code re-gathered the particles and recomputed r2 for every one of the ~30 bisection passes
+    # (~1.9 s per call, three calls per step).  Same elementwise expression, same Float32 values, integer counts are order-independent => identical result.
+    r2all = similar(r2c(1:1), n); for r in chunks; copyto!(view(r2all, r), r2c(r)); end
+    hi = Float32(maximum(r2all))
     kq = clamp(ceil(Int, q * n), 1, n); lo = 0.0f0
     for _ in 1:60                                  # smallest t with count(r2 <= t) >= kq (the kq-th order statistic)
         mid = 0.5f0 * (lo + hi); (mid == lo || mid == hi) && break
-        cnt = 0; for r in chunks; cnt += count(<=(mid), r2c(r)); end
+        cnt = count(<=(mid), r2all)
         cnt >= kq ? (hi = mid) : (lo = mid)
     end
     return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r = sqrt(Float64(hi)), n)
 end
 const _GASJFAC = IdDict{Any,Float64}()
 const _GASJENV = IdDict{Any,Any}()
+const _GASJENVC = IdDict{Any,Any}()      # (stamp = (hz.nstep, a), envelope, q) of the last update_jeans_region!
 """
     set_gas_jeans_confine!(gs; fac = 1.5, q = 0.99)
 
@@ -865,7 +868,11 @@ function set_gas_jeans_confine!(gs::GasZoom; fac::Real = 1.5, q::Real = 0.99)
 end
 function update_jeans_region!(gs::GasZoom)
     fac = get(_GASJFAC, gs, 0.0); (fac > 0 && gs.hz !== nothing) || return nothing
-    e = tier0_envelope(gs.hz; q = _GASJENV[gs].q)
+    # the particles do not move between the driver's refresh_region! and the regrid check / regrid of the same step (same hz.nstep, same a): reuse the envelope (the region is still re-installed from it,
+    # exactly as before -- the driver may have overridden it with a target sphere in between)
+    stamp = (gs.hz.nstep, gs.a); cached = get(_GASJENVC, gs, nothing)
+    e = (cached !== nothing && cached.stamp == stamp && cached.q == _GASJENV[gs].q) ? cached.e : tier0_envelope(gs.hz; q = _GASJENV[gs].q)
+    _GASJENVC[gs] = (; stamp, e, q = _GASJENV[gs].q)
     set_jeans_region!(gs.hier; center = e.center, radius = fac * e.r)
     _GASJENV[gs] = merge(_GASJENV[gs], (; center = e.center, r_env = e.r, radius = fac * e.r))
     return nothing

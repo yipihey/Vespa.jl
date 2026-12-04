@@ -49,21 +49,35 @@ _hf_pre(px, py, pz, c, rad) = (c1 = Float64(c[1]); c2 = Float64(c[2]); c3 = Floa
     ((Float64.(px) .- c1) .^ 2 .+ (Float64.(py) .- c2) .^ 2 .+ (Float64.(pz) .- c3) .^ 2) .< r2)
 
 """
-== the original dm_core_vel (shrinking-sphere centre of the DM about `c0` and the mean velocity inside HF_R).  px,py,pz: gathered core coordinates; getv(d) gathers
-velocity component d.  The exact mask / means run on the host on the preselected subsets (identical elements, order and types as the original full-array code).
+Exact mask of the original host predicate, evaluated on the device in the SAME element types (Float64 for the first pass, Float32 once c is a mean of Float32 data), plus an exact host re-evaluation of the
+(few) particles within 1e-4 of the boundary, so a device FMA / rounding difference cannot flip a particle: the mask is identical to the host one.
+"""
+function _hf_mask_exact(px, py, pz, c, rad)
+    d2 = (px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2; r2 = rad^2
+    m = d2 .< r2
+    idx = findall(abs.(Float64.(d2) .- r2) .< 1e-4 * r2)
+    if !isempty(idx)
+        xs = Array(px[idx]); ys = Array(py[idx]); zs = Array(pz[idx])
+        mh = ((xs .- c[1]) .^ 2 .+ (ys .- c[2]) .^ 2 .+ (zs .- c[3]) .^ 2) .< r2
+        mdev = similar(idx, Bool); copyto!(mdev, mh); m[idx] = mdev
+    end
+    return m
+end
+
+"""
+== the original dm_core_vel (shrinking-sphere centre of the DM about `c0` and the mean velocity inside HF_R).  px,py,pz: gathered core coordinates; getv(d) gathers velocity component d.
+The mask is exact (above); only the selected elements are copied to the host, in the original order, where the Float32 means are taken exactly as before.
 """
 function dm_core_vel_dev(px, py, pz, getv, c0, rad0, HF_R)
     c = collect(c0); rad = rad0
     for _ in 1:40
         rad = max(HF_R, rad * 0.75)
-        md = _hf_pre(px, py, pz, c, rad); xs = Array(px[md]); ys = Array(py[md]); zs = Array(pz[md])
-        m = ((xs .- c[1]) .^ 2 .+ (ys .- c[2]) .^ 2 .+ (zs .- c[3]) .^ 2) .< rad^2
+        m = _hf_mask_exact(px, py, pz, c, rad)
         count(m) < 50 && return nothing
-        c = [mean(xs[m]), mean(ys[m]), mean(zs[m])]; rad <= HF_R && break
+        c = [mean(Array(px[m])), mean(Array(py[m])), mean(Array(pz[m]))]; rad <= HF_R && break
     end
-    md = _hf_pre(px, py, pz, c, HF_R); xs = Array(px[md]); ys = Array(py[md]); zs = Array(pz[md])
-    m = ((xs .- c[1]) .^ 2 .+ (ys .- c[2]) .^ 2 .+ (zs .- c[3]) .^ 2) .< HF_R^2
-    return (; c, n = count(m), v = ntuple(d -> mean(Array(getv(d)[md])[m]), 3))
+    m = _hf_mask_exact(px, py, pz, c, HF_R)
+    return (; c, n = count(m), v = ntuple(d -> mean(Array(getv(d)[m])), 3))
 end
 function dm_core_vel_ref(px, py, pz, vel, c0, rad0, HF_R)      # the original code (host arrays), for the tests
     c = collect(c0); rad = rad0; m = falses(length(px))
