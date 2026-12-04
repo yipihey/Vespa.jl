@@ -92,7 +92,7 @@ function fields_region(c::BLCtx, l, lo, hi, kinds)          # kinds ⊂ (:psi, :
     l == c.l_base && return Dict(k => base_slice(c, l, lo, hi, k) for k in kinds)
     plo = ntuple(a -> fld(lo[a], 2) - 3 - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + 4 + c.S, 3); plo, phi = cubify(plo, phi)
     pf = fields_region(c, l - 1, plo, phi, kinds)
-    nb = maximum(n) + 2c.hH; nb += mod(-nb, 4); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
+    nb = nicefft(maximum(n) + 2c.hH); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
     hb = hp_multi(c, P.level_noise(c.e, gb), l, kinds); NOHP[] && foreach(v -> foreach(x -> x .= 0, v), values(hb)); o = ntuple(a -> lo[a] - cen[a], 3)
     Dict(k => [lp .+ h[o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]] for (lp, h) in zip(lowpass(c, pf[k], l, lo, n), hb[k])] for k in kinds)
@@ -102,6 +102,19 @@ end
 # 1/D (about 158 at the real run's D = 6.34e-3) too small next to the low-pass: psi = low-pass chain only.
 const HPSCALE = Ref(1.0)
 const NORMK = Ref(get(ENV, "BL_NORMK", "1") == "1")      # normalise the b-window kernels to unit DC gain
+# FFT-friendly noise-block size: the smallest multiple of 4 that is 7-smooth (cuFFT/FFTW are several times slower on sizes with large prime factors, e.g. 368 = 16 x 23)
+function nicefft(n)
+    m = n + mod(-n, 4)
+    while true; k = m; for p in (2, 3, 5, 7); while k % p == 0; k ÷= p; end; end; k == 1 && return m; m += 4; end
+end
+# device bytes of one block task (peak, with 30 % margin), as a function of the block size: psi1 about 56 B per noise-block cell, psi2 (T chain + S dealiased) about 100 B per cell of its noise block plus 30 B per cell
+# of the 3/2-padded source, restricted about 40 B per cell of its (2 (B + 2 (g + S)) + 64)^3 noise block; at least 2 GiB.  Measured on the GPU in the next window; BL_BLOCK_GIB overrides.
+function blk_bytes(B, restricted, order)
+    haskey(ENV, "BL_BLOCK_GIB") && return parse(Float64, ENV["BL_BLOCK_GIB"]) * 2.0^30
+    if restricted; nb = nicefft(2 * (B + 160) + 64); return max(2.0 * 2.0^30, 1.3 * 40 * Float64(nb)^3); end
+    b1 = 56 * Float64(nicefft(B + 64))^3; b2 = order >= 2 ? 100 * Float64(nicefft(B + 48 + 64))^3 + 30 * (1.5 * (B + 48))^3 : 0.0
+    return max(2.0 * 2.0^30, 1.3 * max(b1, b2))
+end
 const NOHP = Ref(false)      # diagnostics: drop the HP noise contribution of every level (the pure base chain)
 sf(t) = t <= 0 ? 0.0 : exp(-1 / t); stp(t) = (a = sf(1 - t); a / (a + sf(t)))
 win3(E) = (w = [(u = abs(i - (E + 1) / 2) / (E / 2); u <= 0.5 ? 1.0 : stp((u - 0.5) / 0.5)) for i in 1:E]; w .* reshape(w, 1, :) .* reshape(w, 1, 1, :))
@@ -150,7 +163,7 @@ const BL_FREEMEM_HOOK = Ref{Union{Nothing,Function}}(nothing); const BL_MEMLOG_H
 const PROFLOG = Ref(get(ENV, "BL_PROFLOG", "1") == "1")      # per-gather stage profile (device-synced timers add small overhead)
 const GATHLOG_N = Ref(0); const GATHDUMP_N = Ref(0)
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
-    B = c.B; ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
+    B = restricted ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B))); ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
     key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
     for (e, k) in enumerate(key); push!(get!(groups, k, Int[]), e); end
     gl = sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1]))      # z-slab order (restricted tile cache reuse)
@@ -158,7 +171,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
     t_g0 = time()
     c.dev === nothing || dev_trim!(c.dev, (restricted ? 24.0 : 14.0) * 2.0^30)            # make room for the block tasks (the tile cache fills whatever is free)
-    blk = (restricted ? 10.0 : BL_BLOCK_GIB) * 2.0^30                                        # device bytes budgeted per concurrent block (measured peaks are lower; 512^3 noise for restricted)
+    blk = blk_bytes(B, restricted, c.order)                                        # device bytes budgeted per concurrent block (measured peaks are lower; 512^3 noise for restricted)
     if BL_FREEMEM_HOOK[] !== nothing
         nt = max(1, min(nt, Int(floor((BL_FREEMEM_HOOK[]() - 3 * 2.0^30) / blk))))
         c.dev === nothing || (CELL_RESERVE[] = nt * blk + 3 * 2.0^30)                       # the tile cache must leave room for the running blocks

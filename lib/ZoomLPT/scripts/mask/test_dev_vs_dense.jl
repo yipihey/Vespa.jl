@@ -19,19 +19,20 @@ ab(A, V) = [DS .* Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1)
 bs = (; lo=Tuple(Int.(c.mt.lev[l0].p_abs)), psi=ab(d0.psi, d0.V), psi2=(d0.psi2 === nothing ? Vector{Array{Float64,3}}() : ab(d0.psi2, d0.V2)), T=Vector{Array{Float64,3}}()); c.base[l0] = bs; ch.base[l0] = bs
 org = c.mt.lev[lt].p_abs; n = dd.n
 refall = ab(dd.psi, dd.V)
-nrm(x) = sqrt(mean(abs2, x)); mrm(x) = x .- mean(x); rel(a, b) = sqrt(sum(nrm(mrm(x) .- mrm(y))^2 for (x, y) in zip(a, b)) / sum(nrm(mrm(y))^2 for y in b))
-blocks = [ntuple(a -> org[a] + div(n[a], 2) - 32 + rand(-24:24), 3) for _ in 1:nbl]
+BS = parse(Int, get(ENV, "BS", "64")); nrm(x) = sqrt(mean(abs2, x)); mrm(x) = x .- mean(x); rel(a, b) = sqrt(sum(nrm(mrm(x) .- mrm(y))^2 for (x, y) in zip(a, b)) / sum(nrm(mrm(y))^2 for y in b))
+blocks = [ntuple(a -> org[a] + div(n[a], 2) - BS ÷ 2 + rand(-(BS < 100 ? 24 : 8):(BS < 100 ? 24 : 8)), 3) for _ in 1:nbl]
 ixr(lo) = ntuple(a -> lo[a] - org[a] + 1, 3)
-refs = [[r[ixr(lo)[3]:ixr(lo)[3]+63, ixr(lo)[2]:ixr(lo)[2]+63, ixr(lo)[1]:ixr(lo)[1]+63] for r in refall] for lo in blocks]
+refs = [[r[ixr(lo)[3]:ixr(lo)[3]+BS-1, ixr(lo)[2]:ixr(lo)[2]+BS-1, ixr(lo)[1]:ixr(lo)[1]+BS-1] for r in refall] for lo in blocks]
 function run(nm, f)
     errs = Float64[]; t0 = time()
     for (lo, ref) in zip(blocks, refs); est = f(lo); push!(errs, rel([Float64.(Array(a)) for a in est], ref)); end
     @printf("%-40s per-block rel error vs dense L%d: %s   (mean %.2e, %.1f s)\n", nm, lt, join([@sprintf("%.2e", e) for e in errs], " "), mean(errs), time() - t0)
 end
-run("host path (Float64)", lo -> BL.fields_region(ch, lt, lo, lo .+ 63, [:psi])[:psi])
-devf(lo) = BL.dev_fields_region(c, c.dev, lt, lo, lo .+ 63, [:psi])[:psi]
+run("host path (Float64)", lo -> BL.fields_region(ch, lt, lo, lo .+ (BS - 1), [:psi])[:psi])
+devf(lo) = BL.dev_fields_region(c, c.dev, lt, lo, lo .+ (BS - 1), [:psi])[:psi]
 function allset(; n32=true, cc=true, fs=true, cs=true, sep=true, bd=true, fc=true); BL.NOISE32[] = n32; BL.CELL_CACHE[] = cc; BL.CONV_SPEC[] = cs; BL.INTERP_SEP[] = sep; BL.BASE_DEV[] = bd; BL.FFTCACHE[] = fc; end
 allset(); run("device, all toggles ON (production)", devf)
+BS > 100 && exit()
 allset(n32=false); run("device, BL_NOISE32=0", devf)
 allset(cc=false); run("device, BL_CELLCACHE=0", devf)
 allset(sep=false); run("device, BL_INTERP_SEP=0", devf)

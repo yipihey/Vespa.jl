@@ -275,26 +275,22 @@ function _dev_cell_tile(c::BLCtx, d::BLDev, l, key)
     st.stamp[key] = st.ctr[]; t
 end
 function dev_cells_provider(c::BLCtx, d::BLDev, l, cen, nb)       # (F, x0, s): fill the nine (nb, nb, s) arrays with the cached cells of block-local x in [x0, x0+s)
-    # the whole nb^3 block of cell fields is assembled ONCE from the tiles (one DEVLOCK acquisition for all tile fetches, one copy per tile and field);
-    # the pass-1 slabs of level_noise then copy thin slabs from it (before: a lock acquisition per tile and slab, and 9 tiny kernel launches per tile and slab)
-    Fall = Ref{Any}(nothing); be = d.w.backend
+    # all tiles of the block are fetched under ONE DEVLOCK acquisition (list kept for the slab calls of pass 1); each slab copies only the tiles that intersect it (one copy per tile and field)
+    TL = Ref{Any}(nothing)
     (F, x0, s) -> begin
-        if Fall[] === nothing
-            hi = cen .+ (nb - 1)
+        hi = cen .+ (nb - 1)
+        if TL[] === nothing
             keys = [(tx, ty, tz) for tz in fld(cen[3], CTILE):fld(hi[3], CTILE), ty in fld(cen[2], CTILE):fld(hi[2], CTILE), tx in fld(cen[1], CTILE):fld(hi[1], CTILE)]
-            tiles = tlock(() -> [_dev_cell_tile(c, d, l, k) for k in keys], DEVLOCK, "DEVLOCK (cell tiles)")
-            FA = [KAm.allocate(be, Float32, nb, nb, nb) for _ in 1:9]
-            wt("cell block assembly (tile -> block copies)") do
-                for (k, t) in zip(keys, tiles)
-                    tlo = k .* CTILE; a = max.(tlo, cen); b = min.(tlo .+ (CTILE - 1), hi)
-                    for f in 1:9
-                        view(FA[f], a[3]-cen[3]+1:b[3]-cen[3]+1, a[2]-cen[2]+1:b[2]-cen[2]+1, a[1]-cen[1]+1:b[1]-cen[1]+1) .= view(t[f], a[3]-tlo[3]+1:b[3]-tlo[3]+1, a[2]-tlo[2]+1:b[2]-tlo[2]+1, a[1]-tlo[1]+1:b[1]-tlo[1]+1)
-                    end
-                end
-            end
-            Fall[] = FA
+            TL[] = (keys, tlock(() -> [_dev_cell_tile(c, d, l, k) for k in keys], DEVLOCK, "DEVLOCK (cell tiles)"))
         end
-        for f in 1:9; view(F[f], :, :, 1:s) .= view(Fall[][f], :, :, x0+1:x0+s); end
+        ax = cen[1] + x0; bx = ax + s - 1
+        for (k, t) in zip(TL[]...)
+            tlo = k .* CTILE; (tlo[1] > bx || tlo[1] + CTILE - 1 < ax) && continue
+            a = max.(tlo, (ax, cen[2], cen[3])); b = min.(tlo .+ (CTILE - 1), (bx, hi[2], hi[3]))
+            for f in 1:9
+                view(F[f], a[3]-cen[3]+1:b[3]-cen[3]+1, a[2]-cen[2]+1:b[2]-cen[2]+1, a[1]-ax+1:b[1]-ax+1) .= view(t[f], a[3]-tlo[3]+1:b[3]-tlo[3]+1, a[2]-tlo[2]+1:b[2]-tlo[2]+1, a[1]-tlo[1]+1:b[1]-tlo[1]+1)
+            end
+        end
     end
 end
 function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
@@ -302,7 +298,7 @@ function dev_fields_region(c::BLCtx, d::BLDev, l, lo, hi, kinds)
     l == c.l_base && return dev_base(c, d, l, lo, hi, kinds)
     plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi)
     pf = dev_fields_region(c, d, l - 1, plo, phi, kinds)
-    nb = maximum(n) + 2c.hH; nb += mod(-nb, 4); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
+    nb = nicefft(maximum(n) + 2c.hH); gl = P.level_geom(c.pm, l); bs = base_idx(c, l); cen = ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)
     gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
     Rb = _tm(() -> (NOISE32[] && d.w.T == Float32 ? P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true, cells=(CELL_CACHE[] ? dev_cells_provider(c, d, l, cen, nb) : nothing)) : P.level_noise(d.eng, gb)), "PANPHASIA noise (cells+FFT)", d.w.backend)
     Rb = Rb isa Array && !(d.w.backend isa KernelAbstractions.CPU) ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : _tm(() -> d.w.T.(Rb), "h2d copy", d.w.backend))
