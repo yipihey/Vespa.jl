@@ -59,7 +59,7 @@ function _hf_mask_exact(px, py, pz, c, rad)
     if !isempty(idx)
         xs = Array(px[idx]); ys = Array(py[idx]); zs = Array(pz[idx])
         mh = ((xs .- c[1]) .^ 2 .+ (ys .- c[2]) .^ 2 .+ (zs .- c[3]) .^ 2) .< r2
-        mdev = similar(idx, Bool); copyto!(mdev, mh); m[idx] = mdev
+        mdev = similar(idx, Bool); copyto!(mdev, Vector{Bool}(mh)); m[idx] = mdev
     end
     return m
 end
