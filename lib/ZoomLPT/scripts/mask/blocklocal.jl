@@ -166,15 +166,52 @@ const FAKE_OOM = Ref(parse(Int, get(ENV, "BL_FAKE_OOM", "0"))); const FAKE_OOM_N
 const BLOCK_PEAK = Dict{Tuple{Int,Bool,Int},Float64}()      # measured device peak per block task, by (block size, restricted, order)
 const BL_USED_HOOK = Ref{Union{Nothing,Function}}(nothing)   # driver hook: bytes in use in the device pool
 const GATHLOG_N = Ref(0); const GATHDUMP_N = Ref(0)
+# Block regions.  BL_SHRINK=1 (default): the region of a lattice block is the cubic cover (side rounded up to BL_QUANT) of the cells actually selected in it, anchored at their minimum corner: sparse mask blocks and
+# small tier patches cost what they need, and a B=384 block never reaches outside the (small) coarse patches.  BL_SHRINK=0: the full lattice block [k B, k B + B - 1].
+const BL_SHRINK = Ref(get(ENV, "BL_SHRINK", "1") == "1"); const BL_QUANT = parse(Int, get(ENV, "BL_QUANT", "8"))
+function block_region(k, B, cmin, cmax)
+    BL_SHRINK[] || (lo = (k[1] * B, k[2] * B, k[3] * B); return lo, lo .+ (B - 1))
+    m = min(B, cld(maximum(cmax .- cmin .+ 1), BL_QUANT) * BL_QUANT); lo = (cmin[1], cmin[2], cmin[3]); lo, lo .+ (m - 1)
+end
+function block_extents(cells, B)             # lattice block key -> (min corner, max corner) of the selected cells (cells: 3 x ne)
+    ext = Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+    for e in 1:size(cells, 2)
+        x, y, z = cells[1, e], cells[2, e], cells[3, e]; k = (fld(x, B), fld(y, B), fld(z, B)); o = get(ext, k, nothing)
+        ext[k] = o === nothing ? ((x, y, z), (x, y, z)) : (min.(o[1], (x, y, z)), max.(o[2], (x, y, z)))
+    end
+    ext
+end
+const PLAN_GEO = Ref{Any}(nothing); const PLANNED = Set{Any}()           # driver hook: the tier geometry (level, n, sel per level) of the whole provider run, to plan every level's noise store up front
+function plan_all!(c::BLCtx)
+    geo = PLAN_GEO[]; (geo === nothing || c.dev === nothing || !(NOISE_STORE[] && NOISE32[] && c.dev.w.T == Float32)) && return
+    pk = nskey(c, 0)[1:3]; pk in PLANNED && return; push!(PLANNED, pk); acc = Dict{Int,Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+    for g in geo
+        l = g.level; l <= c.l_base && continue; restr = l == c.mt.levelmax - 1; B = restr ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B)))
+        org = c.mt.lev[l].p_abs; n = g.n; sel = g.sel; ne = length(sel); nth = Threads.nthreads(); parts = Vector{Any}(undef, nth)
+        Threads.@threads :static for t in 1:nth
+            my = Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+            for e in t:nth:ne
+                s0 = sel[e] - 1; x = org[1] + s0 % n[1]; y = org[2] + (s0 ÷ n[1]) % n[2]; z = org[3] + s0 ÷ (n[1] * n[2]); k = (fld(x, B), fld(y, B), fld(z, B)); o = get(my, k, nothing)
+                my[k] = o === nothing ? ((x, y, z), (x, y, z)) : (min.(o[1], (x, y, z)), max.(o[2], (x, y, z)))
+            end
+            parts[t] = my
+        end
+        agg = parts[1]; for t in 2:nth; for (k, v) in parts[t]; o = get(agg, k, nothing); agg[k] = o === nothing ? v : (min.(o[1], v[1]), max.(o[2], v[2])); end; end
+        regs = [block_region(k, B, v[1], v[2]) for (k, v) in agg]
+        for (lv, (mn, mx)) in noise_plan(c, l, regs, restr); _nacc!(acc, lv, mn, mx); end
+    end
+    noise_store_ensure!(c, acc)
+end
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = restricted ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B))); ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
     key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
     for (e, k) in enumerate(key); push!(get!(groups, k, Int[]), e); end
     gl = sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1]))      # z-slab order (restricted tile cache reuse)
+    ext = block_extents(cells, B); regs = [block_region(kv[1], B, ext[kv[1]]...) for kv in gl]
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
     t_g0 = time()
-    c.dev !== nothing && NOISE_STORE[] && NOISE32[] && c.dev.w.T == Float32 && noise_store_ensure!(c, noise_plan(c, l, first.(gl), B, restricted))      # white noise of all needed levels over the blocks' bounding boxes, once, on the CPU
+    c.dev !== nothing && NOISE_STORE[] && NOISE32[] && c.dev.w.T == Float32 && (plan_all!(c); noise_store_ensure!(c, noise_plan(c, l, regs, restricted)))      # white noise of all needed levels over the blocks' bounding boxes, once, on the CPU
     c.dev === nothing || dev_trim!(c.dev, (restricted ? 24.0 : 14.0) * 2.0^30)            # make room for the block tasks (the tile cache fills whatever is free)
     blk = blk_bytes(B, restricted, c.order)                                        # device bytes budgeted per concurrent block (measured peaks are lower; 512^3 noise for restricted)
     if BL_FREEMEM_HOOK[] !== nothing
@@ -192,7 +229,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     remaining = Threads.Atomic{Int}(length(gl)); active = Threads.Atomic{Int}(0); allowed = Threads.Atomic{Int}(1); oomn = Threads.Atomic{Int}(0); taken = Threads.Atomic{Int}(0); stopafter = Threads.Atomic{Int}(typemax(Int))
     doblock(ib) = begin
         FAKE_OOM[] > 0 && haskey(BLOCK_PEAK, (B, restricted, c.order)) && Threads.atomic_sub!(FAKE_OOM_N, 1) > 0 && error("Out of GPU memory (injected test failure)")
-        k, idx = gl[ib]; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
+        k, idx = gl[ib]; lo, hi = regs[ib]
             if c.dev !== nothing
             f1d = wt(restricted ? "block: dev_restricted (inclusive)" : "block: dev_fields_region psi1 (inclusive)") do; (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi]); end
             f = wt("block: dev_down psi1 (D2H)") do; [dev_down(a) for a in f1d]; end
@@ -278,6 +315,7 @@ function bl_provider(inner, c::BLCtx)
             inner(:release); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
         end
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
+        plan_all!(c)                                          # noise stores of every level over the blocks of the whole run (once per hierarchy)
         HPSCALE[] = 1.0 / Float64(ld.D)                        # the dense levels carry psi/D (delta/D input): the HP of the block-local levels must too
         l = ld.level; n = ld.n; sel = ld.sel; ne = length(sel)
         org = c.mt.lev[l].p_abs                                                        # lattice index (x,y,z) of the first element of the level patch (stored frame)

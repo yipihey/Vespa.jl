@@ -17,7 +17,7 @@ function run(lo)
 end
 los = [(b[1] * B, b[2] * B, b[3] * B) for b in blocks]
 BL.NOISE_STORE[] = false; ref = [run(lo) for lo in los]
-BL.NOISE_STORE[] = true; acc = BL.noise_plan(c, lt, blocks, B, false); println("requested levels: ", sort(collect(keys(acc))), ", hull sizes ", [(l, maximum(v[2] .- v[1] .+ 1)) for (l, v) in sort(collect(acc); by=first)])
+BL.NOISE_STORE[] = true; acc = BL.noise_plan(c, lt, [(lo, lo .+ (B - 1)) for lo in los], false); println("requested levels: ", sort(collect(keys(acc))), ", hull sizes ", [(l, maximum(v[2] .- v[1] .+ 1)) for (l, v) in sort(collect(acc); by=first)])
 t0 = time(); BL.noise_store_ensure!(c, acc); @printf("store build %.1f s\n", time() - t0)
 # noise sub-cube of the finest level vs the per-block noise (same cells, own periodic wrap)
 nb, cen = BL.noise_geom(c, lt, los[1], (B, B, B)); gl = P.level_geom(c.pm, lt); bs = BL.base_idx(c, lt)

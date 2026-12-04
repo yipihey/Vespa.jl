@@ -322,9 +322,9 @@ function _nreqr!(acc, c, l, lo, hi)                                             
     plo = ntuple(a -> fld(lo[a], 2) - TLO - c.S, 3); phi = ntuple(a -> fld(hi[a], 2) + THI + c.S, 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
 end
 _nacc!(acc, l, mn, mx) = (o = get(acc, l, nothing); acc[l] = o === nothing ? (mn, mx) : (min.(o[1], mn), max.(o[2], mx)); nothing)
-function noise_plan(c::BLCtx, l, blocks, B, restricted)                        # blocks: lattice block keys (kx, ky, kz)
+function noise_plan(c::BLCtx, l, regions, restricted)                          # regions: (lo, hi) of every block of the gather
     acc = Dict{Int,Tuple{NTuple{3,Int},NTuple{3,Int}}}()
-    for k in blocks; lo = (k[1] * B, k[2] * B, k[3] * B); hi = lo .+ (B - 1)
+    for (lo, hi) in regions
         restricted ? _nreqr!(acc, c, l, lo, hi) : _nreq!(acc, c, l, lo, hi); c.order >= 2 && _nreq2!(acc, c, l, lo, hi)
     end
     acc
