@@ -119,6 +119,24 @@ end
     end
 end
 
+# CPU FFTW plans: ESTIMATE.  The default MEASURE re-plans every pass-2 block and for some sizes (n = 576, 1120) costs 50-500 s of planning per level (bench_cpu_noise.jl: 576^3 pass 2 = 51 s vs 0.33 s at n = 560).
+_pk(be) = be isa KA.CPU ? (; flags=FFTW.ESTIMATE) : (;)
+# The pass-2 transform runs over the SLOWEST axis of (nh, b, n) blocks.  FFTW's speed there depends erratically on the block width b: for n = 1120, b = 99 takes 8.7 s per block (140 ns/element), b = 96 0.53 s, b = 100 0.017 s
+# (/tmp/fftx2.jl, 48 threads).  On the CPU backend the width is therefore measured once per (n, precision): the candidates up to the memory-derived maximum are timed on a scratch block (the remainder block of the
+# loop is timed too) and the fastest per element wins.
+const _NB_CACHE = Dict{Tuple{Int,DataType},Int}()
+function _tune_nb(n, nb0, Tw)
+    get!(_NB_CACHE, (n, Tw)) do
+        nh = n ÷ 2 + 1; T = Complex{Tw}
+        tm(b) = (A = zeros(T, nh, b, n); p = plan_fft!(A, 3; flags=FFTW.ESTIMATE); p * A; t = time(); p * A; (time() - t) / length(A))
+        cands = unique(clamp.(vcat([16, 32, 50, 64, 100], Int.(round.(nb0 .* [1.0, 0.75]))), 1, min(nb0, 100)))
+        best = nb0; bt = Inf
+        for b in cands
+            r = n % b; t = max(tm(b), r == 0 ? 0.0 : tm(r)); t < bt && (bt = t; best = b)
+        end
+        best
+    end
+end
 _hostbytes(n, nspec=3, Ts=Float64) = nspec * (n ÷ 2 + 1) * Float64(n) * n * 2 * sizeof(Ts)
 
 """
@@ -140,6 +158,7 @@ function level_noise(e::Engine, g::LevelGeom; storage::Symbol=:auto, nspec::Int=
     storage == :auto && (storage = (be isa KA.CPU || _hostbytes(n, nspec, Ts) <= device_gib * 2^30) ? :device : :host)
     sx = sx > 0 ? sx : clamp(2 * ((Int(floor(4e9 / (n * n * (9 * 8 + 5 * 16 / 2)))) ÷ 2)), 2, 64)
     nb = nb > 0 ? nb : clamp(Int(floor(3e9 / (3 * nh * n * 16))), 1, n)
+    nb0 = nb; be isa KA.CPU && (nb = _tune_nb(n, nb0, Tw))
     fzh, gzh = axis_factors(n, nh); fn, gn = axis_factors(n)
     fac = (_to_dev(be, fzh), _to_dev(be, gzh), _to_dev(be, fn), _to_dev(be, gn))
     dev = storage == :device
@@ -181,7 +200,7 @@ function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which, Tw::Type=Float64, ce
     dfz, dgz, dfn, dgn = fac
     mk(s) = (F = [KA.allocate(be, Float64, n, n, s) for _ in 1:9], W = KA.allocate(be, T, nh, n, s),
              S = [As[k] === nothing ? nothing : KA.allocate(be, T, nh, n, s) for k in 1:3],
-             Fw = Tw == Float64 ? nothing : KA.allocate(be, Tw, n, n, s), pf = plan_rfft(KA.allocate(be, Tw, n, n, s), (1, 2)))
+             Fw = Tw == Float64 ? nothing : KA.allocate(be, Tw, n, n, s), pf = plan_rfft(KA.allocate(be, Tw, n, n, s), (1, 2); _pk(be)...))
     B = mk(sx); tcell = 0.0; tfft = 0.0
     fs = which == :all ? (1:9) : which == :legendre ? (1:8) : (9:9)
     for x0 in 0:sx:n-1
@@ -222,7 +241,7 @@ function _pass2!(be, As, Pny, fac, n, nb, dev, which, Tw::Type=Float64; invx::Bo
             use[k] || continue
             (which == :indep && k == 1) && continue                       # A0 is already kx-spectral
             dev ? _gather_k!(be)(W.B[k], As[k], j0; ndrange=size(W.B[k])) : _blk_h2dc!(be, W.B[k], As[k], j0, W.h, W.stg)
-            plan_fft!(W.B[k], 3) * W.B[k]
+            plan_fft!(W.B[k], 3; _pk(be)...) * W.B[k]
         end
         if which == :indep
             dev ? _gather_k!(be)(W.B[1], As[1], j0; ndrange=size(W.B[1])) : _blk_h2dc!(be, W.B[1], As[1], j0, W.h, W.stg)
@@ -232,7 +251,7 @@ function _pass2!(be, As, Pny, fac, n, nb, dev, which, Tw::Type=Float64; invx::Bo
         else
             _comb_k!(be)(W.B[1], W.B[2], W.B[3], Pny, j0, dfz, dgz, dfn, dgn, dfn, dgn, n; ndrange=size(W.B[1]))
         end
-        (which == :legendre || !invx) || (plan_bfft!(W.B[1], 3) * W.B[1])
+        (which == :legendre || !invx) || (plan_bfft!(W.B[1], 3; _pk(be)...) * W.B[1])
         KA.synchronize(be)
         dev ? _scatter_k!(be)(As[1], W.B[1], j0; ndrange=size(W.B[1])) : _blk_d2hc!(be, As[1], W.B[1], j0, W.h, W.stg)
     end
@@ -246,11 +265,11 @@ function _pass3!(be, A0, n, sx, dev, out, Tw::Type=Float64, device_out::Bool=fal
     R = out !== nothing ? out : device_out ? KA.allocate(be, Tw, n, n, n) : pin!(be, Array{Tw,3}(undef, n, n, n))
     mk(s) = (S = KA.allocate(be, T, nh, n, s), Y = KA.allocate(be, Tw, n, n, s),
 )
-    B = mk(sx); pb = plan_brfft(B.S, n, (1, 2))
+    B = mk(sx); pb = plan_brfft(B.S, n, (1, 2); _pk(be)...)
     nrm = 1.0 / (Float64(n)^3)
     for x0 in 0:sx:n-1
         s = min(sx, n - x0)
-        s != size(B.S, 3) && (B = mk(s); pb = plan_brfft(B.S, n, (1, 2)))
+        s != size(B.S, 3) && (B = mk(s); pb = plan_brfft(B.S, n, (1, 2); _pk(be)...))
         off = nh * n * x0 + 1; len = nh * n * s
         _get!(be, B.S, A0, off, len); KA.synchronize(be)
         mul!(B.Y, pb, B.S)
