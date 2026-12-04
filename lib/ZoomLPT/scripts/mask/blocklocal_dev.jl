@@ -365,10 +365,12 @@ function noise_block(c::BLCtx, d::BLDev, l, cen, nb)                            
     ix = cen .- st.lo .+ 1; (all(ix .>= 1) && all(ix .+ (nb - 1) .<= st.n)) || return nothing
     be = d.w.backend; B = KAm.allocate(be, Float32, nb, nb, nb)
     _tm("noise store -> device", be) do
-        stg = Array{Float32,3}(undef, nb, nb, 16)                              # x-slabs of 16 planes through a host staging buffer
-        for x0 in 0:16:nb-1; s = min(16, nb - x0); stg_ = view(stg, :, :, 1:s)
-            copyto!(stg_, view(st.R, ix[3]:ix[3]+nb-1, ix[2]:ix[2]+nb-1, ix[1]+x0:ix[1]+x0+s-1)); copyto!(view(B, :, :, x0+1:x0+s), stg_)
+        stg = Array{Float32,3}(undef, nb, nb, 16); Bs = KAm.allocate(be, Float32, nb, nb, 16)             # x-slabs of 16 planes: host staging (contiguous) -> device slab -> device sub-range
+        for x0 in 0:16:nb-1; s = min(16, nb - x0)
+            s == 16 || (stg = Array{Float32,3}(undef, nb, nb, s); KAm.unsafe_free!(Bs); Bs = KAm.allocate(be, Float32, nb, nb, s))
+            copyto!(stg, view(st.R, ix[3]:ix[3]+nb-1, ix[2]:ix[2]+nb-1, ix[1]+x0:ix[1]+x0+s-1)); copyto!(Bs, stg); view(B, :, :, x0+1:x0+s) .= Bs
         end
+        KAm.unsafe_free!(Bs)
     end
     B
 end

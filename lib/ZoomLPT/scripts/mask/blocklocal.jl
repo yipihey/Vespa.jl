@@ -234,7 +234,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
                 if c.dev !== nothing && isoom(e) && (allowed[] > 1 || active[] > 1)
                     put!(queue, ib); Threads.atomic_sub!(taken, 1); Threads.atomic_sub!(allowed, 1); allowed[] < 1 && (allowed[] = 1); Threads.atomic_add!(oomn, 1)
                     println("[BL oom] level ", l, ": device memory exhausted, block ", ib, " goes back to the queue, concurrency now ", allowed[]); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(0.5)
-                else; rethrow(); end
+                else; println("[BL error] level ", l, " block ", ib, ": ", sprint(showerror, e, catch_backtrace())[1:min(end, 3000)]); flush(stdout); rethrow(); end
             finally; Threads.atomic_sub!(active, 1); end
         end
     end
