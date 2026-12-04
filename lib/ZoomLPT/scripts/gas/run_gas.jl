@@ -239,9 +239,12 @@ if species_fs !== nothing && RESTART == ""
 end
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
+const _TIER0_D = Dict{Symbol,Any}()
 function measure_vbc()      # region (r < R_f about the tier-0 centroid) mean gas velocity minus tier-0 DM mean velocity, code units (p/L); level-0 composite gas
-    P = hz.parts; ux = Float64.(Array(P.px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(Array(P.cx)[tier0]) : 0.0); uy = Float64.(Array(P.py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(Array(P.cy)[tier0]) : 0.0); uz = Float64.(Array(P.pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(Array(P.cz)[tier0]) : 0.0)
-    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(Array(getproperty(P, (:vx, :vy, :vz)[d]))[tier0])), 3)
+    P = hz.parts; t0d = get!(() -> BA.to_device(be, Int32.(tier0), Int32), _TIER0_D, :t0)      # gather the tier-0 particles on the device (the old code copied all 2e8 particles of each array to the host); same values, same order
+    g(a) = Float64.(Array(a[t0d]))
+    ux = g(P.px) .+ (hasproperty(P, :cx) ? g(P.cx) : 0.0); uy = g(P.py) .+ (hasproperty(P, :cy) ? g(P.cy) : 0.0); uz = g(P.pz) .+ (hasproperty(P, :cz) ? g(P.cz) : 0.0)
+    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(g(getproperty(P, (:vx, :vy, :vz)[d]))), 3)
     D = level0_field(hier, :D); S = [level0_field(hier, f) for f in (:S1, :S2, :S3)]; m = falses(N^3)
     for k in 1:N, j in 1:N, i in 1:N; m[i + N * (j - 1) + N^2 * (k - 1)] = L^2 * (((i - 0.5) / N - c[1])^2 + ((j - 0.5) / N - c[2])^2 + ((k - 0.5) / N - c[3])^2) < cfg["R_f"]^2; end
     w = sum(D[m]); vg = ntuple(d -> sum(S[d][m]) / w, 3); return ntuple(d -> vg[d] - vdm[d], 3), count(m), vg, vdm
@@ -276,12 +279,16 @@ end
 REF && BA.set_gas_pinned!(gs, true)
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
+STOPFILE = joinpath(out, "STOP"); WALLSTOP = false      # touch <out>/STOP: finish the current step, write ckpt_wall.jls, exit (SIGTERM cannot be caught from Julia: the runtime's own handler kills the process)
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
-function core_state(hz)
-    P = hz.parts; px = Float64.(Array(P.px[coredev])); py = Float64.(Array(P.py[coredev])); pz = Float64.(Array(P.pz[coredev]))
-    cx, cy, cz = median(px), median(py), median(pz)
-    r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
-    r10 = r[max(2, length(r) ÷ 10)]; return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
+include(joinpath(@__DIR__, "core_dev.jl"))      # device-side, bit-identical versions of core_state / dm_core_vel / the core particle selections (test_core_dev.jl)
+DEVCHECK = get(ENV, "GAS_DEVCHECK", "0") == "1"; const devchk = zeros(4)      # [core_state calls, mismatches, hf calls, mismatches]
+function core_state(hz)      # feeds the solution (dlna_dm via rho10, the Jeans-region centre): same numbers as the old host code, now computed on the device
+    P = hz.parts; r = core_state_dev(P.px[coredev], P.py[coredev], P.pz[coredev], L, RCORE)
+    if DEVCHECK
+        ref = core_state_ref(Array(P.px[coredev]), Array(P.py[coredev]), Array(P.pz[coredev]), L, RCORE); devchk[1] += 1; r == ref || (devchk[2] += 1; say("DEVCHECK core_state MISMATCH: ", r, " vs ", ref))
+    end
+    return r
 end
 function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
@@ -450,20 +457,21 @@ end
 # DM particles within GAS_HF_R comoving kpc/h of its shrinking-sphere centre, in the frame): per step dv = w(a) min(1, dlna/tau) v_core, w = smoothstep((ln a - ln a_switch)/GAS_HF_RAMP) (the switch is
 # smooth), applied as a constant extra frame acceleration over the step (BA.set_frame_boost!) = the same fictitious force on gas and DM.  GAS_HFMON=1: measure and log only (no boost).
 HF = get(ENV, "GAS_HF", "0") == "1"; HFMON = HF || get(ENV, "GAS_HFMON", "0") == "1"; HF && !BARYON && error("GAS_HF=1 needs GAS_BARYONFRAME=1")
-HF_NH = parse(Float64, get(ENV, "GAS_HF_NH", "30")); HF_RAMP = parse(Float64, get(ENV, "GAS_HF_RAMP", "0.004")); HF_TAU = parse(Float64, get(ENV, "GAS_HF_TAU", "0.002")); HF_R = parse(Float64, get(ENV, "GAS_HF_R", "3.0")) / (1000 * L)
+HFEVERY = parse(Int, get(ENV, "GAS_HFEVERY", "10")); HF_NH = parse(Float64, get(ENV, "GAS_HF_NH", "30")); HF_RAMP = parse(Float64, get(ENV, "GAS_HF_RAMP", "0.004")); HF_TAU = parse(Float64, get(ENV, "GAS_HF_TAU", "0.002")); HF_R = parse(Float64, get(ENV, "GAS_HF_R", "3.0")) / (1000 * L)
 hf_on = Ref(false); hf_lna0 = Ref(0.0); hf_cum = Ref((0.0, 0.0, 0.0)); hf_io = Ref{Any}(nothing)
-function dm_core_vel()      # shrinking-sphere centre of the tier-0 DM about the core, mean velocity inside HF_R (code velocity, in the window frame)
-    P = hz.parts; px = Array(P.px[coredev]); py = Array(P.py[coredev]); pz = Array(P.pz[coredev]); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
-    for _ in 1:40
-        rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
-        count(m) < 50 && return nothing
-        c = [mean(px[m]), mean(py[m]), mean(pz[m])]; rad <= HF_R && break
+function dm_core_vel()      # shrinking-sphere centre of the tier-0 DM about the core, mean velocity inside HF_R (code velocity, in the window frame); device preselection, bit-identical (core_dev.jl)
+    P = hz.parts; getv = d -> getproperty(P, (:vx, :vy, :vz)[d])[coredev]
+    r = dm_core_vel_dev(P.px[coredev], P.py[coredev], P.pz[coredev], getv, st.c, 0.3 * RL / L, HF_R)
+    if DEVCHECK
+        vel = ntuple(d -> Array(getv(d)), 3); ref = dm_core_vel_ref(Array(P.px[coredev]), Array(P.py[coredev]), Array(P.pz[coredev]), vel, st.c, 0.3 * RL / L, HF_R); devchk[3] += 1; r == ref || (devchk[4] += 1; say("DEVCHECK dm_core_vel MISMATCH: ", r, " vs ", ref))
     end
-    m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
-    return (; c, n = count(m), v = ntuple(d -> mean(Array(getproperty(P, (:vx, :vy, :vz)[d])[coredev])[m]), 3))
+    return r
 end
 function hf_step!(an)       # called before every root step a -> an
     HFMON || return nothing
+    # the core velocity feeds the solution only once the frame follows the core (hf_on) or can switch on this step (HF and n_H,max > HF_NH); otherwise it is logged only,
+    # at the cadence GAS_HFEVERY (default 10; 1 = every step as before): no state is touched, so the trajectory is unchanged
+    (hf_on[] || (HF && nH_now > HF_NH) || step % HFEVERY == 0) || return nothing
     cv = dm_core_vel(); cv === nothing && return nothing
     nH_now > HF_NH && !hf_on[] && HF && (hf_on[] = true; hf_lna0[] = log(a); say(@sprintf("HF: switch at step %d z=%.4f n_H,max %.2e > %.1e: frame starts following the DM core (ramp %.4f, tau %.4f in ln a, R %.1f ckpc/h)", step, 1 / a - 1, nH_now, HF_NH, HF_RAMP, HF_TAU, 1000 * L * HF_R)))
     dv = (0.0, 0.0, 0.0)
@@ -534,7 +542,7 @@ function jeans_update!(hier, gc, a)
     rho_ff_now[] = nff / nHm; jinfo[] = (nff, Mab, MJ, Tw); jdiag[] = (M3, T3, T3 > 0 ? be_mass_msun(1e3, T3) : 0.0)
     return nothing
 end
-const limstep = Ref(-1); const tdiag = zeros(4); const tsec = zeros(6)     # tsec: periodic-diag sections [budget, gas_diag, core_conc, gas_profile, dstd+vprof, other]
+const limstep = Ref(-1); const tdiag = zeros(6); const tsec = zeros(6)     # tsec: periodic-diag sections [budget, gas_diag, core_conc, gas_profile, dstd+vprof, other]
 #     # n1: host-side diagnostic wall [limiter, periodic diag, probe, core_state]
 DIAGX = parse(Int, get(ENV, "GAS_DIAGX", "4")); ndiagp = Ref(0)
 LIMNH = parse(Float64, get(ENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(ENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(ENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(ENV, "GAS_PROBEN", "5"))
@@ -670,8 +678,8 @@ get(ENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; ma
 function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
 get(ENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 try
-    while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow
-        refresh_region!()
+    while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow && !(isfile(STOPFILE) && (say("STOPFILE ", STOPFILE, " found: stopping with a checkpoint"); global WALLSTOP = true; true))
+        tpre0 = time(); tlim0 = tdiag[1]; refresh_region!()
         dl = dlna_dm(a, st)
         if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3 && (nH_now > LIMNH || step % LIMEV == 0)      # GAS_LIMNH/GAS_LIMEV: below n_H = LIMNH the (host-side, ~20 s) limiter diagnostics run only every LIMEV steps
             (tm0 = time(); jeans_update!(hier, gc, a); limstep[] = step + 1; tdiag[1] += time() - tm0)     # every step: the collapse outruns a 2-step cadence
@@ -690,7 +698,8 @@ try
                 say("TSMEAS   L: nblk | smax | dt_gas/dt2 | np | dt_dm/dt2 | n_enzo | n_lit : ", join((@sprintf("L%d %d %.3g %.3g %d %.3g %d %d", l - 1, cz.nblk[l], cz.smax[l], cz.dt_g[l] / cz.dt2, cz.npl[l], cz.dt_p[l] / cz.dt2, cz.n_eq[l], cz.n_lit[l]) for l in eachindex(cz.nblk)), " ; "))
             end
         end
-        HFMON && hf_step!(an)
+        tdiag[6] += time() - tpre0 - (tdiag[1] - tlim0)
+        HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         ts = time(); BA.gaszoom_step!(gs, an); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
         (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")
@@ -745,7 +754,7 @@ try
             nanflag && error("NaN in gas budget")
             tdiag[2] += time() - tmd
             say("   RGSTATS ", rg_report())
-            say(@sprintf("   HOSTDIAG cumulative s: limiter %.0f, periodic %.0f, probe %.0f, core_state %.0f | hydro %.0f | wall %.0f | periodic sections budget %.0f gas_diag %.0f core_conc %.0f profile %.0f dstd+vprof %.0f", tdiag..., sum(tl), time() - T00, tsec[1], tsec[2], tsec[3], tsec[4], tsec[5]))
+            say(@sprintf("   HOSTDIAG cumulative s: limiter %.0f, periodic %.0f, probe %.0f, core_state %.0f, hf %.0f, pre-step %.0f | hydro %.0f | wall %.0f | unaccounted %.0f | periodic sections budget %.0f gas_diag %.0f core_conc %.0f profile %.0f dstd+vprof %.0f", tdiag..., sum(tl), time() - T00, time() - T00 - sum(tl) - sum(tdiag) - TCK, tsec[1], tsec[2], tsec[3], tsec[4], tsec[5]))
         end
         if nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a; global nzd += 1; end
         if !isempty(SNAPNH) && a > 1 / 24.5 && !all(snapdone) && (nH_now > 10 || step % PROBEN == 0)       # every step near the collapse: separate probe (does not feed the limiter, so the trajectory stays c9c's)
@@ -761,6 +770,11 @@ try
 catch err
     fail_save(err); rethrow()
 end
+# wall-limit / STOP-file exit: always leave a restartable checkpoint (L28k exited at GAS_MAXWALL with none and lost 28 min); GAS_WALLCKPT=0 disables
+if get(ENV, "GAS_WALLCKPT", "1") == "1" && (WALLSTOP || (time() - T00 >= MAXWALL && a < amax * (1 - 1e-12) && !stopnow && (maxsteps == 0 || step < maxsteps)))
+    say(@sprintf("WALL EXIT at step %d (%.0f s of %.0f s): writing ckpt_wall.jls", step, time() - T00, MAXWALL)); tck0 = time(); snap_flush(); write_ckpt("ckpt_wall.jls"); global TCK += time() - tck0
+end
+DEVCHECK && say(@sprintf("DEVCHECK summary: core_state %d calls %d mismatches; dm_core_vel %d calls %d mismatches", devchk...))
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
 snap_flush()
 say("RGSTATS ", rg_report())
