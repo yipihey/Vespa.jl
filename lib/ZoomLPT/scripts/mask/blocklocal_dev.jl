@@ -510,7 +510,7 @@ const RESTR_SHARE = Ref(get(ENV, "BL_RESTR_SHARE", "1") == "1"); const RESTR_CAC
 function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
     n = hi .- lo .+ 1; g = c.gr; S = c.Sr; be = d.w.backend; T = d.w.T
     elo = lo .- (g + S); ehi = hi .+ (g + S)
-    key = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l, lo, hi, S, g, HPSCALE[], NORMK[], T, NOISE32[])
+    key = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l, lo, hi, S, g, HPSCALE[], NORMK[], T, NOISE32[], (c.tf.u0, c.tf.n, c.tf.lt[1], c.tf.lt[c.tf.n ÷ 2], c.tf.lt[c.tf.n - 100]))      # the kernel table is part of the key (block-local species chains share one process)
     hit = RESTR_SHARE[] ? lock(() -> get(RESTR_CACHE, key, nothing), DEVLOCK) : nothing
     if hit !== nothing
         Dh = wt("restricted: shared (1-b)D box (host -> device)") do; dev_up(d, hit); end; m0 = size(Dh, 1)
