@@ -535,7 +535,7 @@ function cache_signature()
     bytes2hex(SHA.digest!(h))[1:20]
 end
 const CACHE_SIG = cache_signature(); lg("cache signature ", CACHE_SIG)
-cin = haskey(ENV, "P17_CACHE_IN") ? ENV["P17_CACHE_IN"] : joinpath(wd, "cache", "src_in_$(CACHE_SIG).jls")      # P17_CACHE_IN: an explicit src_in cache (the inside sources do not depend on the outside truncation); cout = joinpath(wd, "cache", "src_out_$(CACHE_SIG).jls")
+cin = haskey(ENV, "P17_CACHE_IN") ? ENV["P17_CACHE_IN"] : joinpath(wd, "cache", "src_in_$(CACHE_SIG).jls"); cout = joinpath(wd, "cache", "src_out_$(CACHE_SIG).jls")      # P17_CACHE_IN: an explicit src_in cache (the inside sources do not depend on the outside truncation)
 # IC-fast 3: P17_SINGLE=1 (default on the fast GEO path): inside and outside DeepDisp in ONE sweep over the levels (tiered_sources_multi: every chain of both
 # fields per level, one shared KAWork = one set of FFT plans/buffers, the delta converted once per level and field, threaded assembly; bit-identical sources)
 const SINGLE = GEO && !BLOCKLOCAL && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)
