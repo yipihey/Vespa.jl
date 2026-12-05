@@ -255,13 +255,14 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
             f1d = wt(restricted ? "block: dev_restricted (inclusive)" : "block: dev_fields_region psi1 (inclusive)") do; (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi]); end
             f = wt("block: dev_down psi1 (D2H)") do; [dev_down(a) for a in f1d]; end; foreach(KAm.unsafe_free!, f1d)
             f2 = c.order >= 2 ? (f2d = wt("block: dev_psi2 (inclusive)") do; dev_psi2(c, c.dev, l, lo, hi); end; wt("block: dev_down psi2 (D2H)") do; r_ = [dev_down(a) for a in f2d]; foreach(KAm.unsafe_free!, f2d); r_; end) : nothing
-            f = [Float64.(a) for a in f]; f2 === nothing || (f2 = [Float64.(a) for a in f2])
         else
             f = restricted ? restricted_psi_region(c, l, lo, hi) : fields_region(c, l, lo, hi, [:psi])[:psi]; f2 = c.order >= 2 ? psi2_region(c, l, lo, hi) : nothing
         end
             wt("block: Float64 convert + index copy (host)") do
-            for e in idx; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
-                for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end; end
+            Threads.@threads for q in eachindex(idx)          # threaded, no Float64 copy of the block (3.07 s/block of the 5.65 at L28 was this loop, single-threaded, on 7e6 selected cells)
+                e = idx[q]; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
+                @inbounds for d in 1:3; out1[d, e] = f[d][kk, j, i]; f2 === nothing || (out2[d, e] = f2[d][kk, j, i]); end
+            end
             end
             if c.dev !== nothing && HPLOG[] && GATHDUMP_N[] < 4 && !restricted && !isempty(get(ENV, "BL_DUMP", ""))      # diagnostics: dump block field f and the gathered values of the same block for an offline check
                 lock(DEVLOCK) do; GATHDUMP_N[] += 1; end
