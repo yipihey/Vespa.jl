@@ -17,9 +17,15 @@ mutable struct BLCtx
     Sr::Int; gr::Int                            # restricted LEV-1: half-width of the real-space (1-b) kernel at the coarse level and Poisson halo
     base::Dict{Int,Any}                        # level -> (lo (x,y,z lattice of element 1), psi (3 x (z,y,x)), T (6 x ..) or nothing, psi2 (3 x ..) or nothing)
 end
+const ALL_CTX = Any[]
+# End of the block-local tier (driver): drop the device caches of every context, the host noise stores and the background task, then a full GC.  The dense outside chain that follows needs the whole card (38 GiB single arrays at L28).
+function release_all!()
+    for c in ALL_CTX; try; dev_release!(c.dev); catch; end; end
+    empty!(ALL_CTX); lock(DEVLOCK) do; empty!(NSTORES); end; PLAN_TASK[] = nothing; empty!(PLANNED); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("after release_all!"); nothing
+end
 function bl_context(dn; l_base, hH=32, S=48, H2=24, B=64, filt=nothing, order=2, dev_w=nothing, dev_engine=nothing, Sr=S, gr=32)
     pm = P.music_meta(dn); c = BLCtx(pm, P.Engine(KernelAbstractions.CPU()), DD.noise_meta(dn), DD.read_tf_table(joinpath(dn, "tf1.bin")), 16384.0, 4, hH, S, H2, B, l_base, filt, order, nothing, Sr, gr, Dict{Int,Any}())
-    dev_w === nothing || (c.dev = bl_dev(c, dev_w; eng=(dev_engine === nothing ? c.e : dev_engine)))
+    dev_w === nothing || (c.dev = bl_dev(c, dev_w; eng=(dev_engine === nothing ? c.e : dev_engine)); push!(ALL_CTX, c))
     c
 end
 # --- the provider's `capture` hook: store the dense base level as absolute fields (z,y,x arrays) -----------------------------------------------------------------------------

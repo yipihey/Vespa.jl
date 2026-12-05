@@ -2,7 +2,7 @@
 # absolute (psi' + V).  Saved for levels >= LSAVE as Serialization files in <outdir>.
 # GPU variant (dd_chain_ka.jl): the PRODUCTION dense chain deepdisp_provider_ka (CUDA Float32), to compare with the CPU reference chain.
 # usage: julia -t 24 --project=../p10 dd_chain_ka.jl <meta dir> <outdir> [lsave=20]
-using Panphasia, ZoomLPT, KernelAbstractions, FFTW, Printf, Serialization, CUDA
+using Profile, Panphasia, ZoomLPT, KernelAbstractions, FFTW, Printf, Serialization, CUDA
 const P = Panphasia; const DD = ZoomLPT.DeepDisp; const ZL = ZoomLPT
 dn = ARGS[1]; out = ARGS[2]; lsave = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 20; mkpath(out); FFTW.set_num_threads(8)
 pm = P.music_meta(dn); e = P.Engine(KernelAbstractions.CPU()); L = 16384.0
@@ -18,6 +18,7 @@ if VEL
 end
 lays = [(l.level, Tuple(Int64.(ZL.music_true_start(m, l.level))), Tuple(l.n)) for l in m.levels]
 prov = VEL ? DD.deepdisp_provider_ka(lays; order=1, filter=Bv, backend=CUDABackend(), T=Float32) : DD.deepdisp_provider_ka(lays; order=2, backend=CUDABackend(), T=Float32)
+function chain_loop()
 for (il, lev) in enumerate(m.levels)
     l = lev.level; dx = L / 2.0^l; t1 = time()
     ld = (; level=l, dx, n=lev.n, start=Int64.(ZL.music_true_start(m, l)), shift=m.shift, boxlength=L, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=VEL ? 1 : 2, first=il == 1)
@@ -28,4 +29,8 @@ for (il, lev) in enumerate(m.levels)
     end
     flush(stdout)
 end
+end
+if get(ENV, "PROFILE", "0") == "1"; pr = CUDA.@profile chain_loop(); show(stdout, pr); println()
+elseif get(ENV, "PROFILE", "0") == "2"; using Profile; Profile.@profile chain_loop(); Profile.print(stdout; format=:flat, sortedby=:count, mincount=60, noisefloor=2.0, C=false, groupby=:thread)
+else; chain_loop(); end
 println("DD CHAIN DONE")

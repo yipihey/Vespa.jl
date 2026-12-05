@@ -581,7 +581,7 @@ else
                     tiered_sources_law_geo(in1, geo_in; q_ref, D=Din, law, make_provider=(BLOCKLOCAL ? mkprov_bl(lays_in, joinpath(wd, "music_noise")) : mkprov_ka(lays_in)), verbose=true, tm=tmc)) :
              FAST ? tiered_sources_law_fast(in1; q_ref, D=Din, law, make_provider=mkprov_ka(lays_in), origin, rin, smax=smax_in, verbose=true, tm=tmc) :
                     tiered_sources_law(in1, in1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, smax=smax_in, verbose=true)
-    toc("deepdisp_in"); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
+    toc("deepdisp_in"); BLOCKLOCAL && BL.release_all!(); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
     BLOCKLOCAL && (CUDA.synchronize(); lg("CUDA sync after deepdisp_in: OK (no pending device fault from the block-local tier)"))
 end
 SINGLE || lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))

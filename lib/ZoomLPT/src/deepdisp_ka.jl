@@ -279,7 +279,7 @@ end
 function _filter_table(w::KAWork, filter, kmin, kmax; nt=1 << 20)
     filter === nothing && return (false, KA.zeros(w.backend, Float64, 2), 0.0, 1.0, 2, nothing, KA.zeros(w.backend, Float32, 2, 2))
     u0 = log(kmin) - 1e-6; u1 = log(kmax) + 1e-6; du = (u1 - u0) / (nt - 1)
-    ft = [Float64(filter(exp(u0 + (i - 1) * du))) for i in 1:nt]
+    ft = Vector{Float64}(undef, nt); Threads.@threads for i in 1:nt; @inbounds ft[i] = Float64(filter(exp(u0 + (i - 1) * du))); end      # threaded: 2^20 filter evaluations per call were half of the dense chain's wall (profile, L9..L22)
     fk = Float32.(vcat(ft', [exp(u0 + (i - 1) * du) for i in 1:nt]'))        # IC-fast 3: the Float32 lookup (_ftab32)
     return (true, _dev(w, ft), u0, du, nt, filter, _dev(w, fk))
 end
