@@ -153,15 +153,21 @@ end
 function crop_cells(l, st, ax, n, dx)
     hw = level_halfwidth(l); rg = ntuple(a -> crop_rg(ax[a], l, a, hw), 3); cn = ntuple(a -> length(rg[a]), 3)
     if SPARSE && maskm !== nothing && l > maskm.lvl
-        keep = level_block_mask(l, st, rg, cn); B = blockB(l); cells = Int[]
-        for I in findall(keep), kk in 1:B, jj in 1:B, ii in 1:B
-            c = ((I[1] - 1) * B + ii, (I[2] - 1) * B + jj, (I[3] - 1) * B + kk); all(c .<= cn) || continue
-            push!(cells, lin_of(ntuple(a -> first(rg[a]) + c[a] - 1, 3), n))
+        keep = level_block_mask(l, st, rg, cn); B = blockB(l); todo = findall(keep); per = Vector{Vector{Int}}(undef, length(todo))
+        Threads.@threads for t in eachindex(todo)             # threaded over the blocks (the serial push! loop took > 8 min at L28)
+            I = todo[t]; v = Int[]; sizehint!(v, B^3)
+            for kk in 1:B, jj in 1:B, ii in 1:B
+                c = ((I[1] - 1) * B + ii, (I[2] - 1) * B + jj, (I[3] - 1) * B + kk); all(c .<= cn) || continue
+                push!(v, lin_of(ntuple(a -> first(rg[a]) + c[a] - 1, 3), n))
+            end
+            per[t] = v
         end
+        off = cumsum(vcat(0, length.(per))); cells = Vector{Int}(undef, off[end]); Threads.@threads for t in eachindex(per); copyto!(cells, off[t] + 1, per[t], 1, length(per[t])); end; per = nothing
         return (; rg, cn, B, keep, cells=sort!(cells))
     end
-    cells = Int[]; sizehint!(cells, prod(cn))
-    for kk in rg[3], jj in rg[2], ii in rg[1]; push!(cells, lin_of((ii, jj, kk), n)); end
+    cells = Vector{Int}(undef, prod(cn)); Threads.@threads for kk in 1:cn[3]
+        o = (kk - 1) * cn[1] * cn[2]; for jj in 1:cn[2], ii in 1:cn[1]; cells[o + (jj - 1) * cn[1] + ii] = lin_of((first(rg[1]) + ii - 1, first(rg[2]) + jj - 1, first(rg[3]) + kk - 1), n); end
+    end
     return (; rg, cn, B=0, keep=nothing, cells=sort!(cells))
 end
 function run_chain_bl(s, m, geoinfo)        # species s: dense DeepDisp up to BL_BASE, block-local recursion above, evaluated at the needed cells only
