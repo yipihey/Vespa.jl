@@ -380,7 +380,7 @@ function noise_store_ensure!(c::BLCtx, acc)
     for (lv, (mn, mx)) in sort!(collect(acc); by=first)
         key = nskey(c, lv); old = get(NSTORES, key, nothing)
         if old !== nothing && all(old.lo .<= mn) && all(mx .<= old.lo .+ (old.n - 1)); LEVELS_DONE[] = max(LEVELS_DONE[], lv); continue; end
-        old === nothing || (mn = min.(mn, old.lo); mx = max.(mx, old.lo .+ (old.n - 1)))
+        old === nothing || (println("[BL noise] level ", lv, ": store REBUILD, requested ", mn, "..", mx, " not inside the stored ", old.lo, "..", old.lo .+ (old.n - 1)); mn = min.(mn, old.lo); mx = max.(mx, old.lo .+ (old.n - 1)))
         nh = nicefft(maximum(mx .- mn .+ 1)); gl = P.level_geom(c.pm, lv); bs = base_idx(c, lv)
         gb = P.LevelGeom(gl.level, gl.level_p, (nh, nh, nh), ntuple(a -> gl.rel[a] + (mn[a] - bs[a]), 3), gl.abs0, gl.per)
         cpus = get(ENV, "BL_NOISE_CPUS", ""); oldaff = isempty(cpus) ? nothing : _affinity_all!(cpus)
