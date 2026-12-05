@@ -182,7 +182,7 @@ const CONV_SPEC = Ref(get(ENV, "BL_CONV_SPEC", "1") == "1")      # spectral mult
     i, j, k = @index(Global, NTuple); @inbounds X[i, j, k] *= kz[i] * ky[j] * kx[k]
 end
 function dev_conv3_spec(d::BLDev, A, ker_h)      # valid conv = circular correlation on the zero-padded cubic block (even kernel: = convolution), the S2 wrapped cells at the far end cropped (returned as a view of the FFT output)
-    be = d.w.backend; T = d.w.T; n = size(A, 1); K = length(ker_h); S2 = K - 1; np = nicefft(n)          # padded to a 7-smooth size: parent regions have arbitrary sizes (Bluestein / prime factors 37, 43 cost 2-5x)
+    be = d.w.backend; T = d.w.T; n = size(A, 1); K = length(ker_h); S2 = K - 1; np = fftsize(n)          # padded to a 7-smooth size: parent regions have arbitrary sizes (Bluestein / prime factors 37, 43 cost 2-5x)
     ks = cached(d, (:kspec, objectid(ker_h), K, np)) do
         kp = zeros(np); kp[1:K] .= ker_h; kf = conj.(fft(kp)); (DD._dev(d.w, Complex{T}.(kf[1:np÷2+1] ./ Float64(np)^3)), DD._dev(d.w, Complex{T}.(kf)), DD._dev(d.w, Complex{T}.(kf)))
     end
@@ -342,7 +342,7 @@ struct NStore; lo::NTuple{3,Int}; n::Int; R::Array{Float32,3}; end            # 
 const NOISE_COPY3D = Ref{Any}(nothing); const NOISE_PIN = Ref{Any}(nothing)      # set by the driver (CUDA): (B, R, ix, nb) -> async 3D copy of R[ix .. ix+nb-1] into B; R -> pinned
 const NSTORES = Dict{Any,NStore}(); const NSTORE_GIB = parse(Float64, get(ENV, "BL_NOISE_STORE_GIB", "600"))
 nskey(c, l) = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l)      # content key: both chains / tiers of one hierarchy share the stores
-noise_geom(c, l, lo, n) = (nb = nicefft(maximum(n) + 2c.hH); (nb, ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)))
+noise_geom(c, l, lo, n) = (nb = fftsize(maximum(n) + 2c.hH); (nb, ntuple(a -> lo[a] - (nb - n[a]) ÷ 2, 3)))
 # the noise boxes (level -> (min corner, max corner), inclusive) requested by one block: the exact recursion geometry of dev_fields_region / dev_psi2 / dev_restricted
 function _nreq!(acc, c, l, lo, hi)                                              # dev_fields_region
     l <= c.l_base && return
@@ -352,10 +352,10 @@ end
 function _nreq2!(acc, c, l, lo, hi)                                             # dev_psi2
     l <= c.l_base && return
     plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi); _nreq2!(acc, c, l - 1, plo, phi)
-    _nreq!(acc, c, l, lo .- c.H2, hi .+ c.H2)
+    h1, h2 = h2geom(c, maximum(hi .- lo .+ 1)); _nreq!(acc, c, l, lo .- h1, hi .+ h2)
 end
 function _nreqr!(acc, c, l, lo, hi)                                             # dev_restricted
-    g = c.gr; S = max(c.Sr, PLAN_SMAX[]); elo = lo .- (g + S); ehi = hi .+ (g + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi); _nreq!(acc, c, l + 1, flo, fhi)
+    S = max(c.Sr, PLAN_SMAX[]); glo, ghi = rgeom(c, maximum(hi .- lo .+ 1)); elo = lo .- (glo + S); ehi = hi .+ (ghi + S); flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi); _nreq!(acc, c, l + 1, flo, fhi)
     plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi); _nreq!(acc, c, l - 1, plo, phi)
 end
 _nacc!(acc, l, mn, mx) = (o = get(acc, l, nothing); acc[l] = o === nothing ? (mn, mx) : (min.(o[1], mn), max.(o[2], mx)); nothing)
@@ -399,7 +399,9 @@ function noise_store_ensure!(c::BLCtx, acc)
             for attempt in 1:parse(Int, get(ENV, "BL_NOISE_GPU_TRIES", "8"))      # the main thread's dense chain / blocks hold device memory at times: wait and retry before the CPU fallback
                 try
                     dev_trim!(c.dev, parse(Float64, get(ENV, "BL_NOISE_GPU_NEED", "10")) * 2.0^30)            # the tile caches may hold the whole pool: evict first
-                    R = P.level_noise(_store_engine(c.dev.eng), gb; Ts=Float32, Tw=Float32, device_gib=parse(Float64, get(ENV, "BL_NOISE_GPU_GIB", "8")))
+                    small = attempt >= 2          # the main thread's chain holds the pool: retry with small slabs / chunks (the engine's default working set is ~4-7 GiB)
+                    sxk = small ? max(2, 2 * (Int(floor(5e8 / (nh^2 * 112))) ÷ 2)) : 0; nbk = small ? 8 : 0; sc0 = P.SPLIT_CELLS[]; small && (P.SPLIT_CELLS[] = 1 << 18)
+                    try; R = P.level_noise(_store_engine(c.dev.eng), gb; Ts=Float32, Tw=Float32, sx=sxk, nb=nbk, device_gib=parse(Float64, get(ENV, "BL_NOISE_GPU_GIB", "8"))); finally; P.SPLIT_CELLS[] = sc0; end
                     break
                 catch e
                     println("[BL noise] level ", lv, ": GPU store build attempt ", attempt, " failed (", first(sprint(showerror, e), 60), ")"); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(10)
@@ -489,7 +491,7 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     l == c.l_base && return [dev_up(d, a) for a in base_slice(c, l, lo, hi, :psi2)]
     plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi)
     lp = wt("psi2: parent psi2 recursion + lowpass (inclusive)") do; pp = dev_psi2(c, d, l - 1, plo, phi); r = dev_lowpass(c, d, pp, l, lo, n); foreach(KAm.unsafe_free!, pp); r; end
-    elo = lo .- c.H2; ehi = hi .+ c.H2; E = n[1] + 2c.H2
+    h1, h2 = h2geom(c, maximum(n)); elo = lo .- h1; ehi = hi .+ h2; E = n[1] + h1 + h2
     T6 = wt("psi2: T chain dev_fields_region(:T) (inclusive)") do; dev_fields_region(c, d, l, elo, ehi, [:T])[:T]; end
     Dx = dev_S_dealiased(d, T6); gcs()                            # consumes (frees) the six T fields one at a time
     X = _tm(() -> dev_rfft(d, Dx), "fft (rfft incl. plan)", be); KAm.unsafe_free!(Dx); _tm(() -> _dl(be, size(X), _bhp_k!, X, E, dxl(c, l), kmaxl(c, l), true), "kernel psi2 (bhp/win/opd)", be); Dh = _tm(() -> dev_irfft(d, X, E), "fft (brfft incl. plan)", be); KAm.unsafe_free!(X)
@@ -498,7 +500,7 @@ function dev_psi2(c::BLCtx, d::BLDev, l, lo, hi)
     _tm(() -> _dl(be, size(Xs), _opd_k!, O, Xs, E, dxl(c, l), d.flt, 0.0, 1.0, 2, false, 3 / 14), "kernel psi2 (bhp/win/opd)", be); KAm.unsafe_free!(Xs)
     for dd in 1:3                                                 # comps along array axes (z, y, x) -> (x, y, z); one output field at a time
         p = _tm(() -> dev_irfft(d, O[dd], E), "fft (brfft incl. plan)", be); KAm.unsafe_free!(O[dd])
-        lp[dd] .+= view(p, c.H2+1:c.H2+n[3], c.H2+1:c.H2+n[2], c.H2+1:c.H2+n[1]); KAm.unsafe_free!(p)
+        lp[dd] .+= view(p, h1+1:h1+n[3], h1+1:h1+n[2], h1+1:h1+n[1]); KAm.unsafe_free!(p)
     end
     lp
 end
@@ -528,7 +530,7 @@ end
 const RESTR_SHARE = Ref(get(ENV, "BL_RESTR_SHARE", "1") == "1"); const RESTR_CACHE = Dict{Any,Any}(); const RESTR_ORDER = Any[]; const RESTR_MAX = Ref(parse(Int, get(ENV, "BL_RESTR_MAX", "400")))
 function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of restricted_psi_region
     n = hi .- lo .+ 1; g = c.gr; S = c.Sr; be = d.w.backend; T = d.w.T
-    elo = lo .- (g + S); ehi = hi .+ (g + S)
+    glo, ghi = rgeom(c, maximum(n)); elo = lo .- (glo + S); ehi = hi .+ (ghi + S)
     key = (c.mt.levelmax, Tuple(c.mt.lev[c.mt.levelmax].p_abs), c.L, l, lo, hi, S, g, HPSCALE[], NORMK[], T, NOISE32[], (c.tf.u0, c.tf.n, c.tf.lt[1], c.tf.lt[c.tf.n ÷ 2], c.tf.lt[c.tf.n - 100]))      # the kernel table is part of the key (block-local species chains share one process)
     hit = RESTR_SHARE[] ? lock(() -> get(RESTR_CACHE, key, nothing), DEVLOCK) : nothing
     if hit !== nothing

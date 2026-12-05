@@ -46,7 +46,7 @@ TABS = Dict(s => SP.kernel_table(lt, s, a0; u1=max(SP.KERNEL_U1, tfu1), ref=tf1)
 lg(@sprintf("kernels: %d independent species %s (dm, Gm by linearity), a0 = %.6f", length(RUN), string(RUN), a0))
 # ---- device convolution of one PANPHASIA noise with all of them -------------------------------------------------------------------------------------------
 function panphasia_noise(dn)
-    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "30"))
+    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend(); bm32=get(ENV, "P17_PAN_BM32", "0") == "1"); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "30"))
     return function (l, np)
         g = Panphasia.level_geom(meta, l); g.n == Tuple(np) || error("Panphasia: level $l patch $(g.n) != music_conv's $np")
         lp = l - 1; npp = l == meta.levelmin ? 0.0 : prod(Float64.(lp == meta.levelmin ? meta.lev[lp].tf_n : meta.lev[lp].tf_n .+ 2 * meta.margin))

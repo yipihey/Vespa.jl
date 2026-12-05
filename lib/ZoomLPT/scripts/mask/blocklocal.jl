@@ -109,6 +109,22 @@ end
 const HPSCALE = Ref(1.0)
 const NORMK = Ref(get(ENV, "BL_NORMK", "1") == "1")      # normalise the b-window kernels to unit DC gain
 # FFT-friendly noise-block size: the smallest multiple of 4 that is 7-smooth (cuFFT/FFTW are several times slower on sizes with large prime factors, e.g. 368 = 16 x 23)
+"smallest FFT edge >= n on a coarse ladder (7-smooth multiples of 32 from 64 up; 4-step below): few distinct sizes => few cuFFT plans (each plan keeps 0.1-1 GiB of device workspace; 70 odd sizes held ~20 GiB of the pool)"
+function qfft(n)
+    n < 64 && return nicefft(n)
+    m = cld(n, 32) * 32
+    while true; k = m; for p in (2, 3, 5, 7); while k % p == 0; k ÷= p; end; end; k == 1 && return m; m += 32; end
+end
+const QFFT = Ref(get(ENV, "BL_QFFT", "1") == "1")
+fftsize(n) = QFFT[] ? qfft(n) : nicefft(n)
+"halos (low, high) of the psi2 T region of a block of edge n: H2 each, grown to a ladder FFT size E = n + h1 + h2"
+function h2geom(c, n)
+    e = fftsize(n + 2c.H2) - (n + 2c.H2); return (c.H2 + e ÷ 2, c.H2 + e - e ÷ 2)
+end
+"restricted level: extra halo g (Poisson halo, c.gr) grown to a ladder FFT size m0 = n + glo + ghi"
+function rgeom(c, n)
+    e = fftsize(n + 2c.gr) - (n + 2c.gr); return (c.gr + e ÷ 2, c.gr + e - e ÷ 2)
+end
 function nicefft(n)
     m = n + mod(-n, 4)
     while true; k = m; for p in (2, 3, 5, 7); while k % p == 0; k ÷= p; end; end; k == 1 && return m; m += 4; end
@@ -193,7 +209,12 @@ function block_extents(cells, B)             # lattice block key -> (min corner,
 end
 const PLAN_GEO = Ref{Any}(nothing); const PLANNED = Set{Any}()           # driver hook: the tier geometry (level, n, sel per level) of the whole provider run, to plan every level's noise store up front
 const PLAN_TASK = Ref{Any}(nothing)
-start_plan_async!(c::BLCtx) = (PLAN_TASK[] === nothing && (PLAN_TASK[] = Threads.@spawn plan_all!(c)); nothing)      # build the noise stores in the background while the dense chain runs on the GPU
+const PLAN_SYNC = Ref(get(ENV, "BL_PLAN_SYNC", "0") == "1")      # GPU store builds need device memory the dense chain takes: build the stores first, on an idle device (async build OOM-ed into the 275 s CPU fallback)
+function start_plan_async!(c::BLCtx)
+    PLAN_TASK[] === nothing || return nothing
+    if PLAN_SYNC[] && NOISE_GPU[] && c.dev !== nothing; t0 = time(); plan_all!(c); PLAN_TASK[] = Threads.@spawn nothing; println("[BL] noise stores built synchronously in ", round(time() - t0; digits=1), " s"); flush(stdout); return nothing; end
+    PLAN_TASK[] = Threads.@spawn plan_all!(c); nothing
+end      # build the noise stores in the background while the dense chain runs on the GPU
 function wait_store(l)                  # the stores of every level <= l are ready (or the background builder has finished / failed)
     t = PLAN_TASK[]; t === nothing && return
     while !istaskdone(t) && LEVELS_DONE[] < l; sleep(0.05); end

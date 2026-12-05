@@ -43,7 +43,7 @@ const PAN_TIMES = Dict{String,Float64}()
 convolution's carried coarse grids (2 TFs x the previous padded patch, Float64) and ~6 GB of slab work within P17_PAN_DEV_GIB (default 38), else two
 (the independent field in a second sweep, same bits), else host memory (pinned, staged through the device; P17_PAN_NSPEC = 3 or 2 there)"""
 function panphasia_noise(dn)
-    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "38"))
+    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend(); bm32=get(ENV, "P17_PAN_BM32", "0") == "1"); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "38"))
     hostns = parse(Int, get(ENV, "P17_PAN_NSPEC", "3"))
     return function (l, np)
         g = Panphasia.level_geom(meta, l); g.n == Tuple(np) || error("Panphasia: level $l patch $(g.n) != music_conv's $np")
@@ -63,7 +63,7 @@ const PAN_TS = get(ENV, "P17_PAN_TS", "32") == "64" ? Float64 : Float32
 #   the convolution's output spectra overwrite the noise spectra block by block (no noise array, no forward FFT, no separate Path B spectrum).
 const PAN_FUSED = get(ENV, "P17_PAN_FUSED", "1") == "1"
 function panphasia_spec(dn)
-    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend()); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "38"))
+    meta = Panphasia.music_meta(dn); eng = Panphasia.Engine(CUDABackend(); bm32=get(ENV, "P17_PAN_BM32", "0") == "1"); devgib = parse(Float64, get(ENV, "P17_PAN_DEV_GIB", "38"))
     hostns = parse(Int, get(ENV, "P17_PAN_NSPEC", "3")); fns = parse(Int, get(ENV, "P17_PAN_NSPEC_FUSED", "2"))
     geom(l, np) = (g = Panphasia.level_geom(meta, l); g.n == Tuple(np) || error("Panphasia: level $l patch $(g.n) != music_conv's $np"); g)
     incore = function (l, np)
