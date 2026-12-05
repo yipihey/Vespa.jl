@@ -376,10 +376,13 @@ function _affinity_restore!(old)
     Threads.@threads :static for t in 1:Threads.nthreads(); ccall(:sched_setaffinity, Cint, (Cint, Csize_t, Ptr{UInt8}), 0, 128, old[t]); end
 end
 const LEVELS_DONE = Ref(0)      # highest level whose planned store the background builder has finished (levels are built in ascending order)
+const ENSURE_LOCK = ReentrantLock()      # one store build at a time: the background planner and the main thread's gather both call noise_store_ensure! (L29: the same 2500^3 level built twice concurrently, 39 min of CPU)
 function noise_store_ensure!(c::BLCtx, acc)
     for (lv, (mn, mx)) in sort!(collect(acc); by=first)
+      lock(ENSURE_LOCK) do
         key = nskey(c, lv); old = get(NSTORES, key, nothing)
-        if old !== nothing && all(old.lo .<= mn) && all(mx .<= old.lo .+ (old.n - 1)); LEVELS_DONE[] = max(LEVELS_DONE[], lv); continue; end
+        if old !== nothing && all(old.lo .<= mn) && all(mx .<= old.lo .+ (old.n - 1)); LEVELS_DONE[] = max(LEVELS_DONE[], lv); return; end
+        old === nothing && println(Libc.strftime("%H:%M:%S", time()), " [BL noise] level ", lv, ": first build, requested ", mn, "..", mx, " (caller ", Threads.threadid() == 1 ? "main" : "task", ")")
         old === nothing || (println("[BL noise] level ", lv, ": store REBUILD, requested ", mn, "..", mx, " not inside the stored ", old.lo, "..", old.lo .+ (old.n - 1)); mn = min.(mn, old.lo); mx = max.(mx, old.lo .+ (old.n - 1)))
         nh = nicefft(maximum(mx .- mn .+ 1)); gl = P.level_geom(c.pm, lv); bs = base_idx(c, lv)
         gb = P.LevelGeom(gl.level, gl.level_p, (nh, nh, nh), ntuple(a -> gl.rel[a] + (mn[a] - bs[a]), 3), gl.abs0, gl.per)
@@ -391,6 +394,7 @@ function noise_store_ensure!(c::BLCtx, acc)
         lock(DEVLOCK) do; NSTORES[key] = NStore(mn, nh, R); while sum(sizeof(v.R) for v in values(NSTORES)) > NSTORE_GIB * 2.0^30 && length(NSTORES) > 1; delete!(NSTORES, first(k for k in keys(NSTORES) if k != key)); end; end
         LEVELS_DONE[] = max(LEVELS_DONE[], lv)
         println(Libc.strftime("%H:%M:%S", time()), " [BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", Threads.nthreads(), " threads)"); flush(stdout)
+      end
     end
     nothing
 end
