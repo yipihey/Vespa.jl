@@ -998,6 +998,29 @@ function prolong_ka(w::KAWork, A, coarse::DLevel, fine::DLevel; m::Int=8)
 end
 
 """
+    prolong_chain_window(w, A0, bands, lcut, L, rng; m = 8) -> device (length.(rng)..., k)
+The composition of the order-`m` prolongations lcut -> lcut+1 -> ... -> L (`bands[l]` = `_bandm` bands of `interp_mats(level l, level l-1)`) of the device field `A0` (level lcut, n.., k), evaluated on the index window `rng`
+(three UnitRanges, level-L cell indices) ONLY: every level needs just the band support of the next one (about m/2 cells beyond a halved window), so a block of the finest level costs a block, not the full level.  Same
+interpolation weights as `prolong_ka` applied level by level; each row of W is a partition of unity (constants pass unchanged), so the frame subtraction telescopes: psi'_L = comp_L(x) - comp_L(c_L).
+"""
+function prolong_chain_window(w::KAWork, A0, bands::AbstractDict, lcut::Int, L::Int, rng; m::Int=8)
+    nl = L - lcut; R = Vector{NTuple{3,UnitRange{Int}}}(undef, nl + 1); R[nl + 1] = (rng[1], rng[2], rng[3])
+    for l in L:-1:lcut+1
+        bl = bands[l]; r = R[l - lcut + 1]
+        R[l - lcut] = ntuple(d -> (mn = minimum(view(bl[d][1], r[d])); mn:(maximum(view(bl[d][1], r[d])) + m - 1)), 3)
+    end
+    A = copy(view(A0, R[1][1], R[1][2], R[1][3], :))
+    for l in lcut+1:L
+        r = R[l - lcut + 1]; rs = R[l - lcut]; bl = bands[l]
+        dl = ntuple(d -> _dev(w, Int.(view(bl[d][1], r[d]) .- first(rs[d]) .+ 1)), 3); dw = ntuple(d -> _dev(w, bl[d][2][:, r[d]]), 3)
+        out = KA.allocate(w.backend, w.T, length.(r)..., size(A, 4))
+        for q in 1:size(A, 4); _launch!(_interp_k!, w.backend, length.(r), view(out, :, :, :, q), view(A, :, :, :, q), m, dl..., dw...); end
+        KA.synchronize(w.backend); _free!(A); A = out
+    end
+    return A
+end
+
+"""
     prolong_provider(inner, lcut, levels_layout; backend, T = Float32, m = 8) -> f
 Provider for a hierarchy whose fields are RESOLVED at level `lcut` (the filtered outside run): levels <= lcut come from `inner` (a DeepDisp provider); every finer level
 is the order-`m` interpolation of the previous one (frame-relative ψ' = I[ψ'_parent] - I[ψ'_parent](c), V = V_parent + I[ψ'_parent](c)), same call interface.
@@ -1005,6 +1028,7 @@ is the order-`m` interpolation of the previous one (frame-relative ψ' = I[ψ'_p
 """
 function prolong_provider(inner, lcut::Int, levels_layout; backend, T=Float32, m::Int=8)
     w = KAWork(backend, T); lays = collect(levels_layout); lmin = Ref(0)
+    lvs = Dict{Int,Any}(); bands = Dict{Int,Any}()                  # per level: DLevel and the interpolation bands of level -> level-1 (block-wise path)
     cur = Ref{Any}(nothing)                    # (DLevel layout (stored frame), device ψ (n,3), device ψ2 or nothing, V, V2)
     return function (ld)
         ld.first && (lmin[] = ld.level)
@@ -1023,6 +1047,30 @@ function prolong_provider(inner, lcut::Int, levels_layout; backend, T=Float32, m
             rf = inner(merge(ld, (; sel=nothing)))
             cur[] = (lv, _devT(w, rf[1]), rf[2] === nothing ? nothing : _devT(w, rf[2]), Float64.(rf[3]), Float64.(rf[4]))
             return (selg(rf[1]), selg(rf[2]), rf[3], rf[4])
+        end
+        if sel !== nothing && cur[] !== nothing                                   # selected cells of a level above lcut: block-wise composition from the lcut field (no full fine levels)
+            lvs[ld.level] = lv; plv0, pψ0, pψ20, V0, V20 = cur[]; lvs[lcut] = plv0
+            haskey(lvs, ld.level - 1) || error("prolong_provider: levels must come in order")
+            bands[ld.level] = map(W -> _bandm(W, m), interp_mats(lv, lvs[ld.level - 1], m))
+            gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3); gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
+            c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
+            ne = length(sel); out1 = zeros(3, ne); out2 = pψ20 === nothing ? nothing : zeros(3, ne)
+            ci = Vector{Int}(undef, ne); cj = similar(ci); ck = similar(ci)
+            for e in 1:ne; s0 = sel[e] - 1; ci[e] = s0 % ld.n[1] + 1; cj[e] = (s0 ÷ ld.n[1]) % ld.n[2] + 1; ck[e] = s0 ÷ (ld.n[1] * ld.n[2]) + 1; end
+            Bk = parse(Int, get(ENV, "DEEPDISP_PROLONG_B", "128")); groups = Dict{NTuple{3,Int},Vector{Int}}()
+            for e in 1:ne; push!(get!(groups, (fld(ci[e] - 1, Bk), fld(cj[e] - 1, Bk), fld(ck[e] - 1, Bk)), Int[]), e); end
+            ref(A0) = Float64.(Array(prolong_chain_window(w, A0, bands, lcut, ld.level, (c[1]:c[1], c[2]:c[2], c[3]:c[3]); m))[1, 1, 1, :])
+            vr = ref(pψ0); vr2 = pψ20 === nothing ? nothing : ref(pψ20)
+            for (_, idx) in groups
+                rng = (minimum(ci[idx]):maximum(ci[idx]), minimum(cj[idx]):maximum(cj[idx]), minimum(ck[idx]):maximum(ck[idx]))
+                for (A0, dst, v) in ((pψ0, out1, vr), (pψ20, out2, vr2))
+                    A0 === nothing && continue
+                    Ab = Array(prolong_chain_window(w, A0, bands, lcut, ld.level, rng; m))
+                    for e in idx; i = ci[e] - first(rng[1]) + 1; j = cj[e] - first(rng[2]) + 1; k = ck[e] - first(rng[3]) + 1; for d in 1:3; dst[d, e] = Float64(Ab[i, j, k, d]) - v[d]; end; end
+                end
+            end
+            ld.level == lays[end][1] && (_free!(pψ0); _free!(pψ20); cur[] = nothing)
+            return (out1, out2, V0 .+ vr, pψ20 === nothing ? V20 : V20 .+ vr2)
         end
         plv, pψ, pψ2, V, V2 = cur[]
         plv.l == ld.level - 1 || error("prolong_provider: levels must come in order (have $(plv.l), got $(ld.level))")
