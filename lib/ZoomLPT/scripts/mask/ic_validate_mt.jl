@@ -6,8 +6,10 @@ using ZoomLPT, TOML, HDF5, FFTW, Statistics, Printf
 const ZL = ZoomLPT
 cA = TOML.parsefile(ARGS[1]); cB = TOML.parsefile(ARGS[2]); out = length(ARGS) >= 4 ? open(ARGS[4], "w") : devnull
 lg(args...) = (s = string(args...); println(s); println(out, s); flush(out))
-STR = parse(Int, get(ENV, "IC_STRIDE", "8"))      # subsample: every STR-th particle with its volume x STR (an unbiased CIC estimate; the exact mass check is not repeated)
-sub(ic) = (; xrel=ic.xrel[:, 1:STR:end], x_c0=ic.x_c0, V=ic.V[1:STR:end] .* STR, q=ic.q[:, 1:STR:end], q_c=ic.q_c)
+STR = parse(Int, get(ENV, "IC_STRIDE", "1"))      # subsample: every STR-th particle with its volume x STR (an unbiased CIC estimate; the exact mass check is not repeated)
+using Random; const KEEP = Ref{Any}(nothing)
+function sub(ic); rng = MersenneTwister(11); keep = STR == 1 ? collect(1:length(ic.V)) : findall(rand(rng, length(ic.V)) .< 1 / STR); KEEP[] = keep      # RANDOM subsample (a strided one aliases with the lattice raster order)
+    (; xrel=ic.xrel[:, keep], x_c0=ic.x_c0, V=ic.V[keep] .* STR, q=ic.q[:, keep], q_c=ic.q_c, keep); end
 icA = sub(ZL.read_deep_zoom_ics(cA["ics"])); icB = sub(ZL.read_deep_zoom_ics(cB["ics"]))
 L = 16384.0; lvl = 24; dm = L / 2.0^lvl
 cells = h5open(h -> Int.(read(h["cells"])), ARGS[3]); lo = vec(minimum(cells; dims=2)) .- 8; hi = vec(maximum(cells; dims=2)) .+ 8
@@ -20,21 +22,25 @@ mass_in_cells(ic) = begin
         t = (floor(Int, X[1, e] / dm), floor(Int, X[2, e] / dm), floor(Int, X[3, e] / dm)); M[t] = get(M, t, 0.0) + ic.V[e]
     end; M
 end
-function cic(ic)
-    X = absx(ic); ρ = zeros(n...); org = lo .* dm
-    for e in 1:size(X, 2)
-        g = ntuple(a -> (X[a, e] - org[a]) / dm - 0.5, 3); i0 = ntuple(a -> floor(Int, g[a]), 3); f = ntuple(a -> g[a] - i0[a], 3)
-        all(a -> 1 <= i0[a] && i0[a] + 1 <= n[a], 1:3) || continue
-        for dz in 0:1, dy in 0:1, dx in 0:1
-            w = (dx == 0 ? 1 - f[1] : f[1]) * (dy == 0 ? 1 - f[2] : f[2]) * (dz == 0 ? 1 - f[3] : f[3])
-            ρ[i0[1]+dx, i0[2]+dy, i0[3]+dz] += w * ic.V[e]
+function cic(ic)      # threaded over particle chunks, one small grid per chunk (the serial loop over 1.4e9 particles was > 40 min)
+    X = absx(ic); org = lo .* dm; nch = Threads.nthreads() * 4; ne = size(X, 2); parts = Vector{Array{Float64,3}}(undef, nch)
+    Threads.@threads for ch in 1:nch
+        ρ = zeros(n...)
+        for e in (1 + div((ch - 1) * ne, nch)):div(ch * ne, nch)
+            g = ntuple(a -> (X[a, e] - org[a]) / dm - 0.5, 3); i0 = ntuple(a -> floor(Int, g[a]), 3); f = ntuple(a -> g[a] - i0[a], 3)
+            all(a -> 1 <= i0[a] && i0[a] + 1 <= n[a], 1:3) || continue
+            for dz in 0:1, dy in 0:1, dx in 0:1
+                w = (dx == 0 ? 1 - f[1] : f[1]) * (dy == 0 ? 1 - f[2] : f[2]) * (dz == 0 ? 1 - f[3] : f[3])
+                ρ[i0[1]+dx, i0[2]+dy, i0[3]+dz] += w * ic.V[e]
+            end
         end
+        parts[ch] = ρ
     end
-    return ρ ./ dm^3
+    return reduce(+, parts) ./ dm^3
 end
 tierA = h5open(h -> Int.(read(h["tier"])), cA["tiers"]); tierB = h5open(h -> Int.(read(h["tier"])), cB["tiers"])
 for (nm, t, ic) in (("old", tierA, icA), ("new", tierB, icB))
-    lg("particles per tier (", nm, "): ", join([@sprintf("t%d:%d(V %.3e)", j, count(==(j), t), sum(ic.V[(t .== j)[1:STR:end]])) for j in sort(unique(t))], " "))
+    lg("particles per tier (", nm, "): ", join([@sprintf("t%d:%d(V %.3e)", j, count(==(j), t), sum(ic.V[(t .== j)[ic.keep]])) for j in sort(unique(t))], " "))
 end
 ρA = cic(icA); ρB = cic(icB); δA = ρA ./ mean(ρA) .- 1; δB = ρB ./ mean(ρB) .- 1
 hann(m) = [sin(π * (i - 0.5) / m)^2 for i in 1:m]; w = hann(N) .* reshape(hann(N), 1, :) .* reshape(hann(N), 1, 1, :)
