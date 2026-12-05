@@ -209,12 +209,12 @@ function block_extents(cells, B)             # lattice block key -> (min corner,
 end
 const PLAN_GEO = Ref{Any}(nothing); const PLANNED = Set{Any}()           # driver hook: the tier geometry (level, n, sel per level) of the whole provider run, to plan every level's noise store up front
 const PLAN_TASK = Ref{Any}(nothing)
-const PLAN_SYNC = Ref(get(ENV, "BL_PLAN_SYNC", "0") == "1")      # GPU store builds need device memory the dense chain takes: build the stores first, on an idle device (async build OOM-ed into the 275 s CPU fallback)
+const PLAN_DEFER = Ref(get(ENV, "BL_PLAN_DEFER", "0") == "1")      # GPU store builds: wait for the dense -> block-local handoff (dense device state released), then build all stores on the emptied device (the async build OOM-ed into the CPU fallback)
 function start_plan_async!(c::BLCtx)
     PLAN_TASK[] === nothing || return nothing
-    if PLAN_SYNC[] && NOISE_GPU[] && c.dev !== nothing; t0 = time(); plan_all!(c); PLAN_TASK[] = Threads.@spawn nothing; println("[BL] noise stores built synchronously in ", round(time() - t0; digits=1), " s"); flush(stdout); return nothing; end
+    PLAN_DEFER[] && NOISE_GPU[] && c.dev !== nothing && return nothing                  # bl_provider's handoff calls plan_all!
     PLAN_TASK[] = Threads.@spawn plan_all!(c); nothing
-end      # build the noise stores in the background while the dense chain runs on the GPU
+end      # CPU path: build the noise stores in the background while the dense chain runs on the GPU
 function wait_store(l)                  # the stores of every level <= l are ready (or the background builder has finished / failed)
     t = PLAN_TASK[]; t === nothing && return
     while !istaskdone(t) && LEVELS_DONE[] < l; sleep(0.05); end
@@ -366,7 +366,7 @@ function bl_provider(inner, c::BLCtx)
         ld.level <= c.l_base && return inner(ld)
         if !released[]                                       # handoff dense -> block-local: free the dense chain's device state and plans, log usage before and after
             released[] = true; BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, before release")
-            inner(:release); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
+            inner(:release); BL_RECLAIM[](); HANDOFF_DONE[] = true; BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
         end
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
         t_p0 = time()

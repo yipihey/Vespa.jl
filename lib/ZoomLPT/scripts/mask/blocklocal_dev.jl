@@ -382,7 +382,28 @@ function _affinity_restore!(old)
 end
 const LEVELS_DONE = Ref(0)      # highest level whose planned store the background builder has finished (levels are built in ascending order)
 const ENSURE_LOCK = ReentrantLock()      # one store build at a time: the background planner and the main thread's gather both call noise_store_ensure! (L29: the same 2500^3 level built twice concurrently, 39 min of CPU)
+const NOISE_CHILD = Ref(get(ENV, "BL_NOISE_CHILD", "1") == "1")
+const CHILD_FILES = Dict{Int,String}(); const HANDOFF_DONE = Ref(false); const CHILD_MIN = Ref(parse(Float64, get(ENV, "BL_CHILD_MIN_CELLS", "4e9")))
+# GPU store builds of the first-build levels in ONE fresh child process (see bl_store_child.jl); the files are read by the loop below
+function _child_prebuild!(c::BLCtx, acc)
+    jobs = Tuple{Int,Any}[]
+    for (lv, (mn, mx)) in sort!(collect(acc); by=first)
+        get(NSTORES, nskey(c, lv), nothing) === nothing || continue
+        nh = nicefft(maximum(mx .- mn .+ 1)); gl = P.level_geom(c.pm, lv); bs = base_idx(c, lv)
+        push!(jobs, (lv, P.LevelGeom(gl.level, gl.level_p, (nh, nh, nh), ntuple(a -> gl.rel[a] + (mn[a] - bs[a]), 3), gl.abs0, gl.per)))
+    end
+    isempty(jobs) && return
+    tot = sum(Float64(g.n[1])^3 for (_, g) in jobs)
+    if tot < CHILD_MIN[]; println("[BL noise] ", length(jobs), " stores, ", round(tot / 1e9; digits=2), " Gcells < ", CHILD_MIN[] / 1e9, ": built on the CPU in the background (overlaps the dense chain)"); flush(stdout); return; end
+    while !HANDOFF_DONE[]; sleep(0.5); end            # the child needs the device the dense chain holds: wait for the dense -> block-local handoff (state released)
+    BL_RECLAIM[](); dir = mktempdir(get(ENV, "BL_NOISE_TMP", "/zpool/nvme/data/tabel_scratch/icspeed/stores")); jf = joinpath(dir, "jobs.jls"); Serialization.serialize(jf, jobs)
+    cmd = `$(Base.julia_cmd()) -t 8 --project=$(Base.active_project()) $(joinpath(@__DIR__, "bl_store_child.jl")) $jf $dir`
+    t0 = time(); ok = try; run(setenv(cmd, merge(ENV, Dict("JULIA_CUDA_HARD_MEMORY_LIMIT" => "44GiB"))); wait=true); true; catch e; println("[BL noise] store child failed: ", first(sprint(showerror, e), 120)); false; end
+    println(Libc.strftime("%H:%M:%S", time()), " [BL noise] child process built ", length(jobs), " stores in ", round(time() - t0; digits=1), " s (ok=", ok, ")"); flush(stdout)
+    for (lv, _) in jobs; f = joinpath(dir, @sprintf("store_L%02d.f32", lv)); isfile(f) && (CHILD_FILES[lv] = f); end
+end
 function noise_store_ensure!(c::BLCtx, acc)
+    NOISE_GPU[] && NOISE_CHILD[] && c.dev !== nothing && !(c.dev.eng.backend isa KernelAbstractions.CPU) && lock(ENSURE_LOCK) do; _child_prebuild!(c, acc); end
     for (lv, (mn, mx)) in sort!(collect(acc); by=first)
       lock(ENSURE_LOCK) do
         key = nskey(c, lv); old = get(NSTORES, key, nothing)
@@ -393,18 +414,23 @@ function noise_store_ensure!(c::BLCtx, acc)
         gb = P.LevelGeom(gl.level, gl.level_p, (nh, nh, nh), ntuple(a -> gl.rel[a] + (mn[a] - bs[a]), 3), gl.abs0, gl.per)
         cpus = get(ENV, "BL_NOISE_CPUS", ""); oldaff = isempty(cpus) ? nothing : _affinity_all!(cpus)
         fth = FFTW.get_num_threads(); FFTW.set_num_threads(min(Threads.nthreads(), parse(Int, get(ENV, "BL_NOISE_FFTW", "32"))))          # the CPU FFT passes of the noise pipeline (cuFFT is unaffected)
-        gpu_n = NOISE_GPU[] && c.dev !== nothing && !(c.dev.eng.backend isa KernelAbstractions.CPU)      # BL_NOISE_GPU=1: build the store on the device engine (same bit-exact cells, Float32 pipeline; CPU path stays the reference)
+        gpu_n = NOISE_GPU[] && get(ENV, "BL_NOISE_GPU_INPROC", "1") == "1" && c.dev !== nothing && !(c.dev.eng.backend isa KernelAbstractions.CPU)      # BL_NOISE_GPU=1: build the store on the device engine (same bit-exact cells, Float32 pipeline; CPU path stays the reference)
         t0 = time(); R = nothing
-        if gpu_n
+        if haskey(CHILD_FILES, lv) && old === nothing
+            f = pop!(CHILD_FILES, lv); R = Array{Float32,3}(undef, nh, nh, nh); read!(f, R); rm(f; force=true); gpu_n = false
+        end
+        if gpu_n && R === nothing
             for attempt in 1:parse(Int, get(ENV, "BL_NOISE_GPU_TRIES", "8"))      # the main thread's dense chain / blocks hold device memory at times: wait and retry before the CPU fallback
                 try
                     dev_trim!(c.dev, parse(Float64, get(ENV, "BL_NOISE_GPU_NEED", "10")) * 2.0^30)            # the tile caches may hold the whole pool: evict first
+                    BL_RECLAIM[]()          # return the pool's cached (freed) blocks: the hard limit counts reserved, not used, memory (reserved 40 GiB vs used 4 GiB)
                     small = attempt >= 2          # the main thread's chain holds the pool: retry with small slabs / chunks (the engine's default working set is ~4-7 GiB)
                     sxk = small ? max(2, 2 * (Int(floor(5e8 / (nh^2 * 112))) ÷ 2)) : 0; nbk = small ? 8 : 0; sc0 = P.SPLIT_CELLS[]; small && (P.SPLIT_CELLS[] = 1 << 18)
                     try; R = P.level_noise(_store_engine(c.dev.eng), gb; Ts=Float32, Tw=Float32, sx=sxk, nb=nbk, device_gib=parse(Float64, get(ENV, "BL_NOISE_GPU_GIB", "8"))); finally; P.SPLIT_CELLS[] = sc0; end
                     break
                 catch e
-                    println("[BL noise] level ", lv, ": GPU store build attempt ", attempt, " failed (", first(sprint(showerror, e), 60), ")"); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(10)
+                    BL_MEMLOG_HOOK[] === nothing || BL_MEMLOG_HOOK[]("noise GPU failure (attempt $attempt): " * dev_cache_report(c.dev))
+                    println("[BL noise] level ", lv, ": GPU store build attempt ", attempt, " failed (", first(sprint(showerror, e), 60), ")"); attempt == 1 && println(join(first([string(f) for f in stacktrace(catch_backtrace()) if occursin("Panphasia", string(f))], 8), "\n")); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(10)
                 end
             end
             R === nothing && (gpu_n = false; println("[BL noise] level ", lv, ": falling back to the CPU engine"); flush(stdout))
