@@ -221,12 +221,11 @@ function plan_all!(c::BLCtx)
     end
     PLAN_SMAX[] = 0; noise_store_ensure!(c, acc)
 end
+const BL_GROUPLOG = Ref(get(ENV, "BL_GROUPLOG", "1") == "1")
 function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = restricted ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B))); ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
-    key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
-    for (e, k) in enumerate(key); push!(get!(groups, k, Int[]), e); end
-    gl = sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1]))      # z-slab order (restricted tile cache reuse)
-    ext = block_extents(cells, B); pat_ = (c.mt.lev[l].p_abs, c.mt.lev[l].p_n); regs = [block_region(kv[1], B, ext[kv[1]]..., pat_) for kv in gl]
+    t_grp0 = time(); gl, ext = DD.group_blocks(cells, B); pat_ = (c.mt.lev[l].p_abs, c.mt.lev[l].p_n); regs = [block_region(kv[1], B, ext[kv[1]]..., pat_) for kv in gl]
+    BL_GROUPLOG[] && (println(Libc.strftime("%H:%M:%S", time()), " [BL] level ", l, ": grouped ", ne, " cells into ", length(gl), " blocks in ", round(time() - t_grp0; digits=2), " s"); flush(stdout))
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
     nt = parse(Int, get(ENV, "BL_BLOCKTHREADS", string(min(8, Threads.nthreads()))))
     t_g0 = time()
@@ -241,7 +240,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     t_guard = time() - t_g0
     tg_start = time(); c.dev !== nothing && PROFLOG[] && (BL_PROF[] = Dict{String,Float64}())
     nxt = Threads.Atomic{Int}(1); ndone = Threads.Atomic{Int}(0); tg0 = time(); step = max(1, length(gl) ÷ 20)
-    println("[BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
+    println(Libc.strftime("%H:%M:%S", time()), " [BL] gather level ", l, restricted ? " (restricted)" : "", ": ", length(gl), " blocks, ", min(nt, length(gl)), " concurrent"); flush(stdout)
     # blocks run as tasks from a queue.  The first block of every (block size, kind) runs ALONE as a probe: a sampler records the peak of the device pool minus the shared caches (tiles, base fields), and the concurrency of
     # the remaining blocks follows from that measured peak (1.25 x margin), not from an estimate.  A task that still runs out of device memory puts its block back, lowers the allowed concurrency and retries (OOM cannot kill the stage).
     ord = sortperm([-maximum(r[2] .- r[1] .+ 1) for r in regs]; alg=MergeSort)                  # the probe block is the largest one: its measured peak bounds the rest; equal sizes keep the z-slab order
@@ -277,7 +276,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
                     sg_ += (sum(out1[1, q] for q in nb_) - 6 * out1[1, e])^2; ng_ += 1; end
                 println("[BL gather] level ", l, " block ", lo, ": Laplacian rms of f (whole block) ", sqrt(sf_ / max(nf_, 1)), " ; of the gathered values (", ng_, " cells with full neighbours) ", ng_ > 0 ? sqrt(sg_ / ng_) : NaN, " ; f(z,y,x) rms ", sqrt(sum(abs2, f[1]) / length(f[1]))); flush(stdout)
             end
-        nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println("[BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
+        nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println(Libc.strftime("%H:%M:%S", time()), " [BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
     end
     isoom(e) = (s_ = sprint(showerror, e); occursin("Out of GPU memory", s_) || occursin("OutOfGPUMemory", string(typeof(e))) || occursin("CUFFT_INTERNAL_ERROR", s_) || occursin("CUFFT_ALLOC_FAILED", s_))
     function worker()
@@ -345,19 +344,24 @@ function bl_provider(inner, c::BLCtx)
             inner(:release); BL_RECLAIM[](); BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("handoff, after release")
         end
         haskey(ld, :sel) && ld.sel !== nothing || error("BlockLocal: the provider needs ld.sel above the base level")
+        t_p0 = time()
         PLAN_TASK[] === nothing ? plan_all!(c) : wait_store(ld.level)       # noise stores of every level over the blocks of the whole run (once per hierarchy; built in the background when start_plan_async! ran)
         HPSCALE[] = 1.0 / Float64(ld.D)                        # the dense levels carry psi/D (delta/D input): the HP of the block-local levels must too
         l = ld.level; n = ld.n; sel = ld.sel; ne = length(sel)
         org = c.mt.lev[l].p_abs                                                        # lattice index (x,y,z) of the first element of the level patch (stored frame)
         cells = Matrix{Int64}(undef, 3, ne)
-        for (e, s) in enumerate(sel); s0 = s - 1; cells[1, e] = org[1] + s0 % n[1]; cells[2, e] = org[2] + (s0 ÷ n[1]) % n[2]; cells[3, e] = org[3] + s0 ÷ (n[1] * n[2]); end
+        Threads.@threads for e in 1:ne; @inbounds (s0 = sel[e] - 1; cells[1, e] = org[1] + s0 % n[1]; cells[2, e] = org[2] + (s0 ÷ n[1]) % n[2]; cells[3, e] = org[3] + s0 ÷ (n[1] * n[2])); end
+        t_p1 = time()
         restr = l == c.mt.levelmax - 1                                                 # MUSIC restricts the finest level onto L(LEV-1): psi1 there from the box mean of delta_LEV
-        a1, a2 = gather(c, l, cells; restricted=restr)
+        a1, a2 = gather(c, l, cells; restricted=restr); t_p2 = time()
         nlev = Int64(2)^l; fsh = Int64(2)^(l - c.mt.levelmin); gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nlev), 3); gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * fsh, nlev), 3)
         rc = reshape(Int64[gs[1], gs[2], gs[3]], 3, 1); Vr1, Vr2 = gather(c, l, rc; restricted=restr)
         V = Vr1[:, 1]; V2 = c.order >= 2 ? Vr2[:, 1] : zeros(3)
+        t_p3 = time()
         c.dev === nothing || dev_release!(c.dev)                                       # free the cell-tile / FFT-plan caches (device memory is shared with the dense chain of the next tier)
-        return (a1 .- V, a2 === nothing ? nothing : a2 .- V2, V, V2)
+        res = (a1 .- V, a2 === nothing ? nothing : a2 .- V2, V, V2)
+        println(Libc.strftime("%H:%M:%S", time()), " [BL] provider level ", l, ": wait_store+cells ", round(t_p1 - t_p0; digits=1), " s, gather ", round(t_p2 - t_p1; digits=1), " s, V gather ", round(t_p3 - t_p2; digits=1), " s, release+sub ", round(time() - t_p3; digits=1), " s"); flush(stdout)
+        return res
     end
 end
 include(joinpath(@__DIR__, "blocklocal_dev.jl"))

@@ -125,7 +125,7 @@ led!(name, x; kw...) = DD.ledger!(name, x; kw...)
 const MEM_TASK = Threads.@spawn (while MEM_ON[]; try; _mem_sample!(); catch; end; sleep(1.0); end)
 tic(name) = (tm[name] = time(); _mem_sample!(); MEM_STAGE[] = name; DD.LEDGER_TAG[] = name)
 toc(name) = (dt = time() - tm[name]; tdone[name] = get(tdone, name, 0.0) + dt; _mem_sample!(); m = get(MEM, name, nothing);
-             lg(@sprintf("[time] %s: %.1f s", name, dt), m === nothing ? "" : @sprintf("  [mem] peak RSS %.1f GB, pinned %.1f GB, device %.1f GB", m["rss"] / 1e9, m["pinned"] / 1e9, m["device"] / 1e9)); MEM_STAGE[] = "between"; dt)
+             lg(@sprintf("[time] %s: %.1f s", name, dt), Libc.strftime(" (end %H:%M:%S)", time()), m === nothing ? "" : @sprintf("  [mem] peak RSS %.1f GB, pinned %.1f GB, device %.1f GB", m["rss"] / 1e9, m["pinned"] / 1e9, m["device"] / 1e9)); MEM_STAGE[] = "between"; dt)
 write_timing() = (open(joinpath(wd, "timing$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict("stages" => tdone, "fast" => FAST, "total_s" => time() - T0)); end;
                   open(joinpath(wd, "mem$(LOGSUF).toml"), "w") do io; TOML.print(io, Dict(k => Dict(a => round(b / 1e9; digits=3) for (a, b) in v) for (k, v) in MEM)); end;
                   open(joinpath(wd, "mem_timeline$(LOGSUF).csv"), "w") do io; println(io, "t_s,stage,tag,rss_GB,pinned_GB,device_GB")
@@ -601,7 +601,7 @@ elseif isfile(cout); lg("loading cached src_out"); src_out = deserialize(cout)
 else
     tic("deepdisp_out"); empty!(tmc)
     src_out = (GEO && (out1.levelmax == lmax || BLOCKLOCAL)) ? (geo_t = time(); geo_out = tiered_geometry(outm; q_ref, origin, rin); tmc["geometry"] = time() - geo_t;
-                    tiered_sources_law_geo(outm, geo_out; q_ref, D=Din, law, make_provider=mkprov_out, verbose=false, tm=tmc)) :
+                    tiered_sources_law_geo(outm, geo_out; q_ref, D=Din, law, make_provider=mkprov_out, verbose=true, tm=tmc)) :
               FAST ? tiered_sources_law_fast(outm; q_ref, D=Din, law, make_provider=mkprov_out, origin, rin, verbose=false, tm=tmc) :
                      tiered_sources_law(out1, out1; q_ref, D=Din, law, make_provider=mkprov, origin, rin, verbose=false)
     toc("deepdisp_out"); FAST && (lg("  deepdisp_out chains: ", string(tmc)); log_kaprof("deepdisp_out")); CACHE && serialize(cout, src_out)

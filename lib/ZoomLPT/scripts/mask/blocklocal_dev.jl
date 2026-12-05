@@ -390,7 +390,7 @@ function noise_store_ensure!(c::BLCtx, acc)
         NOISE_PIN[] === nothing || NOISE_PIN[](R)
         lock(DEVLOCK) do; NSTORES[key] = NStore(mn, nh, R); while sum(sizeof(v.R) for v in values(NSTORES)) > NSTORE_GIB * 2.0^30 && length(NSTORES) > 1; delete!(NSTORES, first(k for k in keys(NSTORES) if k != key)); end; end
         LEVELS_DONE[] = max(LEVELS_DONE[], lv)
-        println("[BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", Threads.nthreads(), " threads)"); flush(stdout)
+        println(Libc.strftime("%H:%M:%S", time()), " [BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", Threads.nthreads(), " threads)"); flush(stdout)
     end
     nothing
 end

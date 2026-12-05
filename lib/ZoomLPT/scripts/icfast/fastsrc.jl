@@ -133,10 +133,11 @@ function tiered_sources_geo(m1, geo; q_ref, D::Real, provider, order::Int, verbo
     L = m1.boxlength; qr = Float64[q_ref[1], q_ref[2], q_ref[3]]; nlev = length(m1.levels)
     Vs = Vector{Any}(); psi_l = Vector{Vector{Matrix{Float64}}}(); dlt_l = Vector{Vector{Float64}}(); cnt = Int[]
     for (il, lev) in enumerate(m1.levels)
+        t_l0 = time(); gc0 = Base.gc_time_ns()
         g = geo[il]; g.level == lev.level || error("geometry/level mismatch"); l = g.level; dx = g.dx
         dlt = haskey(lev.fields, :delta) ? ZLf.music_delta(lev, D) : nothing
         ld = (; level=l, dx, n=lev.n, start=g.start, shift=m1.shift, boxlength=L, delta=dlt, q_ref=Float64.(q_ref), D=Float64(D), order, first=il == 1, sel=g.sel)
-        r = provider(ld)
+        t_l1 = time(); r = provider(ld); t_l2 = time()
         ne = length(g.sel)
         pm = Matrix{Float64}[]
         for o in 1:order
@@ -152,7 +153,7 @@ function tiered_sources_geo(m1, geo; q_ref, D::Real, provider, order::Int, verbo
         push!(Vs, hcat(Float64.(r[3]), order >= 2 ? Float64.(r[4]) : zeros(3))[:, 1:order])
         push!(psi_l, pm); push!(cnt, ne)
         push!(dlt_l, (with_delta && dlt !== nothing) ? dlt[g.sel] : Float64[])
-        verbose && println("  tiered level ", l, ": patch ", lev.n, " -> ", ne, " cells")
+        verbose && println(Libc.strftime("%H:%M:%S", time()), "  tiered level ", l, ": patch ", lev.n, " -> ", ne, " cells ; pre ", round(t_l1 - t_l0; digits=1), " s, provider ", round(t_l2 - t_l1; digits=1), " s, post ", round(time() - t_l2; digits=1), " s, GC ", round((Base.gc_time_ns() - gc0) / 1e9; digits=1), " s")
         dlt = nothing; r = nothing
     end
     Vfin = Vs[end]
@@ -276,7 +277,7 @@ function tiered_sources_multi(ms, geos; q_ref, D, law, make_provider, with_delta
                 push!(Vs[f][jc], hcat(Float64.(res[3]), o >= 2 ? Float64.(res[4]) : zeros(3))[:, 1:o])
             end
             push!(dl[f], (with_delta[f] && dlt !== nothing) ? dlt[g.sel] : Float64[])
-            verbose && f == 1 && println("  tiered level ", g.level, ": patch ", lev.n, " -> ", ne, " cells")
+            verbose && f == 1 && println(Libc.strftime("%H:%M:%S", time()), "  tiered level ", g.level, ": patch ", lev.n, " -> ", ne, " cells")
             dlt = nothing
         end
         ZLf.DeepDisp.ledger!("gathered blocks so far (all chains, both fields)", Float64(sum(sum(sizeof, sl; init=0) for pf in psi for sl in pf)); ev="live")

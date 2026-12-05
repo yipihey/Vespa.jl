@@ -981,6 +981,59 @@ function _bandm(W, m)
     end
     return lo, wt
 end
+function _block_extents(cells, B)             # lattice block key -> (min corner, max corner) of the cells (cells: 3 x ne)
+    ext = Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+    for e in 1:size(cells, 2)
+        x, y, z = cells[1, e], cells[2, e], cells[3, e]; k = (fld(x, B), fld(y, B), fld(z, B)); o = get(ext, k, nothing)
+        ext[k] = o === nothing ? ((x, y, z), (x, y, z)) : (min.(o[1], (x, y, z)), max.(o[2], (x, y, z)))
+    end
+    ext
+end
+"""
+    group_blocks(cells, B) -> (gl, ext)
+Threaded, stable grouping of the 3 x ne lattice cells by block key (fld(x,B), fld(y,B), fld(z,B)): `gl` = [key => cell indices (ascending)] in (z,y,x) key order, `ext` = key -> (min corner, max corner) of its cells.
+Same result as the single-threaded Dict loop (1 us/cell: 20 s per 20 M cells): a bucket table over the key bounding box, per-chunk counts, a stable scatter.  Falls back to the Dict path for a very sparse key box.
+"""
+function group_blocks(cells::Matrix{Int64}, B::Int)
+    ne = size(cells, 2)
+    ne == 0 && return (Pair{NTuple{3,Int},Vector{Int}}[], Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}())
+    nch = max(1, min(Threads.nthreads(), cld(ne, 1 << 16))); rng(ch) = (1 + div((ch - 1) * ne, nch)):div(ch * ne, nch)
+    mn = fill(typemax(Int), 3, nch); mx = fill(typemin(Int), 3, nch)
+    @sync for ch in 1:nch; Threads.@spawn begin
+        for e in rng(ch), d in 1:3; @inbounds (b = fld(cells[d, e], B); mn[d, ch] = min(mn[d, ch], b); mx[d, ch] = max(mx[d, ch], b)); end
+    end; end
+    k0 = ntuple(d -> minimum(mn[d, :]), 3); dm = ntuple(d -> maximum(mx[d, :]) - k0[d] + 1, 3); nb = dm[1] * dm[2] * dm[3]
+    if nb > 200_000
+        key = [(fld(cells[1, e], B), fld(cells[2, e], B), fld(cells[3, e], B)) for e in 1:ne]; groups = Dict{NTuple{3,Int},Vector{Int}}()
+        for (e, k) in enumerate(key); push!(get!(groups, k, Int[]), e); end
+        return sort!(collect(groups); by = kv -> (kv[1][3], kv[1][2], kv[1][1])), _block_extents(cells, B)
+    end
+    cnt = zeros(Int, nb, nch); emn = fill(typemax(Int), 3, nb, nch); emx = fill(typemin(Int), 3, nb, nch)
+    bid(e) = ((fld(cells[3, e], B) - k0[3]) * dm[2] + (fld(cells[2, e], B) - k0[2])) * dm[1] + (fld(cells[1, e], B) - k0[1]) + 1
+    @sync for ch in 1:nch; Threads.@spawn begin
+        for e in rng(ch)
+            @inbounds begin
+                b = bid(e); cnt[b, ch] += 1
+                for d in 1:3; x = cells[d, e]; x < emn[d, b, ch] && (emn[d, b, ch] = x); x > emx[d, b, ch] && (emx[d, b, ch] = x); end
+            end
+        end
+    end; end
+    tot = vec(sum(cnt; dims=2)); start = zeros(Int, nb + 1); for b in 1:nb; start[b+1] = start[b] + tot[b]; end
+    pos = zeros(Int, nb, nch)                          # slots of chunk ch in bucket b (chunks in order = stable)
+    for b in 1:nb; o = start[b]; for ch in 1:nch; pos[b, ch] = o; o += cnt[b, ch]; end; end
+    perm = Vector{Int}(undef, ne)
+    @sync for ch in 1:nch; Threads.@spawn begin
+        for e in rng(ch); @inbounds (b = bid(e); perm[pos[b, ch] += 1] = e); end
+    end; end
+    gl = Pair{NTuple{3,Int},Vector{Int}}[]; ext = Dict{NTuple{3,Int},Tuple{NTuple{3,Int},NTuple{3,Int}}}()
+    for b in 1:nb
+        tot[b] == 0 && continue
+        i = (b - 1) % dm[1]; j = ((b - 1) ÷ dm[1]) % dm[2]; k = (b - 1) ÷ (dm[1] * dm[2]); key = (k0[1] + i, k0[2] + j, k0[3] + k)
+        push!(gl, key => perm[start[b]+1:start[b+1]])
+        ext[key] = (ntuple(d -> minimum(emn[d, b, :]), 3), ntuple(d -> maximum(emx[d, b, :]), 3))
+    end
+    (gl, ext)
+end
 """
     prolong_ka(w, A, coarse::DLevel, fine::DLevel; m = 8) -> device (fine.n..., k)
 Order-`m` Lagrange interpolation (`interp_mat`, one-sided at the patch edges) of the device field `A` (coarse.n..., k) to the fine cell centres.
@@ -1020,6 +1073,7 @@ function prolong_chain_window(w::KAWork, A0, bands::AbstractDict, lcut::Int, L::
     return A
 end
 
+const PROLONG_PROF = Ref(get(ENV, "DEEPDISP_PROLONG_PROF", "1") == "1")
 """
     prolong_provider(inner, lcut, levels_layout; backend, T = Float32, m = 8) -> f
 Provider for a hierarchy whose fields are RESOLVED at level `lcut` (the filtered outside run): levels <= lcut come from `inner` (a DeepDisp provider); every finer level
@@ -1054,21 +1108,26 @@ function prolong_provider(inner, lcut::Int, levels_layout; backend, T=Float32, m
             bands[ld.level] = map(W -> _bandm(W, m), interp_mats(lv, lvs[ld.level - 1], m))
             gt = ntuple(d -> mod(Int64(floor(ld.q_ref[d] / ld.dx)), nl), 3); gs = ntuple(d -> mod(gt[d] + Int64(ld.shift[d]) * f, nl), 3)
             c = ntuple(d -> Int(mod(gs[d] - st[d], nl)) + 1, 3)
-            ne = length(sel); out1 = zeros(3, ne); out2 = pψ20 === nothing ? nothing : zeros(3, ne)
-            ci = Vector{Int}(undef, ne); cj = similar(ci); ck = similar(ci)
-            for e in 1:ne; s0 = sel[e] - 1; ci[e] = s0 % ld.n[1] + 1; cj[e] = (s0 ÷ ld.n[1]) % ld.n[2] + 1; ck[e] = s0 ÷ (ld.n[1] * ld.n[2]) + 1; end
-            Bk = parse(Int, get(ENV, "DEEPDISP_PROLONG_B", "128")); groups = Dict{NTuple{3,Int},Vector{Int}}()
-            for e in 1:ne; push!(get!(groups, (fld(ci[e] - 1, Bk), fld(cj[e] - 1, Bk), fld(ck[e] - 1, Bk)), Int[]), e); end
+            t_a = time(); ne = length(sel); out1 = zeros(3, ne); out2 = pψ20 === nothing ? nothing : zeros(3, ne)
+            cells = Matrix{Int64}(undef, 3, ne); n1 = Int(ld.n[1]); n2 = Int(ld.n[2])                       # 0-based cell indices of the selection (threaded)
+            Threads.@threads for e in 1:ne; @inbounds (s0 = sel[e] - 1; cells[1, e] = s0 % n1; cells[2, e] = (s0 ÷ n1) % n2; cells[3, e] = s0 ÷ (n1 * n2)); end
+            Bk = parse(Int, get(ENV, "DEEPDISP_PROLONG_B", "128")); gl, ext = group_blocks(cells, Bk); t_b = time()
             ref(A0) = Float64.(Array(prolong_chain_window(w, A0, bands, lcut, ld.level, (c[1]:c[1], c[2]:c[2], c[3]:c[3]); m))[1, 1, 1, :])
-            vr = ref(pψ0); vr2 = pψ20 === nothing ? nothing : ref(pψ20)
-            for (_, idx) in groups
-                rng = (minimum(ci[idx]):maximum(ci[idx]), minimum(cj[idx]):maximum(cj[idx]), minimum(ck[idx]):maximum(ck[idx]))
+            vr = ref(pψ0); vr2 = pψ20 === nothing ? nothing : ref(pψ20); t_c = time(); t_gpu = 0.0; t_sc = 0.0
+            for (key, idx) in gl
+                mn, mx = ext[key]; rng = (mn[1]+1:mx[1]+1, mn[2]+1:mx[2]+1, mn[3]+1:mx[3]+1)
                 for (A0, dst, v) in ((pψ0, out1, vr), (pψ20, out2, vr2))
                     A0 === nothing && continue
-                    Ab = Array(prolong_chain_window(w, A0, bands, lcut, ld.level, rng; m))
-                    for e in idx; i = ci[e] - first(rng[1]) + 1; j = cj[e] - first(rng[2]) + 1; k = ck[e] - first(rng[3]) + 1; for d in 1:3; dst[d, e] = Float64(Ab[i, j, k, d]) - v[d]; end; end
+                    t_0 = time(); Ab = Array(prolong_chain_window(w, A0, bands, lcut, ld.level, rng; m)); t_1 = time()
+                    r1 = first(rng[1]); r2 = first(rng[2]); r3 = first(rng[3])
+                    Threads.@threads for q in eachindex(idx)
+                        e = idx[q]; i = cells[1, e] + 2 - r1; j = cells[2, e] + 2 - r2; k = cells[3, e] + 2 - r3
+                        @inbounds for d in 1:3; dst[d, e] = Float64(Ab[i, j, k, d]) - v[d]; end
+                    end
+                    t_gpu += t_1 - t_0; t_sc += time() - t_1
                 end
             end
+            PROLONG_PROF[] && println(Libc.strftime("%H:%M:%S", time()), " [prolong] level ", ld.level, ": ", ne, " cells in ", length(gl), " groups: setup+cells+grouping ", round(t_b - t_a; digits=1), " s, frame ", round(t_c - t_b; digits=1), " s, windows (GPU+D2H) ", round(t_gpu; digits=1), " s, scatter ", round(t_sc; digits=1), " s")
             ld.level == lays[end][1] && (_free!(pψ0); _free!(pψ20); cur[] = nothing)
             return (out1, out2, V0 .+ vr, pψ20 === nothing ? V20 : V20 .+ vr2)
         end
