@@ -19,7 +19,7 @@ BL.BL_FREEMEM_HOOK[] = BL.BL_FREEMEM[]; BL.BL_USED_HOOK[] = () -> Int(CUDA.used_
 BL.BL_MEMLOG[] = tag -> println("[BL mem] ", tag, ": free ", round(CUDA.available_memory() / 2^30; digits=2), " GiB, pool used ", round(CUDA.used_memory() / 2^30; digits=2), " GiB"); BL.BL_MEMLOG_HOOK[] = BL.BL_MEMLOG[]
 w = DD.KAWork(be, Float32); c = BL.bl_context(dn; l_base=22, order=2, dev_w=w, dev_engine=Panphasia.Engine(be)); d0 = deserialize(joinpath(ddir, "L22.jls"))
 ab(A, V) = [DS .* Float64.(permutedims(A[:, :, :, k] .+ Float32(V[k]), (3, 2, 1))) for k in 1:3]
-psi = ab(d0.psi, d0.V); c.base[22] = (; lo=Tuple(Int.(c.mt.lev[22].p_abs)), psi=psi, psi2=[0.01 .* x for x in psi], T=[0.1 .* psi[1 + (q - 1) % 3] for q in 1:6])      # timing vehicle: psi2/T of the base are placeholders of the right shape
+psi = ab(d0.psi, d0.V); c.base[22] = (; lo=Tuple(Int.(c.mt.lev[22].p_abs)), psi=psi, psi2=[0.01 .* x for x in psi], T=[0.1 .* psi[1 + (q - 1) % 3] for q in 1:6], delta=[0.1 .* psi[1]])      # timing vehicle: psi2/T of the base are placeholders of the right shape
 org = c.mt.lev[lt].p_abs; n = c.mt.lev[lt].p_n; lo = ntuple(a -> org[a] + (n[a] - ext) ÷ 2, 3)
 ne = 40000; cells = hcat([[lo[1] + rand(0:ext-1), lo[2] + rand(0:ext-1), lo[3] + rand(0:ext-1)] for _ in 1:ne]...)
 let B = parse(Int, get(ENV, "BL_B", "64")), ext_ = BL.block_extents(cells, B), pat = (c.mt.lev[lt].p_abs, c.mt.lev[lt].p_n)

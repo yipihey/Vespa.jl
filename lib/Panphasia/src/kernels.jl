@@ -78,8 +78,9 @@ struct Engine{B,M,T}
     root::NTuple{8,Float64}
     tr::T
     S::Int
+    bm32::Bool          # Float32 Box-Muller (see BM32): Gaussians rounded to ~1e-7, integer stream exact
 end
-function Engine(backend; tr=nothing, S::Int=128)
+function Engine(backend; tr=nothing, S::Int=128, bm32::Bool=false)
     tab = RNGTables()
     ls = zeros(UInt32, 5, length(tab.levstart)); for l in eachindex(tab.levstart); ls[:, l] .= tab.levstart[l]; end
     jp = zeros(UInt32, 5, length(tab.jump)); for b in eachindex(tab.jump); jp[:, b] .= tab.jump[b]; end
@@ -89,7 +90,7 @@ function Engine(backend; tr=nothing, S::Int=128)
     if tr === nothing
         tr = backend isa KA.CPU ? LibmTr() : _to_dev(backend, ZivTr(dd_tables()))
     end
-    return Engine(backend, _to_dev(backend, ls), _to_dev(backend, jp), tab.superjump, root, tr, S)
+    return Engine(backend, _to_dev(backend, ls), _to_dev(backend, jp), tab.superjump, root, tr, S, bm32)
 end
 _to_dev(backend, a::Array) = (d = KA.allocate(backend, eltype(a), size(a)...); copyto!(d, a); d)
 _to_dev(backend, t::DDTr) = DDTr(_to_dev(backend, t.keys), _to_dev(backend, t.vals), t.mask)
@@ -309,7 +310,7 @@ function _split_level!(e::Engine, lev, C, lo, m, out; leaf::Bool, lon=nothing, m
     for x0 in 0:cx:m[1]-1
         mx = min(cx, m[1] - x0)
         _draw_k!(be)(U, Zk, lev, lo, m, x0, mx, e.S, e.levst, e.jump, e.sj; ndrange=(cld(m[3], e.S), m[2], mx))
-        _bm!(be, U, Zk, e.tr, 32 * plane * mx, ws)
+        _bm!(be, U, Zk, e.tr, 32 * plane * mx, ws; f32=e.bm32)
         if leaf
             _evleaf_k!(be)(out, C, U, lo, m, x0, flo, fm, oo; ndrange=(m[3], m[2], mx))
         else
@@ -352,9 +353,22 @@ end
         U[i1] = _m(mag, cs); U[i2] = _m(mag, sn)
     end
 end
+"Float32 Box-Muller (PANPHASIA_BM32=1; the integer stream and the uniforms stay exact, the Gaussians are rounded to ~1e-7 relative: values differ from the glibc-exact path at 1e-7)"
+const BM32 = Ref(get(ENV, "PANPHASIA_BM32", "0") == "1")
+@kernel function _bm32_k!(U)
+    p = @index(Global, Linear)
+    @inbounds begin
+        i1 = 2p - 1; i2 = 2p
+        u1 = Float32(U[i1]); u2 = Float32(U[i2])
+        mag = sqrt(-2.0f0 * log(u1)); sn, cs = sincospi(2.0f0 * u2)
+        U[i1] = Float64(mag * cs); U[i2] = Float64(mag * sn)
+    end
+end
 "Box-Muller of `np` pairs in U (Ziv fast pass + dense redo for ZivTr; one pass otherwise)"
-function _bm!(be, U, Zk, tr, np, ws)
-    if tr isa ZivTr
+function _bm!(be, U, Zk, tr, np, ws; f32::Bool=false)
+    if f32 || BM32[]
+        _bm32_k!(be)(U; ndrange=np)
+    elseif tr isa ZivTr
         fill!(ws.cnt, UInt32(0))
         _bm_fast_k!(be)(U, Zk, tr, ws.redo, ws.cnt; ndrange=np)
         nr = Int(Array(ws.cnt)[1])

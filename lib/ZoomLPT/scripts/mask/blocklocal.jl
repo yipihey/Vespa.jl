@@ -301,9 +301,12 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     end
     pkey = (B, restricted, c.order, l); ntasks = min(nt, length(gl))
     if c.dev !== nothing && BL_USED_HOOK[] !== nothing && !haskey(BLOCK_PEAK, pkey) && length(gl) > 0
-        BL_RECLAIM[](); allowed[] = 1; stop = Threads.Atomic{Bool}(false); base0 = BL_USED_HOOK[]() - dev_cache_bytes(c.dev); pk = Threads.Atomic{Float64}(0.0)
+        warm_ = PROBE_WARM[] && length(gl) >= 3      # BL_PROBE_WARM=1 (default): a first, unmeasured block creates the FFT plans / kernels (persistent, ~20 GiB of cuFFT workspaces at the first chain); the second block is the probe, so the peak is the task's own live set
+        if warm_; allowed[] = 1; stopafter[] = 1; lock(ENSURE_LOCK) do; wait(Threads.@spawn worker()); end; BL_RECLAIM[](); end
+        lock(() -> nothing, ENSURE_LOCK); BL_RECLAIM[](); allowed[] = 1; stop = Threads.Atomic{Bool}(false); base0 = BL_USED_HOOK[]() - dev_cache_bytes(c.dev); pk = Threads.Atomic{Float64}(0.0)
         peakby = Dict{String,Float64}(); smp = Threads.@spawn while !stop[]; v = Float64(BL_USED_HOOK[]() - dev_cache_bytes(c.dev) - base0); v > pk[] && (pk[] = v); st_ = CURSTAGE[]; v > get(peakby, st_, -Inf) && (peakby[st_] = v); sleep(0.002); end
-        t_p = time(); stopafter[] = 1; wp = Threads.@spawn worker(); wait(wp); stop[] = true; wait(smp); stopafter[] = typemax(Int)
+        t_p = time(); stopafter[] = warm_ ? 2 : 1; ge0 = GC_EACH[]; PROBE_GC[] && (GC_EACH[] = true)      # BL_PROBE_GC=1 (default): young GC after every stage of the probe block, so unreachable arrays of earlier stages do not count as live: the lazily collected garbage inflated the measured peak 2-4x (L27 restricted: 17.6 vs ~4 GiB live) and limited the gather to 1 task
+        lock(ENSURE_LOCK) do; wp = Threads.@spawn worker(); wait(wp); end; GC_EACH[] = ge0; stop[] = true; wait(smp); stopafter[] = typemax(Int)
         v1_ = Float64(BL_USED_HOOK[]() - dev_cache_bytes(c.dev) - base0); BL_RECLAIM[](); v2_ = Float64(BL_USED_HOOK[]() - dev_cache_bytes(c.dev) - base0)
         println("[BL peak]    after the probe block: ", round(v1_ / 2.0^30; digits=2), " GiB above the start (", round(v2_ / 2.0^30; digits=2), " GiB after a full GC = persistent; the rest is unfreed garbage)")
         BLOCK_PEAK[pkey] = max(pk[], 0.25 * 2.0^30)
@@ -317,6 +320,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
         c.dev === nothing || (CELL_RESERVE[] = nt * blk + 3 * 2.0^30)
         BL_MEMLOG_HOOK[] !== nothing && BL_MEMLOG_HOOK[]("gather level $l: measured task peak " * string(round(BLOCK_PEAK[pkey] / 2.0^30; digits=2)) * " GiB -> block tasks = $nt")
     end
+    restricted && haskey(ENV, "BL_FORCE_TASKS_R") && (ntasks = min(parse(Int, ENV["BL_FORCE_TASKS_R"]), length(gl)))      # restricted level only (the probe peak includes lazily collected garbage; the OOM retry bounds the concurrency)
     haskey(ENV, "BL_FORCE_TASKS") && (ntasks = min(parse(Int, ENV["BL_FORCE_TASKS"]), length(gl)))      # diagnostic: ignore the memory-derived concurrency
     allowed[] = max(1, ntasks)
     @sync for _ in 1:max(1, ntasks); Threads.@spawn worker(); end

@@ -48,6 +48,8 @@ const BL_PROF = Ref{Union{Nothing,Dict{String,Float64}}}(nothing)
 const PROFLOCK = ReentrantLock()
 prof_add!(name, dt) = (p = BL_PROF[]; p === nothing || lock(PROFLOCK) do; p[name] = get(p, name, 0.0) + dt; p["#" * name] = get(p, "#" * name, 0.0) + 1; end; nothing)
 const CURSTAGE = Ref("")            # innermost stage label (probe diagnostics: which stage the device-memory peak is in; meaningful for the single probe task)
+const PROBE_WARM = Ref(get(ENV, "BL_PROBE_WARM", "1") == "1")
+const PROBE_GC = Ref(get(ENV, "BL_PROBE_GC", "0") == "1")
 const GC_EACH = Ref(get(ENV, "BL_GC_EACH", "0") == "1"); const GARB = Dict{String,Float64}()      # diagnostic (single task): garbage (unreachable, not freed explicitly) released by a young GC after each stage
 function _gc_each(name)
     GC_EACH[] || return; u1 = BL_USED_HOOK[]() ; GC.gc(false); u2 = BL_USED_HOOK[](); GARB[name] = get(GARB, name, 0.0) + max(0.0, Float64(u1 - u2))
@@ -333,6 +335,8 @@ end
 const PLAN_SMAX = Ref(0)                       # plan_all!: plan with the largest halo S of any chain of the run (the filtered chain uses S=64, the unfiltered 48), so one store serves both
 Seff(c) = max(c.S, PLAN_SMAX[])
 const NOISE_GPU = Ref(get(ENV, "BL_NOISE_GPU", "1") == "1")
+const NOISE_BM32 = Ref(get(ENV, "BL_NOISE_BM32", "1") == "1")      # store builds use the Float32 Box-Muller (3.5e-7 rms from the FP64-exact path = the Float32 FFT floor; 2.4x faster); BL_NOISE_BM32=0: exact Gaussians
+_store_engine(e) = (NOISE_BM32[] && !e.bm32) ? P.Engine(e.backend, e.levst, e.jump, e.sj, e.root, e.tr, e.S, true) : e
 const NOISE_STORE = Ref(get(ENV, "BL_NOISE_STORE", "1") == "1")
 struct NStore; lo::NTuple{3,Int}; n::Int; R::Array{Float32,3}; end            # lo: lattice corner (x,y,z) of R[1,1,1]; R in Julia order (z, y, x)
 const NOISE_COPY3D = Ref{Any}(nothing); const NOISE_PIN = Ref{Any}(nothing)      # set by the driver (CUDA): (B, R, ix, nb) -> async 3D copy of R[ix .. ix+nb-1] into B; R -> pinned
@@ -390,7 +394,20 @@ function noise_store_ensure!(c::BLCtx, acc)
         cpus = get(ENV, "BL_NOISE_CPUS", ""); oldaff = isempty(cpus) ? nothing : _affinity_all!(cpus)
         fth = FFTW.get_num_threads(); FFTW.set_num_threads(min(Threads.nthreads(), parse(Int, get(ENV, "BL_NOISE_FFTW", "32"))))          # the CPU FFT passes of the noise pipeline (cuFFT is unaffected)
         gpu_n = NOISE_GPU[] && c.dev !== nothing && !(c.dev.eng.backend isa KernelAbstractions.CPU)      # BL_NOISE_GPU=1: build the store on the device engine (same bit-exact cells, Float32 pipeline; CPU path stays the reference)
-        t0 = time(); R = gpu_n ? P.level_noise(c.dev.eng, gb; Ts=Float32, Tw=Float32, device_gib=parse(Float64, get(ENV, "BL_NOISE_GPU_GIB", "8"))) : P.level_noise(c.e, gb; Ts=Float32, Tw=Float32); dt = time() - t0; FFTW.set_num_threads(fth); oldaff === nothing || _affinity_restore!(oldaff)
+        t0 = time(); R = nothing
+        if gpu_n
+            for attempt in 1:parse(Int, get(ENV, "BL_NOISE_GPU_TRIES", "8"))      # the main thread's dense chain / blocks hold device memory at times: wait and retry before the CPU fallback
+                try
+                    dev_trim!(c.dev, parse(Float64, get(ENV, "BL_NOISE_GPU_NEED", "10")) * 2.0^30)            # the tile caches may hold the whole pool: evict first
+                    R = P.level_noise(_store_engine(c.dev.eng), gb; Ts=Float32, Tw=Float32, device_gib=parse(Float64, get(ENV, "BL_NOISE_GPU_GIB", "8")))
+                    break
+                catch e
+                    println("[BL noise] level ", lv, ": GPU store build attempt ", attempt, " failed (", first(sprint(showerror, e), 60), ")"); flush(stdout); GC.gc(); BL_RECLAIM[](); sleep(10)
+                end
+            end
+            R === nothing && (gpu_n = false; println("[BL noise] level ", lv, ": falling back to the CPU engine"); flush(stdout))
+        end
+        R === nothing && (R = P.level_noise(c.e, gb; Ts=Float32, Tw=Float32)); dt = time() - t0; FFTW.set_num_threads(fth); oldaff === nothing || _affinity_restore!(oldaff)
         R isa Array{Float32,3} || (R = Array{Float32,3}(R))
         NOISE_PIN[] === nothing || gpu_n || NOISE_PIN[](R)
         lock(DEVLOCK) do; NSTORES[key] = NStore(mn, nh, R); while sum(sizeof(v.R) for v in values(NSTORES)) > NSTORE_GIB * 2.0^30 && length(NSTORES) > 1; delete!(NSTORES, first(k for k in keys(NSTORES) if k != key)); end; end
