@@ -209,7 +209,7 @@ ref_ext = 2E_f / L; ref_c = Tuple(qc0 ./ L); ref_ext3 = ANISO == "1" ? Tuple(2 .
 cfg_fp() = @sprintf("pad=%d lmax=%d ext=%.17g ctr=%s lmin=%d tf=%s", pad, lmax, ref_ext, string(ref_c), levelmin, string(s8_in)) * (ANISO == "1" ? " ext3=" * string(ref_ext3) : "") * (PADMODE == "perlevel" ? " padl=" * join(padl[levelmin+1:lmax-1], ",") : "")
 # outside truncation (opt-in, P17_LCUT < lmax): NOT the default.  The outside run's finer levels are not interpolation of the coarser ones: every level adds 0.2-1 % rms of
 # long-wave content (the low-k tails of the finer PANPHASIA levels through the filtered transfer function; IC_fast.md §3), so truncating changes the outside field at ~1 %.
-LCUT = BLOCKLOCAL ? BL_BASE : haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax
+LCUT = BLOCKLOCAL ? parse(Int, get(ENV, "P17_BL_LCUT", string(BL_BASE))) : haskey(ENV, "P17_LCUT") ? parse(Int, ENV["P17_LCUT"]) : lmax      # P17_BL_LCUT=<lmax>: the outside run is NOT truncated at the block-local base (the truncated outside prolongs full fine levels: 3 x 1500^3 Float32 = 38 GiB at L28)
 FAST && LCUT < lmax && lg(@sprintf("IC-fast: OUTSIDE TRUNCATED at level %d of %d (P17_LCUT; approximation: changes the outside field at the %% level)", LCUT, lmax))
 # IC-fast 3: MUSIC thread count (MUSIC reads [execution] NumThreads, not OMP_NUM_THREADS): 32 by default (the L27 noise-only run: 16 threads 420 s, 32 on 4 NUMA
 # nodes 207 s, 64 on 8 nodes 277 s: PANPHASIA's cells scale to 64, its FFTW plans and build loops slow down beyond 32; IC_fast3.md §1).  P17_MUSIC_THREADS overrides.
@@ -535,7 +535,7 @@ function cache_signature()
     bytes2hex(SHA.digest!(h))[1:20]
 end
 const CACHE_SIG = cache_signature(); lg("cache signature ", CACHE_SIG)
-cin = joinpath(wd, "cache", "src_in_$(CACHE_SIG).jls"); cout = joinpath(wd, "cache", "src_out_$(CACHE_SIG).jls")
+cin = haskey(ENV, "P17_CACHE_IN") ? ENV["P17_CACHE_IN"] : joinpath(wd, "cache", "src_in_$(CACHE_SIG).jls")      # P17_CACHE_IN: an explicit src_in cache (the inside sources do not depend on the outside truncation); cout = joinpath(wd, "cache", "src_out_$(CACHE_SIG).jls")
 # IC-fast 3: P17_SINGLE=1 (default on the fast GEO path): inside and outside DeepDisp in ONE sweep over the levels (tiered_sources_multi: every chain of both
 # fields per level, one shared KAWork = one set of FFT plans/buffers, the delta converted once per level and field, threaded assembly; bit-identical sources)
 const SINGLE = GEO && !BLOCKLOCAL && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)
