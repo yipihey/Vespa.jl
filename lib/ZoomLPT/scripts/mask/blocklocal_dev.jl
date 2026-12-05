@@ -332,6 +332,7 @@ end
 # covered by a store fall back to the device path.  The stores outlive the gather (both chains and the restricted level share them) and are freed by dev_release!/noise_store_free!.
 const PLAN_SMAX = Ref(0)                       # plan_all!: plan with the largest halo S of any chain of the run (the filtered chain uses S=64, the unfiltered 48), so one store serves both
 Seff(c) = max(c.S, PLAN_SMAX[])
+const NOISE_GPU = Ref(get(ENV, "BL_NOISE_GPU", "1") == "1")
 const NOISE_STORE = Ref(get(ENV, "BL_NOISE_STORE", "1") == "1")
 struct NStore; lo::NTuple{3,Int}; n::Int; R::Array{Float32,3}; end            # lo: lattice corner (x,y,z) of R[1,1,1]; R in Julia order (z, y, x)
 const NOISE_COPY3D = Ref{Any}(nothing); const NOISE_PIN = Ref{Any}(nothing)      # set by the driver (CUDA): (B, R, ix, nb) -> async 3D copy of R[ix .. ix+nb-1] into B; R -> pinned
@@ -388,12 +389,13 @@ function noise_store_ensure!(c::BLCtx, acc)
         gb = P.LevelGeom(gl.level, gl.level_p, (nh, nh, nh), ntuple(a -> gl.rel[a] + (mn[a] - bs[a]), 3), gl.abs0, gl.per)
         cpus = get(ENV, "BL_NOISE_CPUS", ""); oldaff = isempty(cpus) ? nothing : _affinity_all!(cpus)
         fth = FFTW.get_num_threads(); FFTW.set_num_threads(min(Threads.nthreads(), parse(Int, get(ENV, "BL_NOISE_FFTW", "32"))))          # the CPU FFT passes of the noise pipeline (cuFFT is unaffected)
-        t0 = time(); R = P.level_noise(c.e, gb; Ts=Float32, Tw=Float32); dt = time() - t0; FFTW.set_num_threads(fth); oldaff === nothing || _affinity_restore!(oldaff)
+        gpu_n = NOISE_GPU[] && c.dev !== nothing && !(c.dev.eng.backend isa KernelAbstractions.CPU)      # BL_NOISE_GPU=1: build the store on the device engine (same bit-exact cells, Float32 pipeline; CPU path stays the reference)
+        t0 = time(); R = gpu_n ? P.level_noise(c.dev.eng, gb; Ts=Float32, Tw=Float32, device_gib=parse(Float64, get(ENV, "BL_NOISE_GPU_GIB", "8"))) : P.level_noise(c.e, gb; Ts=Float32, Tw=Float32); dt = time() - t0; FFTW.set_num_threads(fth); oldaff === nothing || _affinity_restore!(oldaff)
         R isa Array{Float32,3} || (R = Array{Float32,3}(R))
-        NOISE_PIN[] === nothing || NOISE_PIN[](R)
+        NOISE_PIN[] === nothing || gpu_n || NOISE_PIN[](R)
         lock(DEVLOCK) do; NSTORES[key] = NStore(mn, nh, R); while sum(sizeof(v.R) for v in values(NSTORES)) > NSTORE_GIB * 2.0^30 && length(NSTORES) > 1; delete!(NSTORES, first(k for k in keys(NSTORES) if k != key)); end; end
         LEVELS_DONE[] = max(LEVELS_DONE[], lv)
-        println(Libc.strftime("%H:%M:%S", time()), " [BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", Threads.nthreads(), " threads)"); flush(stdout)
+        println(Libc.strftime("%H:%M:%S", time()), " [BL noise] level ", lv, ": store ", nh, "^3 = ", round(nh^3 * 4 / 2^30; digits=2), " GiB, generated in ", round(dt; digits=1), " s (", round(nh^3 / dt / 1e6; digits=1), " Mcells/s, ", gpu_n ? "GPU" : string(Threads.nthreads(), " CPU threads"), ")"); flush(stdout)
       end
     end
     nothing
