@@ -243,8 +243,9 @@ function plan_all!(c::BLCtx)
     PLAN_SMAX[] = 0; noise_store_ensure!(c, acc)
 end
 const BL_GROUPLOG = Ref(get(ENV, "BL_GROUPLOG", "1") == "1")
-function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
+function gather(c::BLCtx, l, cells; restricted::Bool=false, multi=nothing)        # cells: 3 x ne Int64 lattice indices (x,y,z) at level l ; returns (psi1 3 x ne, psi2 3 x ne or nothing)
     B = restricted ? parse(Int, get(ENV, "BL_BR", string(c.B))) : parse(Int, get(ENV, "BL_B", string(c.B))); ne = size(cells, 2); out1 = zeros(3, ne); out2 = c.order >= 2 ? zeros(3, ne) : nothing
+    outs = multi === nothing ? nothing : [zeros(3, ne) for _ in multi]      # multi: the contexts (species) of ONE block pass sharing every noise cube and its forward FFT; the result is the vector of their psi1 arrays
     t_grp0 = time(); gl, ext = DD.group_blocks(cells, B); pat_ = (c.mt.lev[l].p_abs, c.mt.lev[l].p_n); regs = [block_region(kv[1], B, ext[kv[1]]..., pat_) for kv in gl]
     BL_GROUPLOG[] && (println(Libc.strftime("%H:%M:%S", time()), " [BL] level ", l, ": grouped ", ne, " cells into ", length(gl), " blocks in ", round(time() - t_grp0; digits=2), " s"); flush(stdout))
     # blocks are independent: evaluated by BLOCKTHREADS tasks at a time (default: all Julia threads), each writing its own cells (no shared state besides the read-only base fields and PANPHASIA tables)
@@ -271,6 +272,16 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
     doblock(ib) = begin
         FAKE_OOM[] > 0 && haskey(BLOCK_PEAK, (B, restricted, c.order, l)) && Threads.atomic_sub!(FAKE_OOM_N, 1) > 0 && error("Out of GPU memory (injected test failure)")
         k, idx = gl[ib]; lo, hi = regs[ib]
+        if multi !== nothing
+            fl = wt(restricted ? "block: dev_restricted_multi (inclusive)" : "block: dev_fields_region_multi (inclusive)") do; restricted ? dev_restricted_multi(multi, l, lo, hi) : [r[:psi] for r in dev_fields_region_multi(multi, l, lo, hi, [:psi])]; end
+            fh = wt("block: dev_down multi (D2H)") do; [[dev_down(a) for a in x] for x in fl]; end; foreach(x -> foreach(KAm.unsafe_free!, x), fl)
+            wt("block: Float64 convert + index copy (host)") do
+                Threads.@threads for q in eachindex(idx)
+                    e = idx[q]; i = cells[1, e] - lo[1] + 1; j = cells[2, e] - lo[2] + 1; kk = cells[3, e] - lo[3] + 1
+                    @inbounds for s in eachindex(multi), d in 1:3; outs[s][d, e] = fh[s][d][kk, j, i]; end
+                end
+            end
+        else
             if c.dev !== nothing
             f1d = wt(restricted ? "block: dev_restricted (inclusive)" : "block: dev_fields_region psi1 (inclusive)") do; (restricted ? dev_restricted(c, c.dev, l, lo, hi) : dev_fields_region(c, c.dev, l, lo, hi, [:psi])[:psi]); end
             f = wt("block: dev_down psi1 (D2H)") do; [dev_down(a) for a in f1d]; end; foreach(KAm.unsafe_free!, f1d)
@@ -297,6 +308,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
                     sg_ += (sum(out1[1, q] for q in nb_) - 6 * out1[1, e])^2; ng_ += 1; end
                 println("[BL gather] level ", l, " block ", lo, ": Laplacian rms of f (whole block) ", sqrt(sf_ / max(nf_, 1)), " ; of the gathered values (", ng_, " cells with full neighbours) ", ng_ > 0 ? sqrt(sg_ / ng_) : NaN, " ; f(z,y,x) rms ", sqrt(sum(abs2, f[1]) / length(f[1]))); flush(stdout)
             end
+        end
         nd_ = Threads.atomic_add!(ndone, 1) + 1; (nd_ % step == 0 || nd_ == length(gl)) && (println(Libc.strftime("%H:%M:%S", time()), " [BL] level ", l, ": ", nd_, "/", length(gl), " blocks, ", round(time() - tg0; digits=1), " s"); flush(stdout))
     end
     isoom(e) = (s_ = sprint(showerror, e); occursin("Out of GPU memory", s_) || occursin("OutOfGPUMemory", string(typeof(e))) || occursin("CUFFT_INTERNAL_ERROR", s_) || occursin("CUFFT_ALLOC_FAILED", s_))
@@ -352,7 +364,7 @@ function gather(c::BLCtx, l, cells; restricted::Bool=false)        # cells: 3 x 
         for (k, v) in sort([(k, v) for (k, v) in p if !startswith(k, "#")]; by=x -> -x[2])[1:min(16, count(!startswith(first(x), "#") for x in p))]; println("[BL prof]    ", rpad(k, 58), @sprintf("%9.1f s  %6.2f s/block  x%d", v, v / length(gl), round(Int, get(p, "#" * k, 0)))); end
         flush(stdout)
     end
-    (out1, out2)
+    multi === nothing ? (out1, out2) : outs
 end
 """
     bl_provider(inner, ctx) -> provider

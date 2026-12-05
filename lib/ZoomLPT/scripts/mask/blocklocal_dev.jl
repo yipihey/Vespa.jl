@@ -580,3 +580,70 @@ function dev_restricted(c::BLCtx, d::BLDev, l, lo, hi)      # device version of 
     pp = dev_fields_region(c, d, l - 1, plo, phi, [:psi])[:psi]; lp = dev_lowpass(c, d, pp, l, lo, n); foreach(KAm.unsafe_free!, pp)
     [(lp[dd] .+= view(hp[dd], o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]); KAm.unsafe_free!(hp[dd]); lp[dd]) for dd in 1:3]
 end
+
+# ---- fold-in: ONE block pass for several contexts (species) that differ only in the kernel table (c.tf / d.lt) and the dense base fields.  One noise sub-cube and ONE forward FFT per block and level;
+# per species: the hpd kernel with its own table + inverse FFTs, its own low-pass of its own parent field.  (the noise stores are keyed by the hierarchy, not by the kernel table.)
+function dev_hp_multi(cs, Rb, l, kinds)         # Vector (per context) of Dict kind -> device arrays; one rfft of Rb for all
+    d1 = cs[1].dev; n = size(Rb, 1); be = d1.w.backend; T = d1.w.T
+    X = _tm(() -> FFTCACHE[] ? fftx(d1, (:prfft, n, T, typeof(Rb)), () -> prfft(Rb), Rb) : rfft(Rb), "fft (rfft incl. plan)", be); nz = n ÷ 2 + 1
+    out = Vector{Any}(undef, length(cs))
+    for (si, c) in enumerate(cs)
+        d = c.dev; dx = dxl(c, l); km = kmaxl(c, l); fn = HPSCALE[] * (2π)^1.5 / ((n * dx)^1.5 * n^1.5); res = Dict{Symbol,Any}()
+        for k in kinds
+            no = k == :T ? 6 : k == :delta ? 1 : 3; kind = k == :psi ? 1 : k == :T ? 2 : 3
+            Os = ntuple(q -> KAm.zeros(be, Complex{T}, nz, n, n), no)
+            _tm(() -> _dl(be, size(X), _hpd_k!, Os, X, n, Val(kind), dx, fn, km, d.lt, c.tf.u0, c.tf.du, c.tf.n, d.flt, d.fu0, d.fdu, d.nfl, c.filt !== nothing), "kernel hpd", be)
+            res[k] = _tm("fft (brfft incl. plan)", be) do
+                out_ = Any[]
+                for o in Os; push!(out_, FFTCACHE[] ? fftx(d1, (:pbrfft1, n, T, typeof(o)), () -> pbrfft(o, n), o) : brfft(o, n)); KAm.unsafe_free!(o); end
+                out_
+            end
+        end
+        out[si] = res
+    end
+    KAm.unsafe_free!(X)
+    out
+end
+function dev_fields_region_multi(cs, l, lo, hi, kinds)      # Vector (per context) of Dict kind -> arrays, same values as dev_fields_region of each context alone
+    c = cs[1]; d = c.dev; n = hi .- lo .+ 1
+    l == c.l_base && return [dev_base(cc, cc.dev, l, lo, hi, kinds) for cc in cs]
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi)
+    pfs = dev_fields_region_multi(cs, l - 1, plo, phi, kinds)
+    nb, cen = noise_geom(c, l, lo, n); gl = P.level_geom(c.pm, l); bs = base_idx(c, l)
+    gb = P.LevelGeom(gl.level, gl.level_p, (nb, nb, nb), ntuple(a -> gl.rel[a] + (cen[a] - bs[a]), 3), gl.abs0, gl.per)
+    Rb = noise_block(c, d, l, cen, nb)
+    Rb !== nothing || (Rb = _tm(() -> P.level_noise(d.eng, gb; Ts=Float32, Tw=Float32, device_out=true), "PANPHASIA noise (cells+FFT)", d.w.backend))
+    Rb = Rb isa Array && !(d.w.backend isa KernelAbstractions.CPU) ? dev_up(d, Rb) : (eltype(Rb) == d.w.T ? Rb : d.w.T.(Rb))
+    hbs = dev_hp_multi(cs, Rb, l, kinds); o = ntuple(a -> lo[a] - cen[a], 3); KAm.unsafe_free!(Rb)
+    res = Vector{Any}(undef, length(cs))
+    for (si, cc) in enumerate(cs)
+        dd = cc.dev; pf = pfs[si]; hb = hbs[si]
+        lps = Dict(k => dev_lowpass(cc, dd, pf[k], l, lo, n) for k in kinds); for k in kinds; foreach(KAm.unsafe_free!, pf[k]); end
+        res[si] = _tm("assembly (lp + hp add)", dd.w.backend) do; Dict(k => [(lp .+= view(h, o[3]+1:o[3]+n[3], o[2]+1:o[2]+n[2], o[1]+1:o[1]+n[1]); KAm.unsafe_free!(h); lp) for (lp, h) in zip(lps[k], hb[k])] for k in kinds); end
+    end
+    gcs()
+    res
+end
+function dev_restricted_multi(cs, l, lo, hi)      # Vector (per context) of the 3 psi1 arrays of the restricted level
+    c = cs[1]; d = c.dev; n = hi .- lo .+ 1; S = c.Sr; be = d.w.backend; T = d.w.T
+    glo, ghi = rgeom(c, maximum(n)); elo = lo .- (glo + S); ehi = hi .+ (ghi + S)
+    flo = 2 .* elo; fhi = 2 .* ehi .+ 1; flo, fhi = cubify(flo, fhi)
+    dLs = _tm("restricted: delta_LEV block (inclusive)", be) do; dev_fields_region_multi(cs, l + 1, flo, fhi, [:delta]); end
+    plo = ntuple(a -> fld(lo[a], 2) - TLO - Seff(c), 3); phi = ntuple(a -> fld(hi[a], 2) + THI + Seff(c), 3); plo, phi = cubify(plo, phi)
+    pps = dev_fields_region_multi(cs, l - 1, plo, phi, [:psi])
+    out = Vector{Any}(undef, length(cs))
+    for (si, cc) in enumerate(cs)
+        dd = cc.dev; dL = dLs[si][:delta][1]; nf = size(dL, 1); h = nf ÷ 2
+        Dres = KAm.zeros(be, T, h, h, h)
+        for dz in 0:1, dy in 0:1, dx in 0:1; Dres .+= view(dL, 1+dz:2:nf, 1+dy:2:nf, 1+dx:2:nf); end; Dres ./= 8; KAm.unsafe_free!(dL)
+        Dlp = dev_conv3(dd, Dres, kernsp_h(cc, l, dxl(cc, l))); m0 = size(Dlp, 1)
+        Dh = view(Dres, S+1:S+m0, S+1:S+m0, S+1:S+m0) .- Dlp; dfree(Dlp); KAm.unsafe_free!(Dres)
+        w1 = dev_up(dd, win1(m0)); _dl(be, size(Dh), _scale_win_k!, Dh, w1, w1, w1)
+        Xs = dev_rfft(dd, Dh); KAm.unsafe_free!(Dh); O = ntuple(_ -> KAm.zeros(be, Complex{T}, m0 ÷ 2 + 1, m0, m0), 3)
+        _dl(be, size(Xs), _opd_k!, O, Xs, m0, dxl(cc, l), dd.flt, dd.fu0, dd.fdu, dd.nfl, cc.filt !== nothing, 1.0); KAm.unsafe_free!(Xs)
+        hp = [(r = dev_irfft(dd, o, m0); KAm.unsafe_free!(o); r) for o in O]; o0 = ntuple(a -> lo[a] - (elo[a] + S), 3)
+        pp = pps[si][:psi]; lp = dev_lowpass(cc, dd, pp, l, lo, n); foreach(KAm.unsafe_free!, pp)
+        out[si] = [(lp[q] .+= view(hp[q], o0[3]+1:o0[3]+n[3], o0[2]+1:o0[2]+n[2], o0[1]+1:o0[1]+n[1]); KAm.unsafe_free!(hp[q]); lp[q]) for q in 1:3]
+    end
+    out
+end

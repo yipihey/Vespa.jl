@@ -170,19 +170,12 @@ function crop_cells(l, st, ax, n, dx)
     end
     return (; rg, cn, B=0, keep=nothing, cells=sort!(cells))
 end
-function run_chain_bl(s, m, geoinfo)        # species s: dense DeepDisp up to BL_BASE, block-local recursion above, evaluated at the needed cells only
-    name = string(s); store = s in STORE; w = DD.KAWork(CUDABackend(), Float32); t0 = time()
-    ctx = BL.bl_context(dn; l_base=BL_BASE, filt=nothing, order=1, S=48, hH=32, H2=24, B=64); ctx.tf = TABS[s]       # tf before the device state (bl_dev uploads ctx.tf)
-    ctx.dev = BL.bl_dev(ctx, w; eng=BL_PANENG[]); push!(BL.ALL_CTX, ctx)
-    lays = music_layouts(m); p = DD.deepdisp_provider_ka(lays; order=1, filter=nothing, backend=CUDABackend(), T=Float32, work=w, export_level=BL_BASE, export_cb=BL.bl_capture_ka(ctx))
-    prov = BL.bl_provider(p, ctx)
-    crops = Dict{Int,Any}(); Vs = Dict{Int,Vector{Float64}}(); plev = Dict{Int,Matrix{Float64}}()
-    for (il, lev) in enumerate(m.levels)
-        l = lev.level; dx = Lbox / 2.0^l; gi = geoinfo[l]; st = gi.st; n = Tuple(lev.n)
-        sel = (store && haskey(gi, :crop)) ? gi.sel_store : gi.sel_part
-        ld = (; level=l, dx, n=lev.n, start=st, shift=m.shift, boxlength=Lbox, delta=(l <= BL_BASE ? ZL.music_delta(lev, 1.0) : nothing), q_ref, D=1.0, order=1, first=il == 1, sel)
-        res = prov(ld); ld = nothing; Vs[l] = Float64.(res[3]); G = res[1]
-        size(G) == (3, length(sel)) || error("provider returned $(size(G)) for $(length(sel)) cells at level $l")
+# fold-in (BL_FOLD, default): the dense part (levels <= BL_BASE) runs per species (own kernel table); the block-local levels of ALL species are ONE pass (one noise cube + forward FFT per block, one kernel multiply per
+# species table, BL.gather(...; multi=ctxs)).  The cell lists are the union (stored cells where a crop exists).
+function process_level!(st, il, lev, res, sel)
+    s = st.s; store = st.store; Vs = st.Vs; plev = st.plev; crops = st.crops; name = st.name; l = lev.level; dx = Lbox / 2.0^l; gi = geoinfo[l]; n = Tuple(lev.n)
+    Vs[l] = Float64.(res[3]); G = res[1]
+    size(G) == (3, length(sel)) || error("provider returned $(size(G)) for $(length(sel)) cells at level $l")
         if !isempty(gi.part_pos)
             pos = Vector{Int}(undef, length(gi.part_lin)); Threads.@threads for k in eachindex(pos); pos[k] = searchsortedfirst(sel, gi.part_lin[k]); end
             out = zeros(3, length(pos)); Threads.@threads for k in eachindex(pos); for a in 1:3; out[a, k] = G[a, pos[k]]; end; end; plev[l] = out
@@ -208,9 +201,52 @@ function run_chain_bl(s, m, geoinfo)        # species s: dense DeepDisp up to BL
             end
             crops[l] = (; rg, n=cn, first=ntuple(a -> gi.ax[a][first(rg[a])], 3), dx, psi, delta=nothing, V=Vs[l])
         end
-        G = nothing; res = nothing; delete!(lev.fields, :delta); GC.gc(false); lg(@sprintf("  chain %s level %d done (%.0f s)", name, l, time() - t0))
+        G = nothing; res = nothing; delete!(lev.fields, :delta); GC.gc(false); lg(@sprintf("  chain %s level %d done (%.0f s)", name, l, time() - st.t0))
         phase("$name L$l")
+end
+function level_sel(s, gi)           # cells of the species chain at this level (dense part: own list; folded block pass: the union)
+    (s in STORE && haskey(gi, :crop)) ? gi.sel_store : gi.sel_part
+end
+function dense_part(s, m, geoinfo)        # species s: dense DeepDisp up to BL_BASE (+ export of the base fields into its context), then the dense device state is released
+    name = string(s); store = s in STORE; w = DD.KAWork(CUDABackend(), Float32); t0 = time()
+    ctx = BL.bl_context(dn; l_base=BL_BASE, filt=nothing, order=1, S=48, hH=32, H2=24, B=64); ctx.tf = TABS[s]       # tf before the device state (bl_dev uploads ctx.tf)
+    ctx.dev = BL.bl_dev(ctx, w; eng=BL_PANENG[]); push!(BL.ALL_CTX, ctx)
+    lays = music_layouts(m); p = DD.deepdisp_provider_ka(lays; order=1, filter=nothing, backend=CUDABackend(), T=Float32, work=w, export_level=BL_BASE, export_cb=BL.bl_capture_ka(ctx))
+    prov = BL.bl_provider(p, ctx)
+    st = (; s, name, store, ctx, w, m, p, t0, crops=Dict{Int,Any}(), Vs=Dict{Int,Vector{Float64}}(), plev=Dict{Int,Matrix{Float64}}())
+    for (il, lev) in enumerate(m.levels)
+        l = lev.level; l > BL_BASE && break
+        dx = Lbox / 2.0^l; gi = geoinfo[l]; sel = level_sel(s, gi)
+        ld = (; level=l, dx, n=lev.n, start=gi.st, shift=m.shift, boxlength=Lbox, delta=ZL.music_delta(lev, 1.0), q_ref, D=1.0, order=1, first=il == 1, sel)
+        res = prov(ld); ld = nothing
+        process_level!(st, il, lev, res, sel)
     end
+    p(:release); BL.BL_RECLAIM[](); phase("$name dense part done")
+    for lev in m.levels; lev.level > BL_BASE && delete!(lev.fields, :delta); end
+    return st
+end
+function folded_part!(sts)          # block-local levels of every species in one pass
+    cs = [sts[s].ctx for s in RUNS]; m1 = sts[RUNS[1]].m; c = cs[1]; BL.HANDOFF_DONE[] = true
+    for (il, lev) in enumerate(m1.levels)
+        l = lev.level; l <= BL_BASE && continue
+        gi = geoinfo[l]; st1 = gi.st; sel = (haskey(gi, :crop)) ? gi.sel_store : gi.sel_part; ne = length(sel); n = Tuple(lev.n)
+        t_p0 = time(); BL.PLAN_TASK[] === nothing ? BL.plan_all!(c) : BL.wait_store(l); BL.HPSCALE[] = 1.0
+        org = c.mt.lev[l].p_abs; cells = Matrix{Int64}(undef, 3, ne)
+        Threads.@threads for e in 1:ne; @inbounds (s0 = sel[e] - 1; cells[1, e] = org[1] + s0 % n[1]; cells[2, e] = org[2] + (s0 ÷ n[1]) % n[2]; cells[3, e] = org[3] + s0 ÷ (n[1] * n[2])); end
+        restr = l == c.mt.levelmax - 1; t_p1 = time()
+        outs = BL.gather(c, l, cells; restricted=restr, multi=cs); t_p2 = time()
+        dx = Lbox / 2.0^l; nlev = Int64(2)^l; fsh = Int64(2)^(l - c.mt.levelmin); gt = ntuple(d -> mod(Int64(floor(q_ref[d] / dx)), nlev), 3); gs = ntuple(d -> mod(gt[d] + Int64(m1.shift[d]) * fsh, nlev), 3)
+        rc = reshape(Int64[gs[1], gs[2], gs[3]], 3, 1); Vr = BL.gather(c, l, rc; restricted=restr, multi=cs)
+        for cc in cs; BL.dev_release!(cc.dev); end
+        println(Libc.strftime("%H:%M:%S", time()), " [BL] folded level ", l, " (", length(cs), " species): wait_store+cells ", round(t_p1 - t_p0; digits=1), " s, gather ", round(t_p2 - t_p1; digits=1), " s, V gather ", round(time() - t_p2; digits=1), " s"); flush(stdout)
+        for (si, s) in enumerate(RUNS)
+            V = Vr[si][:, 1]; res = (outs[si] .- V, nothing, V, zeros(3))
+            process_level!(sts[s], il, sts[s].m.levels[il], res, sel)
+        end
+    end
+end
+function finish_chain!(st)
+    crops = st.crops; Vs = st.Vs; plev = st.plev; m = st.m; name = st.name
     Vf = Vs[m.levelmax]
     for (l, c) in crops
         if c.psi isa ZL.Species.BlockArr
@@ -221,9 +257,10 @@ function run_chain_bl(s, m, geoinfo)        # species s: dense DeepDisp up to BL
     end
     pl = zeros(3, size(ic.q, 2))
     for (l, o) in plev; ids = PIDS[l]; for k in eachindex(ids), a in 1:3; pl[a, ids[k]] = o[a, k] + Float32(Vs[l][a] - Vf[a]); end; end
-    BL.dev_release!(ctx.dev); DD._ka_release!(w); GC.gc(true); phase("$name chain end")
+    BL.dev_release!(st.ctx.dev); DD._ka_release!(st.w); GC.gc(true); phase("$name chain end")
     return (; crops, Vfin=Vf, part=pl)
 end
+
 chains = Dict{Symbol,Any}(); part = Dict{Symbol,Matrix{Float64}}(); mean_abs = Dict{Symbol,Vector{Float64}}()
 Vw = ic.V ./ sum(ic.V)
 bl_hooks!()
@@ -242,15 +279,20 @@ function build_geoinfo!(m)
         lg(@sprintf("  cells L%d: %d particle cells%s", l, length(d[:sel_part]), haskey(d, :crop) ? ", " * string(length(d[:crop].cells)) * " crop cells, union " * string(length(d[:sel_store])) : ""))
     end
 end
+sts = Dict{Symbol,Any}()
 for (is, s) in enumerate(RUNS)
     r_ = ZL.music_conv_fields(dn; backend=CUDABackend(), T=CT, wait=false, shift=sh, lmax_conv=BL_BASE, noise=NOISE, tabs=[TABS[s]]); m_ = r_.fields[1]; rt_ = r_.times; r_ = nothing
     phase("conv $s (levels <= $BL_BASE; $(join([@sprintf("%s %.0f", k, v) for (k, v) in sort(collect(rt_); by=first) if v > 5], ", ")))")
     if is == 1
         build_geoinfo!(m_); phase("cells of all levels")
-        geo = [(; level=lev.level, dx=Lbox / 2.0^lev.level, n=Tuple(lev.n), start=geoinfo[lev.level].st, sel=haskey(geoinfo[lev.level], :sel_store) ? geoinfo[lev.level].sel_store : geoinfo[lev.level].sel_part) for lev in m_.levels]
+        geo = [(; level=lev.level, dx=Lbox / 2.0^lev.level, n=Tuple(lev.n), start=geoinfo[lev.level].st, sel=haskey(geoinfo[lev.level], :crop) ? geoinfo[lev.level].sel_store : geoinfo[lev.level].sel_part) for lev in m_.levels]
         BL.PLAN_GEO[] = geo; BL.start_plan_async!(BL.bl_context(dn; l_base=BL_BASE, filt=nothing, order=1, S=48, hH=32, H2=24, B=64, dev_w=DD.KAWork(CUDABackend(), Float32), dev_engine=BL_PANENG[]))
     end
-    chains[s] = run_chain_bl(s, m_, geoinfo); m_ = nothing; part[s] = chains[s].part; GC.gc(false); phase("$s chain + lookup done")
+    sts[s] = dense_part(s, m_, geoinfo); m_ = nothing
+end
+folded_part!(sts); phase("folded block pass done")
+for s in RUNS
+    chains[s] = finish_chain!(sts[s]); part[s] = chains[s].part; GC.gc(false); phase("$s chain + lookup done")
     mean_abs[s] = chains[s].Vfin .+ [sum(Vw .* part[s][a, :]) for a in 1:3]
     lg(@sprintf("  %s: <psi> over the %d particles (absolute, finest frame) = (%.6e, %.6e, %.6e) ; rms local psi' = %.4e", s, length(Vw), mean_abs[s]..., sqrt(mean(abs2, part[s] .- mean(part[s]; dims=2)))))
 end
