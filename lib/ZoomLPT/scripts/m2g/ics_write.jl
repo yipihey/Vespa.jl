@@ -53,17 +53,42 @@ function main(denseDir, dumpDir, xvDir, outDir)
     t1 = time(); LT = build_law(a0, lmax); D0 = ZL.lt_D(LT, a0); w = ZL.lt_weights(LT, D0); dwda = ZL.lt_dWda(LT, D0); pref = a0^3 * ZL.lt_E(LT, a0)
     length(w) == 3 && w[2] == 0.0 && dwda[1] == 0.0 || error("unexpected law structure w=$w dwda=$dwda")
     lg(@sprintf("law: D0 %.8e w %s dW/da %s a^3E %.6e  [%.1f s]", D0, string(w), string(dwda), pref, time() - t1))
-    # ---- gather x, v at the particle cells
+    # ---- gather x, v at the particle cells.  Covered cells (all 8 children inside the level-(l+1) box): M2G_COVERED selects what a tier-l particle in such a cell gets
+    #   mg   MUSIC's output as dumped: level lmax-1 = 8-mean of level lmax (coarsen_density), levels < lmax-1 = FD gradient of the FAS state u_L (u_L = restricted fine u under the finer box)
+    #   own  as mg, but level lmax-1 from its own solution BEFORE the lmax -> lmax-1 restriction (xv dir ../pre, written by l27_stream.jl with M2G_PRE_DIR)
+    #   fine (default) every covered cell = 8-mean of the (recursively treated) children, down from lmax: the mean over the 8^m cells of the finest covering level (mass-consistent, centre of mass of the finest descendants)
+    cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "own", "fine") || error("M2G_COVERED=$cmode")
+    lg("covered-cell mode: ", cmode)
     t2 = time(); X = zeros(3, N); V = zeros(3, N)
-    for l in d.levs
-        st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l][1]
-        for c in 0:2, (nm, dst) in (("x", X), ("v", V))
-            fn = joinpath(xvDir, @sprintf("%s_%d_L%02d.f32", nm, c, l)); dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
+    prevdir = get(ENV, "M2G_PRE_DIR", joinpath(xvDir, "pre"))
+    for c in 0:2, (nm, dst) in (("x", X), ("v", V))
+        prev = nothing
+        for l in sort(d.levs; rev=true)
+            st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l][1]
+            dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
+            fn = (cmode == "own" && l == lmax - 1) ? joinpath(prevdir, @sprintf("%s_%d_L%02d.f32", nm, c, l)) : joinpath(xvDir, @sprintf("%s_%d_L%02d.f32", nm, c, l))
             A = open(io -> Mmap.mmap(io, Array{Float32,3}, dims), fn)
+            if cmode == "fine" && prev !== nothing && l <= lmax - 2
+                B = Array{Float32,3}(undef, dims); copyto!(B, A); pv, pst, ppn, pl = prev; n1 = 2^pl; hn = n1 ÷ 2
+                Threads.@threads for i in 0:pn[1]-1
+                    ri = mod(2 * mod(st[1] + i, nl) - pst[1], n1); ri >= hn && (ri -= n1); (ri >= 0 && ri + 1 < ppn[1]) || continue
+                    for j in 0:pn[2]-1
+                        rj = mod(2 * mod(st[2] + j, nl) - pst[2], n1); rj >= hn && (rj -= n1); (rj >= 0 && rj + 1 < ppn[2]) || continue
+                        for k in 0:pn[3]-1
+                            rk = mod(2 * mod(st[3] + k, nl) - pst[3], n1); rk >= hn && (rk -= n1); (rk >= 0 && rk + 1 < ppn[3]) || continue
+                            a = 0.0
+                            for dk in 0:1, dj in 0:1, di in 0:1; a += pv[rk+dk+1+NB, rj+dj+1+NB, ri+di+1+NB]; end
+                            @inbounds B[k+1+NB, j+1+NB, i+1+NB] = Float32(a / 8)
+                        end
+                    end
+                end
+                A = B
+            end
             Threads.@threads for e in r
                 i = mod(d.tt[1, e] - st[1], nl); j = mod(d.tt[2, e] - st[2], nl); k = mod(d.tt[3, e] - st[3], nl)
                 @inbounds dst[c+1, e] = A[k+1+NB, j+1+NB, i+1+NB]
             end
+            prev = (A, st, pn, l)
         end
     end
     lg(@sprintf("gathered x, v at %d cells [%.1f s]", N, time() - t2))

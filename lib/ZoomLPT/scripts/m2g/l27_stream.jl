@@ -100,7 +100,9 @@ end
 freeh = hy -> (CUDA.unsafe_free!(hy.cube); CUDA.unsafe_free!(hy.Fc); GC.gc(); CUDA.reclaim(); store.budget = budget_mg)
 HIST = Any[]
 t0 = time()
-ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; keep_cb, solve_kw=(; hist=HIST, syncf=be -> (s = CUDA.stream(); while !CUDA.isdone(s); end)), tm=tmrec, freehybrid=freeh)
+# M2G_PRE_DIR: also write level lmax-1 x,v BEFORE the lmax -> lmax-1 restriction (MUSIC's own level-(lmax-1) solution in covered cells), for the covered-cell study
+pre_cb = haskey(ENV, "M2G_PRE_DIR") ? ((nm, vec) -> (mkpath(ENV["M2G_PRE_DIR"]); for c in 1:3; A = M.host_get!(vec[c], lmax - 1); open(io -> write(io, A), joinpath(ENV["M2G_PRE_DIR"], @sprintf("%s_%d_L%02d.f32", nm, c - 1, lmax - 1)), "w"); end)) : nothing
+ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; keep_cb, precoarsen_cb=pre_cb, solve_kw=(; hist=HIST, syncf=be -> (s = CUDA.stream(); while !CUDA.isdone(s); end)), tm=tmrec, freehybrid=freeh)
 twall = time() - t0
 @printf("run_ic_stream! wall %.1f s  cycles u1 %d u2 %d (final err %.3e %.3e)\n", twall, ns[1][1], ns[2][1], ns[1][2], ns[2][2])
 # ---------------------------------------------------------------------------------------------------------------- dump outputs for the offline gate B

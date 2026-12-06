@@ -33,3 +33,21 @@ function dense_cells(ip)
         return (; lev=Int.(lev), tt, levs, L, ql, idx2, N)
     end
 end
+
+"number of consecutive finer MUSIC Poisson boxes (l+1, l+2, ..) that cover each particle cell completely (all 2^j x 2^j x 2^j descendants inside the box interior); 0 = uncovered"
+function cover_depth(meta, d)
+    N = d.N; lmax = d.levs[end]; depth = zeros(Int8, N)
+    Threads.@threads for e in 1:N
+        l = d.lev[e]; m = 0
+        for j in 1:(lmax - l)
+            lj = l + j; haskey(meta.lev, lj) || break; st = true_start(meta, lj); pn = meta.lev[lj].pn; nlj = 2^lj; s = 2^j; ok = true
+            for a in 1:3
+                r = mod(s * d.tt[a, e] - st[a], nlj); r >= nlj ÷ 2 && (r -= nlj)
+                (r >= 0 && r + s <= pn[a]) || (ok = false; break)
+            end
+            ok || break; m = j
+        end
+        depth[e] = m
+    end
+    return depth
+end

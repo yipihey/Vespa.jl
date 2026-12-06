@@ -298,7 +298,7 @@ end
 # P6b: the SAME sequence of kernels as `run_ic!`, with every hierarchy a streamed `LevelVec` (device cache over pinned host memory; src/m2g_store.jl).
 # Differences from run_ic! are only (i) containers, (ii) `scoped` blocks bounding which levels are pinned, (iii) the hybrid FFT cube is created for the
 # hybrid stages and released after them, (iv) read-only acquisitions (`ro`).  Arithmetic and kernel order are unchanged (bitwise gate A).
-function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity)
+function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing)
     M = M2GMG.M2GStore
     be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
     Ls = lmin:lmax
@@ -378,6 +378,7 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
         end
         freehybrid(hy); hy = nothing
     end
+    precoarsen_cb === nothing || precoarsen_cb(:v, outv)      # diagnostic: level lmax-1 x,v before MUSIC's coarsen_density (pre-restriction)
     tm("coarsen v", be) do
         for c in 1:3
             sc() do; restrict_covered!(be, outv[c][lmax-1], M.ro(outv[c], lmax), geo[lmax]); end
@@ -415,6 +416,7 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
         end
         freehybrid(hy); hy = nothing
     end
+    precoarsen_cb === nothing || precoarsen_cb(:x, outx)
     tm("coarsen d", be) do
         for c in 1:3
             sc() do; restrict_covered!(be, outx[c][lmax-1], M.ro(outx[c], lmax), geo[lmax]); end
