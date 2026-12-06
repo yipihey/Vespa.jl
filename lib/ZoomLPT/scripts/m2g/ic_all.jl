@@ -15,6 +15,7 @@ include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
 const MG_ = M2GIC.M2GMG; const M = MG_.M2GStore; const P = Panphasia; const NB = 4
 noisedir = ARGS[1]; TOT = parse(Float64, ARGS[2]) * 2^30; outdir = ARGS[3]; lamr0 = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 19
 MIXED = get(ENV, "M2G_MIXED", "1") == "1"; TABN = parse(Int, get(ENV, "M2G_TABN", string(1 << 20)))
+FINE = get(ENV, "M2G_COVERED", "mg") == "fine" ? lamr0 : 0       # covered cells = 8-mean of the finest covering level, done on the device (dumps are then read with cmode mg)
 xvdir = joinpath(outdir, "xv"); psidir = joinpath(outdir, "psi"); mkpath(xvdir); mkpath(psidir); be = CUDABackend()
 rows = Any[]; stores = Ref{Any}(nothing)
 rss_hwm() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
@@ -38,11 +39,13 @@ cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_
 vfact, _ = vfact_music(cosmo, 200.0)
 @printf("== ic_all %s budget %.1f GiB  mixed=%s  tabn=%d  vfact %.10f  w_c %.8f w_b %.8f\n", noisedir, TOT / 2^30, MIXED, TABN, vfact, wc, wb)
 pm = P.music_meta(noisedir); pe = P.Engine(be)
-noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
+NTW = get(ENV, "M2G_NOISE_TW", "64") == "32" ? Float32 : Float64      # PANPHASIA FFT working precision (the cell evaluation stays Float64); 32 = faster, gated vs 64 by the species/DM comparison
+ntimer = Dict{String,Float64}()
+noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=NTW, device_gib=16, timer=ntimer))
 FH = Dict{Symbol,Any}(); meta = nothing
 tmrec("noise+conv", be) do
     rc = DD.music_conv(noisedir; backend=be, T=Float32, wait=false, noise, dc_fix=false, tabs=[TABS[s] for s in RUN])
-    println("music_conv times: ", rc.times); global meta = rc.meta
+    println("music_conv times: ", rc.times, "  panphasia timer: ", ntimer); global meta = rc.meta
     for (it, s) in enumerate(RUN); FH[s] = DD.music_conv_finish(meta, rc.data[it]); end
     rc = nothing; GC.gc(); CUDA.reclaim()
 end
@@ -66,7 +69,7 @@ for s in RUN
     tmrec("f -> slots $s", be) do; for L in Ls; MG_.set_f!(mg, L, Float64.(FH[s][L])); end; end
     (DMDIRECT && s in (:Gc, :Gb)) || (FH[s] = nothing); GC.gc()
     ns, out = tmrec("MG+psi $s", be) do
-        M2GIC.run_psi_stream!(mg, geo, store, mkh, bufs[s]; solve_kw=(; syncf=be -> spin()), tm=(f, nm, be) -> f(), freehybrid=freeh, solver)
+        M2GIC.run_psi_stream!(mg, geo, store, mkh, bufs[s]; solve_kw=(; syncf=be -> spin()), tm=(f, nm, be) -> f(), freehybrid=freeh, solver, fine_to=FINE)
     end
     @printf("  %s: MG cycles %d final dpsi %.3e\n", s, ns[1], ns[2])
     if DBG
@@ -106,8 +109,8 @@ if DMDIRECT
         md = sum(d) / length(d); @printf("[dbg] L%d direct u1 vs combination: rms diff %.3e rms u1 %.3e   (rel %.3e)  mean diff %.3e  rms(diff-mean) %.3e  at (k,j,i)=(10,10,10): %.3e %.3e centre %.3e %.3e\n", L, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, c) / length(c)), sqrt(sum(abs2, d) / sum(abs2, c)), md, sqrt(sum(abs2, d .- md) / length(d)), d[14, 14, 14], d[20, 20, 20], d[size(d, 1) ÷ 2, size(d, 2) ÷ 2, size(d, 3) ÷ 2], d[size(d, 1) - 14, 30, 40])
     end)
 end
-ns, outx, outv, ex = DMDIRECT ? M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, keep_cb=keepcb) :
-                     M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1)
+ns, outx, outv, ex = DMDIRECT ? M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, keep_cb=keepcb, fine_to=FINE) :
+                     M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1, fine_to=FINE)
 @printf("  DM: u2 MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2])
 tmrec("dump x,v", be) do
     for L in Ls, c in 1:3, (nm, vec) in (("x", outx), ("v", outv))

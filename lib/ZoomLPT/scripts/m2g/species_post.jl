@@ -12,7 +12,7 @@ include(joinpath(@__DIR__, "ics_common.jl"))
 include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
 psidir, noisedir, icsdir, refsp, outdir = ARGS[1:5]; mkpath(outdir)
 LOG = open(joinpath(outdir, "species_post.log"), "a"); lg(args...) = (s = string(args...); println(s); println(LOG, s); flush(LOG))
-cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "fine") || error("M2G_COVERED")
+cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "fine") || error("M2G_COVERED")   # "mg": the dumps as written (ic_all.jl with M2G_COVERED=fine already did the recursion on the device)
 T0 = time(); lg("== species_post ", psidir, " covered=", cmode)
 mt = Dict(split(l)[1] => parse(Int, split(l)[2]) for l in eachline(joinpath(psidir, "meta.txt"))); lamr0 = mt["lamr0"]; lmax = mt["lmax"]
 meta = read_m2g_meta(noisedir); Lbox = meta.L
@@ -29,10 +29,22 @@ for l in lamr0:lmax
         Ic, fc = ZoomLPT._qcells(org, a, qref[a], l, dx)
         x = Lr.first[a] / dx + fc - 0.5; abs(x - round(x)) < 1e-6 || error("crop first cell not on our lattice (level $l axis $a: $x)")
         t0 = round(Int, x) + Ic; r = mod(t0 - st[a], nl); r >= nl ÷ 2 && (r -= nl); r0[a] = r
-        (r >= 0 && r + Lr.n[a] <= pn[a]) || error("crop of level $l axis $a [$r, $(r + Lr.n[a] - 1)] outside our box [0,$(pn[a]))")
+        r0[a] = r
     end
     sparse = Lr.rb isa SPc.BlockArr
-    cropgeo[l] = (; r0=Tuple(r0), n=Tuple(Lr.n), first=Lr.first, dx, sparse, B=sparse ? Lr.rb.B : 0, keep=sparse ? BitArray(b !== nothing for b in Lr.rb.grid) : nothing)
+    # the reference (R7) crop windows can be larger than the minimal MUSIC boxes (L23/L24: 428^3, 452^3 vs the 16-cell-margin boxes): dense crops are CLIPPED to our box interior
+    # (the finer crops that hold the tiers are untouched; the sampler falls back to the next coarser level outside a clipped crop); sparse (block) crops must fit.
+    nn = collect(Lr.n); fst = collect(Float64.(Lr.first)); nclip = 0
+    for a in 1:3
+        lo = max(r0[a], 0); hi = min(r0[a] + nn[a], pn[a])
+        if lo != r0[a] || hi != r0[a] + nn[a]
+            sparse && error("sparse crop of level $l axis $a [$(r0[a]), $(r0[a] + nn[a] - 1)] outside our box [0,$(pn[a]))")
+            hi > lo || error("crop of level $l axis $a outside our box")
+            fst[a] += (lo - r0[a]) * dx; nn[a] = hi - lo; r0[a] = lo; nclip += 1
+        end
+    end
+    nclip > 0 && lg(@sprintf("  level %d crop clipped to our box: %s (reference %s)", l, string(Tuple(nn)), string(Tuple(Lr.n))))
+    cropgeo[l] = (; r0=Tuple(r0), n=Tuple(nn), first=Tuple(fst), dx, sparse, B=sparse ? Lr.rb.B : 0, keep=sparse ? BitArray(b !== nothing for b in Lr.rb.grid) : nothing)
 end
 lg(@sprintf("reference crop windows inside our boxes (levels %d..%d) [%.1f s]", lamr0, lmax, time() - T0))
 part = Dict{Symbol,Matrix{Float64}}(); crops = Dict{Symbol,Dict{Int,Any}}()

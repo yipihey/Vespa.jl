@@ -399,7 +399,7 @@ First-order species field of Part B (the f of `mg` is already loaded): MG solve 
 correction, and MUSIC's coarsen_density (lmax -> lmax-1 restriction, levelmin mean removed).  Identical kernels and order as the u1 / "hybrid+FD d" parts of `run_ic_stream!`, no 2LPT, no
 vfact.  psi = + grad u, lap u = -f in box units (displacement / box length).  `out[c]` (a `LevelVec` of `bufs`) holds psi_c on every level (padded).
 """
-function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity, solver=M2GMG.solve!)
+function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity, solver=M2GMG.solve!, fine_to::Int=0)
     M = M2GMG.M2GStore; be = mg.backend; lmin = mg.lmin; lmax = mg.lmax; Ls = lmin:lmax
     sc(f) = M.scoped(f, store); empty!(stage_table)
     n1 = tm("MG u1", be) do; solver(mg; solve_kw...); end
@@ -428,10 +428,25 @@ function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage,
             sc() do; restrict_covered!(be, out[c][lmax-1], M.ro(out[c], lmax), geo[lmax]); end
             m = sc() do; level_mean(M.ro(out[c], lmin), geo[lmin]); end
             sc() do; subtract_const!(be, out[c][lmin], geo[lmin], m); end
+            fine_chain!(be, out[c], geo, lmax, fine_to, sc)
         end
     end
     tm("flush", be) do; M.flush_all!(store); end
     return n1, out
+end
+
+"""
+    fine_chain!(be, vec, geo, lmax, fine_to, sc)
+
+M2G_COVERED = fine on the device: every covered cell of level L (all 8 children inside the level L+1 box) = 8-mean of its (already treated) children, for L = lmax-2 down to `fine_to`
+(level lmax-1 is MUSIC's own coarsen_density step).  Identical to the host recursion of ics_write.jl / species_post.jl (cmode = "fine"); dumps then need cmode "mg" (as written).
+"""
+function fine_chain!(be, vec, geo, lmax, fine_to, sc)
+    fine_to > 0 || return
+    M = M2GMG.M2GStore
+    for L in lmax-2:-1:fine_to
+        sc() do; restrict_covered!(be, vec[L], M.ro(vec, L + 1), geo[L+1]); end
+    end
 end
 
 @kernel function k_scale!(a, s)
@@ -446,7 +461,7 @@ end
 # P6b: the SAME sequence of kernels as `run_ic!`, with every hierarchy a streamed `LevelVec` (device cache over pinned host memory; src/m2g_store.jl).
 # Differences from run_ic! are only (i) containers, (ii) `scoped` blocks bounding which levels are pinned, (iii) the hybrid FFT cube is created for the
 # hybrid stages and released after them, (iv) read-only acquisitions (`ro`).  Arithmetic and kernel order are unchanged (bitwise gate A).
-function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing)
+function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing, fine_to::Int=0)
     M = M2GMG.M2GStore
     be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
     Ls = lmin:lmax
@@ -538,6 +553,7 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
             sc() do; restrict_covered!(be, outv[c][lmax-1], M.ro(outv[c], lmax), geo[lmax]); end
             m = sc() do; level_mean(M.ro(outv[c], lmin), geo[lmin]); end
             sc() do; subtract_const!(be, outv[c][lmin], geo[lmin], m); end
+            fine_chain!(be, outv[c], geo, lmax, fine_to, sc)
         end
     end
     tm("combine d", be) do
@@ -576,6 +592,7 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
             sc() do; restrict_covered!(be, outx[c][lmax-1], M.ro(outx[c], lmax), geo[lmax]); end
             m = sc() do; level_mean(M.ro(outx[c], lmin), geo[lmin]); end
             sc() do; subtract_const!(be, outx[c][lmin], geo[lmin], m); end
+            fine_chain!(be, outx[c], geo, lmax, fine_to, sc)
         end
     end
     tm("flush", be) do
