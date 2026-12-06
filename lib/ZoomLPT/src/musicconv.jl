@@ -117,6 +117,15 @@ end
         end
     end
 end
+# MUSIC's historic `dc_fix = no` (default for levelmax <= 30 when the conf does not set dc_fix; convolution_kernel.cc:157-170): after the c2r, the constant
+# mean = Re(X_0) * fftnorm / N (X_0 = the DC mode of the NOISE spectrum, no transfer function) is added to the first N = nx*ny*nz ENTRIES of the in-place r2c
+# layout (rows padded to nzp = 2 (nz/2 + 1)), i.e. to the cells (x, y, z) with (x ny + y) nzp + z < N.  Julia axes (z, y, x).
+@kernel function _dcadd_k!(y, mean::Float64, ny::Int, nz::Int, nzp::Int, nelem::Int)
+    i, j, k = @index(Global, NTuple)
+    if ((k - 1) * ny + (j - 1)) * nzp + (i - 1) < nelem
+        @inbounds y[i, j, k] += eltype(y)(mean)
+    end
+end
 @kernel function _scale_k!(A, s::Float64)
     i = @index(Global, Linear)
     @inbounds A[i] = eltype(A)(Float64(A[i]) * s)
@@ -241,7 +250,7 @@ The density hierarchies (one per transfer function) from MUSIC's noise dump: `da
 Julia (z, y, x) = MUSIC C order), before coarsening; `music_conv_finish` applies MUSIC's coarsen/cut/normalise.  `wait`: poll for each level's
 `.done` file (MUSIC still running).  `noise = (l, np) -> Array{Float64,3}`: generate each level's noise instead of reading noise_LXX.bin (Panphasia GPU).
 """
-function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing, alloc=nothing, lmax_conv=nothing)
+function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bool=true, ooc_force::Bool=false, noise=nothing, noise_spec=nothing, alloc=nothing, lmax_conv=nothing, dc_fix::Bool=true)
     wait && _wait_file(joinpath(dir, "meta.done"))
     meta = noise_meta(dir)
     # species set (docs/zoomlpt/reports/gas_smoke.md, species ICs): `tabs` = any number of kernel tables (u0, du, lt, n) (e.g. ZoomLPT.Species.kernel_table), all convolved with the SAME noise
@@ -260,6 +269,7 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
         np = l == lmin ? lv.tf_n : lv.tf_n .+ 2m                       # padded patch (MUSIC x, y, z)
         jn0 = (np[3], np[2], np[1]); np_prev0 = l == lmin ? (0, 0, 0) : (l == lmin + 1 ? meta.lev[lmin].tf_n : meta.lev[l-1].tf_n .+ 2m)
         ooc = !(backend isa KA.CPU) && (ooc_force || _conv_bytes(np, np_prev0, nT) > _conv_budget())
+        ooc && !dc_fix && error("music_conv: dc_fix = false is implemented for the in-core path only")
         h = nothing; Xs = nothing; spb = nothing
         if noise_spec !== nothing
             # IC-fast 5 (the spectrum hand-off): PANPHASIA's spectrum N(k) goes straight into the convolution (no noise array, no forward FFT):
@@ -326,12 +336,14 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
         end
         Y = similar(X); pb = plan_brfft(Y, jn[1])
         lx = ntuple(d -> np[d] / 2.0^l * L, 3)
+        dcmode = dc_fix ? 0.0 : Float64(real(Array(view(X, 1:1, 1:1, 1:1))[1]))          # Re(X_0) of the noise, before the kernel
         kfac = 2π / lx[1]
         fftnorm = (2π)^1.5 / sqrt(lx[1] * lx[2] * lx[3]) / sqrt(Float64(np[1]) * np[2] * np[3])
         for t in 1:nT
             tb = tabs[t]
             _launch!(_conv_k!, backend, size(X), Y, X, jn..., kfac, fftnorm, dlt[t], tb.u0, tb.du, tb.n)
             y = similar(x); mul!(y, pb, Y)                                 # convolved padded patch (unnormalised c2r, as FFTW in MUSIC)
+            dc_fix || _launch!(_dcadd_k!, backend, size(y), y, dcmode * fftnorm / (Float64(np[1]) * np[2] * np[3]), jn[2], jn[1], 2 * (jn[1] ÷ 2 + 1), np[1] * np[2] * np[3])
             if l > lmin
                 # fft_interpolate(coarse, fine, margin, from_basegrid = (l == lmin + 1)): the coarse block under the padded fine patch
                 o = l == lmin + 1 ? lv.tf_off .- m ÷ 2 : lv.tf_off .+ m ÷ 2           # MUSIC x, y, z offsets into the coarse (padded) grid
