@@ -1,7 +1,7 @@
 # P6b gate B (offline): x, v per level from the streamed L27 run (raw Float32 padded dumps) vs MUSIC2 gpuref dump.   julia gate_b.jl <ref dump> <our dir>
 using Printf, Statistics
 refdir, ours = ARGS[1], ARGS[2]; NB = 4
-noisedir = "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/noise26/dump"
+noisedir = get(ENV, "M2G_NOISEDIR", "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/noise26/dump")
 lev = Dict{Int,Any}()
 for l in readlines(joinpath(noisedir, "meta.txt"))
     t = split(l); (length(t) > 0 && t[1] == "L") || continue

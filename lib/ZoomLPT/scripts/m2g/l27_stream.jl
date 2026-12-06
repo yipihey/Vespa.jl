@@ -9,7 +9,7 @@ include(joinpath(@__DIR__, "cuda_hooks.jl"))
 import ZoomLPT; const DD = ZoomLPT.DeepDisp
 const MG_ = M2GIC.M2GMG; const M = MG_.M2GStore; const P = Panphasia; const NB = 4
 refdir = ARGS[1]; TOT = parse(Float64, ARGS[2]) * 2^30; Tm = length(ARGS) >= 3 && ARGS[3] == "Float32" ? Float32 : Float64
-noisedir = "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/noise26/dump"
+noisedir = get(ENV, "M2G_NOISEDIR", "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/noise26/dump")
 be = CUDABackend()
 pool = CUDA.pool_create(CUDA.device())
 poolhigh() = Float64(CUDA.attribute(UInt64, pool, CUDA.MEMPOOL_ATTR_USED_MEM_HIGH))

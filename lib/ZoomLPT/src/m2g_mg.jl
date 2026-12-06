@@ -342,6 +342,7 @@ mutable struct MG{U,B}
     f::U
     usave::U      # copy of u (level L-1 slot used during twoGrid(L)); allocated per level
     tLu::U
+    uprev::U      # u after the previous V-cycle (psi stopping rule)
     npre::Int
     npost::Int
     scr::NTuple{3,Any}    # Float64 scratch for residual sums, per level
@@ -363,12 +364,12 @@ function make_mg(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}; npre=3, np
     if store === nothing
         mk(g) = KernelAbstractions.zeros(backend, T, dims(g)...)
         u = [mk(g) for g in geo]; f = [mk(g) for g in geo]
-        us = [mk(g) for g in geo]; tl = [mk(g) for g in geo]
+        us = [mk(g) for g in geo]; tl = [mk(g) for g in geo]; up = [mk(g) for g in geo]
     else   # level streaming: every level is a slot of the budgeted device cache (m2g_store.jl)
         dv = NTuple{3,Int}[dims(g) for g in geo]
-        u, f, us, tl = (LevelVec(store, nm, T, dv) for nm in (:u, :f, :usave, :tLu))
+        u, f, us, tl, up = (LevelVec(store, nm, T, dv) for nm in (:u, :f, :usave, :tLu, :uprev))
     end
-    return MG{typeof(u),typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
+    return MG{typeof(u),typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, up, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
 end
 
 zero_all!(mg::MG) = zero_levels!(mg.u)
@@ -533,6 +534,47 @@ function compute_error(mg::MG)
     return out     # per level (mean|res|, mean|res/u|)
 end
 
+
+# ---------------------------------------------------------------------------------------------------------------- psi stopping rule
+# per level, over LEAF cells (not covered by the next finer level, box c*): sum |grad u_n - grad u_{n-1}|^2, sum |grad u_n|^2 (6th-order FD gradient,
+# 3 components, Float64), sum ((L u / h2 + f))^2, sum f^2.  One partial per (j,i) column, summed on the host in fixed order.
+@inline g6d(u, i, j, k, di, dj, dk) = (-Float64(ld(u, i - 3di, j - 3dj, k - 3dk)) + 9.0 * Float64(ld(u, i - 2di, j - 2dj, k - 2dk)) - 45.0 * Float64(ld(u, i - di, j - dj, k - dk)) +
+                                        45.0 * Float64(ld(u, i + di, j + dj, k + dk)) - 9.0 * Float64(ld(u, i + 2di, j + 2dj, k + 2dk)) + Float64(ld(u, i + 3di, j + 3dj, k + 3dk))) / 60.0
+@kernel function k_psi!(sd, su, sr, sf, @Const(u), @Const(up), @Const(f), h2, nz, cx0, cx1, cy0, cy1, cz0, cz1)
+    j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1
+    d = 0.0; q = 0.0; r = 0.0; w = 0.0
+    for k in 0:nz-1
+        (i0 >= cx0 && i0 < cx1 && j0 >= cy0 && j0 < cy1 && k >= cz0 && k < cz1) && continue
+        for (di, dj, dk) in ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+            gn = g6d(u, i0, j0, k, di, dj, dk); go = g6d(up, i0, j0, k, di, dj, dk)
+            d += (gn - go)^2; q += gn^2
+        end
+        fv = Float64(ld(f, i0, j0, k))
+        res = (lap_apply(Float64, u, i0, j0, k) + h2 * fv) / h2
+        r += res * res; w += fv * fv
+    end
+    sd[j, i] = d; su[j, i] = q; sr[j, i] = r; sf[j, i] = w
+end
+fsum_(A) = (s = 0.0; for x in Array(A); s += x; end; s)
+"returns per level (dpsi_L, sum res^2, sum f^2) for L = lmin:lmax"
+function psi_stats(mg::MG)
+    out = Tuple{Float64,Float64,Float64}[]
+    be = mg.backend
+    for L in mg.lmin:mg.lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n; h2 = exp2(-2.0 * L)
+        box = L < mg.lmax ? (gf = mg.geo[L+2]; (gf.off[1], gf.off[1] + gf.n[1] ÷ 2, gf.off[2], gf.off[2] + gf.n[2] ÷ 2, gf.off[3], gf.off[3] + gf.n[3] ÷ 2)) : (0, 0, 0, 0, 0, 0)
+        sd = KernelAbstractions.zeros(be, Float64, ny, nx); su = similar(sd); sr = similar(sd); sf = similar(sd)
+        prefetch!(mg.u, L + 2); prefetch!(mg.f, L + 2)
+        scoped(mg) do
+            launch(k_psi!, be, (ny, nx), sd, su, sr, sf, ro(mg.u, L + 1), ro(mg.uprev, L + 1), ro(mg.f, L + 1), h2, nz, box...)
+        end
+        Sd = fsum_(sd); Su = fsum_(su)
+        push!(out, (Su > 0 ? sqrt(Sd / Su) : 0.0, fsum_(sr), fsum_(sf)))
+    end
+    return out
+end
+
 # spin on the stream instead of KA.synchronize (reference_cuda_sync_latency); generic backends fall back to synchronize
 sync_spin(be) = KernelAbstractions.synchronize(be)
 
@@ -606,28 +648,61 @@ function solve!(mg::MG; acc=1e-5, hist=nothing, syncf=sync_spin, cycle=nothing)
     FORCE_CALLS[] += 1
     fl = get(ENV, "M2G_FORCE", ""); force = isempty(fl) ? 0 : (v = parse.(Int, split(fl, ",")); FORCE_CALLS[] <= length(v) ? v[FORCE_CALLS[]] : 0)
     zero_all!(mg)
+    stop = get(ENV, "M2G_STOP", "psi"); stop in ("psi", "legacy") || error("M2G_STOP must be psi or legacy")
+    psi = stop == "psi"; ptol = parse(Float64, get(ENV, "M2G_PSI_TOL", "1e-6"))
+    psi && zero_levels!(mg.uprev)                       # u_0 = 0
     niter = 0; err = 0.0
     conv = parse(Int, get(ENV, "M2G_CONV", "0"))      # diagnostic: run exactly `conv` cycles and log convergence per cycle (default off)
     conv > 0 && (force = conv)
     prev = Dict{Int,Any}(); music_stop = 0
+    res_prev = Inf; maxd_prev = 0.0; nbad = 0
     while true
         tc = time()
         cycle === nothing ? twogrid!(mg, mg.lmax) : cycle()
         syncf(mg.backend)
         tc = time() - tc
-        st = compute_error(mg)
-        err = maximum(s -> s[2], st)
+        stl = (!psi || conv > 0 || get(ENV, "M2G_LOGLEGACY", "0") == "1") ? compute_error(mg) : nothing   # legacy criterion (psi mode: only when logging)
+        st = stl; lerr = stl === nothing ? NaN : maximum(s -> s[2], stl)
         niter += 1
+        stopnow = false
+        if psi
+            ps = psi_stats(mg)
+            dps = [p[1] for p in ps]; maxd = maximum(dps)
+            res = sqrt(sum(p -> p[2], ps) / sum(p -> p[3], ps))
+            rho = niter > 1 && maxd_prev > 0 ? maxd / maxd_prev : 0.0
+            @printf("[psi] solve %d cycle %2d max dpsi %.4e (L%d) res %.4e rho %.3f legacy-err %.3e  cycle wall %.2f s\n", FORCE_CALLS[], niter, maxd, argmax(dps) + mg.lmin - 1, res, rho, lerr, tc)
+            @printf("[psiL] solve %d cycle %2d dpsi %s\n", FORCE_CALLS[], niter, join([@sprintf("L%d %.3e", L, d) for (L, d) in zip(mg.lmin:mg.lmax, dps)], " "))
+            st = [(sqrt(p[2] / max(p[3], eps())), p[1]) for p in ps]     # hist: (rms res/f, dpsi) per level
+            err = maxd
+            if niter > 1
+                nbad = res >= res_prev ? nbad + 1 : 0
+                nbad >= 2 && error("Poisson stagnation (psi rule): composite residual did not decrease for two cycles (res=$res)")
+            end
+            res_prev = res; maxd_prev = maxd
+            if force > 0 ? niter >= force : (niter >= 2 && maxd < ptol)
+                stopnow = true
+            elseif force == 0 && niter >= 15
+                error("Poisson solver did not converge in 15 cycles (max dpsi $maxd)")
+            end
+            if !stopnow
+                for L in mg.lmin:mg.lmax
+                    scoped(mg) do
+                        copyto!(mg.uprev[L+1], ro(mg.u, L + 1))
+                    end
+                end
+            end
+        else
+            err = lerr
+            stopnow = force > 0 ? niter >= force : (niter > 1 && (err < acc || niter > 20))
+        end
         hist === nothing || push!(hist, st)
         if conv > 0
-            music_stop == 0 && niter > 1 && err < acc && (music_stop = niter)
-            conv_cycle!(mg, niter, st, prev, tc)
+            music_stop == 0 && niter > 1 && lerr < acc && (music_stop = niter)
+            conv_cycle!(mg, niter, stl, prev, tc)
         end
-        if force > 0 ? niter >= force : (niter > 1 && (err < acc || niter > 20))
-            break
-        end
+        stopnow && break
     end
-    conv > 0 && @printf("[conv] solve %d: MUSIC rule would stop at cycle %d (final err %.3e after %d)\n", FORCE_CALLS[], music_stop, err, niter)
+    conv > 0 && @printf("[conv] solve %d: MUSIC legacy rule would stop at cycle %d (after %d cycles)\n", FORCE_CALLS[], music_stop, niter)
     for L in mg.lmax:-1:1
         scoped(mg) do
             restrict!(mg, ro(mg.f, L + 1), mg.f[L], mg.geo[L+1])
