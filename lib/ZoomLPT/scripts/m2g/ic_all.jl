@@ -46,7 +46,10 @@ FH = Dict{Symbol,Any}(); meta = nothing
 tmrec("noise+conv", be) do
     rc = DD.music_conv(noisedir; backend=be, T=Float32, wait=false, noise, dc_fix=false, tabs=[TABS[s] for s in RUN])
     println("music_conv times: ", rc.times, "  panphasia timer: ", ntimer); global meta = rc.meta
-    for (it, s) in enumerate(RUN); FH[s] = DD.music_conv_finish(meta, rc.data[it]); end
+    tfin = time(); mc = meta; dat = rc.data      # the four finishes (coarsen / cut / normalise, host) are independent: run them concurrently
+    fres = Vector{Any}(undef, length(RUN)); @sync for it in eachindex(RUN); Threads.@spawn (fres[it] = DD.music_conv_finish(mc, dat[it])); end
+    for (it, s) in enumerate(RUN); FH[s] = fres[it]; end
+    println("music_conv_finish x", length(RUN), " (parallel): ", round(time() - tfin, digits=2), " s")
     rc = nothing; GC.gc(); CUDA.reclaim()
 end
 lmin, lmax = meta.levelmin, meta.levelmax; Ls = lmin:lmax

@@ -3,8 +3,8 @@
 #   julia -t 16 cmp_xv.jl <dense dir> <meta dir A> <xv dir A> <meta dir B> <xv dir B>
 using HDF5, Printf, Statistics
 include(joinpath(@__DIR__, "ics_common.jl"))
-dense, mA, xA, mB, xB = ARGS[1:5]
-d = dense_cells(joinpath(dense, "ics.h5")); XA, VA = gather_xv(read_m2g_meta(mA), d, xA); XB, VB = gather_xv(read_m2g_meta(mB), d, xB)
+dense, mA, xA, mB, xB = ARGS[1:5]; cA = length(ARGS) >= 6 ? ARGS[6] : "fine"; cB = length(ARGS) >= 7 ? ARGS[7] : "fine"      # covered-cell mode of each dump: "fine" (host recursion) | "mg" (as written)
+d = dense_cells(joinpath(dense, "ics.h5")); XA, VA = gather_xv(read_m2g_meta(mA), d, xA; cmode=cA); XB, VB = gather_xv(read_m2g_meta(mB), d, xB; cmode=cB)
 function st(a, b, idx)
     da = a[:, idx]; db = b[:, idx]; df = da .- db
     sp = sum(abs2, da .- mean(da; dims=2))        # spread of the level's values about their mean (the frame constant is removed by ics_write: bulk = value at the particle nearest q_ref)

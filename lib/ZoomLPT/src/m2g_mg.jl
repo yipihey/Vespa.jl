@@ -540,21 +540,22 @@ end
 # 3 components, Float64), sum ((L u / h2 + f))^2, sum f^2.  One partial per (j,i) column, summed on the host in fixed order.
 @inline g6d(u, i, j, k, di, dj, dk) = (-Float64(ld(u, i - 3di, j - 3dj, k - 3dk)) + 9.0 * Float64(ld(u, i - 2di, j - 2dj, k - 2dk)) - 45.0 * Float64(ld(u, i - di, j - dj, k - dk)) +
                                         45.0 * Float64(ld(u, i + di, j + dj, k + dk)) - 9.0 * Float64(ld(u, i + 2di, j + 2dj, k + 2dk)) + Float64(ld(u, i + 3di, j + 3dj, k + 3dk))) / 60.0
-@kernel function k_psi!(sd, su, sr, sf, @Const(u), @Const(up), @Const(f), h2, nz, cx0, cx1, cy0, cy1, cz0, cz1)
-    j, i = @index(Global, NTuple)
-    i0 = i - 1; j0 = j - 1
+# thread = one (k, j) column (k = the fastest memory index: coalesced loads), loop over i
+@kernel function k_psi!(sd, su, sr, sf, @Const(u), @Const(up), @Const(f), h2, nx, cx0, cx1, cy0, cy1, cz0, cz1)
+    k, j = @index(Global, NTuple)
+    j0 = j - 1; k0 = k - 1
     d = 0.0; q = 0.0; r = 0.0; w = 0.0
-    for k in 0:nz-1
-        (i0 >= cx0 && i0 < cx1 && j0 >= cy0 && j0 < cy1 && k >= cz0 && k < cz1) && continue
+    for i0 in 0:nx-1
+        (i0 >= cx0 && i0 < cx1 && j0 >= cy0 && j0 < cy1 && k0 >= cz0 && k0 < cz1) && continue
         for (di, dj, dk) in ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-            gn = g6d(u, i0, j0, k, di, dj, dk); go = g6d(up, i0, j0, k, di, dj, dk)
+            gn = g6d(u, i0, j0, k0, di, dj, dk); go = g6d(up, i0, j0, k0, di, dj, dk)
             d += (gn - go)^2; q += gn^2
         end
-        fv = Float64(ld(f, i0, j0, k))
-        res = (lap_apply(Float64, u, i0, j0, k) + h2 * fv) / h2
+        fv = Float64(ld(f, i0, j0, k0))
+        res = (lap_apply(Float64, u, i0, j0, k0) + h2 * fv) / h2
         r += res * res; w += fv * fv
     end
-    sd[j, i] = d; su[j, i] = q; sr[j, i] = r; sf[j, i] = w
+    sd[k, j] = d; su[k, j] = q; sr[k, j] = r; sf[k, j] = w
 end
 fsum_(A) = (s = 0.0; for x in Array(A); s += x; end; s)
 "returns per level (dpsi_L, sum res^2, sum f^2) for L = lmin:lmax"
@@ -564,10 +565,10 @@ function psi_stats(mg::MG)
     for L in mg.lmin:mg.lmax
         g = mg.geo[L+1]; nx, ny, nz = g.n; h2 = exp2(-2.0 * L)
         box = L < mg.lmax ? (gf = mg.geo[L+2]; (gf.off[1], gf.off[1] + gf.n[1] ÷ 2, gf.off[2], gf.off[2] + gf.n[2] ÷ 2, gf.off[3], gf.off[3] + gf.n[3] ÷ 2)) : (0, 0, 0, 0, 0, 0)
-        sd = KernelAbstractions.zeros(be, Float64, ny, nx); su = similar(sd); sr = similar(sd); sf = similar(sd)
+        sd = KernelAbstractions.zeros(be, Float64, nz, ny); su = similar(sd); sr = similar(sd); sf = similar(sd)
         prefetch!(mg.u, L + 2); prefetch!(mg.f, L + 2)
         scoped(mg) do
-            launch(k_psi!, be, (ny, nx), sd, su, sr, sf, ro(mg.u, L + 1), ro(mg.uprev, L + 1), ro(mg.f, L + 1), h2, nz, box...)
+            launch(k_psi!, be, (nz, ny), sd, su, sr, sf, ro(mg.u, L + 1), ro(mg.uprev, L + 1), ro(mg.f, L + 1), h2, nx, box...)
         end
         Sd = fsum_(sd); Su = fsum_(su)
         push!(out, (Su > 0 ? sqrt(Sd / Su) : 0.0, fsum_(sr), fsum_(sf)))
