@@ -2,9 +2,18 @@
 # Float64 CPU.  Growth ODE: Cash-Karp RK5 with MUSIC's rk_step_qs (ode_integrate.hh, incl. its retry quirk:
 # the trial state is NOT reset on a rejected step), f(a) table -> natural cubic spline in log-log (GSL cspline).
 module M2GCosmo
-export vfact_music, growth_tables, MusicCosmo
+export vfact_music, growth_tables, MusicCosmo, omega_r_music
 
 const C_SI = 299792458.0
+# MUSIC's physical_constants.hh (as compiled) and cosmology_parameters.hh:180-192: Omega_r = Omega_gamma (1 + N_ur 7/8 (4/11)^(4/3)); ZeroRadiation = yes -> 0
+function omega_r_music(; h, Tcmb=2.7255, N_ur=3.046, zero_radiation=false)
+    zero_radiation && return 0.0
+    kB = 1.38064852e-23; hbar = 1.054571800e-34; G = 6.6740800e-11; Mpc = 3.0857e22
+    sigma = π^2 * kB^4 / 60 / hbar^3 / C_SI^2
+    rhoc_h2 = 3e10 / (8π * G) / Mpc / Mpc
+    Og = 4 * sigma / C_SI^3 * Tcmb^4 / rhoc_h2 / (h * h)
+    return Og + N_ur * Og * 7 / 8 * (4 / 11)^(4 / 3)
+end
 
 struct MusicCosmo
     Omega_m::Float64; Omega_r::Float64; Omega_k::Float64; Omega_DE::Float64

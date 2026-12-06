@@ -79,7 +79,8 @@ tmrec("f -> host slots", be) do
     for L in Ls; MG_.set_f!(mg, L, Tm.(fh[L])); end
 end
 fh = nothing; GC.gc()
-cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742)
+RAD = get(ENV, "M2G_RAD", "0") == "1"      # ZeroRadiation = no: Omega_r from Tcmb, N_ur (cosmology_parameters.hh:180-192); default (0) keeps the ZeroRadiation = yes reference
+cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=!RAD))
 vfact, _ = vfact_music(cosmo, 200.0)
 @printf("vfact %.10f\n", vfact)
 u1err = Ref(NaN)

@@ -15,7 +15,7 @@ include(joinpath(@__DIR__, "m2g_mg.jl"))
 using .M2GMG
 import .M2GMG: ld, st!, launch, NB, Geo, dims
 
-export run_ic_stream!, M2GMG, Hybrid, make_hybrid, hybrid!, fd6!, src2_levels!, restrict_covered!, run_ic!, stage_table
+export run_ic_stream!, M2GMG, Hybrid, make_hybrid, hybrid!, fd6!, src2_levels!, restrict_covered!, run_ic!, stage_table, run_pass!, lla_levels!, run_psi_stream!
 
 # ------------------------------------------------------------------------------------------------------------------------------
 # gradient_add_O6: out(interior) = (out + FD6(u)*2^L/60) * scale
@@ -286,6 +286,154 @@ function run_ic!(mg, geo, hy, vfact, outx, outv; keep=nothing, solve_kw=(;), tm=
     end
     return (n1, n2)
 end
+# ------------------------------------------------------------------------------------------------------------------------------
+# P5 (baryons): compute_LLA_density (perturbation_theory.cc:26-118), order 6 branch: out(interior) = 1/det(I + D2u) - 1 with the FD Hessian of the 6th-order
+# 7-point diagonal [2,-27,270,-490,270,-27,2]/180 h^2 and the 25-point mixed stencil (64/-8/1)/36 h^2/4; the determinant is written exactly as in MUSIC.
+@kernel function k_lla6!(out, @Const(u), h2_180, h2_4_36)
+    k, j, i = @index(Global, NTuple)
+    ix = i - 1; iy = j - 1; iz = k - 1
+    c = a8(u, ix, iy, iz)
+    D00 = (2.0 * a8(u, ix - 3, iy, iz) - 27.0 * a8(u, ix - 2, iy, iz) + 270.0 * a8(u, ix - 1, iy, iz) - 490.0 * c + 270.0 * a8(u, ix + 1, iy, iz) - 27.0 * a8(u, ix + 2, iy, iz) + 2.0 * a8(u, ix + 3, iy, iz)) * h2_180
+    D11 = (2.0 * a8(u, ix, iy - 3, iz) - 27.0 * a8(u, ix, iy - 2, iz) + 270.0 * a8(u, ix, iy - 1, iz) - 490.0 * c + 270.0 * a8(u, ix, iy + 1, iz) - 27.0 * a8(u, ix, iy + 2, iz) + 2.0 * a8(u, ix, iy + 3, iz)) * h2_180
+    D22 = (2.0 * a8(u, ix, iy, iz - 3) - 27.0 * a8(u, ix, iy, iz - 2) + 270.0 * a8(u, ix, iy, iz - 1) - 490.0 * c + 270.0 * a8(u, ix, iy, iz + 1) - 27.0 * a8(u, ix, iy, iz + 2) + 2.0 * a8(u, ix, iy, iz + 3)) * h2_180
+    D01 = (64.0 * (a8(u, ix - 1, iy - 1, iz) - a8(u, ix - 1, iy + 1, iz) - a8(u, ix + 1, iy - 1, iz) + a8(u, ix + 1, iy + 1, iz)) -
+           8.0 * (a8(u, ix - 2, iy - 1, iz) - a8(u, ix + 2, iy - 1, iz) - a8(u, ix - 2, iy + 1, iz) + a8(u, ix + 2, iy + 1, iz) + a8(u, ix - 1, iy - 2, iz) - a8(u, ix - 1, iy + 2, iz) - a8(u, ix + 1, iy - 2, iz) + a8(u, ix + 1, iy + 2, iz)) +
+           1.0 * (a8(u, ix - 2, iy - 2, iz) - a8(u, ix - 2, iy + 2, iz) - a8(u, ix + 2, iy - 2, iz) + a8(u, ix + 2, iy + 2, iz))) * h2_4_36
+    D02 = (64.0 * (a8(u, ix - 1, iy, iz - 1) - a8(u, ix - 1, iy, iz + 1) - a8(u, ix + 1, iy, iz - 1) + a8(u, ix + 1, iy, iz + 1)) -
+           8.0 * (a8(u, ix - 2, iy, iz - 1) - a8(u, ix + 2, iy, iz - 1) - a8(u, ix - 2, iy, iz + 1) + a8(u, ix + 2, iy, iz + 1) + a8(u, ix - 1, iy, iz - 2) - a8(u, ix - 1, iy, iz + 2) - a8(u, ix + 1, iy, iz - 2) + a8(u, ix + 1, iy, iz + 2)) +
+           1.0 * (a8(u, ix - 2, iy, iz - 2) - a8(u, ix - 2, iy, iz + 2) - a8(u, ix + 2, iy, iz - 2) + a8(u, ix + 2, iy, iz + 2))) * h2_4_36
+    D12 = (64.0 * (a8(u, ix, iy - 1, iz - 1) - a8(u, ix, iy - 1, iz + 1) - a8(u, ix, iy + 1, iz - 1) + a8(u, ix, iy + 1, iz + 1)) -
+           8.0 * (a8(u, ix, iy - 2, iz - 1) - a8(u, ix, iy + 2, iz - 1) - a8(u, ix, iy - 2, iz + 1) + a8(u, ix, iy + 2, iz + 1) + a8(u, ix, iy - 1, iz - 2) - a8(u, ix, iy - 1, iz + 2) - a8(u, ix, iy + 1, iz - 2) + a8(u, ix, iy + 1, iz + 2)) +
+           1.0 * (a8(u, ix, iy - 2, iz - 2) - a8(u, ix, iy - 2, iz + 2) - a8(u, ix, iy + 2, iz - 2) + a8(u, ix, iy + 2, iz + 2))) * h2_4_36
+    E00 = D00 + 1.0; E11 = D11 + 1.0; E22 = D22 + 1.0
+    det = E00 * E11 * E22 - E00 * D12 * D12 - D01 * D01 * E22 + D01 * D02 * D12 + D02 * D01 * D12 - D02 * D02 * E11
+    st!(out, ix, iy, iz, eltype(out)(1.0 / det - 1.0))
+end
+"""
+    lla_levels!(backend, out, u, geo, lmin, lmax)
+
+compute_LLA_density(u, f, grad_order = 6) per level (interior), then normalize_density: the levelmin interior mean (Float64 sum; MUSIC: long double) is removed from the
+interior of every level.  `out`, `u`: Dict L -> padded array.  Returns the removed mean.
+"""
+function lla_levels!(backend, out, u, geo, lmin, lmax)
+    for L in lmin:lmax
+        g = geo[L]; h = 2.0^L; h2 = h * h
+        launch(k_lla6!, backend, (g.n[3], g.n[2], g.n[1]), out[L], u[L], h2 / 180.0, (0.25 * h2) / 36.0)
+    end
+    m = level_mean(out[lmin], geo[lmin])
+    for L in lmin:lmax; subtract_const!(backend, out[L], geo[L], m); end
+    return m
+end
+
+"""
+    run_pass!(mg, geo, hy, mode, out; vfact=1.0, keep=nothing, solve_kw=(;), tm=stage)
+
+One output pass of MUSIC's 2LPT-with-baryons branch (main.cc:928-1350) on the resident hierarchy whose source f is already loaded in `mg` (set_f!):
+  :vel   u1v = u1 + 6/7 u2, fv = f + 6/7 src2 ; per axis  v = vfact (hybrid(fv)/2^lmax + FD6(u1v)) ; coarsen_density         (CDM velocities from theta_cdm, baryon velocities from theta_baryon)
+  :disp  u1d = u1 + 3/7 u2, fd = f + 3/7 src2 ; per axis  x =       hybrid(fd)/2^lmax + FD6(u1d)  ; coarsen_density         (CDM displacements from delta_cdm)
+  :lla   u1d = u1 + 3/7 u2 ; out[1][L] = LLA density 1/det(I + D2 u1d) - 1 of the baryons, then normalize_density             (baryon density, use_LLA = yes)
+  :lpt1  u1 only ; per axis psi = hybrid(f)/2^lmax + FD6(u1) ; coarsen_density  (the first-order species displacements / velocity potentials of Part B)
+`out` = [Dict L -> padded array] x3 (x, y, z; for :lla only out[1] is used).
+"""
+function run_pass!(mg, geo, hy, mode::Symbol, out; vfact=1.0, keep=nothing, solve_kw=(;), tm=stage)
+    mode in (:vel, :disp, :lla, :lpt1) || error("run_pass!: mode $mode")
+    be = mg.backend; lmin = mg.lmin; lmax = mg.lmax; Ls = lmin:lmax
+    T = eltype(mg.u[lmin+1]); empty!(stage_table)
+    n1 = tm("P2 solve u1", be) do; M2GMG.solve!(mg; solve_kw...); end
+    u1 = Dict(L => similar(mg.u[L+1]) for L in Ls); f1fin = similar(mg.f[lmax+1])
+    tm("copy u1,f", be) do
+        for L in Ls; copyto!(u1[L], mg.u[L+1]); end
+        copyto!(f1fin, mg.f[lmax+1])
+    end
+    n2 = (NaN, NaN); ffin = f1fin
+    if mode != :lpt1
+        f2 = Dict(L => KernelAbstractions.zeros(be, T, size(mg.f[L+1])...) for L in Ls)
+        tm("P4 src2", be) do; src2_levels!(be, f2, u1, geo, lmin, lmax); end
+        tm("load src2", be) do; for L in Ls; copyto!(mg.f[L+1], f2[L]); end; end
+        n2 = tm("P2 solve u2", be) do; M2GMG.solve!(mg; solve_kw...); end
+        c2 = mode == :vel ? 6.0 / 7.0 : 3.0 / 7.0
+        tm("combine", be) do
+            for L in Ls
+                @. u1[L] = u1[L] + mg.u[L+1] * c2
+            end
+            ffin = similar(f1fin); @. ffin = f1fin + f2[lmax] * c2
+        end
+        keep === nothing || (keep[:f2] = f2; keep[:u2] = Dict(L => mg.u[L+1] for L in Ls))
+    end
+    keep === nothing || (keep[:u1c] = u1; keep[:ffin] = ffin)
+    if mode == :lla
+        m = tm("LLA density", be) do; lla_levels!(be, out[1], u1, geo, lmin, lmax); end
+        keep === nothing || (keep[:lla_mean] = m)
+        return (n1, n2)
+    end
+    gfin = geo[lmax]; sc = mode == :vel ? vfact : 1.0
+    tm("hybrid+FD", be) do
+        for c in 0:2
+            hybrid!(hy, out[c+1][lmax], ffin, gfin, c)
+            hyb_scale!(be, out[c+1][lmax], gfin, lmax)
+            for L in Ls
+                L == lmax || fill!(out[c+1][L], 0)
+                fd6!(be, out[c+1][L], u1[L], geo[L], L, c; scale=sc)
+            end
+        end
+    end
+    tm("coarsen", be) do; for c in 1:3; coarsen_output!(be, out[c], geo, lmin, lmax); end; end
+    return (n1, n2)
+end
+
+"""
+    psi_bufs(mg, geo, store)
+
+Level-streamed output buffers of `run_psi_stream!`, allocated once and reused for every species (a `LevelVec` slot stays pinned in host memory for the life of the cache).
+"""
+function psi_bufs(mg, geo, store)
+    M = M2GMG.M2GStore; lmax = mg.lmax
+    dv = NTuple{3,Int}[M2GMG.dims(mg.geo[L+1]) for L in 0:lmax]; dvL = dv[2:end]; T = M.elt(mg.u)
+    return (; u1=M.LevelVec(store, :psi_u1, T, dvL), f1fin=M.LevelVec(store, :psi_f1fin, T, NTuple{3,Int}[dv[lmax+1]]),
+            out=[M.LevelVec(store, Symbol(:psi_out, c), Float32, dvL) for c in 1:3])
+end
+"""
+    run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw, tm, freehybrid) -> (cycles, out)
+
+First-order species field of Part B (the f of `mg` is already loaded): MG solve u1 (stop rule as for the DM), then per axis psi = hybrid(f)/2^lmax + FD6(u1) with the finest-level hybrid
+correction, and MUSIC's coarsen_density (lmax -> lmax-1 restriction, levelmin mean removed).  Identical kernels and order as the u1 / "hybrid+FD d" parts of `run_ic_stream!`, no 2LPT, no
+vfact.  psi = + grad u, lap u = -f in box units (displacement / box length).  `out[c]` (a `LevelVec` of `bufs`) holds psi_c on every level (padded).
+"""
+function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity)
+    M = M2GMG.M2GStore; be = mg.backend; lmin = mg.lmin; lmax = mg.lmax; Ls = lmin:lmax
+    sc(f) = M.scoped(f, store); empty!(stage_table)
+    n1 = tm("MG u1", be) do; M2GMG.solve!(mg; solve_kw...); end
+    u1 = bufs.u1; f1fin = bufs.f1fin; out = bufs.out
+    tm("copy u1,f", be) do
+        for L in Ls; sc() do; copyto!(u1[L], M.ro(mg.u, L + 1)); end; end
+        sc() do; copyto!(f1fin[1], M.ro(mg.f, lmax + 1)); end
+    end
+    gfin = geo[lmax]; hy = nothing
+    tm("hybrid+FD", be) do
+        hy = mkhybrid()
+        for c in 0:2
+            sc() do
+                o = out[c+1][lmax]
+                hybrid!(hy, o, M.ro(f1fin, 1), gfin, c); hyb_scale!(be, o, gfin, lmax)
+                fd6!(be, o, M.ro(u1, lmax), geo[lmax], lmax, c)
+            end
+            for L in lmin:lmax-1
+                sc() do; o = out[c+1][L]; fill!(o, 0); fd6!(be, o, M.ro(u1, L), geo[L], L, c); end
+            end
+        end
+        freehybrid(hy); hy = nothing
+    end
+    tm("coarsen", be) do
+        for c in 1:3
+            sc() do; restrict_covered!(be, out[c][lmax-1], M.ro(out[c], lmax), geo[lmax]); end
+            m = sc() do; level_mean(M.ro(out[c], lmin), geo[lmin]); end
+            sc() do; subtract_const!(be, out[c][lmin], geo[lmin], m); end
+        end
+    end
+    tm("flush", be) do; M.flush_all!(store); end
+    return n1, out
+end
+
 @kernel function k_scale!(a, s)
     k, j, i = @index(Global, NTuple)
     a[k, j, i] = eltype(a)(Float64(a[k, j, i]) * s)
