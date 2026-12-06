@@ -16,7 +16,7 @@
 # device buffer in a `pending` list until the copy event completes (a re-acquire in the meantime simply revives the buffer).
 module M2GStore
 
-export Hooks, CPUHooks, Cache, LevelVec, scoped, ro, discard!, prefetch!, zero_levels!, host_fill!, host_get!, flush_all!, stats, elt, reset_stats!, resident_bytes
+export drain!, make_room!, Hooks, CPUHooks, Cache, LevelVec, scoped, ro, discard!, prefetch!, zero_levels!, host_fill!, host_get!, flush_all!, stats, elt, reset_stats!, resident_bytes
 
 abstract type Hooks end
 # interface: dev_alloc(h,T,dims) dev_free!(h,a) host_alloc(h,T,dims) dev_zero!(h,a) mark(h)->ev h2d!(h,dev,host,after::Vector)->ev d2h!(h,host,dev,after::Vector)->ev
@@ -152,6 +152,8 @@ function make_room!(c::Cache, bytes::Int; block::Bool=true)
     end
     return true
 end
+
+drain!(c::Cache) = (while !isempty(c.pending); wait_oldest_pending!(c); end; nothing)
 
 function pin!(c::Cache, s::Slot)
     s.pins += 1; push!(c.stack, s)
