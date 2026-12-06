@@ -34,17 +34,25 @@ for l in lamr0:lmax
     sparse = Lr.rb isa SPc.BlockArr
     # the reference (R7) crop windows can be larger than the minimal MUSIC boxes (L23/L24: 428^3, 452^3 vs the 16-cell-margin boxes): dense crops are CLIPPED to our box interior
     # (the finer crops that hold the tiers are untouched; the sampler falls back to the next coarser level outside a clipped crop); sparse (block) crops must fit.
-    nn = collect(Lr.n); fst = collect(Float64.(Lr.first)); nclip = 0
+    nn = collect(Lr.n); fst = collect(Float64.(Lr.first)); nclip = 0; keep0 = sparse ? BitArray(b !== nothing for b in Lr.rb.grid) : nothing; keep = keep0; Bk = sparse ? Lr.rb.B : 1
+    shiftb = [0, 0, 0]
     for a in 1:3
         lo = max(r0[a], 0); hi = min(r0[a] + nn[a], pn[a])
         if lo != r0[a] || hi != r0[a] + nn[a]
-            sparse && error("sparse crop of level $l axis $a [$(r0[a]), $(r0[a] + nn[a] - 1)] outside our box [0,$(pn[a]))")
             hi > lo || error("crop of level $l axis $a outside our box")
-            fst[a] += (lo - r0[a]) * dx; nn[a] = hi - lo; r0[a] = lo; nclip += 1
+            sh = sparse ? cld(lo - r0[a], Bk) * Bk : lo - r0[a]            # sparse crops: shift by whole blocks (the 8^3 block lattice stays aligned)
+            fst[a] += sh * dx; nn[a] = hi - (r0[a] + sh); r0[a] += sh; shiftb[a] = sh ÷ Bk; nclip += 1
         end
     end
+    if sparse && nclip > 0
+        nb = cld.(nn, Bk); keep = falses(nb...)
+        for I in findall(keep0)
+            J = (I[1] - shiftb[1], I[2] - shiftb[2], I[3] - shiftb[3]); (all(a -> 1 <= J[a] <= nb[a], 1:3)) && (keep[J...] = true)
+        end
+        lg(@sprintf("  level %d sparse crop clipped: blocks kept %d of %d", l, count(keep), count(keep0)))
+    end
     nclip > 0 && lg(@sprintf("  level %d crop clipped to our box: %s (reference %s)", l, string(Tuple(nn)), string(Tuple(Lr.n))))
-    cropgeo[l] = (; r0=Tuple(r0), n=Tuple(nn), first=Tuple(fst), dx, sparse, B=sparse ? Lr.rb.B : 0, keep=sparse ? BitArray(b !== nothing for b in Lr.rb.grid) : nothing)
+    cropgeo[l] = (; r0=Tuple(r0), n=Tuple(nn), first=Tuple(fst), dx, sparse, B=sparse ? Lr.rb.B : 0, keep=keep)
 end
 lg(@sprintf("reference crop windows inside our boxes (levels %d..%d) [%.1f s]", lamr0, lmax, time() - T0))
 part = Dict{Symbol,Matrix{Float64}}(); crops = Dict{Symbol,Dict{Int,Any}}()
