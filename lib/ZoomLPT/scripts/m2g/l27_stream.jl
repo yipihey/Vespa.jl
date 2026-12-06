@@ -57,8 +57,8 @@ end
 rc = nothing; GC.gc(); CUDA.reclaim()
 geo = Dict(L => MG_.Geo(meta.lev[L].p_n, meta.lev[L].p_off) for L in Ls)
 for L in Ls; size(fh[L]) == (geo[L].n[3], geo[L].n[2], geo[L].n[1]) || error("f size L$L"); end
-rf = rel_rms_int(fh[lmax], readref("f", lmax, geo[lmax].n))
-@printf("f L%d vs MUSIC rel rms %.3e\n", lmax, rf)
+NOREF = haskey(ENV, "M2G_NOREF")     # production runs: no MUSIC reference dump (the CLASS-TF / A_s configuration has none at L27)
+NOREF || (rf = rel_rms_int(fh[lmax], readref("f", lmax, geo[lmax].n)); @printf("f L%d vs MUSIC rel rms %.3e\n", lmax, rf))
 
 # ---------------------------------------------------------------------------------------------------------------- plan
 gL = geo[lmax]; Nh = maximum(gL.n) + 64
@@ -79,15 +79,16 @@ tmrec("f -> host slots", be) do
     for L in Ls; MG_.set_f!(mg, L, Tm.(fh[L])); end
 end
 fh = nothing; GC.gc()
-RAD = get(ENV, "M2G_RAD", "0") == "1"      # ZeroRadiation = no: Omega_r from Tcmb, N_ur (cosmology_parameters.hh:180-192); default (0) keeps the ZeroRadiation = yes reference
+RAD = get(ENV, "M2G_RAD", "1") == "1"      # ZeroRadiation = no (Tom, 6 Dec): Omega_r from Tcmb, N_ur (cosmology_parameters.hh:180-192); M2G_RAD=0 = the old ZeroRadiation = yes reference
 cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=!RAD))
 vfact, _ = vfact_music(cosmo, 200.0)
 @printf("vfact %.10f\n", vfact)
 u1err = Ref(NaN)
 keep_cb = (nm, u1, f1fin) -> begin
     A = M.host_get!(u1, lmax)
+    haskey(ENV, "M2G_DUMP_U1") && (open(io -> write(io, A), ENV["M2G_DUMP_U1"], "w"); println("u1 L$lmax dumped to ", ENV["M2G_DUMP_U1"]))
     fu = joinpath(refdir, @sprintf("u1_L%02d.f64", lmax))
-    if isfile(fu) && !isfile(joinpath(refdir, "../stdout.txt")) || isfile(fu)
+    if !NOREF && isfile(fu)
         u1err[] = rel_rms(A, readref("u1", lmax, geo[lmax].n))
         @printf("u1 L%d vs MUSIC rel rms %.3e\n", lmax, u1err[])
     else
