@@ -47,7 +47,7 @@ println("== L27 streamed P6b  total device budget ", TOT / 2^30, " GiB, mg type 
 pm = P.music_meta(noisedir); pe = P.Engine(be)
 noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
 rc = tmrec("noise+conv", be) do
-    DD.music_conv(noisedir; backend=be, T=Float32, wait=false, noise, dc_fix=false)
+    DD.music_conv(noisedir; backend=be, T=Float32, wait=false, noise, dc_fix=false, tfs=[get(ENV, "M2G_TF", "tf1.bin")])
 end
 println("music_conv times: ", rc.times)
 meta = rc.meta; lmin, lmax = meta.levelmin, meta.levelmax; Ls = lmin:lmax
@@ -98,16 +98,18 @@ mkh = () -> begin
     M2GIC.make_hybrid(be, Float32, maximum(gL.n))
 end
 freeh = hy -> (CUDA.unsafe_free!(hy.cube); CUDA.unsafe_free!(hy.Fc); GC.gc(); CUDA.reclaim(); store.budget = budget_mg)
+HIST = Any[]
 t0 = time()
-ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; keep_cb, solve_kw=(; syncf=be -> (s = CUDA.stream(); while !CUDA.isdone(s); end)), tm=tmrec, freehybrid=freeh)
+ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; keep_cb, solve_kw=(; hist=HIST, syncf=be -> (s = CUDA.stream(); while !CUDA.isdone(s); end)), tm=tmrec, freehybrid=freeh)
 twall = time() - t0
 @printf("run_ic_stream! wall %.1f s  cycles u1 %d u2 %d (final err %.3e %.3e)\n", twall, ns[1][1], ns[2][1], ns[1][2], ns[2][2])
 # ---------------------------------------------------------------------------------------------------------------- dump outputs for the offline gate B
+for (ic, st) in enumerate(HIST); @printf("H cycle %d: %s\n", ic, join([@sprintf("L%d %.3e %.3e", L, st[L][1], st[L][2]) for L in eachindex(st)], " | ")); end
 outdir = ARGS[4]; mkpath(outdir)
 tmrec("dump x,v to disk", be) do
     for L in Ls, c in 1:3, (nm, vec) in (("x", outx), ("v", outv))
         A = M.host_get!(vec[c], L)
-        open(io -> write(io, A), joinpath(outdir, @sprintf("%s_%d_L%02d.f32", nm, c - 1, L)))
+        open(io -> write(io, A), joinpath(outdir, @sprintf("%s_%d_L%02d.f32", nm, c - 1, L)), "w")
     end
 end
 st = M.stats(store)

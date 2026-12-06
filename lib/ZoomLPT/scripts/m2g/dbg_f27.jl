@@ -9,7 +9,7 @@ if mode == "panphasia"
     pm = P.music_meta(noisedir); pe = P.Engine(be)
     noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
 end
-r = DD.music_conv(noisedir; backend=be, T=(get(ENV,"DBG_T","32")=="64" ? Float64 : Float32), wait=false, noise, dc_fix=false)
+r = DD.music_conv(noisedir; backend=be, T=(get(ENV,"DBG_T","32")=="64" ? Float64 : Float32), wait=false, noise, dc_fix=false, tfs=[get(ENV, "M2G_TF", "tf1.bin")])
 meta = r.meta; Lmax = meta.levelmax
 fh = DD.music_conv_finish(meta, r.data[1]); r = nothing
 for L in Lmax:Lmax

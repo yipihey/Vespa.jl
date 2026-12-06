@@ -532,7 +532,11 @@ MUSIC's `solve`: V-cycles until `niter > 1 && (err < acc || niter > 20)`.  u sta
 `hist` receives per-cycle vectors of per-level (mean|res|, rel_err).  At the end f is re-restricted from lmax down to level 1
 (strips the FAS corrections).
 """
+const FORCE_CALLS = Ref(0)
 function solve!(mg::MG; acc=1e-5, hist=nothing, syncf=sync_spin, cycle=nothing)
+    # diagnostic: M2G_FORCE="5,4" fixes the cycle count of the 1st, 2nd, ... solve (the stopping rule's L9 rel. error is round-off chaotic)
+    FORCE_CALLS[] += 1
+    fl = get(ENV, "M2G_FORCE", ""); force = isempty(fl) ? 0 : (v = parse.(Int, split(fl, ",")); FORCE_CALLS[] <= length(v) ? v[FORCE_CALLS[]] : 0)
     zero_all!(mg)
     niter = 0; err = 0.0
     while true
@@ -542,7 +546,7 @@ function solve!(mg::MG; acc=1e-5, hist=nothing, syncf=sync_spin, cycle=nothing)
         err = maximum(s -> s[2], st)
         niter += 1
         hist === nothing || push!(hist, st)
-        if niter > 1 && (err < acc || niter > 20)
+        if force > 0 ? niter >= force : (niter > 1 && (err < acc || niter > 20))
             break
         end
     end
