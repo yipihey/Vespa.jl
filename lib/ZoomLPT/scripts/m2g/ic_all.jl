@@ -1,0 +1,120 @@
+# Step 3/final driver: DM + species ICs from ONE noise pass, one MG solve per distinct right-hand side.
+#   noise -> conv (4 species kernels dc, db, Gc, Gb)  -> MG solve + psi of each species (Gc, Gb kept)  -> DM first-order potential
+#   u1 = (c/h/vfact)(w_c u_Gc + w_b u_Gb)   [MUSIC's theta_matter = ((Om-Ob) Tv_c + Ob Tv_b)/Om on the CLASS velocity columns; w_c = (Om-Ob)/Om, w_b = Ob/Om]
+#   -> MUSIC 2LPT source, ONE more solve (u2), hybrid + FD6 outputs x = grad(u1 - 3/7 u2), v = vfact grad(u1 + 6/7 u2).
+# psi_s (box units, padded level boxes) for dc, db, Gc, Gb are dumped for species_post.jl, x/v for ics_write.jl (same file formats as species_gpu.jl / l27_stream.jl).
+#   env: M2G_MIXED=1 (default; 0 = Float64 V-cycles), M2G_TABN (kernel table nodes, default 2^20), SPEC_GROUP, M2G_RAD=1
+#   flock gpu.lock numactl --cpunodebind=6 --preferred=6 julia -t 8 --project=lib/ZoomLPT/scripts/p10 ic_all.jl <noise dir> <total device budget GiB> <out dir> [lamr0=19]
+using Printf, Statistics, KernelAbstractions, CUDA, FFTW, Panphasia
+FFTW.set_num_threads(8)
+include(joinpath(@__DIR__, "../../src/m2g_ic.jl")); using .M2GIC
+include(joinpath(@__DIR__, "../../src/m2g_cosmo.jl")); using .M2GCosmo
+include(joinpath(@__DIR__, "cuda_hooks.jl"))
+import ZoomLPT; const ZL = ZoomLPT; const DD = ZL.DeepDisp; const SP = ZL.Species
+include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
+const MG_ = M2GIC.M2GMG; const M = MG_.M2GStore; const P = Panphasia; const NB = 4
+noisedir = ARGS[1]; TOT = parse(Float64, ARGS[2]) * 2^30; outdir = ARGS[3]; lamr0 = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 19
+MIXED = get(ENV, "M2G_MIXED", "1") == "1"; TABN = parse(Int, get(ENV, "M2G_TABN", string(1 << 20)))
+xvdir = joinpath(outdir, "xv"); psidir = joinpath(outdir, "psi"); mkpath(xvdir); mkpath(psidir); be = CUDABackend()
+rows = Any[]; stores = Ref{Any}(nothing)
+rss_hwm() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
+spin() = (s = CUDA.stream(); while !CUDA.isdone(s); end)
+function tmrec(f, name, be)
+    KernelAbstractions.synchronize(be); st = stores[]; b0 = st === nothing ? nothing : copy(st.st); ts = time(); r = f(); KernelAbstractions.synchronize(be); te = time()
+    d(k) = st === nothing ? 0.0 : st.st[k] - b0[k]
+    push!(rows, (; name, ts, te)); @printf("[stage] %-26s %8.2f s  H2D %6.2f GB  D2H %6.2f GB\n", name, te - ts, d(:h2d_bytes) / 1e9, d(:d2h_bytes) / 1e9); flush(stdout); return r
+end
+T00 = time()
+DBG = get(ENV, "M2G_DBG", "0") == "1"
+# ---------------------------------------------------------------------------------------------------------------- kernels (A_s normalisation, CLASS species)
+a0 = 1 / 201.0; h = 0.67742; cf = 299792.458 / h; Om = 0.3099; Ob = 0.048891054; wc = (Om - Ob) / Om; wb = Ob / Om
+bg, lt = load_lin13()
+tf1 = DD.read_tf_table(joinpath(noisedir, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
+DMDIRECT = get(ENV, "M2G_DMDIRECT", "0") == "1"       # DM u1 by its own solve of the combined f (the validated reference path) instead of the linear combination of the species u
+RUN = get(ENV, "M2G_ONLYG", "0") == "1" ? (:Gc, :Gb) : (:Gc, :Gb, :dc, :db)       # M2G_ONLYG=1: debugging (DM only)
+TABS = Dict(s => SP.kernel_table(lt, s, a0; n=TABN, u1=max(SP.KERNEL_U1, tfu1), ref=tf1) for s in RUN)
+RAD = get(ENV, "M2G_RAD", "1") == "1"
+cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=!RAD))
+vfact, _ = vfact_music(cosmo, 200.0)
+@printf("== ic_all %s budget %.1f GiB  mixed=%s  tabn=%d  vfact %.10f  w_c %.8f w_b %.8f\n", noisedir, TOT / 2^30, MIXED, TABN, vfact, wc, wb)
+pm = P.music_meta(noisedir); pe = P.Engine(be)
+noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
+FH = Dict{Symbol,Any}(); meta = nothing
+tmrec("noise+conv", be) do
+    rc = DD.music_conv(noisedir; backend=be, T=Float32, wait=false, noise, dc_fix=false, tabs=[TABS[s] for s in RUN])
+    println("music_conv times: ", rc.times); global meta = rc.meta
+    for (it, s) in enumerate(RUN); FH[s] = DD.music_conv_finish(meta, rc.data[it]); end
+    rc = nothing; GC.gc(); CUDA.reclaim()
+end
+lmin, lmax = meta.levelmin, meta.levelmax; Ls = lmin:lmax
+geo = Dict(L => MG_.Geo(meta.lev[L].p_n, meta.lev[L].p_off) for L in Ls)
+gL = geo[lmax]; Nh = maximum(gL.n) + 64; hy_bytes = Nh^3 * 4 + (Nh ÷ 2 + 1) * Nh^2 * 8 + Nh^3 * 4
+slack = 2.0 * 2^30; budget_mg = Int(floor(TOT - slack)); budget_hy = Int(floor(TOT - slack - hy_bytes))
+hk = CudaHooks(); store = M.Cache(hk, budget_mg); stores[] = store; M.reset_stats!(store)
+mg = MG_.make_mg(be, Float64, lmin, lmax, geo; store)
+m32 = MIXED ? MG_.make_mg(be, Float32, lmin, lmax, geo; store) : nothing
+solver = MIXED ? ((m; kw...) -> MG_.solve_mixed!(m, m32; kw...)) : ((m; kw...) -> MG_.solve!(m; kw...))
+dvL = NTuple{3,Int}[MG_.dims(mg.geo[L+1]) for L in 1:lmax]; dv1 = NTuple{3,Int}[MG_.dims(mg.geo[lmax+1])]
+outb = [M.LevelVec(store, Symbol(:psi_out, c), Float32, dvL) for c in 1:3]
+keepu = Dict(s => (M.LevelVec(store, Symbol(:keep_u, s), Float64, dvL), M.LevelVec(store, Symbol(:keep_f, s), Float64, dv1)) for s in (:Gc, :Gb))
+shared = M2GIC.psi_bufs(mg, geo, store; out=outb)
+bufs = Dict(s => (haskey(keepu, s) ? (; u1=keepu[s][1], f1fin=keepu[s][2], out=outb) : shared) for s in RUN)
+mkh = () -> (M.drain!(store); store.budget = budget_hy; M.make_room!(store, 0); M.drain!(store); M2GIC.make_hybrid(be, Float32, maximum(gL.n)))
+freeh = hy -> (CUDA.unsafe_free!(hy.cube); CUDA.unsafe_free!(hy.Fc); GC.gc(); CUDA.reclaim(); store.budget = budget_mg)
+# ---------------------------------------------------------------------------------------------------------------- species solves + psi dumps
+for s in RUN
+    tmrec("f -> slots $s", be) do; for L in Ls; MG_.set_f!(mg, L, Float64.(FH[s][L])); end; end
+    (DMDIRECT && s in (:Gc, :Gb)) || (FH[s] = nothing); GC.gc()
+    ns, out = tmrec("MG+psi $s", be) do
+        M2GIC.run_psi_stream!(mg, geo, store, mkh, bufs[s]; solve_kw=(; syncf=be -> spin()), tm=(f, nm, be) -> f(), freehybrid=freeh, solver)
+    end
+    @printf("  %s: MG cycles %d final dpsi %.3e\n", s, ns[1], ns[2])
+    if DBG
+        for sp in (:Gc, :Gb); (haskey(keepu, sp) && (sp == s || s in (:dc, :db) || sp == :Gc)) || continue
+            A = M.host_get!(keepu[sp][1], 24); @printf("[dbg] after %s: keepu[%s] L24 host rms %.6e (kind %s)\n", s, sp, sqrt(sum(abs2, A) / length(A)), keepu[sp][1].slots[24] === nothing ? "-" : string(keepu[sp][1].slots[24].kind))
+        end
+    end
+    tmrec("dump psi $s", be) do
+        for L in lamr0:lmax, c in 1:3
+            A = M.host_get!(out[c], L); open(io -> write(io, A), joinpath(psidir, @sprintf("%s_%d_L%02d.f32", s, c - 1, L)), "w")
+        end
+    end
+end
+open(joinpath(psidir, "meta.txt"), "w") do io; println(io, "lamr0 $lamr0\nlmax $lmax\nlmin $lmin"); end
+# ---------------------------------------------------------------------------------------------------------------- DM: u1 = linear combination, then 2LPT
+sc(f) = M.scoped(f, store)
+u1 = M.LevelVec(store, :u1d, Float64, dvL); f1 = M.LevelVec(store, :f1d, Float64, dv1)
+al = cf / vfact * wc; be_ = cf / vfact * wb
+DMDIRECT || tmrec("DM u1 = comb(Gc,Gb)", be) do
+    for L in Ls; sc() do; a = M.ro(keepu[:Gc][1], L); b = M.ro(keepu[:Gb][1], L); o = u1[L]; @. o = al * a + be_ * b; end; end
+    sc() do; a = M.ro(keepu[:Gc][2], 1); b = M.ro(keepu[:Gb][2], 1); o = f1[1]; @. o = al * a + be_ * b; end
+end
+rmsl(v, L) = (sc() do; a = M.ro(v, L); sqrt(sum(abs2, a) / length(a)); end)
+if DBG
+    for L in (12, 19, 24)
+        a = copy(M.host_get!(keepu[:Gc][1], L)); b = copy(M.host_get!(keepu[:Gb][1], L)); c = copy(M.host_get!(u1, L))
+        d = c .- (al .* a .+ be_ .* b); @printf("[dbg] L%d host check: rms(u1 - comb) %.3e  rms(u1) %.3e  max|ghost-ring| %.3e interior-max %.3e\n", L, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, c) / length(c)), maximum(abs, c[1:4, :, :]), maximum(abs, c[5:end-4, 5:end-4, 5:end-4]))
+        n = size(c, 1) - 8; ii = 5:4+n; i0 = 5 + n ÷ 2; k = i0; println("[dbg] L$L u1 line through centre: ", join([@sprintf("%.4e", c[k, k, i]) for i in i0-3:i0+3], " "))
+    end
+    for L in (lmin, 12, 19, 24, lmax); @printf("[dbg] L%d rms u_Gc %.3e u_Gb %.3e u1(comb) %.3e   ghost-incl\n", L, rmsl(keepu[:Gc][1], L), rmsl(keepu[:Gb][1], L), rmsl(u1, L)); end
+end
+keepcb = nothing
+if DMDIRECT
+    tmrec("f -> slots DM", be) do; for L in Ls; MG_.set_f!(mg, L, al .* Float64.(FH[:Gc][L]) .+ be_ .* Float64.(FH[:Gb][L])); end; end
+    DBG && (keepcb = (nm, u1d, f1d) -> for L in (12, 19, 24, lmax)
+        a = copy(M.host_get!(keepu[:Gc][1], L)); b = copy(M.host_get!(keepu[:Gb][1], L)); c = copy(M.host_get!(u1d, L)); d = c .- (al .* a .+ be_ .* b)
+        md = sum(d) / length(d); @printf("[dbg] L%d direct u1 vs combination: rms diff %.3e rms u1 %.3e   (rel %.3e)  mean diff %.3e  rms(diff-mean) %.3e  at (k,j,i)=(10,10,10): %.3e %.3e centre %.3e %.3e\n", L, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, c) / length(c)), sqrt(sum(abs2, d) / sum(abs2, c)), md, sqrt(sum(abs2, d .- md) / length(d)), d[14, 14, 14], d[20, 20, 20], d[size(d, 1) ÷ 2, size(d, 2) ÷ 2, size(d, 3) ÷ 2], d[size(d, 1) - 14, 30, 40])
+    end)
+end
+ns, outx, outv, ex = DMDIRECT ? M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, keep_cb=keepcb) :
+                     M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1)
+@printf("  DM: u2 MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2])
+tmrec("dump x,v", be) do
+    for L in Ls, c in 1:3, (nm, vec) in (("x", outx), ("v", outv))
+        A = M.host_get!(vec[c], L); open(io -> write(io, A), joinpath(xvdir, @sprintf("%s_%d_L%02d.f32", nm, c - 1, L)), "w")
+    end
+end
+tot = time() - T00
+println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\n", r.name, r.te - r.ts); end
+@printf("ic_all total %.1f s (GPU stages; process wall incl. startup excluded) ; host RSS HWM %.1f GiB ; cache stats %s\n", tot, rss_hwm(), join(["$k=$(round(v, digits=2))" for (k, v) in sort(collect(M.stats(store)))], " "))
+println("===== DONE =====")

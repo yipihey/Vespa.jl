@@ -386,11 +386,11 @@ end
 
 Level-streamed output buffers of `run_psi_stream!`, allocated once and reused for every species (a `LevelVec` slot stays pinned in host memory for the life of the cache).
 """
-function psi_bufs(mg, geo, store)
+function psi_bufs(mg, geo, store; out=nothing)
     M = M2GMG.M2GStore; lmax = mg.lmax
     dv = NTuple{3,Int}[M2GMG.dims(mg.geo[L+1]) for L in 0:lmax]; dvL = dv[2:end]; T = M.elt(mg.u)
     return (; u1=M.LevelVec(store, :psi_u1, T, dvL), f1fin=M.LevelVec(store, :psi_f1fin, T, NTuple{3,Int}[dv[lmax+1]]),
-            out=[M.LevelVec(store, Symbol(:psi_out, c), Float32, dvL) for c in 1:3])
+            out=out === nothing ? [M.LevelVec(store, Symbol(:psi_out, c), Float32, dvL) for c in 1:3] : out)
 end
 """
     run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw, tm, freehybrid) -> (cycles, out)
@@ -399,10 +399,10 @@ First-order species field of Part B (the f of `mg` is already loaded): MG solve 
 correction, and MUSIC's coarsen_density (lmax -> lmax-1 restriction, levelmin mean removed).  Identical kernels and order as the u1 / "hybrid+FD d" parts of `run_ic_stream!`, no 2LPT, no
 vfact.  psi = + grad u, lap u = -f in box units (displacement / box length).  `out[c]` (a `LevelVec` of `bufs`) holds psi_c on every level (padded).
 """
-function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity)
+function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity, solver=M2GMG.solve!)
     M = M2GMG.M2GStore; be = mg.backend; lmin = mg.lmin; lmax = mg.lmax; Ls = lmin:lmax
     sc(f) = M.scoped(f, store); empty!(stage_table)
-    n1 = tm("MG u1", be) do; M2GMG.solve!(mg; solve_kw...); end
+    n1 = tm("MG u1", be) do; solver(mg; solve_kw...); end
     u1 = bufs.u1; f1fin = bufs.f1fin; out = bufs.out
     tm("copy u1,f", be) do
         for L in Ls; sc() do; copyto!(u1[L], M.ro(mg.u, L + 1)); end; end
@@ -446,7 +446,7 @@ end
 # P6b: the SAME sequence of kernels as `run_ic!`, with every hierarchy a streamed `LevelVec` (device cache over pinned host memory; src/m2g_store.jl).
 # Differences from run_ic! are only (i) containers, (ii) `scoped` blocks bounding which levels are pinned, (iii) the hybrid FFT cube is created for the
 # hybrid stages and released after them, (iv) read-only acquisitions (`ro`).  Arithmetic and kernel order are unchanged (bitwise gate A).
-function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing)
+function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing)
     M = M2GMG.M2GStore
     be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
     Ls = lmin:lmax
@@ -457,13 +457,19 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
     mkv(name, TT) = M.LevelVec(store, name, TT, dvL)
     one_(name, TT) = M.LevelVec(store, name, TT, NTuple{3,Int}[dv[lmax+1]])
     sc(f) = M.scoped(f, store)
-    n1 = tm("MG u1", be) do
-        M2GMG.solve!(mg; solve_kw...)
+    # u1in/f1in: first-order potential (all levels, LevelVec on dvL) and its finest-level f supplied by the caller (linear combination of species solutions); u1 is overwritten (combined with u2)
+    n1 = (0, 0.0)
+    if u1in === nothing
+        n1 = tm("MG u1", be) do
+            solver(mg; solve_kw...)
+        end
     end
-    u1 = mkv(:u1, T); f1fin = one_(:f1fin, T)
-    tm("copy u1,f", be) do
-        for L in Ls; sc() do; copyto!(u1[L], M.ro(mg.u, L + 1)); end; end
-        sc() do; copyto!(f1fin[1], M.ro(mg.f, lmax + 1)); end
+    u1 = u1in === nothing ? mkv(:u1, T) : u1in; f1fin = f1in === nothing ? one_(:f1fin, T) : f1in
+    if u1in === nothing
+        tm("copy u1,f", be) do
+            for L in Ls; sc() do; copyto!(u1[L], M.ro(mg.u, L + 1)); end; end
+            sc() do; copyto!(f1fin[1], M.ro(mg.f, lmax + 1)); end
+        end
     end
     keep_cb === nothing || keep_cb(:u1, u1, f1fin)
     f2 = mkv(:f2, T)
@@ -487,7 +493,7 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
         for L in Ls; sc() do; copyto!(mg.f[L+1], M.ro(f2, L)); end; end
     end
     n2 = tm("MG u2", be) do
-        M2GMG.solve!(mg; solve_kw...)
+        solver(mg; solve_kw...)
     end
     u2s = mkv(:u2s, T); f2s = one_(:f2s, T); fvfin = one_(:fvfin, T)
     tm("combine v", be) do

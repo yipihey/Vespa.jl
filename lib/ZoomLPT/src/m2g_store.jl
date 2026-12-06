@@ -118,6 +118,11 @@ function evict!(c::Cache, s::Slot)
         wait_compute!(h, s.ready); s.ready = nothing           # the H2D must be over before the buffer is freed / re-used
     end
     if s.hostclean
+        # a revived slot (read again while its eviction D2H was still in flight) is "clean" but that D2H may still be READING the device buffer: freeing it now lets the allocator
+        # hand it to a kernel / H2D while the copy runs and tears the host copy (nondeterministic corruption of a persistent level).  Wait for the copy first.
+        if s.host_ev !== nothing && !ev_done(h, s.host_ev)
+            t0 = time(); ev_sync!(h, s.host_ev); bump!(c, :t_sync_d2h, time() - t0)
+        end
         dev_free!(h, s.dev); s.dev = nothing; c.used -= s.bytes; s.kind = :host
         bump!(c, :evict_clean)
     else

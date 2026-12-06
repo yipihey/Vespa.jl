@@ -16,7 +16,7 @@ include(joinpath(@__DIR__, "m2g_store.jl"))
 using .M2GStore
 import .M2GStore: host_get!, host_fill!, ro, scoped, discard!, prefetch!, zero_levels!, elt
 
-export M2GStore, host_fill!, SMOOTHER, Geo, MG, make_mg, set_f!, solve!, interp_cf!, residual_stats, twogrid!, apply_laplace!, host_level, load_level!
+export mixed_cycle!, solve_mixed!, M2GStore, host_fill!, SMOOTHER, Geo, MG, make_mg, set_f!, solve!, interp_cf!, residual_stats, twogrid!, apply_laplace!, host_level, load_level!
 
 const NB = 4
 const SMOOTHER = Ref(:wave)   # :wave (exact serial red-black order) or :mod4 (race-free (i+j+k) mod 4 colouring)
@@ -710,6 +710,58 @@ function solve!(mg::MG; acc=1e-5, hist=nothing, syncf=sync_spin, cycle=nothing)
     end
     return niter, err
 end
+
+
+# ---------------------------------------------------------------------------------------------------------------- mixed precision (iterative refinement)
+# u (and the residual) stay Float64 in `mg`; the V-cycle itself runs in Float32 on the CORRECTION e:  lap(e)/h2 + r = 0, r = f + lap(u)/h2 (composite residual of the Float64 iterate,
+# interface ghosts from the Float64 coarse levels), e = 0 initially, then u += e.  For the linear problem the FAS V-cycle IS the correction scheme, so in exact arithmetic the iterates are
+# those of the Float64 FAS cycle (the covered coarse cells are first made slaves, u_c = restrict(u_f), exactly the state a FAS cycle starts from).  Float32 only limits e (|e| shrinks ~10x per cycle).
+@kernel function k_resfield!(r, @Const(u), @Const(f), h2)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    st!(r, i0, j0, k0, eltype(r)(Float64(ld(f, i0, j0, k0)) + lap_apply(Float64, u, i0, j0, k0) / h2))
+end
+@kernel function k_addcorr!(u, @Const(e))
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    st!(u, i0, j0, k0, Float64(ld(u, i0, j0, k0)) + Float64(ld(e, i0, j0, k0)))
+end
+function mixed_cycle!(mg::MG, m32::MG)
+    be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
+    for L in lmax:-1:lmin+1       # slave consistency u_c(covered) = restrict(u_f)
+        scoped(mg) do; restrict!(mg, ro(mg.u, L + 1), mg.u[L], mg.geo[L+1]); end
+    end
+    zero_levels!(m32.u)
+    for L in lmin:lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n; h2 = exp2(-2.0 * L)
+        scoped(mg) do
+            u = mg.u[L+1]
+            L > lmin ? interp_cf!(mg, L) : make_periodic!(mg, u, g)
+            r = m32.f[L+1]; fill!(r, 0)
+            launch(k_resfield!, be, (nz, ny, nx), r, u, ro(mg.f, L + 1), h2)
+        end
+    end
+    twogrid!(m32, lmax)
+    for L in lmin:lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n
+        scoped(mg) do
+            u = mg.u[L+1]
+            launch(k_addcorr!, be, (nz, ny, nx), u, ro(m32.u, L + 1))
+        end
+    end
+    for L in lmin:lmax       # interface / periodic ghosts consistent with the updated u (residual statistics, gradients of the stop rule)
+        scoped(mg) do
+            L > lmin ? interp_cf!(mg, L) : make_periodic!(mg, mg.u[L+1], mg.geo[L+1])
+        end
+    end
+    return nothing
+end
+"""
+    solve_mixed!(mg64, mg32; kw...) -> (niter, err)
+
+`solve!` (same stopping rule, same bookkeeping on the Float64 `mg`) with the V-cycle replaced by the Float32 correction cycle of `mixed_cycle!`.  `mg32` must be built on the same geometry and store.
+"""
+solve_mixed!(mg::MG, m32::MG; kw...) = solve!(mg; cycle=() -> mixed_cycle!(mg, m32), kw...)
 
 function set_f!(mg::MG, L::Int, fint)   # fint: interior array (nz,ny,nx) host
     g = mg.geo[L+1]; nx, ny, nz = g.n

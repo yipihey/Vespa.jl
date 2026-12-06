@@ -51,3 +51,42 @@ function cover_depth(meta, d)
     end
     return depth
 end
+
+using Mmap
+"""
+    gather_xv(meta, d, xvDir; cmode="fine") -> (X, V)   (3 x N Float64, box units)
+
+x, v of every particle cell of the dense layout `d` from a run's per-level dumps (x_c_Lxx.f32 / v_c_Lxx.f32); covered cells = 8-mean of the finest covering level (cmode "fine", as ics_write.jl), "mg" = the dump as is.
+"""
+function gather_xv(meta, d, xvDir; cmode="fine", NB=4)
+    N = d.N; X = zeros(3, N); V = zeros(3, N); ranges = Dict(l => findfirst(==(l), d.lev):findlast(==(l), d.lev) for l in d.levs)
+    for c in 0:2, (nm, dst) in (("x", X), ("v", V))
+        prev = nothing
+        for l in sort(d.levs; rev=true)
+            st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l]; dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
+            A = open(io -> Mmap.mmap(io, Array{Float32,3}, dims), joinpath(xvDir, @sprintf("%s_%d_L%02d.f32", nm, c, l)))
+            if cmode == "fine" && prev !== nothing && l <= d.levs[end] - 2
+                B = Array{Float32,3}(undef, dims); copyto!(B, A); pv, pst, ppn, pl = prev; n1 = 2^pl; hn = n1 ÷ 2
+                Threads.@threads for i in 0:pn[1]-1
+                    ri = mod(2 * mod(st[1] + i, nl) - pst[1], n1); ri >= hn && (ri -= n1); (ri >= 0 && ri + 1 < ppn[1]) || continue
+                    for j in 0:pn[2]-1
+                        rj = mod(2 * mod(st[2] + j, nl) - pst[2], n1); rj >= hn && (rj -= n1); (rj >= 0 && rj + 1 < ppn[2]) || continue
+                        for k in 0:pn[3]-1
+                            rk = mod(2 * mod(st[3] + k, nl) - pst[3], n1); rk >= hn && (rk -= n1); (rk >= 0 && rk + 1 < ppn[3]) || continue
+                            a = 0.0
+                            for dk in 0:1, dj in 0:1, di in 0:1; a += pv[rk+dk+1+NB, rj+dj+1+NB, ri+di+1+NB]; end
+                            @inbounds B[k+1+NB, j+1+NB, i+1+NB] = Float32(a / 8)
+                        end
+                    end
+                end
+                A = B
+            end
+            Threads.@threads for e in r
+                i = mod(d.tt[1, e] - st[1], nl); j = mod(d.tt[2, e] - st[2], nl); k = mod(d.tt[3, e] - st[3], nl)
+                @inbounds dst[c+1, e] = A[k+1+NB, j+1+NB, i+1+NB]
+            end
+            prev = (A, st, pn, l)
+        end
+    end
+    return X, V
+end
