@@ -15,7 +15,7 @@ include(joinpath(@__DIR__, "m2g_mg.jl"))
 using .M2GMG
 import .M2GMG: ld, st!, launch, NB, Geo, dims
 
-export M2GMG, Hybrid, make_hybrid, hybrid!, fd6!, src2_levels!, restrict_covered!, run_ic!, stage_table
+export run_ic_stream!, M2GMG, Hybrid, make_hybrid, hybrid!, fd6!, src2_levels!, restrict_covered!, run_ic!, stage_table
 
 # ------------------------------------------------------------------------------------------------------------------------------
 # gradient_add_O6: out(interior) = (out + FD6(u)*2^L/60) * scale
@@ -292,6 +292,140 @@ end
 end
 function hyb_scale!(be, a, g::Geo, lmax)       # data /= 2^lmax over the whole padded array
     launch(k_scale!, be, size(a), a, 1.0 / (2.0^lmax))
+end
+
+# ------------------------------------------------------------------------------------------------------------------------------
+# P6b: the SAME sequence of kernels as `run_ic!`, with every hierarchy a streamed `LevelVec` (device cache over pinned host memory; src/m2g_store.jl).
+# Differences from run_ic! are only (i) containers, (ii) `scoped` blocks bounding which levels are pinned, (iii) the hybrid FFT cube is created for the
+# hybrid stages and released after them, (iv) read-only acquisitions (`ro`).  Arithmetic and kernel order are unchanged (bitwise gate A).
+function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity)
+    M = M2GMG.M2GStore
+    be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
+    Ls = lmin:lmax
+    T = M.elt(mg.u)
+    empty!(stage_table)
+    dv = NTuple{3,Int}[M2GMG.dims(mg.geo[L+1]) for L in 0:lmax]      # indexed by L+1 like mg
+    dvL = dv[2:end]                                               # indexed by L (L = 1..lmax)
+    mkv(name, TT) = M.LevelVec(store, name, TT, dvL)
+    one_(name, TT) = M.LevelVec(store, name, TT, NTuple{3,Int}[dv[lmax+1]])
+    sc(f) = M.scoped(f, store)
+    n1 = tm("MG u1", be) do
+        M2GMG.solve!(mg; solve_kw...)
+    end
+    u1 = mkv(:u1, T); f1fin = one_(:f1fin, T)
+    tm("copy u1,f", be) do
+        for L in Ls; sc() do; copyto!(u1[L], M.ro(mg.u, L + 1)); end; end
+        sc() do; copyto!(f1fin[1], M.ro(mg.f, lmax + 1)); end
+    end
+    keep_cb === nothing || keep_cb(:u1, u1, f1fin)
+    f2 = mkv(:f2, T)
+    tm("src2", be) do
+        for L in Ls
+            g = geo[L]
+            sc() do
+                a = f2[L]; fill!(a, 0)
+                M2GMG.launch(k_src2!, be, (g.n[3], g.n[2], g.n[1]), a, M.ro(u1, L), (2.0^L)^2 / 144.0)
+            end
+        end
+        for L in lmax:-1:lmin+1
+            sc() do; restrict_covered!(be, f2[L-1], M.ro(f2, L), geo[L]); end
+        end
+        m = sc() do; level_mean(M.ro(f2, lmin), geo[lmin]); end
+        for L in Ls
+            sc() do; subtract_const!(be, f2[L], geo[L], m); end
+        end
+    end
+    tm("load src2", be) do
+        for L in Ls; sc() do; copyto!(mg.f[L+1], M.ro(f2, L)); end; end
+    end
+    n2 = tm("MG u2", be) do
+        M2GMG.solve!(mg; solve_kw...)
+    end
+    u2s = mkv(:u2s, T); f2s = one_(:f2s, T); fvfin = one_(:fvfin, T)
+    tm("combine v", be) do
+        for L in Ls
+            sc() do
+                a = M.ro(mg.u, L + 1); b = u2s[L]
+                @. b = a * (6.0 / 7.0)
+                c = u1[L]
+                @. c = c + b
+            end
+        end
+        sc() do
+            a = f2s[1]; x2 = M.ro(f2, lmax); @. a = x2 * (6.0 / 7.0)
+            b = fvfin[1]; x1 = M.ro(f1fin, 1); @. b = x1 + a
+        end
+    end
+    outv = [mkv(Symbol(:outv, c), Float32) for c in 1:3]
+    outx = [mkv(Symbol(:outx, c), Float32) for c in 1:3]
+    hy = nothing
+    gfin = geo[lmax]
+    tm("hybrid+FD v", be) do
+        hy = mkhybrid()
+        for c in 0:2
+            sc() do
+                o = outv[c+1][lmax]
+                hybrid!(hy, o, M.ro(fvfin, 1), gfin, c)
+                hyb_scale!(be, o, gfin, lmax)
+                fd6!(be, o, M.ro(u1, lmax), geo[lmax], lmax, c; scale=vfact)
+            end
+            for L in lmin:lmax-1
+                sc() do
+                    o = outv[c+1][L]; fill!(o, 0)
+                    fd6!(be, o, M.ro(u1, L), geo[L], L, c; scale=vfact)
+                end
+            end
+        end
+        freehybrid(hy); hy = nothing
+    end
+    tm("coarsen v", be) do
+        for c in 1:3
+            sc() do; restrict_covered!(be, outv[c][lmax-1], M.ro(outv[c], lmax), geo[lmax]); end
+            m = sc() do; level_mean(M.ro(outv[c], lmin), geo[lmin]); end
+            sc() do; subtract_const!(be, outv[c][lmin], geo[lmin], m); end
+        end
+    end
+    tm("combine d", be) do
+        for L in Ls
+            sc() do
+                b = u2s[L]; @. b = b * 0.5
+                c = u1[L]; @. c = c - b
+            end
+        end
+        sc() do
+            a = f2s[1]; @. a = a * 0.5
+            b = fvfin[1]; @. b = b - a
+        end
+    end
+    tm("hybrid+FD d", be) do
+        hy = mkhybrid()
+        for c in 0:2
+            sc() do
+                o = outx[c+1][lmax]
+                hybrid!(hy, o, M.ro(fvfin, 1), gfin, c)
+                hyb_scale!(be, o, gfin, lmax)
+                fd6!(be, o, M.ro(u1, lmax), geo[lmax], lmax, c)
+            end
+            for L in lmin:lmax-1
+                sc() do
+                    o = outx[c+1][L]; fill!(o, 0)
+                    fd6!(be, o, M.ro(u1, L), geo[L], L, c)
+                end
+            end
+        end
+        freehybrid(hy); hy = nothing
+    end
+    tm("coarsen d", be) do
+        for c in 1:3
+            sc() do; restrict_covered!(be, outx[c][lmax-1], M.ro(outx[c], lmax), geo[lmax]); end
+            m = sc() do; level_mean(M.ro(outx[c], lmin), geo[lmin]); end
+            sc() do; subtract_const!(be, outx[c][lmin], geo[lmin], m); end
+        end
+    end
+    tm("flush", be) do
+        M.flush_all!(store)
+    end
+    return (n1, n2), outx, outv, (; u1, f2, u2=mg.u)
 end
 
 end # module

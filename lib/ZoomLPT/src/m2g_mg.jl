@@ -12,8 +12,11 @@
 module M2GMG
 
 using KernelAbstractions
+include(joinpath(@__DIR__, "m2g_store.jl"))
+using .M2GStore
+import .M2GStore: host_fill!, ro, scoped, discard!, prefetch!, zero_levels!, elt
 
-export SMOOTHER, Geo, MG, make_mg, set_f!, solve!, interp_cf!, residual_stats, twogrid!, apply_laplace!, host_level, load_level!
+export M2GStore, host_fill!, SMOOTHER, Geo, MG, make_mg, set_f!, solve!, interp_cf!, residual_stats, twogrid!, apply_laplace!, host_level, load_level!
 
 const NB = 4
 const SMOOTHER = Ref(:wave)   # :wave (exact serial red-black order) or :mod4 (race-free (i+j+k) mod 4 colouring)
@@ -319,15 +322,15 @@ struct Geo
     off::NTuple{3,Int}    # offset in parent-level cells
 end
 
-mutable struct MG{A,B}
+mutable struct MG{U,B}
     backend::B
     lmin::Int
     lmax::Int
     geo::Vector{Geo}      # index L+1, L = 0..lmax
-    u::Vector{A}
-    f::Vector{A}
-    usave::Vector{A}      # copy of u (level L-1 slot used during twoGrid(L)); allocated per level
-    tLu::Vector{A}
+    u::U
+    f::U
+    usave::U      # copy of u (level L-1 slot used during twoGrid(L)); allocated per level
+    tLu::U
     npre::Int
     npost::Int
     scr::NTuple{3,Any}    # Float64 scratch for residual sums, per level
@@ -336,7 +339,7 @@ end
 
 dims(g::Geo) = (g.n[3] + 2NB, g.n[2] + 2NB, g.n[1] + 2NB)
 
-function make_mg(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}; npre=3, npost=3) where {T}
+function make_mg(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}; npre=3, npost=3, store=nothing) where {T}
     geo = Geo[]
     for L in 0:lmax
         if L < lmin
@@ -346,14 +349,19 @@ function make_mg(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}; npre=3, np
             push!(geo, geos[L])
         end
     end
-    mk(g) = KernelAbstractions.zeros(backend, T, dims(g)...)
-    u = [mk(g) for g in geo]; f = [mk(g) for g in geo]
-    us = [mk(g) for g in geo]; tl = [mk(g) for g in geo]
-    mx = maximum(g -> g.n[1] * g.n[2], geo[lmin+1:end])
-    return MG{typeof(u[1]),typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
+    if store === nothing
+        mk(g) = KernelAbstractions.zeros(backend, T, dims(g)...)
+        u = [mk(g) for g in geo]; f = [mk(g) for g in geo]
+        us = [mk(g) for g in geo]; tl = [mk(g) for g in geo]
+    else   # level streaming: every level is a slot of the budgeted device cache (m2g_store.jl)
+        dv = NTuple{3,Int}[dims(g) for g in geo]
+        u, f, us, tl = (LevelVec(store, nm, T, dv) for nm in (:u, :f, :usave, :tLu))
+    end
+    return MG{typeof(u),typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
 end
 
-zero_all!(mg::MG) = foreach(a -> fill!(a, 0), mg.u)
+zero_all!(mg::MG) = zero_levels!(mg.u)
+scoped(f, mg::MG) = scoped(f, mg.u)
 
 # host <-> device (interior-only or full padded)
 function load_level!(dev, host)   # host padded array (nz+2NB, ny+2NB, nx+2NB) or matching device array
@@ -377,7 +385,7 @@ end
 # coarse -> fine Dirichlet ghosts: cubic for all 4 layers, then the flux-corrected 6th order override (3 layers)
 function interp_cf!(mg::MG, L::Int; stages::Bool=true)
     gf = mg.geo[L+1]; gc = mg.geo[L]
-    uf = mg.u[L+1]; uc = mg.u[L]
+    uf = mg.u[L+1]; uc = ro(mg.u, L)
     nx, ny, nz = gf.n; ox, oy, oz = gf.off
     nshell = 8 * (ny + 2NB) * (nz + 2NB) + nx * 8 * (nz + 2NB) + nx * ny * 8
     launch(k_cubic_shell!, mg.backend, nshell, uf, uc, nx, ny, nz, ox, oy, oz)
@@ -408,7 +416,7 @@ end
 
 # ------------------------------------------------------------------------------------------------------------------------------
 function gauss_seidel!(mg::MG, L::Int)
-    g = mg.geo[L+1]; u = mg.u[L+1]; f = mg.f[L+1]
+    g = mg.geo[L+1]; u = mg.u[L+1]; f = ro(mg.f, L+1)
     T = eltype(u)
     h2 = T(exp2(-2.0 * L)); c0 = T(180 / 1470)
     nx, ny, nz = g.n
@@ -425,10 +433,12 @@ end
 
 function smooth!(mg::MG, L::Int, nsweep::Int)
     g = mg.geo[L+1]
-    for _ in 1:nsweep
-        L > mg.lmin && interp_cf!(mg, L)
-        gauss_seidel!(mg, L)
-        L <= mg.lmin && make_periodic!(mg, mg.u[L+1], g)
+    scoped(mg) do
+        for _ in 1:nsweep
+            L > mg.lmin && interp_cf!(mg, L)
+            gauss_seidel!(mg, L)
+            L <= mg.lmin && make_periodic!(mg, mg.u[L+1], g)
+        end
     end
 end
 
@@ -437,37 +447,48 @@ function restrict!(mg::MG, v, V, gv::Geo)      # v fine (geometry gv), V coarse
     launch(k_restrict!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), V, v, ox, oy, oz)
 end
 
-# FAS V-cycle (mg_solver.hh:211-367); ilevel>=1
+# FAS V-cycle (mg_solver.hh:211-367); ilevel>=1.  Two scoped phases (before / after the recursion) so that a streamed hierarchy does not keep the
+# arrays of every level pinned across the recursion; with plain Vectors `scoped` is a no-op and this is the original sequence of kernels.
 function twogrid!(mg::MG, L::Int)
     gf = mg.geo[L+1]
-    uf = mg.u[L+1]; ff = mg.f[L+1]; uc = mg.u[L]; fc = mg.f[L]
-    T = eltype(uf)
+    T = elt(mg.u)
     h2 = T(exp2(-2.0 * L))
     nx, ny, nz = gf.n; ox, oy, oz = gf.off
     per = L <= mg.lmin
-    per && make_periodic!(mg, uf, gf)
-    smooth!(mg, L, mg.npre)
-    restrict!(mg, uf, uc, gf)
-    if per
-        make_periodic!(mg, uc, mg.geo[L])
-    else
-        interp_cf!(mg, L)
+    prefetch!(mg.u, L); prefetch!(mg.f, L); prefetch!(mg.usave, L)
+    scoped(mg) do
+        uf = mg.u[L+1]; ff = ro(mg.f, L+1); uc = mg.u[L]; fc = mg.f[L]
+        per && make_periodic!(mg, uf, gf)
+        smooth!(mg, L, mg.npre)
+        restrict!(mg, uf, uc, gf)
+        if per
+            make_periodic!(mg, uc, mg.geo[L])
+        else
+            interp_cf!(mg, L)
+        end
+        tLu = mg.tLu[L]
+        launch(k_tlu!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), tLu, uf, ox, oy, oz, h2)
+        restrict!(mg, ff, fc, gf)
+        launch(k_fcupd!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), fc, tLu, uc, ox, oy, oz, h2)
+        discard!(mg.tLu, L)
+        usave = mg.usave[L]
+        copyto!(usave, uc)
+        if L == 1
+            # periodic top: (*uc)(0,0,0) = 0
+            launch(k_set0!, mg.backend, 1, uc)
+        end
     end
-    tLu = mg.tLu[L]
-    launch(k_tlu!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), tLu, uf, ox, oy, oz, h2)
-    restrict!(mg, ff, fc, gf)
-    launch(k_fcupd!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), fc, tLu, uc, ox, oy, oz, h2)
-    usave = mg.usave[L]
-    copyto!(usave, uc)
-    if L == 1
-        # periodic top: (*uc)(0,0,0) = 0
-        launch(k_set0!, mg.backend, 1, uc)
-    else
-        twogrid!(mg, L - 1)
+    L == 1 || twogrid!(mg, L - 1)
+    scoped(mg) do
+        if L < mg.lmax
+            prefetch!(mg.u, L + 2); prefetch!(mg.f, L + 2); prefetch!(mg.usave, L + 1)   # the parent frame's phase 2 needs these next
+        end
+        uf = mg.u[L+1]; uc = ro(mg.u, L); usave = mg.usave[L]
+        launch(k_prolong_add!, mg.backend, (nz, ny, nx), uf, uc, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+        per && make_periodic!(mg, uf, gf)
+        discard!(mg.usave, L)
+        smooth!(mg, L, mg.npost)
     end
-    launch(k_prolong_add!, mg.backend, (nz, ny, nx), uf, uc, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
-    per && make_periodic!(mg, uf, gf)
-    smooth!(mg, L, mg.npost)
     return nothing
 end
 @kernel function k_set0!(u)
@@ -481,7 +502,9 @@ function residual_stats(mg::MG, L::Int)
     h2 = exp2(-2.0 * L)
     be = mg.backend
     sr = KernelAbstractions.zeros(be, Float64, ny, nx); se = similar(sr); sc = similar(sr)
-    launch(k_resid!, be, (ny, nx), sr, se, sc, mg.u[L+1], mg.f[L+1], h2, nz)
+    scoped(mg) do
+        launch(k_resid!, be, (ny, nx), sr, se, sc, ro(mg.u, L + 1), ro(mg.f, L + 1), h2, nz)
+    end
     return sr, se, sc
 end
 function reduce_stats(st)
@@ -491,7 +514,7 @@ function reduce_stats(st)
 end
 
 function compute_error(mg::MG)
-    sts = [residual_stats(mg, L) for L in mg.lmin:mg.lmax]
+    sts = [(prefetch!(mg.u, L + 2); prefetch!(mg.f, L + 2); residual_stats(mg, L)) for L in mg.lmin:mg.lmax]
     out = Tuple{Float64,Float64}[]
     for s in sts
         push!(out, reduce_stats(s))
@@ -524,7 +547,9 @@ function solve!(mg::MG; acc=1e-5, hist=nothing, syncf=sync_spin, cycle=nothing)
         end
     end
     for L in mg.lmax:-1:1
-        restrict!(mg, mg.f[L+1], mg.f[L], mg.geo[L+1])
+        scoped(mg) do
+            restrict!(mg, ro(mg.f, L + 1), mg.f[L], mg.geo[L+1])
+        end
     end
     return niter, err
 end
@@ -532,6 +557,12 @@ end
 function set_f!(mg::MG, L::Int, fint)   # fint: interior array (nz,ny,nx) host
     g = mg.geo[L+1]; nx, ny, nz = g.n
     @assert size(fint) == (nz, ny, nx)
+    if mg.f isa LevelVec     # streamed: build the padded level directly in the pinned host slot
+        host_fill!(mg.f, L + 1) do H
+            fill!(H, 0); H[NB+1:NB+nz, NB+1:NB+ny, NB+1:NB+nx] .= fint
+        end
+        return
+    end
     tmp = zeros(eltype(mg.f[L+1]), dims(g)...)
     tmp[NB+1:NB+nz, NB+1:NB+ny, NB+1:NB+nx] .= fint
     copyto!(mg.f[L+1], tmp)
