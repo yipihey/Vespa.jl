@@ -11,10 +11,10 @@
 # including the order-dependent corner cells of the interp_O7_fluxcorr serial fill (phased block kernels, see `interp_cf!`).
 module M2GMG
 
-using KernelAbstractions
+using KernelAbstractions, Printf
 include(joinpath(@__DIR__, "m2g_store.jl"))
 using .M2GStore
-import .M2GStore: host_fill!, ro, scoped, discard!, prefetch!, zero_levels!, elt
+import .M2GStore: host_get!, host_fill!, ro, scoped, discard!, prefetch!, zero_levels!, elt
 
 export M2GStore, host_fill!, SMOOTHER, Geo, MG, make_mg, set_f!, solve!, interp_cf!, residual_stats, twogrid!, apply_laplace!, host_level, load_level!
 
@@ -309,6 +309,17 @@ end
     end
     sres[j, i] = r; serr[j, i] = e; scnt[j, i] = c
 end
+@kernel function k_resid2!(sr2, sf2, @Const(u), @Const(f), h2, nz)   # sum res^2, sum f^2 (convergence diagnostic)
+    j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1
+    r = 0.0; q = 0.0
+    for k in 0:nz-1
+        fv = Float64(ld(f, i0, j0, k))
+        res = lap_apply(Float64, u, i0, j0, k) + h2 * fv
+        r += res * res; q += (h2 * fv)^2
+    end
+    sr2[j, i] = r; sf2[j, i] = q
+end
 @kernel function k_applyfield!(out, @Const(u), @Const(f), h2, nx, ny, nz)   # out = apply(u)/h2 + f  (field, for parity tests)
     k, j, i = @index(Global, NTuple)
     T = eltype(out)
@@ -533,23 +544,90 @@ MUSIC's `solve`: V-cycles until `niter > 1 && (err < acc || niter > 20)`.  u sta
 (strips the FAS corrections).
 """
 const FORCE_CALLS = Ref(0)
+
+# ---------------------------------------------------------------------------------------------------------------- convergence diagnostic (M2G_CONV=N, default off)
+# per level: rms(res)/rms(h2 f) and the rel rms change of u (and of its central-difference gradient |grad u|, the proxy for x) vs the previous cycle.
+function host_u(mg::MG, L::Int)
+    mg.u isa LevelVec ? host_get!(mg.u, L + 1) : Array(mg.u[L+1])
+end
+function conv_rms(mg::MG, L::Int)
+    g = mg.geo[L+1]; nx, ny, nz = g.n; h2 = exp2(-2.0 * L); be = mg.backend
+    sr = KernelAbstractions.zeros(be, Float64, ny, nx); sq = similar(sr)
+    scoped(mg) do
+        launch(k_resid2!, be, (ny, nx), sr, sq, ro(mg.u, L + 1), ro(mg.f, L + 1), h2, nz)
+    end
+    q = sum(sq); return q == 0 ? 0.0 : sqrt(sum(sr) / q)
+end
+function conv_change(unew, uold, nz, ny, nx)      # interior (offset NB); returns (rel rms du, rel rms d(grad u)) -- grad: 2nd-order central diffs
+    a = zeros(nx); b = zeros(nx); c = zeros(nx); d = zeros(nx)
+    Threads.@threads for i in 1:nx
+        s1 = 0.0; s2 = 0.0; g1 = 0.0; g2 = 0.0
+        ii = i + NB
+        @inbounds for j in 1:ny, k in 1:nz
+            kk = k + NB; jj = j + NB
+            x = Float64(unew[kk, jj, ii]); y = Float64(uold[kk, jj, ii])
+            s1 += (x - y)^2; s2 += x^2
+            if 1 < i < nx && 1 < j < ny && 1 < k < nz
+                for (dk, dj, di) in ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+                    gx = Float64(unew[kk+dk, jj+dj, ii+di]) - Float64(unew[kk-dk, jj-dj, ii-di])
+                    gy = Float64(uold[kk+dk, jj+dj, ii+di]) - Float64(uold[kk-dk, jj-dj, ii-di])
+                    g1 += (gx - gy)^2; g2 += gx^2
+                end
+            end
+        end
+        a[i] = s1; b[i] = s2; c[i] = g1; d[i] = g2
+    end
+    return sqrt(sum(a) / sum(b)), sqrt(sum(c) / sum(d))
+end
+const CONV_LOG = Any[]
+function conv_cycle!(mg::MG, niter, st, prev, tcyc)
+    row = Any[]
+    for L in mg.lmin:mg.lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n
+        un = host_u(mg, L)
+        du = (NaN, NaN)
+        if haskey(prev, L)
+            du = conv_change(un, prev[L], nz, ny, nx)
+        end
+        prev[L] = copy(un)
+        push!(row, (L, st[L-mg.lmin+1][2], conv_rms(mg, L), du[1], du[2]))
+    end
+    push!(CONV_LOG, (niter, tcyc, row))
+    fin = row[end]
+    mx(f) = maximum(r -> (x = f(r); isnan(x) ? 0.0 : x), row)
+    @printf("[conv] solve %d cycle %2d wall %7.2f s | MUSIC err max %.3e (L%d) | rms(res)/rms(f) max %.3e finest %.3e | du/u finest %.3e max %.3e | d|grad u| finest %.3e max %.3e\n",
+            FORCE_CALLS[], niter, tcyc, mx(r -> r[2]), argmax(map(r -> r[2], row)) + mg.lmin - 1, mx(r -> r[3]), fin[3], fin[4], mx(r -> r[4]), fin[5], mx(r -> r[5]))
+    for r in row
+        @printf("[convL] solve %d cycle %2d L%02d musicerr %.3e rmsratio %.3e du %.3e dgrad %.3e\n", FORCE_CALLS[], niter, r[1], r[2], r[3], r[4], r[5])
+    end
+end
 function solve!(mg::MG; acc=1e-5, hist=nothing, syncf=sync_spin, cycle=nothing)
     # diagnostic: M2G_FORCE="5,4" fixes the cycle count of the 1st, 2nd, ... solve (the stopping rule's L9 rel. error is round-off chaotic)
     FORCE_CALLS[] += 1
     fl = get(ENV, "M2G_FORCE", ""); force = isempty(fl) ? 0 : (v = parse.(Int, split(fl, ",")); FORCE_CALLS[] <= length(v) ? v[FORCE_CALLS[]] : 0)
     zero_all!(mg)
     niter = 0; err = 0.0
+    conv = parse(Int, get(ENV, "M2G_CONV", "0"))      # diagnostic: run exactly `conv` cycles and log convergence per cycle (default off)
+    conv > 0 && (force = conv)
+    prev = Dict{Int,Any}(); music_stop = 0
     while true
+        tc = time()
         cycle === nothing ? twogrid!(mg, mg.lmax) : cycle()
         syncf(mg.backend)
+        tc = time() - tc
         st = compute_error(mg)
         err = maximum(s -> s[2], st)
         niter += 1
         hist === nothing || push!(hist, st)
+        if conv > 0
+            music_stop == 0 && niter > 1 && err < acc && (music_stop = niter)
+            conv_cycle!(mg, niter, st, prev, tc)
+        end
         if force > 0 ? niter >= force : (niter > 1 && (err < acc || niter > 20))
             break
         end
     end
+    conv > 0 && @printf("[conv] solve %d: MUSIC rule would stop at cycle %d (final err %.3e after %d)\n", FORCE_CALLS[], music_stop, err, niter)
     for L in mg.lmax:-1:1
         scoped(mg) do
             restrict!(mg, ro(mg.f, L + 1), mg.f[L], mg.geo[L+1])
