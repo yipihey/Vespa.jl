@@ -19,7 +19,7 @@ import .M2GStore: host_get!, host_fill!, ro, scoped, discard!, prefetch!, zero_l
 export mixed_cycle!, solve_mixed!, M2GStore, host_fill!, SMOOTHER, Geo, MG, make_mg, set_f!, solve!, interp_cf!, residual_stats, twogrid!, apply_laplace!, host_level, load_level!
 
 const NB = 4
-const SMOOTHER = Ref(:wave)   # :wave (exact serial red-black order) or :mod4 (race-free (i+j+k) mod 4 colouring)
+const SMOOTHER = Ref(Symbol(get(ENV, "M2G_SMOOTHER", "blk")))   # :wave (exact serial red-black order, diagonal planes), :blk (same order, blocked wavefront, bit-identical), :mod4 (race-free (i+j+k) mod 4 colouring)
 
 @inline ld(a, i, j, k) = @inbounds a[k+NB+1, j+NB+1, i+NB+1]
 @inline st!(a, i, j, k, v) = @inbounds a[k+NB+1, j+NB+1, i+NB+1] = v
@@ -80,6 +80,26 @@ end
         st!(u, i0, j0, k, ld(u, i0, j0, k) + c0 * (lap_apply(T, u, i0, j0, k) + h2 * ld(f, i0, j0, k)))
     end
 end
+
+# Blocked wavefront (bit-identical to k_gs_wave!, same dependency DAG): a thread owns (i, j) and walks m consecutive same-colour cells along k (q = 0.., k = 2q + parity) serially
+# (the (k-2) dependency lives inside the thread, its loads hit the same cache lines), waves t = floor(i/2) + floor(j/2) + Q with Q = q-block: the (i-2, j) and (i, j-2) dependencies are
+# wave t-1, (i, j, k-2m) is t-1 as well.  Fewer sectors per cell than the diagonal planes (one thread = one cache-line column instead of one cell per line).
+@kernel function k_gs_blk!(u, @Const(f), h2, c0, color, t, m, nq, nz)
+    j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1
+    Q = t - (i0 >> 1) - (j0 >> 1)
+    if Q >= 0 && Q * m < nq
+        T = eltype(u)
+        par = mod(color - i0 - j0, 2)
+        for q in Q*m:min(Q * m + m, nq)-1
+            k = 2q + par
+            if k < nz
+                st!(u, i0, j0, k, ld(u, i0, j0, k) + c0 * (lap_apply(T, u, i0, j0, k) + h2 * ld(f, i0, j0, k)))
+            end
+        end
+    end
+end
+const GS_M = Ref(parse(Int, get(ENV, "M2G_GSB", "32")))
 
 # mg_straight::restrict: 8-cell mean of the fine cells onto the covered coarse cells (offset o in coarse indices)
 @kernel function k_restrict!(V, @Const(v), ox, oy, oz)
@@ -432,7 +452,12 @@ function gauss_seidel!(mg::MG, L::Int)
     T = eltype(u)
     h2 = T(exp2(-2.0 * L)); c0 = T(180 / 1470)
     nx, ny, nz = g.n
-    if SMOOTHER[] === :wave
+    if SMOOTHER[] === :blk
+        m = GS_M[]; nq = (nz + 1) >> 1; nQ = cld(nq, m)
+        for color in 0:1, t in 0:((nx - 1) >> 1) + ((ny - 1) >> 1) + nQ - 1
+            launch(k_gs_blk!, mg.backend, (ny, nx), u, f, h2, c0, color, t, m, nq, nz)
+        end
+    elseif SMOOTHER[] === :wave
         for color in 0:1, p in color:2:nx+ny+nz-3
             launch(k_gs_wave!, mg.backend, (ny, nx), u, f, h2, c0, p, nx, ny, nz)
         end

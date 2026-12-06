@@ -67,59 +67,50 @@ shared = M2GIC.psi_bufs(mg, geo, store; out=outb)
 bufs = Dict(s => (haskey(keepu, s) ? (; u1=keepu[s][1], f1fin=keepu[s][2], out=outb) : shared) for s in RUN)
 mkh = () -> (M.drain!(store); store.budget = budget_hy; M.make_room!(store, 0); M.drain!(store); M2GIC.make_hybrid(be, Float32, maximum(gL.n)))
 freeh = hy -> (CUDA.unsafe_free!(hy.cube); CUDA.unsafe_free!(hy.Fc); GC.gc(); CUDA.reclaim(); store.budget = budget_mg)
-# ---------------------------------------------------------------------------------------------------------------- species solves + psi dumps
-for s in RUN
+# ---------------------------------------------------------------------------------------------------------------- stages
+sc(f) = M.scoped(f, store)
+function do_species(s)
     tmrec("f -> slots $s", be) do; for L in Ls; MG_.set_f!(mg, L, Float64.(FH[s][L])); end; end
     (DMDIRECT && s in (:Gc, :Gb)) || (FH[s] = nothing); GC.gc()
     ns, out = tmrec("MG+psi $s", be) do
         M2GIC.run_psi_stream!(mg, geo, store, mkh, bufs[s]; solve_kw=(; syncf=be -> spin()), tm=(f, nm, be) -> f(), freehybrid=freeh, solver, fine_to=FINE)
     end
     @printf("  %s: MG cycles %d final dpsi %.3e\n", s, ns[1], ns[2])
-    if DBG
-        for sp in (:Gc, :Gb); (haskey(keepu, sp) && (sp == s || s in (:dc, :db) || sp == :Gc)) || continue
-            A = M.host_get!(keepu[sp][1], 24); @printf("[dbg] after %s: keepu[%s] L24 host rms %.6e (kind %s)\n", s, sp, sqrt(sum(abs2, A) / length(A)), keepu[sp][1].slots[24] === nothing ? "-" : string(keepu[sp][1].slots[24].kind))
-        end
-    end
     tmrec("dump psi $s", be) do
         for L in lamr0:lmax, c in 1:3
             A = M.host_get!(out[c], L); open(io -> write(io, A), joinpath(psidir, @sprintf("%s_%d_L%02d.f32", s, c - 1, L)), "w")
         end
     end
 end
+# DM: u1 = (c/h/vfact)(w_c u_Gc + w_b u_Gb) (linear combination of the Gc, Gb solutions; the f of the hybrid correction likewise), then MUSIC's 2LPT with ONE more solve.
+# M2G_DMDIRECT=1: u1 from its own solve of the combined f instead (the reference path; identical to 2e-12 rel, gated)
+function do_dm()
+    u1 = M.LevelVec(store, :u1d, Float64, dvL); f1 = M.LevelVec(store, :f1d, Float64, dv1)
+    al = cf / vfact * wc; be_ = cf / vfact * wb
+    if DMDIRECT
+        tmrec("f -> slots DM", be) do; for L in Ls; MG_.set_f!(mg, L, al .* Float64.(FH[:Gc][L]) .+ be_ .* Float64.(FH[:Gb][L])); end; end
+        ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, fine_to=FINE)
+    else
+        tmrec("DM u1 = comb(Gc,Gb)", be) do
+            for L in Ls; sc() do; a = M.ro(keepu[:Gc][1], L); b = M.ro(keepu[:Gb][1], L); o = u1[L]; @. o = al * a + be_ * b; end; end
+            sc() do; a = M.ro(keepu[:Gc][2], 1); b = M.ro(keepu[:Gb][2], 1); o = f1[1]; @. o = al * a + be_ * b; end
+        end
+        ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1, fine_to=FINE)
+    end
+    @printf("  DM: u2 MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2])
+    tmrec("dump x,v", be) do
+        for L in Ls, c in 1:3, (nm, vec) in (("x", outx), ("v", outv))
+            A = M.host_get!(vec[c], L); open(io -> write(io, A), joinpath(xvdir, @sprintf("%s_%d_L%02d.f32", nm, c - 1, L)), "w")
+        end
+    end
+    open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end       # the CPU stage (ics_write.jl) can start while dc, db are still being solved
+end
+# order: Gc, Gb (needed by the DM), the DM (x, v), then dc, db (psi only) -- ics_write.jl overlaps with the dc, db solves
+for s in (:Gc, :Gb); s in RUN && do_species(s); end
+do_dm()
+for s in (:dc, :db); s in RUN && do_species(s); end
 open(joinpath(psidir, "meta.txt"), "w") do io; println(io, "lamr0 $lamr0\nlmax $lmax\nlmin $lmin"); end
-# ---------------------------------------------------------------------------------------------------------------- DM: u1 = linear combination, then 2LPT
-sc(f) = M.scoped(f, store)
-u1 = M.LevelVec(store, :u1d, Float64, dvL); f1 = M.LevelVec(store, :f1d, Float64, dv1)
-al = cf / vfact * wc; be_ = cf / vfact * wb
-DMDIRECT || tmrec("DM u1 = comb(Gc,Gb)", be) do
-    for L in Ls; sc() do; a = M.ro(keepu[:Gc][1], L); b = M.ro(keepu[:Gb][1], L); o = u1[L]; @. o = al * a + be_ * b; end; end
-    sc() do; a = M.ro(keepu[:Gc][2], 1); b = M.ro(keepu[:Gb][2], 1); o = f1[1]; @. o = al * a + be_ * b; end
-end
-rmsl(v, L) = (sc() do; a = M.ro(v, L); sqrt(sum(abs2, a) / length(a)); end)
-if DBG
-    for L in (12, 19, 24)
-        a = copy(M.host_get!(keepu[:Gc][1], L)); b = copy(M.host_get!(keepu[:Gb][1], L)); c = copy(M.host_get!(u1, L))
-        d = c .- (al .* a .+ be_ .* b); @printf("[dbg] L%d host check: rms(u1 - comb) %.3e  rms(u1) %.3e  max|ghost-ring| %.3e interior-max %.3e\n", L, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, c) / length(c)), maximum(abs, c[1:4, :, :]), maximum(abs, c[5:end-4, 5:end-4, 5:end-4]))
-        n = size(c, 1) - 8; ii = 5:4+n; i0 = 5 + n ÷ 2; k = i0; println("[dbg] L$L u1 line through centre: ", join([@sprintf("%.4e", c[k, k, i]) for i in i0-3:i0+3], " "))
-    end
-    for L in (lmin, 12, 19, 24, lmax); @printf("[dbg] L%d rms u_Gc %.3e u_Gb %.3e u1(comb) %.3e   ghost-incl\n", L, rmsl(keepu[:Gc][1], L), rmsl(keepu[:Gb][1], L), rmsl(u1, L)); end
-end
-keepcb = nothing
-if DMDIRECT
-    tmrec("f -> slots DM", be) do; for L in Ls; MG_.set_f!(mg, L, al .* Float64.(FH[:Gc][L]) .+ be_ .* Float64.(FH[:Gb][L])); end; end
-    DBG && (keepcb = (nm, u1d, f1d) -> for L in (12, 19, 24, lmax)
-        a = copy(M.host_get!(keepu[:Gc][1], L)); b = copy(M.host_get!(keepu[:Gb][1], L)); c = copy(M.host_get!(u1d, L)); d = c .- (al .* a .+ be_ .* b)
-        md = sum(d) / length(d); @printf("[dbg] L%d direct u1 vs combination: rms diff %.3e rms u1 %.3e   (rel %.3e)  mean diff %.3e  rms(diff-mean) %.3e  at (k,j,i)=(10,10,10): %.3e %.3e centre %.3e %.3e\n", L, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, c) / length(c)), sqrt(sum(abs2, d) / sum(abs2, c)), md, sqrt(sum(abs2, d .- md) / length(d)), d[14, 14, 14], d[20, 20, 20], d[size(d, 1) ÷ 2, size(d, 2) ÷ 2, size(d, 3) ÷ 2], d[size(d, 1) - 14, 30, 40])
-    end)
-end
-ns, outx, outv, ex = DMDIRECT ? M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, keep_cb=keepcb, fine_to=FINE) :
-                     M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1, fine_to=FINE)
-@printf("  DM: u2 MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2])
-tmrec("dump x,v", be) do
-    for L in Ls, c in 1:3, (nm, vec) in (("x", outx), ("v", outv))
-        A = M.host_get!(vec[c], L); open(io -> write(io, A), joinpath(xvdir, @sprintf("%s_%d_L%02d.f32", nm, c - 1, L)), "w")
-    end
-end
+open(joinpath(outdir, "DONE"), "w") do io; println(io, "all dumped"); end
 tot = time() - T00
 println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\n", r.name, r.te - r.ts); end
 @printf("ic_all total %.1f s (GPU stages; process wall incl. startup excluded) ; host RSS HWM %.1f GiB ; cache stats %s\n", tot, rss_hwm(), join(["$k=$(round(v, digits=2))" for (k, v) in sort(collect(M.stats(store)))], " "))
