@@ -788,7 +788,9 @@ function make_mgs(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}, slev::Dic
     dummy() = Any[KernelAbstractions.zeros(backend, T, 1, 1, 1) for L in 0:lmax]
     # role :f64 = the Float64 iterate of the mixed-precision scheme (u, f, uprev only), :f32 = its Float32 correction hierarchy (u, f, usave, tLu), :full = a plain MG
     u = fields(); f = fields()
-    us = role == :f64 ? dummy() : fields(); tl = role == :f64 ? dummy() : fields(); up = role == :f32 ? dummy() : fields()
+    # tLu is only used by the dense twogrid path; the sparse path fuses it into k_fcfuse (no array)
+    tlf() = Any[(haskey(slev, L) && LISTS[]) ? KernelAbstractions.zeros(backend, T, 1, 1, 1) : mk(L) for L in 0:lmax]
+    us = role == :f64 ? dummy() : fields(); tl = role == :f64 ? dummy() : tlf(); up = role == :f32 ? dummy() : fields()
     mg = MG.MG{Vector{Any},typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, up, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
     return mg
 end
@@ -820,8 +822,83 @@ function gauss_seidel!(mg, L::Int)
     end
 end
 const CACHE_CUBIC = Ref(get(ENV, "M2G_CACHECUBIC", "1") == "1")
+
+# ------------------------------------------------------------------------------------------------------------------------------ defect-form smoothing (step 4c, precision)
+# The nu sweeps of one smoothing visit are GS on u + delta with the defect d = h2 f + apply(u0) frozen:  delta <- delta + c0 (apply(delta) + d).  In exact arithmetic this is
+# the same sweep as the plain GS on u (apply is linear; the ghost cells of delta = the flux-corrected face layers of delta with a zero parent, the cubic part is constant).
+# d is evaluated once per visit in Float64, the sweeps run in Float32 on delta (|delta| ~ the update size, so ulp(delta) is far below the update: the absolute-ulp floor of a
+# Float32 u / correction hierarchy, ulp(e) > c0 h2 f at fine levels, cannot occur); u += delta in Float64.
+function k_defect_smem!(dd, ufd, ffd, lst, nl, h2, nx, ny, nz)
+    wt = CUDA.blockIdx().x; tid = CUDA.threadIdx().x - 1
+    T = eltype(ufd)
+    sh = CUDA.CuDynamicSharedArray(T, (SM_LD, 22, 22))
+    tx = Int(lst[1, wt]); ty = Int(lst[2, wt]); tz = Int(lst[3, wt])
+    s = lst[4, wt]; nb = (lst[5, wt], lst[6, wt], lst[7, wt], lst[8, wt], lst[9, wt], lst[10, wt])
+    ru = SpR(ufd, s, nb); rff = SpR(ffd, s, nb); rs = ShR(sh); rd_ = SpR(dd, s, nb)
+    load_tile!(sh, ru, tid)
+    CUDA.sync_threads()
+    idx = tid
+    while idx < 4096
+        kl = idx & 15; jl = (idx >> 4) & 15; il = idx >> 8
+        i0 = tx * 16 + il; j0 = ty * 16 + jl; k = tz * 16 + kl
+        v = (i0 < nx && j0 < ny && k < nz) ? lap_t(T, rs, il, jl, kl) + h2 * rd(rff, il, jl, kl) : zero(T)
+        wr!(rd_, il, jl, kl, eltype(dd)(v))
+        idx += 256
+    end
+    return nothing
+end
+const DEFWS = Dict{Tuple{UInt,Int},Any}()
+const DEFECT = Ref(get(ENV, "M2G_DEFECT", "0") == "1")
+function def_ws!(mg, L)
+    key = (objectid(mg), L)
+    haskey(DEFWS, key) && return DEFWS[key]
+    u = mg.u[L+1]; uc = mg.u[L]
+    zp = uc isa TA ? similar_ta(uc, Float32) : KernelAbstractions.zeros(mg.backend, Float32, size(uc)...)
+    DEFWS[key] = (similar_ta(u, Float32), similar_ta(u, Float32), zp)
+    return DEFWS[key]
+end
+function flux_pass!(mg, L, uf, uc)
+    be = mg.backend; gf = mg.geo[L+1]; ox, oy, oz = gf.off
+    (ox == 0 && oy == 0 && oz == 0) && return
+    s = REG[objectid(uf.tab)]; fl = face_lists!(be, s)
+    for d in 1:3, side in (-1, +1)
+        A, Bq = d == 1 ? (2, 3) : (d == 2 ? (1, 3) : (1, 2))
+        lst, m = fl[(d, side)]
+        m > 0 && launch(k_flux_l!, be, m, uf, uc, lst, d, side, gf.off[d], gf.off[A], gf.off[Bq], mg.ffac)
+    end
+end
+function smooth_defect!(mg, L::Int, nsweep::Int)
+    be = mg.backend; u = mg.u[L+1]; f = mg.f[L+1]; g = mg.geo[L+1]
+    d, dl, zp = def_ws!(mg, L)
+    interp_cf!(mg, L)
+    s = REG[objectid(u.tab)]; a, ni = full_list!(be, s)
+    h2 = exp2(-2.0 * L); T32 = Float32
+    bytes = SM_LD * 22 * 22 * sizeof(Float64)
+    kk = CUDA.@cuda launch = false k_defect_smem!(d.d, u.d, f.d, a, ni, h2, Int(u.nx), Int(u.ny), Int(u.nz))
+    CUDA.attributes(kk.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = bytes
+    kk(d.d, u.d, f.d, a, ni, h2, Int(u.nx), Int(u.ny), Int(u.nz); threads=256, blocks=ni, shmem=bytes)
+    zer!(dl)
+    c0 = T32(180 / 1470)
+    for sw in 1:nsweep
+        sw > 1 && flux_pass!(mg, L, dl, zp)
+        gs_warp_args!(mg, dl, d, T32(1), c0)
+    end
+    il, nI = itl_of(be, u)
+    launch(k_addcorr_t!, be, nI * 4096, u, dl, il)
+    flux_pass!(mg, L, u, mg.u[L])        # ghosts consistent with the new u (the plain path leaves them one sweep stale)
+end
+function gs_warp_args!(mg, u::TA, f::TA, h2, c0)
+    s = REG[objectid(u.tab)]; wl = warp_lists!(mg.backend, s)
+    for tc in 1:2
+        a, nl = wl[tc]; nl == 0 && continue
+        launch_smem!(mg.backend, u.d, f.d, a, nl, h2, c0, Int(u.nx), Int(u.ny), Int(u.nz), Val(false))
+    end
+end
 function smooth!(mg, L::Int, nsweep::Int)
     g = mg.geo[L+1]
+    if DEFECT[] && L > mg.lmin && mg.u[L+1] isa TA && eltype(mg.u[L+1]) === Float64 && LISTS[] && mg.backend isa CUDA.CUDABackend
+        return smooth_defect!(mg, L, nsweep)
+    end
     for sw in 1:nsweep
         L > mg.lmin && interp_cf!(mg, L; cubic=(sw == 1 || !CACHE_CUBIC[]))
         gauss_seidel!(mg, L)

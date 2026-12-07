@@ -58,4 +58,41 @@ if M2GSP.LEVT[]
     end
     @printf("[levt] SPARSE levels: %.4f s/cycle over %.4e stored cells = %.3f ns/cell/cycle ; dense levels: %.4f s over %.4e = %.3f ns/cell\n", ts, cs, 1e9 * ts / cs, td, cd, 1e9 * td / cd)
 end
+if get(ENV, "M2G_DEFTEST", "0") == "1"
+    for (L, ns) in ((20, 1), (20, 2), (20, 3), (26, 1), (26, 3))
+        u = mg.u[L+1]; u0 = Array(M2GSP.dat(u))
+        M2GSP.DEFECT[] = true; M2GSP.smooth!(mg, L, ns); KernelAbstractions.synchronize(be); ud = Array(M2GSP.dat(u))
+        copyto!(M2GSP.dat(u), CuArray(u0))
+        M2GSP.DEFECT[] = false; M2GSP.smooth!(mg, L, ns); KernelAbstractions.synchronize(be); ur = Array(M2GSP.dat(u))
+        m = isfinite.(ur) .& isfinite.(ud) .& isfinite.(u0)
+        dd = maximum(abs.((ud .- ur)[m])); du = maximum(abs.((ur .- u0)[m])); mu = maximum(abs.(ur[m]))
+        @printf("[deftest] L%d ns%d max|defect-plain| %.3e   max|plain update| %.3e   max|u| %.3e   ratio to update %.3e\n", L, ns, dd, du, mu, dd / du)
+        copyto!(M2GSP.dat(u), CuArray(u0))
+        if ns == 2 && L == 20
+            s = slev[L]; D_ = Array(abs.(ud .- ur)); iset = Set(s.it); deep = 0.0; shallow = 0.0; nd = 0; nsh = 0
+            for (sl, t) in enumerate(s.it)
+                dm = maximum(filter(isfinite, vec(D_[:, :, :, sl])))
+                if all(((t[1] + dx, t[2] + dy, t[3] + dz) in iset) for dx in -1:1, dy in -1:1, dz in -1:1); deep = max(deep, dm); nd += 1; else shallow = max(shallow, dm); nsh += 1; end
+            end
+            @printf("[deftest] L20 ns2: deep tiles (%d) max diff %.3e ; boundary tiles (%d) max diff %.3e\n", nd, deep, nsh, shallow)
+        end
+    end
+end
+if get(ENV, "M2G_GHTEST", "0") == "1"
+    for L in (20, 26)
+        u = mg.u[L+1]; M2GSP.interp_cf!(mg, L); KernelAbstractions.synchronize(be); u0 = Array(M2GSP.dat(u))
+        M2GSP.DEFECT[] = false; M2GSP.smooth!(mg, L, 1); KernelAbstractions.synchronize(be)
+        u1 = Array(M2GSP.dat(u))
+        M2GSP.interp_cf!(mg, L; cubic=false); KernelAbstractions.synchronize(be); u1g = Array(M2GSP.dat(u))     # ghost of u1
+        # delta = interior(u1) - interior(u0); ghost of delta via flux pass with zero parent
+        d, dl, zp = M2GSP.def_ws!(mg, L)
+        M2GSP.zer!(dl); isn = M2GSP.dat(dl); copyto!(isn, CuArray(Float32.(u1 .- u0))); 
+        # zero the delta ghost cells: they equal u1_after_smooth_ghost - u0_ghost = (G(u0) - G(u0)) = 0 outside D; interior cells carry delta
+        M2GSP.flux_pass!(mg, L, dl, zp); KernelAbstractions.synchronize(be)
+        dg = Array(isn); gd = (u1g .- u0)    # plain: ghost(u1) - ghost(u0) (also interior delta)
+        m = isfinite.(gd) .& isfinite.(dg)
+        df = abs.(gd[m] .- dg[m]); println("[ghtest] L", L, " max|plain ghost delta - lin ghost delta| ", maximum(df), "  max|plain ghost delta| ", maximum(abs.(gd[m])), "  #cells diff>1e-3*max ", count(>(1e-3 * maximum(abs.(gd[m]))), df))
+        copyto!(M2GSP.dat(u), CuArray(u0))
+    end
+end
 println("===== DONE =====")
