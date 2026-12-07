@@ -19,6 +19,8 @@ B = parse(Int, get(ENV, "M2G_B", "16")); MIXED = get(ENV, "M2G_MIXED", "1") == "
 ICS = get(ENV, "M2G_ICYML", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/maskic/l27/ics.h5")
 xvdir = joinpath(outdir, "xv"); mkpath(xvdir); be = CUDABackend()
 rows = Any[]
+const PEAK = Ref(0); const PEAKON = Ref(true)
+Threads.@spawn (while PEAKON[]; PEAK[] = max(PEAK[], CUDA.used_memory()); sleep(0.05); end)
 spin() = (s = CUDA.stream(); while !CUDA.isdone(s); end)
 rss_hwm() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
 T00 = time(); TLAUNCH = parse(Float64, get(ENV, "M2G_T_LAUNCH", string(T00)))
@@ -45,7 +47,19 @@ tm("setup: panphasia engine") do; global pm = P.music_meta(noisedir); global pe 
 include(joinpath(@__DIR__, "sp_warm.jl"))
 WARM = get(ENV, "M2G_WARM", "1") == "1"
 tm("setup: spawn JIT warm-up"; sync=false) do; global WARMT = WARM ? Threads.@spawn((tw = time(); try; warm_conv(; be, pm, tabs=[TABS[s] for s in RUN]); catch e; @warn "warm_conv failed" exception = (e, catch_backtrace()); end; tc = time() - tw; try; warm_mg(; be); catch e; @warn "warm_mg failed" exception = (e, catch_backtrace()); end; (tc, time() - tw))) : nothing; end
-noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
+noise_raw = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
+# one-ahead noise pipeline: while the main task convolves level l, a helper task generates the noise of level l+1 (single producer: the PANPHASIA engine is never used concurrently);
+# dependency-free (noise of a level does not depend on the convolution of the coarser one).  M2G_NOISE_AHEAD=0 restores the sequential behaviour.
+const NQ = Dict{Int,Task}(); AHEAD = get(ENV, "M2G_NOISE_AHEAD", "1") == "1"
+function noise(l, np)
+    t = pop!(NQ, l, nothing)
+    r = t === nothing ? noise_raw(l, np) : fetch(t)
+    if AHEAD && (l + 1) <= (LB > 0 ? LB - 1 : lmax) && !haskey(NQ, l + 1)
+        np1 = meta0.lev[l+1].tf_n .+ 2 * meta0.margin
+        NQ[l+1] = Threads.@spawn (x = noise_raw(l + 1, Tuple(np1)); KernelAbstractions.synchronize(be); x)
+    end
+    return r
+end
 FH = Dict{Symbol,Any}(); FB = Dict{Symbol,Any}()
 tm("setup: noise meta + geometry tables"; sync=false) do
 global meta0 = DD.noise_meta(noisedir); global lmin = meta0.levelmin; global lmax = meta0.levelmax
@@ -139,19 +153,23 @@ global m32 = nothing
 end
 solver = ((m; syncf=nothing, tag="") -> M2GST.solve_st!(m, cache, stubs; hook=HOOK, syncf=be -> spin(), tag))
 function load_f!(A, s)
-  MS_.scoped(cache) do
+  begin
     for L in Ls
+      MS_.scoped(cache) do
         if CHUNK && L == lmax
             LB > 0 ? M2GST.tconv!(CHL.f, FB[s][L]) : M2GST.set_dense!(CHL.f, slev[L], A[L])
         elseif LB > 0 && L >= LB
             h = FB[s][L]; tmp = KernelAbstractions.allocate(be, Float32, size(h)...); copyto!(tmp, h); mg.f[L+1].d .= tmp; CUDA.unsafe_free!(tmp)
         elseif haskey(slev, L); M2GSP.set_ta!(mg.f[L+1], slev[L], Float64.(A[L]))
         else MG_.set_f!(mg, L, Float64.(A[L])); end
+      end
     end
     if LB > 0
-        CHUNK ? M2GST.restrict_f_chunk!(mg, CHL, lmax) : M2GSP.restrict!(mg, mg.f[lmax+1], mg.f[lmax], geo[lmax])         # coarsen_density: the finest level's 8-means replace the cells under it in lmax-1
+        CHUNK ? M2GST.restrict_f_chunk!(mg, CHL, lmax) : MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[lmax+1], mg.f[lmax], geo[lmax]); end         # coarsen_density: the finest level's 8-means replace the cells under it in lmax-1
         for L in LB:lmax
-            c = (CHUNK && L == lmax) ? M2GST.shift_chunk!(mg, CHL, mg.f[L], geo[L].off, geo[L].n) : M2GConv.level_shift!(be, mg.f[L+1], slev[L], mg.f[L], geo[L].off, geo[L].n)
+          c = MS_.scoped(cache) do
+            (CHUNK && L == lmax) ? M2GST.shift_chunk!(mg, CHL, mg.f[L], geo[L].off, geo[L].n) : M2GConv.level_shift!(be, mg.f[L+1], slev[L], mg.f[L], geo[L].off, geo[L].n)
+          end
             @printf("  [fshift] %s L%d mean-enforcement constant %.4e\n", s, L, c)
         end
         FB[s] = nothing
@@ -353,5 +371,6 @@ open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end
 println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\t(gap before %.2f)\n", r.name, r.t, r.gap); end
 @printf("sum of stages %.1f s, sum of inter-stage gaps %.1f s, tail after last stage %.1f s\n", sum(r.t for r in rows), GAPS[], time() - LASTEND[])
 println("SUBSTAGES (inside the out/hybrid stages)"); for (k, v) in sort(collect(SUB)); @printf("%-34s %8.2f s\n", k, v); end
-@printf("sp_ic total %.1f s; host RSS HWM %.1f GiB; GPU pool now %.2f GiB\n", time() - T00, rss_hwm(), (CUDA.total_memory() - CUDA.free_memory()) / 2^30)
+PEAKON[] = false
+@printf("sp_ic total %.1f s; host RSS HWM %.1f GiB; GPU pool now %.2f GiB; CUDA.jl pool peak (sampled 50 ms) %.2f GiB\n", time() - T00, rss_hwm(), (CUDA.total_memory() - CUDA.free_memory()) / 2^30, PEAK[] / 2^30)
 println("===== DONE =====")
