@@ -100,10 +100,11 @@ function do_dm()
         end
         if XDELTA
             # x from the density transfer: u1x = w_c u_dc + w_b u_db (box-unit displacement potentials, coefficient 1), v from u1 above; 2LPT source from u1x
+            wbx = lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc); wcx = 1 - wbx      # CLASS d_tot (MUSIC's delta_matter column) weights cdm + baryons only (no massive nu): Omega_c/(Omega_c+Omega_b); NOT the theta weights (Om-Ob)/Om
             u1x = M.LevelVec(store, :u1x, Float64, dvL); f1x = M.LevelVec(store, :f1x, Float64, dv1)
             tmrec("DM u1x = comb(dc,db)", be) do
-                for L in Ls; sc() do; a = M.ro(keepu[:dc][1], L); b = M.ro(keepu[:db][1], L); o = u1x[L]; @. o = wc * a + wb * b; end; end
-                sc() do; a = M.ro(keepu[:dc][2], 1); b = M.ro(keepu[:db][2], 1); o = f1x[1]; @. o = wc * a + wb * b; end
+                for L in Ls; sc() do; a = M.ro(keepu[:dc][1], L); b = M.ro(keepu[:db][1], L); o = u1x[L]; @. o = wcx * a + wbx * b; end; end
+                sc() do; a = M.ro(keepu[:dc][2], 1); b = M.ro(keepu[:db][2], 1); o = f1x[1]; @. o = wcx * a + wbx * b; end
             end
             ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1x, f1in=f1x, u1v=u1, f1v=f1, fine_to=FINE)
         else
