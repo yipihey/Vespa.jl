@@ -14,10 +14,31 @@ function read_m2g_meta(dumpdir)
 end
 "true-frame lattice start (mod 2^l) of the Poisson interior of level l (musicfields.jl music_true_start)"
 true_start(meta, l) = ntuple(a -> mod(meta.lev[l].poff_abs[a] - meta.shift[a] * 2^(l - meta.lmin), 2^l), 3)
+"deepzoom-ics/1 (Float64 qrel per particle, e.g. the block-local production L29): same result as the /2 reader; tt = Ic + nr with nr = round(qrel/dx - 1/2 + f), f = frac(q_ref/dx)"
+function dense_cells_v1(h, a)
+    lev = Int.(read(h["level"])); N = length(lev); levs = sort!(unique(lev))
+    ql = Int(read(a["q_ref_level"])); idx2 = parse.(Int128, split(read(a["q_ref_idx2"]), ',')); L = Float64(read(a["boxlength"]))
+    tt = Matrix{Int}(undef, 3, N); qd = h["qrel"]; CH = 1 << 24
+    for c0 in 1:CH:N
+        c1 = min(c0 + CH - 1, N); q = qd[:, c0:c1]
+        Threads.@threads for e in c0:c1
+            l = lev[e]; k = ql - l; nl = 2^l; dx = L / nl
+            for ax in 1:3
+                if k >= 0; Ic, r = fldmod(idx2[ax], Int128(2)^(k + 1)); f = Float64(r) / Float64(Int128(2)^(k + 1))
+                else Ic = idx2[ax] * Int128(2)^(-k - 1); f = 0.0; end
+                nr = round(Int, q[ax, e - c0 + 1] / dx - 0.5 + f)
+                tt[ax, e] = Int(mod(Ic + nr, nl))
+            end
+        end
+    end
+    return (; lev, tt, levs, L, ql, idx2, N)
+end
 "dense layout (deepzoom-ics/2): per particle level, absolute true-frame cell index tt (mod 2^level) per axis"
 function dense_cells(ip)
     h5open(ip, "r") do h
-        a = attributes(h); lev = read(h["level"]); qidx = Int.(read(h["qidx"])); fc = read(h["level_fc"]); levs = Int.(read(a["levels"]))
+        a = attributes(h)
+        haskey(h, "qidx") || return dense_cells_v1(h, a)
+        lev = read(h["level"]); qidx = Int.(read(h["qidx"])); fc = read(h["level_fc"]); levs = Int.(read(a["levels"]))
         ql = Int(read(a["q_ref_level"])); idx2 = parse.(Int128, split(read(a["q_ref_idx2"]), ',')); L = Float64(read(a["boxlength"]))
         N = length(lev); tt = Matrix{Int}(undef, 3, N)
         pos = Dict(l => i for (i, l) in enumerate(levs))

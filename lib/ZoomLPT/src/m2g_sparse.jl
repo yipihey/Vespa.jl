@@ -98,6 +98,7 @@ mutable struct SLev
     tabd::Any                          # device copy (set by alloc_ta)
     cl::Any                            # tile colour lists (device), built on demand
     ex::Dict{Symbol,Any}               # cached device lists (GS warp lists, ghost/face lists, ...)
+    pr::UnitRange{Int}                 # processed interior slots (chunk levels of m2g_chunk.jl: halo tiles are interior but not processed); default all
 end
 full_tiles(n, B) = [(x, y, z) for z in 0:cld(n[3], B)-1, y in 0:cld(n[2], B)-1, x in 0:cld(n[1], B)-1] |> vec
 function make_slev(n::NTuple{3,Int}, B::Int, tiles)
@@ -114,7 +115,7 @@ function make_slev(n::NTuple{3,Int}, B::Int, tiles)
     nt = ntuple(a -> hi[a] - lo[a] + 1, 3)
     tab = zeros(Int32, nt[3], nt[2], nt[1])
     for (s, t) in enumerate(all_); tab[t[3]-lo[3]+1, t[2]-lo[2]+1, t[1]-lo[1]+1] = s; end
-    return SLev(B, n, it, gt, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}())
+    return SLev(B, n, it, gt, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}(), 1:length(it))
 end
 ntiles(s::SLev) = length(s.it) + length(s.gt)
 const REG = Dict{UInt,SLev}(); const REGLOCK = ReentrantLock()      # (the JIT warm-up task and the pipeline register tile tables concurrently)
@@ -122,7 +123,7 @@ reg_get(x) = lock(() -> REG[objectid(x)], REGLOCK)
 const GSMODE = Ref(Symbol(get(ENV, "M2G_GS", "wave")))      # :wave = exact serial order restricted to D (bounding-box launches), :tile = in-tile serial order, tiles of one colour in parallel
 function tile_lists!(be, s::SLev)
     s.cl !== nothing && return s.cl
-    ls = ntuple(c -> [t for t in s.it if (t[1] + t[2] + t[3]) & 1 == c - 1], 2)
+    ls = ntuple(c -> [t for t in view(s.it, s.pr) if (t[1] + t[2] + t[3]) & 1 == c - 1], 2)
     mk(v) = (h = isempty(v) ? zeros(Int32, 3, 1) : Int32[t[q] for q in 1:3, t in v]; a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h); a)
     s.cl = (mk(ls[1]), mk(ls[2]), length(ls[1]), length(ls[2]))
     return s.cl
@@ -329,7 +330,7 @@ end
 function warp_lists!(be, s::SLev)
     haskey(s.ex, :wl) && return s.ex[:wl]
     out = ntuple(tc -> begin
-        v = [(sl, t) for (sl, t) in enumerate(s.it) if (t[1] + t[2] + t[3]) & 1 == tc - 1]
+        v = [(sl, s.it[sl]) for sl in s.pr if (s.it[sl][1] + s.it[sl][2] + s.it[sl][3]) & 1 == tc - 1]
         h = zeros(Int32, 10, max(length(v), 1))
         sl_of(q) = (x = q[1] - s.lo[1] + 1; y = q[2] - s.lo[2] + 1; z = q[3] - s.lo[3] + 1; (x < 1 || x > s.nt[1] || y < 1 || y > s.nt[2] || z < 1 || z > s.nt[3]) ? 0 : Int(s.tab[z, y, x]))
         for (e, (sl, t)) in enumerate(v)
@@ -461,10 +462,10 @@ end
 function itl!(be, s::SLev)
     haskey(s.ex, :itl) && return s.ex[:itl]
     s.B == 16 || error("tile-list kernels need B = 16")
-    h = zeros(Int32, 4, max(length(s.it), 1))
-    for (sl, t) in enumerate(s.it); h[:, sl] .= (t[1], t[2], t[3], sl); end
+    h = zeros(Int32, 4, max(length(s.pr), 1))
+    for (e, sl) in enumerate(s.pr); t = s.it[sl]; h[:, e] .= (t[1], t[2], t[3], sl); end
     a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h)
-    s.ex[:itl] = (a, length(s.it))
+    s.ex[:itl] = (a, length(s.pr))
     return s.ex[:itl]
 end
 itl_of(be, u::TA) = itl!(be, reg_get(u.tab))
@@ -740,8 +741,9 @@ end
     end
 end
 const LISTS = Ref(get(ENV, "M2G_LISTS", "1") == "1")
-function interp_cf_sp!(mg, L::Int; cubic::Bool=true)
-    uf = mg.u[L+1]; uc = mg.u[L]; gf = mg.geo[L+1]
+interp_cf_sp!(mg, L::Int; cubic::Bool=true) = interp_cf_ta!(mg, L, mg.u[L+1], mg.u[L]; cubic)
+function interp_cf_ta!(mg, L::Int, uf, uc; cubic::Bool=true)
+    gf = mg.geo[L+1]
     be = mg.backend; nx, ny, nz = gf.n; ox, oy, oz = gf.off
     if LISTS[] && uf.sh == 4
         s = reg_get(uf.tab)
@@ -1222,7 +1224,7 @@ function hybrid_blk!(hy, out, f, s::SLev, dir::Int; S::Int=96, Hh::Int=16)
     n = S + 2Hh; bnd = M2GIC.HYB_BOUNDARY; be = hy.backend
     @assert n + 2bnd == hy.N "hybrid cube: N = $(hy.N) != S + 2Hh + 64"
     kt = S ÷ s.B; cores = Set{NTuple{3,Int}}()
-    for t in s.it; push!(cores, (fld(t[1], kt), fld(t[2], kt), fld(t[3], kt))); end
+    for t in view(s.it, s.pr); push!(cores, (fld(t[1], kt), fld(t[2], kt), fld(t[3], kt))); end
     for c in sort!(collect(cores))
         c0 = (c[1] * S, c[2] * S, c[3] * S)
         fill!(hy.cube, 0)

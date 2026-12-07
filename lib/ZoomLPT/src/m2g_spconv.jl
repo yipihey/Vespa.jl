@@ -71,13 +71,13 @@ end
 `meta` = DD.noise_meta(dir) (Poisson boxes p_abs / p_off / p_n), `pm` = Panphasia.music_meta(dir), `tabs` = kernel tables, `slev[L]` = SLev of every block-wise level L in lb:lmax,
 `parent[t]` = device Float32 (z,y,x) array of table t's FINAL dense level lb-1 (Poisson box).  Returns out[t][L] = TA{Float32} (tile storage in slot order of slev[L]).
 """
-function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax::Int, S::Int, Hc::Int, parent, noise_T=Float64, verbose=true, geo)
+function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax::Int, S::Int, Hc::Int, parent, noise_T=Float64, verbose=true, geo, hostlev=Int[], hostalloc=nothing)
     nT = length(tabs); w = DD.KAWork(backend, Float32)
     dlt = [DD._dev(w, tb.lt) for tb in tabs]
     pe = P.Engine(backend); desc = P.Descriptor(pm.descriptor)
     (S % 16 == 0 && Hc % 2 == 0 && (S + 2Hc) % 4 == 0) || error("blk_conv: S multiple of 16, Hc even, S+2Hc multiple of 4")
     kt = S ÷ 16; n = S + 2Hc; jn = (n, n, n); nh = n ÷ 2 + 1
-    out = [Dict{Int,TA}() for _ in 1:nT]
+    out = [Dict{Int,Any}() for _ in 1:nT]
     stats = Dict{String,Float64}(); tad(k, t0) = (stats[k] = get(stats, k, 0.0) + time() - t0)
     L0 = meta.boxlength
     # plans / work arrays of one patch (reused over all patches of the run)
@@ -87,7 +87,8 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
     tot_patch = 0
     for L in lb:lmax
         s = slev[L]; lv = meta.lev[L]; nl = Int64(1) << L; go = geo[L].off
-        for t in 1:nT; out[t][L] = alloc_ta(backend, Float32, s); end
+        ishost = L in hostlev
+        for t in 1:nT; out[t][L] = ishost ? hostalloc(Float32, s.B, s.B, s.B, M2GSP.ntiles(s)) : alloc_ta(backend, Float32, s); end
         cores = Dict{NTuple{3,Int},Vector{Int}}()
         for (sl, tl) in enumerate(s.it); push!(get!(cores, (fld(tl[1], kt), fld(tl[2], kt), fld(tl[3], kt)), Int[]), sl); end
         lx = ntuple(d -> n / 2.0^L * L0, 3); kfac = 2π / lx[1]; Nf = Float64(n)^3
@@ -104,7 +105,7 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
             mul!(X, pf, x); KA.synchronize(backend); tn += time() - t0; t0 = time()
             # crop list of this patch (core tile slots)
             lst = zeros(Int32, 4, length(slots))
-            for (q, sl) in enumerate(slots); tl = s.it[sl]; lst[:, q] .= (sl, Hc + 16 * (tl[1] - cid[1] * kt), Hc + 16 * (tl[2] - cid[2] * kt), Hc + 16 * (tl[3] - cid[3] * kt)); end
+            for (q, sl) in enumerate(slots); tl = s.it[sl]; lst[:, q] .= (ishost ? q : sl, Hc + 16 * (tl[1] - cid[1] * kt), Hc + 16 * (tl[2] - cid[2] * kt), Hc + 16 * (tl[3] - cid[3] * kt)); end
             dl = KA.allocate(backend, Int32, size(lst)...); copyto!(dl, lst)
             for t in 1:nT
                 tb = tabs[t]
@@ -126,7 +127,14 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
                 DD._launch!(DD._splice_k!, backend, size(F), F, C, n, n, n, nc, nc, nc, DD._splice_cinf())
                 mul!(y, pb, F)
                 DD._launch!(DD._scale_k!, backend, length(y), y, 1.0 / Nf)
-                DD._launch!(k_crop!, backend, (16, 16, 16, length(slots)), out[t][L].d, y, dl)
+                if ishost
+                    stg = KA.zeros(backend, Float32, 16, 16, 16, length(slots))
+                    DD._launch!(k_crop!, backend, (16, 16, 16, length(slots)), stg, y, dl)
+                    H = Array(stg); KA.unsafe_free!(stg); ho = out[t][L]
+                    Threads.@threads for q in 1:length(slots); copyto!(view(ho, :, :, :, slots[q]), view(H, :, :, :, q)); end
+                else
+                    DD._launch!(k_crop!, backend, (16, 16, 16, length(slots)), out[t][L].d, y, dl)
+                end
             end
             KA.synchronize(backend); tc += time() - t0; tot_patch += 1
             DD._free!(dl)

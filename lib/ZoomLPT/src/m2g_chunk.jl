@@ -1,0 +1,398 @@
+# MUSIC2 GPU port, step 4e part 2: z-slab CHUNKING of the finest tile level (included into module M2GST).
+#
+# The finest level of an L29+ run does not fit the device alone (L29: 1.9e9 stored cells; u alone 15 GB).  Its arrays live on the host (pinned, tile storage
+# in the slot order of the full level: interior tiles sorted by (tz, ty, tx), then ghost tiles) and the V-cycle operations run chunk by chunk.
+# A chunk = the interior tiles of a slab of z-layers (PROCESSED tiles, SLev.pr) + 2 tile layers of halo on each side (interior tiles of the level that are only read)
+# + the ghost tiles with tz in [z0-1, z1+1].  This is exactly the set of tiles whose data enters the processed tiles' stencils AND the ghost-fill / flux-correction of the
+# ghost tiles adjacent to them (a ghost tile sees D tiles within one tile of itself), so every operation on the processed tiles is the same arithmetic on the same
+# values as on the whole level.  Slots of a chunk keep the full-level order (halo-lo, proc, halo-hi, ghost), so uploads/downloads are contiguous copies.
+# Gauss-Seidel in tile mode is red-black over tiles: each colour pass over all chunks reads only tiles of the other colour (face neighbours), so the chunked pass is
+# bit-identical to the whole-level pass.  Smoothing visit (defect form), per chunk and phase: (1) ghost fill + defect d, (2) sweeps (flux pass of dl, two colour passes),
+# (3) u += dl on processed tiles, (4) flux pass on the final u (ghosts consistent).  Equivalent to M2GSP.smooth_defect!.
+
+struct Chunk
+    s::SLev
+    ia::UnitRange{Int}     # full interior slots held (halo + proc)
+    ga::UnitRange{Int}     # indices into the full ghost list held
+    pr::UnitRange{Int}     # processed slots in chunk numbering
+    pg::UnitRange{Int}     # processed slots in full numbering
+    nit::Int; ng::Int
+end
+ntile(ch::Chunk) = ch.nit + ch.ng
+
+mutable struct ChunkLevel
+    be::Any
+    L::Int
+    s::SLev                 # full finest level
+    chunks::Vector{Chunk}
+    nit::Int; ntot::Int
+    nmax::Int               # max tiles of a chunk
+    u::Array{Float64,4}; uprev::Array{Float64,4}
+    f::Array{Float64,4}; d::Array{Float32,4}; dl::Array{Float32,4}
+    ub::Any; fb::Any; wb::Any          # device chunk buffers (F64, F64, F32 x 2 nmax*4096)
+    t_up::Float64; t_down::Float64; bytes_up::Int; bytes_down::Int
+end
+
+"slab plan: z-cores of kt layers (hybrid cores) grouped until `target` tiles"
+function make_chunks(be, s::SLev, target::Int; kt::Int=6, halo::Int=2)
+    itz = Int[t[3] for t in s.it]; gtz = Int[t[3] for t in s.gt]
+    zmin = minimum(itz); zmax = maximum(itz)
+    zc0 = fld(zmin, kt); zc1 = fld(zmax, kt)
+    cnt = zeros(Int, zc1 - zc0 + 1); for z in itz; cnt[fld(z, kt)-zc0+1] += 1; end
+    chunks = Chunk[]; a = zc0; acc = 0
+    function emit(zlo, zhi)
+        pz0 = zlo * kt; pz1 = zhi * kt + kt - 1
+        p1 = searchsortedfirst(itz, pz0); p2 = searchsortedlast(itz, pz1)
+        p1 > p2 && return
+        i1 = searchsortedfirst(itz, pz0 - halo); i2 = searchsortedlast(itz, pz1 + halo)
+        g1 = searchsortedfirst(gtz, pz0 - 1); g2 = searchsortedlast(gtz, pz1 + 1)
+        ia = i1:i2; ga = g1:g2
+        it_c = s.it[ia]; gt_c = s.gt[ga]; all_ = vcat(it_c, gt_c)
+        lo = ntuple(q -> minimum(t[q] for t in all_), 3); hi = ntuple(q -> maximum(t[q] for t in all_), 3)
+        nt = ntuple(q -> hi[q] - lo[q] + 1, 3)
+        tab = zeros(Int32, nt[3], nt[2], nt[1])
+        for (sl, t) in enumerate(all_); tab[t[3]-lo[3]+1, t[2]-lo[2]+1, t[1]-lo[1]+1] = sl; end
+        pr = (p1-i1+1):(p2-i1+1)
+        sc_ = SLev(s.B, s.n, it_c, gt_c, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}(), pr)
+        push!(chunks, Chunk(sc_, ia, ga, pr, p1:p2, length(it_c), length(gt_c)))
+    end
+    for zc in zc0:zc1
+        acc += cnt[zc-zc0+1]
+        if acc >= target
+            emit(a, zc); a = zc + 1; acc = 0
+        end
+    end
+    a <= zc1 && emit(a, zc1)
+    return chunks
+end
+
+function tfill!(A, v)
+    n = length(A); nt = Threads.nthreads(); B = cld(n, 64 * nt)
+    Threads.@threads for b in 1:cld(n, B)
+        lo = (b - 1) * B + 1; hi = min(n, b * B); fill!(view(vec(A), lo:hi), v)
+    end
+end
+function tcopy!(D, S)
+    n = length(S); nt = Threads.nthreads(); B = cld(n, 64 * nt)
+    Threads.@threads for b in 1:cld(n, B)
+        lo = (b - 1) * B + 1; hi = min(n, b * B); copyto!(view(vec(D), lo:hi), view(vec(S), lo:hi))
+    end
+end
+function pinned(::Type{T}, dims...) where {T}
+    A = Array{T}(undef, dims...); CUDA.pin(A); A
+end
+
+function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6)
+    chunks = make_chunks(be, s, target; kt)
+    nit = length(s.it); ntot = nit + length(s.gt); B = s.B
+    nmax = maximum(ntile(c) for c in chunks)
+    A(T) = pinned(T, B, B, B, ntot)
+    ub = KernelAbstractions.zeros(be, Float64, B^3 * nmax); fb = KernelAbstractions.zeros(be, Float64, B^3 * nmax); wb = KernelAbstractions.zeros(be, Float32, 2 * B^3 * nmax)
+    return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), A(Float32), A(Float32), ub, fb, wb, 0.0, 0.0, 0, 0)
+end
+chunk_bytes(h::ChunkLevel) = 8 * 4096 * h.nmax * 2 + 4 * 2 * 4096 * h.nmax
+
+# --- device views of a chunk
+const B3 = 4096
+function cta(h::ChunkLevel, ch::Chunk, buf, off::Int=0)
+    n = ntile(ch) * B3
+    return ta_of(h.be, ch.s, reshape(view(buf, off+1:off+n), 16, 16, 16, ntile(ch)))
+end
+ub_ta(h, ch) = cta(h, ch, h.ub)
+fb_ta(h, ch) = cta(h, ch, h.fb)
+d_ta(h, ch) = cta(h, ch, h.wb, 0)
+dl_ta(h, ch) = cta(h, ch, h.wb, h.nmax * B3)
+uprev_ta(h, ch) = (n = ntile(ch) * B3; ta_of(h.be, ch.s, reshape(view(reinterpret(Float64, view(h.wb, 1:2*h.nmax*B3)), 1:n), 16, 16, 16, ntile(ch))))
+
+# --- transfers (contiguous slot ranges).  `buf` is the flat device buffer of the chunk's numbering.
+function up!(h, buf, A, ch::Chunk; interior=true, ghost=true, off::Int=0)
+    t0 = time()
+    if interior
+        n = length(ch.ia) * B3; copyto!(buf, off + 1, A, (first(ch.ia) - 1) * B3 + 1, n); h.bytes_up += n * sizeof(eltype(A))
+    end
+    if ghost && ch.ng > 0
+        n = ch.ng * B3; copyto!(buf, off + ch.nit * B3 + 1, A, (h.nit + first(ch.ga) - 1) * B3 + 1, n); h.bytes_up += n * sizeof(eltype(A))
+    end
+    h.t_up += time() - t0
+end
+function up_proc!(h, buf, A, ch::Chunk; off::Int=0)
+    t0 = time(); n = length(ch.pr) * B3
+    copyto!(buf, off + (first(ch.pr) - 1) * B3 + 1, A, (first(ch.pg) - 1) * B3 + 1, n); h.bytes_up += n * sizeof(eltype(A)); h.t_up += time() - t0
+end
+function down_proc!(h, A, buf, ch::Chunk; off::Int=0)
+    t0 = time(); n = length(ch.pr) * B3
+    copyto!(A, (first(ch.pg) - 1) * B3 + 1, buf, off + (first(ch.pr) - 1) * B3 + 1, n); h.bytes_down += n * sizeof(eltype(A)); h.t_down += time() - t0
+end
+function down_ghost!(h, A, buf, ch::Chunk; off::Int=0)
+    ch.ng == 0 && return
+    t0 = time(); n = ch.ng * B3
+    copyto!(A, (h.nit + first(ch.ga) - 1) * B3 + 1, buf, off + ch.nit * B3 + 1, n); h.bytes_down += n * sizeof(eltype(A)); h.t_down += time() - t0
+end
+"f of the processed tiles -> Float64 chunk buffer (the finest f is Float64 on the host: the 2LPT source and the level shift are not Float32-rounded in the resident run either)"
+up_f!(h, ch::Chunk) = up_proc!(h, h.fb, h.f, ch)
+zero_range!(buf, n::Int; off::Int=0) = fill!(view(buf, off+1:off+n), 0)
+
+# ------------------------------------------------------------------------------------------------------------------------------ smoothing visit (defect form)
+function smooth_chunk!(mg, h::ChunkLevel, L::Int, nsweep::Int)
+    be = h.be; gf = mg.geo[L+1]; h2 = exp2(-2.0 * L)
+    c0 = Float32(180 / 1470); T32 = Float32
+    sc() do
+        uc = MS.ro(mg.u, L)
+        zp = uc isa TA ? M2GSP.ta_shared(uc, M2GSP.DEFSH[(objectid(mg), :zp)]) : reshape(view(M2GSP.DEFSH[(objectid(mg), :zpd)], 1:length(uc)), size(uc))
+        # (1) ghost fill + defect
+        for ch in h.chunks
+            n = ntile(ch) * B3
+            zero_range!(h.ub, n); uf = ub_ta(h, ch)
+            up!(h, h.ub, h.u, ch; ghost=false)
+            M2GSP.interp_cf_ta!(mg, L, uf, uc)
+            up_f!(h, ch); ff = fb_ta(h, ch)
+            d = d_ta(h, ch); zero_range!(h.wb, n)
+            s = ch.s; a, ni = M2GSP.full_list!(be, s)
+            bytes = M2GSP.SM_LD * 22 * 22 * sizeof(Float64)
+            kk = CUDA.@cuda launch = false M2GSP.k_defect_smem!(d.d, uf.d, ff.d, a, ni, h2, Int(uf.nx), Int(uf.ny), Int(uf.nz))
+            CUDA.attributes(kk.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = bytes
+            kk(d.d, uf.d, ff.d, a, ni, h2, Int(uf.nx), Int(uf.ny), Int(uf.nz); threads=256, blocks=ni, shmem=bytes)
+            down_proc!(h, h.d, h.wb, ch)
+            down_ghost!(h, h.u, h.ub, ch)
+        end
+        # (2) sweeps on dl
+        for sw in 1:nsweep
+            if sw > 1
+                for ch in h.chunks
+                    n = ntile(ch) * B3
+                    zero_range!(h.wb, n; off=h.nmax * B3); dl = dl_ta(h, ch)
+                    up!(h, h.wb, h.dl, ch; ghost=false, off=h.nmax * B3)
+                    M2GSP.flux_pass!(mg, L, dl, zp)
+                    down_ghost!(h, h.dl, h.wb, ch; off=h.nmax * B3)
+                end
+            end
+            for tc in 1:2
+                for ch in h.chunks
+                    n = ntile(ch) * B3; dl = dl_ta(h, ch); d = d_ta(h, ch)
+                    first_ = sw == 1 && tc == 1
+                    if first_; zero_range!(h.wb, n; off=h.nmax * B3)
+                    else up!(h, h.wb, h.dl, ch; off=h.nmax * B3); end
+                    up_proc!(h, h.wb, h.d, ch)
+                    wl = M2GSP.warp_lists!(be, ch.s); a, nl = wl[tc]
+                    nl > 0 && M2GSP.launch_smem!(be, dl.d, d.d, a, nl, T32(1), c0, Int(dl.nx), Int(dl.ny), Int(dl.nz), Val(false))
+                    down_proc!(h, h.dl, h.wb, ch; off=h.nmax * B3)
+                    first_ && down_ghost!(h, h.dl, h.wb, ch; off=h.nmax * B3)
+                end
+            end
+        end
+        # (3) u += dl on processed tiles
+        for ch in h.chunks
+            uf = ub_ta(h, ch); dl = dl_ta(h, ch)
+            up_proc!(h, h.ub, h.u, ch); up_proc!(h, h.wb, h.dl, ch; off=h.nmax * B3)
+            il, ni = M2GSP.itl_of(be, uf)
+            M2GSP.launch(M2GSP.k_addcorr_t!, be, ni * 4096, uf, dl, il)
+            down_proc!(h, h.u, h.ub, ch)
+        end
+        # (4) ghosts consistent with the new u
+        for ch in h.chunks
+            n = ntile(ch) * B3; zero_range!(h.ub, n); uf = ub_ta(h, ch)
+            up!(h, h.ub, h.u, ch)
+            M2GSP.flux_pass!(mg, L, uf, uc)
+            down_ghost!(h, h.u, h.ub, ch)
+        end
+    end
+end
+
+function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
+    be = h.be; gf = mg.geo[L+1]; h2 = exp2(-2.0 * L); ox, oy, oz = gf.off; nx, ny, nz = gf.n
+    smooth_chunk!(mg, h, L, mg.npre)
+    sc() do
+        uc = mg.u[L]; fc = mg.f[L]; usave = mg.usave[L]
+        for ch in h.chunks          # restrict u (+ usave)
+            uf = ub_ta(h, ch); up_proc!(h, h.ub, h.u, ch)
+            il, ni = M2GSP.itl_of(be, uf)
+            M2GSP.launch(M2GSP.k_restrict_t!, be, ni * 512, uc, usave, uf, il, ox, oy, oz)
+        end
+        for ch in h.chunks          # ghost fill from the restricted parent, f_c
+            n = ntile(ch) * B3; zero_range!(h.ub, n); uf = ub_ta(h, ch)
+            up!(h, h.ub, h.u, ch; ghost=false)
+            M2GSP.interp_cf_ta!(mg, L, uf, uc)
+            up_f!(h, ch); ff = fb_ta(h, ch)
+            M2GSP.launch_fcfuse_smem!(be, fc, ff, uf, uc, ox, oy, oz, h2)
+        end
+    end
+    M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
+    sc() do
+        uc = mg.u[L]; usave = mg.usave[L]
+        for ch in h.chunks
+            uf = ub_ta(h, ch); up_proc!(h, h.ub, h.u, ch)
+            il, ni = M2GSP.itl_of(be, uf)
+            M2GSP.launch(M2GSP.k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+            down_proc!(h, h.u, h.ub, ch)
+        end
+    end
+    smooth_chunk!(mg, h, L, mg.npost)
+end
+
+function psi_chunk(mg, h::ChunkLevel, L::Int)
+    be = h.be; g = mg.geo[L+1]; h2 = exp2(-2.0 * L)
+    Sd = 0.0; Su = 0.0; Sr = 0.0; Sf = 0.0
+    for ch in h.chunks
+        n = ntile(ch) * B3; zero_range!(h.ub, n)
+        uf = ub_ta(h, ch); upv = uprev_ta(h, ch)
+        up!(h, h.ub, h.u, ch)
+        up_f!(h, ch); ff = fb_ta(h, ch); zero_range!(h.wb, 2 * n)
+        t0 = time(); copyto!(reinterpret(Float64, view(h.wb, 1:2*h.nmax*B3)), 1, h.uprev, (first(ch.ia) - 1) * B3 + 1, length(ch.ia) * B3)
+        ch.ng > 0 && copyto!(reinterpret(Float64, view(h.wb, 1:2*h.nmax*B3)), ch.nit * B3 + 1, h.uprev, (h.nit + first(ch.ga) - 1) * B3 + 1, ch.ng * B3)
+        h.t_up += time() - t0; h.bytes_up += (length(ch.ia) + ch.ng) * B3 * 8
+        il, ni = M2GSP.itl_of(be, uf)
+        sd = KernelAbstractions.zeros(be, Float64, ni * 256); su = similar(sd); sr = similar(sd); sf = similar(sd)
+        M2GSP.launch(M2GSP.k_psi_t!, be, ni * 256, sd, su, sr, sf, uf, upv, ff, uf, il, h2, g.off[1], g.off[2], g.off[3], g.n[1], g.n[2], g.n[3], false)
+        Sd += Float64(sum(sd)); Su += Float64(sum(su)); Sr += Float64(sum(sr)); Sf += Float64(sum(sf))
+        CUDA.unsafe_free!(sd); CUDA.unsafe_free!(su); CUDA.unsafe_free!(sr); CUDA.unsafe_free!(sf)
+    end
+    return (Su > 0 ? sqrt(Sd / Su) : 0.0, Sr, Sf)
+end
+
+"restrict the finest f onto level L-1 (end of a solve)"
+function restrict_f_chunk!(mg, h::ChunkLevel, L::Int)
+    be = h.be; gf = mg.geo[L+1]; ox, oy, oz = gf.off
+    sc() do
+        V = mg.f[L]
+        for ch in h.chunks
+            up_f!(h, ch); ff = fb_ta(h, ch)
+            il, ni = M2GSP.itl_of(be, ff)
+            M2GSP.launch(k_restrict_tl!, be, ni * 512, V, ff, il, ox, oy, oz)
+        end
+    end
+end
+@kernel function k_restrict_tl!(V, v, il, ox, oy, oz)
+    g = @index(Global)
+    i0, j0, k0 = M2GSP.ccell(g, il)
+    i2 = 2 * i0; j2 = 2 * j0; k2 = 2 * k0
+    if M2GSP.isdom(v, i2, j2, k2)
+        T = eltype(V)
+        M2GSP.st!(V, i0 + ox, j0 + oy, k0 + oz, T(0.125) * (M2GSP.ld(v, i2 + 1, j2, k2) + M2GSP.ld(v, i2, j2 + 1, k2) + M2GSP.ld(v, i2, j2, k2 + 1) + M2GSP.ld(v, i2 + 1, j2 + 1, k2) +
+                                                              M2GSP.ld(v, i2 + 1, j2, k2 + 1) + M2GSP.ld(v, i2 + 1, j2 + 1, k2 + 1) + M2GSP.ld(v, i2, j2 + 1, k2 + 1) + M2GSP.ld(v, i2, j2, k2)))
+    end
+end
+
+const CHHOOK = Ref{Any}(nothing)
+"the hook object consumed by solve_st! / twogrid_st! / psi_level"
+function chunk_hook(h::ChunkLevel)
+    hk = (active=(L -> L == h.L), twogrid!=((mg, L) -> twogrid_chunk!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
+          zero!=(() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev!=(L -> tcopy!(h.uprev, h.u)), restrict_f!=((mg, L) -> restrict_f_chunk!(mg, h, L)))
+    CHHOOK[] = hk
+    return hk
+end
+
+# ------------------------------------------------------------------------------------------------------------------------------ list-based kernels of the chunked finest level
+const a8 = M2GIC.a8
+@kernel function k_src2_t!(f, @Const(u), il, h2_144)
+    g = @index(Global)
+    ix, iy, iz = M2GSP.fcell(g, il)
+    if M2GSP.isdom(f, ix, iy, iz)
+        c = a8(u, ix, iy, iz)
+        D00 = ((a8(u, ix - 4, iy, iz) + a8(u, ix + 4, iy, iz)) - 16.0 * (a8(u, ix - 3, iy, iz) + a8(u, ix + 3, iy, iz)) + 64.0 * (a8(u, ix - 2, iy, iz) + a8(u, ix + 2, iy, iz)) + 16.0 * (a8(u, ix - 1, iy, iz) + a8(u, ix + 1, iy, iz)) - 130.0 * c) * h2_144
+        D11 = ((a8(u, ix, iy - 4, iz) + a8(u, ix, iy + 4, iz)) - 16.0 * (a8(u, ix, iy - 3, iz) + a8(u, ix, iy + 3, iz)) + 64.0 * (a8(u, ix, iy - 2, iz) + a8(u, ix, iy + 2, iz)) + 16.0 * (a8(u, ix, iy - 1, iz) + a8(u, ix, iy + 1, iz)) - 130.0 * c) * h2_144
+        D22 = ((a8(u, ix, iy, iz - 4) + a8(u, ix, iy, iz + 4)) - 16.0 * (a8(u, ix, iy, iz - 3) + a8(u, ix, iy, iz + 3)) + 64.0 * (a8(u, ix, iy, iz - 2) + a8(u, ix, iy, iz + 2)) + 16.0 * (a8(u, ix, iy, iz - 1) + a8(u, ix, iy, iz + 1)) - 130.0 * c) * h2_144
+        D01 = (64.0 * (a8(u, ix - 1, iy - 1, iz) - a8(u, ix - 1, iy + 1, iz) - a8(u, ix + 1, iy - 1, iz) + a8(u, ix + 1, iy + 1, iz)) -
+               8.0 * (a8(u, ix - 2, iy - 1, iz) - a8(u, ix + 2, iy - 1, iz) - a8(u, ix - 2, iy + 1, iz) + a8(u, ix + 2, iy + 1, iz) + a8(u, ix - 1, iy - 2, iz) - a8(u, ix - 1, iy + 2, iz) - a8(u, ix + 1, iy - 2, iz) + a8(u, ix + 1, iy + 2, iz)) +
+               1.0 * (a8(u, ix - 2, iy - 2, iz) - a8(u, ix - 2, iy + 2, iz) - a8(u, ix + 2, iy - 2, iz) + a8(u, ix + 2, iy + 2, iz))) * h2_144
+        D02 = (64.0 * (a8(u, ix - 1, iy, iz - 1) - a8(u, ix - 1, iy, iz + 1) - a8(u, ix + 1, iy, iz - 1) + a8(u, ix + 1, iy, iz + 1)) -
+               8.0 * (a8(u, ix - 2, iy, iz - 1) - a8(u, ix + 2, iy, iz - 1) - a8(u, ix - 2, iy, iz + 1) + a8(u, ix + 2, iy, iz + 1) + a8(u, ix - 1, iy, iz - 2) - a8(u, ix - 1, iy, iz + 2) - a8(u, ix + 1, iy, iz - 2) + a8(u, ix + 1, iy, iz + 2)) +
+               1.0 * (a8(u, ix - 2, iy, iz - 2) - a8(u, ix - 2, iy, iz + 2) - a8(u, ix + 2, iy, iz - 2) + a8(u, ix + 2, iy, iz + 2))) * h2_144
+        D12 = (64.0 * (a8(u, ix, iy - 1, iz - 1) - a8(u, ix, iy - 1, iz + 1) - a8(u, ix, iy + 1, iz - 1) + a8(u, ix, iy + 1, iz + 1)) -
+               8.0 * (a8(u, ix, iy - 2, iz - 1) - a8(u, ix, iy + 2, iz - 1) - a8(u, ix, iy - 2, iz + 1) + a8(u, ix, iy + 2, iz + 1) + a8(u, ix, iy - 1, iz - 2) - a8(u, ix, iy - 1, iz + 2) - a8(u, ix, iy + 1, iz - 2) + a8(u, ix, iy + 1, iz + 2)) +
+               1.0 * (a8(u, ix, iy - 2, iz - 2) - a8(u, ix, iy - 2, iz + 2) - a8(u, ix, iy + 2, iz - 2) + a8(u, ix, iy + 2, iz + 2))) * h2_144
+        st!(f, ix, iy, iz, eltype(f)(D00 * D11 - D01 * D01 + D00 * D22 - D02 * D02 + D11 * D22 - D12 * D12))
+    end
+end
+@kernel function k_subc_t!(f, il, c)
+    g = @index(Global)
+    i0, j0, k0 = M2GSP.fcell(g, il)
+    if M2GSP.isdom(f, i0, j0, k0)
+        M2GSP.st!(f, i0, j0, k0, M2GSP.ld(f, i0, j0, k0) - eltype(f)(c))
+    end
+end
+@kernel function k_fd6_t!(out, u, il, dir, hh, scale)
+    g = @index(Global)
+    i0, j0, k0 = M2GSP.fcell(g, il)
+    if M2GSP.isdom(u, i0, j0, k0)
+        di = dir == 0 ? 1 : 0; dj = dir == 1 ? 1 : 0; dk = dir == 2 ? 1 : 0
+        s = (-M2GIC.g6(u, i0, j0, k0, di, dj, dk, -3) + 9.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, -2) - 45.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, -1) +
+             45.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, 1) - 9.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, 2) + M2GIC.g6(u, i0, j0, k0, di, dj, dk, 3)) * hh
+        M2GSP.st!(out, i0, j0, k0, eltype(out)((Float64(M2GSP.ld(out, i0, j0, k0)) + s) * scale))
+    end
+end
+
+# ------------------------------------------------------------------------------------------------------------------------------ pipeline helpers of the chunked finest level
+function tconv!(D, S)       # D .= S (threaded, element-type conversion)
+    n = length(S); B = cld(n, 64 * Threads.nthreads())
+    Threads.@threads for b in 1:cld(n, B)
+        lo = (b - 1) * B + 1; hi = min(n, b * B); @inbounds for i in lo:hi; D[i] = eltype(D)(S[i]); end
+    end
+    return D
+end
+tf32(S) = tconv!(pinned(Float32, size(S)...), S)
+
+"MUSIC cut_patch mean enforcement of the finest level: f += c, c = mean over the D cells of (parent value - f); returns c"
+function shift_chunk!(mg, h::ChunkLevel, par, goff, n)
+    be = h.be; sd_ = 0.0; sn_ = 0
+    sc() do
+        for ch in h.chunks
+            up_f!(h, ch); ff = fb_ta(h, ch); il, ni = M2GSP.itl_of(be, ff)
+            sd = KernelAbstractions.zeros(be, Float64, ni); sn = KernelAbstractions.zeros(be, Int, ni)
+            Main_.M2GConv.DD._launch!(Main_.M2GConv.k_shift_sums!, be, ni, sd, sn, ff.d, par, il, n[1], n[2], n[3], goff[1], goff[2], goff[3])
+            KernelAbstractions.synchronize(be)
+            a = Array(sd); b = Array(sn); for q in eachindex(a); sd_ += a[q]; sn_ += b[q]; end
+        end
+    end
+    c = sd_ / sn_
+    n_ = length(h.f); B = cld(n_, 64 * Threads.nthreads())
+    Threads.@threads for b in 1:cld(n_, B)
+        lo = (b - 1) * B + 1; hi = min(n_, b * B); @inbounds for i in lo:hi; h.f[i] += c; end
+    end
+    return c
+end
+
+"2LPT source of the first-order potential u1 (host F64 tile storage of the full level) -> h.f on D (zero elsewhere)"
+function src2_chunk!(h::ChunkLevel, u1h, L::Int)
+    be = h.be; tfill!(h.f, 0.0)
+    for ch in h.chunks
+        n = ntile(ch) * B3; zero_range!(h.ub, n); zero_range!(h.fb, n)
+        uf = ub_ta(h, ch); ff = fb_ta(h, ch)
+        up!(h, h.ub, u1h, ch)
+        il, ni = M2GSP.itl_of(be, uf)
+        M2GSP.launch(k_src2_t!, be, ni * 4096, ff, uf, il, (2.0^L)^2 / 144.0)
+        down_proc!(h, h.f, h.fb, ch)
+    end
+end
+function subc_chunk!(h::ChunkLevel, c::Float64)
+    be = h.be
+    for ch in h.chunks
+        n = ntile(ch) * B3; zero_range!(h.fb, n); ff = fb_ta(h, ch); up_f!(h, ch)
+        il, ni = M2GSP.itl_of(be, ff)
+        M2GSP.launch(k_subc_t!, be, ni * 4096, ff, il, c)
+        down_proc!(h, h.f, h.fb, ch)
+    end
+end
+
+"""
+    out_finest!(h, hy, c, u1h, ffin_h, outcoarse, L, off, scale, S, Hh, io)
+
+Finest-level output of component c: hybrid FFT (blocks of the processed cores) -> x 2^-L -> + fd6 of u1 -> restrict onto the covered cells of `outcoarse` (device TA, level L-1) and
+the tile data of the processed tiles written to `io` (in slot order).  The device buffers of the MG (u / d / dl halves of wb) are reused: the MG state is gone by then.
+"""
+function out_finest!(h::ChunkLevel, hy, c::Int, u1h, ffin_h, outcoarse, L::Int, off, scale::Float64, S::Int, Hh::Int, io)
+    be = h.be; ox, oy, oz = off
+    for ch in h.chunks
+        n = ntile(ch) * B3
+        zero_range!(h.ub, n); zero_range!(h.wb, 2 * h.nmax * B3)
+        uf = ub_ta(h, ch); o = d_ta(h, ch); ffin = dl_ta(h, ch)
+        up!(h, h.ub, u1h, ch)
+        up!(h, h.wb, ffin_h, ch; ghost=false, off=h.nmax * B3)
+        M2GSP.hybrid_blk!(hy, o, ffin, ch.s, c; S=S, Hh=Hh)
+        M2GSP.scale_all!(be, o, 1.0 / 2.0^L)
+        il, ni = M2GSP.itl_of(be, o)
+        M2GSP.launch(k_fd6_t!, be, ni * 4096, o, uf, il, c, 2.0^L / 60.0, scale)
+        M2GSP.launch(k_restrict_tl!, be, ni * 512, outcoarse, o, il, ox, oy, oz)
+        KernelAbstractions.synchronize(be)
+        write(io, Array(view(o.d, :, :, :, ch.pr)))
+    end
+end
