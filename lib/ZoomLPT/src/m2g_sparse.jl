@@ -325,6 +325,222 @@ end
     t == 1 && st!(u, 0, 0, 0, zero(eltype(u)))
 end
 
+# ------------------------------------------------------------------------------------------------------------------------------ tile-list launches (step 4c): no work on empty tiles
+# Interior-tile list (rows tx,ty,tz,slot) of a level; all list kernels assume B = 16.
+function itl!(be, s::SLev)
+    haskey(s.ex, :itl) && return s.ex[:itl]
+    s.B == 16 || error("tile-list kernels need B = 16")
+    h = zeros(Int32, 4, max(length(s.it), 1))
+    for (sl, t) in enumerate(s.it); h[:, sl] .= (t[1], t[2], t[3], sl); end
+    a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h)
+    s.ex[:itl] = (a, length(s.it))
+    return s.ex[:itl]
+end
+itl_of(be, u::TA) = itl!(be, REG[objectid(u.tab)])
+# thread -> fine cell (global i0,j0,k0) of interior tile list `il` (4096 cells per tile), and -> coarse cell (512 per tile)
+@inline function fcell(g, il)
+    t = ((g - 1) >> 12) + 1; r = (g - 1) & 4095
+    return Int(il[1, t]) * 16 + (r >> 8), Int(il[2, t]) * 16 + ((r >> 4) & 15), Int(il[3, t]) * 16 + (r & 15)
+end
+@inline function ccell(g, il)
+    t = ((g - 1) >> 9) + 1; r = (g - 1) & 511
+    return Int(il[1, t]) * 8 + (r >> 6), Int(il[2, t]) * 8 + ((r >> 3) & 7), Int(il[3, t]) * 8 + (r & 7)
+end
+nth(n, k) = n * k
+@kernel function k_restrict_t!(V, us, v, il, ox, oy, oz)
+    g = @index(Global)
+    i0, j0, k0 = ccell(g, il)
+    i2 = 2 * i0; j2 = 2 * j0; k2 = 2 * k0
+    if isdom(v, i2, j2, k2)
+        T = eltype(V)
+        x = T(0.125) * (ld(v, i2 + 1, j2, k2) + ld(v, i2, j2 + 1, k2) + ld(v, i2, j2, k2 + 1) + ld(v, i2 + 1, j2 + 1, k2) +
+                        ld(v, i2 + 1, j2, k2 + 1) + ld(v, i2 + 1, j2 + 1, k2 + 1) + ld(v, i2, j2 + 1, k2 + 1) + ld(v, i2, j2, k2))
+        st!(V, i0 + ox, j0 + oy, k0 + oz, x)
+        st!(us, i0 + ox, j0 + oy, k0 + oz, x)
+    end
+end
+# fused: restrict f, tLu, f_c update   fc = R(ff) + (tLu - apply(uc)/(4 h2))   (k_restrict! + k_tlu! + k_fcupd!, same expressions)
+@kernel function k_fcfuse_t!(fc, ff, uf, uc, il, ox, oy, oz, h2)
+    g = @index(Global)
+    i0, j0, k0 = ccell(g, il)
+    ii = 2 * i0; jj = 2 * j0; kk = 2 * k0
+    if isdom(uf, ii, jj, kk)
+        T = eltype(fc)
+        rf = T(0.125) * (ld(ff, ii + 1, jj, kk) + ld(ff, ii, jj + 1, kk) + ld(ff, ii, jj, kk + 1) + ld(ff, ii + 1, jj + 1, kk) +
+                         ld(ff, ii + 1, jj, kk + 1) + ld(ff, ii + 1, jj + 1, kk + 1) + ld(ff, ii, jj + 1, kk + 1) + ld(ff, ii, jj, kk))
+        s = lap_apply(T, uf, ii, jj, kk) + lap_apply(T, uf, ii, jj, kk + 1) + lap_apply(T, uf, ii, jj + 1, kk) + lap_apply(T, uf, ii, jj + 1, kk + 1) +
+            lap_apply(T, uf, ii + 1, jj, kk) + lap_apply(T, uf, ii + 1, jj, kk + 1) + lap_apply(T, uf, ii + 1, jj + 1, kk) + lap_apply(T, uf, ii + 1, jj + 1, kk + 1)
+        tl = T(0.125) * s / h2
+        ix = i0 + ox; iy = j0 + oy; iz = k0 + oz
+        st!(fc, ix, iy, iz, rf + (tl - lap_apply(T, uc, ix, iy, iz) / (T(4) * h2)))
+    end
+end
+@kernel function k_prolong_t!(uf, uc, ucsave, il, ox, oy, oz, nx2, ny2, nz2)
+    g = @index(Global)
+    i0, j0, k0 = fcell(g, il)
+    if i0 < nx2 && j0 < ny2 && k0 < nz2 && isdom(uf, i0, j0, k0)
+        p = (i0 >> 1) + ox; q = (j0 >> 1) + oy; r = (k0 >> 1) + oz
+        st!(uf, i0, j0, k0, ld(uf, i0, j0, k0) + (ld(uc, p, q, r) - ld(ucsave, p, q, r)))
+    end
+end
+@kernel function k_resfield_t!(r, u, f, il, h2)
+    g = @index(Global)
+    i0, j0, k0 = fcell(g, il)
+    if isdom(u, i0, j0, k0)
+        st!(r, i0, j0, k0, eltype(r)(Float64(ld(f, i0, j0, k0)) + lap_apply(Float64, u, i0, j0, k0) / h2))
+    end
+end
+@kernel function k_addcorr_t!(u, e, il)
+    g = @index(Global)
+    i0, j0, k0 = fcell(g, il)
+    if isdom(u, i0, j0, k0)
+        st!(u, i0, j0, k0, Float64(ld(u, i0, j0, k0)) + Float64(ld(e, i0, j0, k0)))
+    end
+end
+# psi statistics: one thread per (tile, column); partial sums in per-thread slots
+@kernel function k_psi_t!(sd, su, sr, sf, u, up, f, uf, il, h2, ox, oy, oz, nxf, nyf, nzf, hasf)
+    g = @index(Global)
+    t = ((g - 1) >> 8) + 1; r = (g - 1) & 255
+    i0 = Int(il[1, t]) * 16 + (r >> 4); j0 = Int(il[2, t]) * 16 + (r & 15); z0 = Int(il[3, t]) * 16
+    d = 0.0; q = 0.0; rs = 0.0; w = 0.0
+    for kl in 0:15
+        k0 = z0 + kl
+        isdom(u, i0, j0, k0) || continue
+        if hasf
+            ci = 2 * (i0 - ox); cj = 2 * (j0 - oy); ck = 2 * (k0 - oz)
+            (ci >= 0 && cj >= 0 && ck >= 0 && ci < nxf && cj < nyf && ck < nzf && isdom(uf, ci, cj, ck)) && continue
+        end
+        for (di, dj, dk) in ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+            gn = g6d(u, i0, j0, k0, di, dj, dk); go = g6d(up, i0, j0, k0, di, dj, dk)
+            d += (gn - go)^2; q += gn^2
+        end
+        fv = Float64(ld(f, i0, j0, k0))
+        res = (lap_apply(Float64, u, i0, j0, k0) + h2 * fv) / h2
+        rs += res * res; w += fv * fv
+    end
+    sd[g] = d; su[g] = q; sr[g] = rs; sf[g] = w
+end
+
+# ghost lists: ghost tiles (and partial interior tiles) with a 26-neighbourhood bit mask of interior neighbours; `exact` slots use the generic near_dom test
+function ghost_list!(be, s::SLev)
+    haskey(s.ex, :gl) && return s.ex[:gl]
+    nx, ny, nz = s.n; B = s.B
+    isint(q) = (x = q[1] - s.lo[1] + 1; y = q[2] - s.lo[2] + 1; z = q[3] - s.lo[3] + 1; !(x < 1 || x > s.nt[1] || y < 1 || y > s.nt[2] || z < 1 || z > s.nt[3]) && 0 < s.tab[z, y, x] <= length(s.it))
+    partial(t) = (t[1] + 1) * B > nx || (t[2] + 1) * B > ny || (t[3] + 1) * B > nz
+    ent = Tuple{NTuple{3,Int},Int,Int}[]       # (tile, slot, flags: bits 0..26 neighbour mask, bit 27 exact)
+    nit = length(s.it)
+    for (e, t) in enumerate(vcat(s.it, s.gt))
+        isi = e <= nit
+        isi && !partial(t) && continue
+        m = 0; ex = isi
+        for dz in -1:1, dy in -1:1, dx in -1:1
+            (dx == 0 && dy == 0 && dz == 0) && continue
+            q = (t[1] + dx, t[2] + dy, t[3] + dz)
+            if isint(q); m |= 1 << ((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1)); partial(q) && (ex = true); end
+        end
+        (m == 0 && !isi) && continue
+        push!(ent, (t, e, m | (ex ? 1 << 27 : 0)))
+    end
+    h = zeros(Int32, 5, max(length(ent), 1))
+    for (e, (t, sl, m)) in enumerate(ent); h[:, e] .= (t[1], t[2], t[3], sl, m); end
+    a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h)
+    s.ex[:gl] = (a, length(ent))
+    return s.ex[:gl]
+end
+@kernel function k_cubic_l!(u, V, gl, ox, oy, oz)
+    g = @index(Global)
+    e = ((g - 1) >> 12) + 1; r = (g - 1) & 4095
+    il_ = r >> 8; jl_ = (r >> 4) & 15; kl_ = r & 15
+    i0 = Int(gl[1, e]) * 16 + il_; j0 = Int(gl[2, e]) * 16 + jl_; k0 = Int(gl[3, e]) * 16 + kl_
+    if i0 >= -NB && j0 >= -NB && k0 >= -NB && i0 < Int(u.nx) + NB && j0 < Int(u.ny) + NB && k0 < Int(u.nz) + NB
+        m = Int(gl[5, e])
+        ok = false
+        if (m >> 27) & 1 == 1
+            ok = !isdom(u, i0, j0, k0) && near_dom(u, i0, j0, k0)
+        else
+            for dz in -1:1, dy in -1:1, dx in -1:1
+                (m >> ((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1))) & 1 == 1 || continue
+                (dx == -1 ? il_ < NB : (dx == 1 ? il_ >= 16 - NB : true)) && (dy == -1 ? jl_ < NB : (dy == 1 ? jl_ >= 16 - NB : true)) && (dz == -1 ? kl_ < NB : (dz == 1 ? kl_ >= 16 - NB : true)) && (ok = true)
+            end
+        end
+        ok && st!(u, i0, j0, k0, MG.interp_cubic(V, (i0 >> 1) + ox, (j0 >> 1) + oy, (k0 >> 1) + oz, i0 & 1, j0 & 1, k0 & 1))
+    end
+end
+# exposed face blocks per (d, side): rows (a0, b0, p)
+function face_lists!(be, s::SLev)
+    haskey(s.ex, :fl) && return s.ex[:fl]
+    B = s.B; n = s.n; nit = length(s.it)
+    function hdom(i, j, k)
+        (i >= 0 && j >= 0 && k >= 0 && i < n[1] && j < n[2] && k < n[3]) || return false
+        x = (i >> 4) - s.lo[1] + 1; y = (j >> 4) - s.lo[2] + 1; z = (k >> 4) - s.lo[3] + 1
+        (x < 1 || x > s.nt[1] || y < 1 || y > s.nt[2] || z < 1 || z > s.nt[3]) && return false
+        sl = s.tab[z, y, x]; return sl > 0 && sl <= nit
+    end
+    P(d, p, a, b) = d == 1 ? (p, a, b) : (d == 2 ? (a, p, b) : (a, b, p))
+    out = Dict{Tuple{Int,Int},Any}()
+    for d in 1:3, side in (-1, 1)
+        A = d == 1 ? 2 : 1; Bq = d == 3 ? 2 : 3
+        rows = NTuple{3,Int32}[]
+        for t in s.it
+            p = side < 0 ? t[d] * B : min((t[d] + 1) * B, n[d])
+            for a0 in t[A]*B:2:t[A]*B+B-1, b0 in t[Bq]*B:2:t[Bq]*B+B-1
+                ok = side < 0 ? (p < n[d] && hdom(P(d, p, a0, b0)...) && !hdom(P(d, p - 1, a0, b0)...)) : (p > 0 && hdom(P(d, p - 1, a0, b0)...) && !hdom(P(d, p, a0, b0)...))
+                ok && push!(rows, (Int32(a0), Int32(b0), Int32(p)))
+            end
+        end
+        h = zeros(Int32, 3, max(length(rows), 1)); for (e, r) in enumerate(rows); h[:, e] .= r; end
+        a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h)
+        out[(d, side)] = (a, length(rows))
+    end
+    s.ex[:fl] = out
+    return out
+end
+@kernel function k_flux_l!(u, utop, fl, d, side, offN, offA, offB, ffac)
+    e = @index(Global)
+    T = eltype(u)
+    a0 = Int(fl[1, e]); b0 = Int(fl[2, e]); p = Int(fl[3, e])
+    at = (a0 >> 1) + offA; bt = (b0 >> 1) + offB
+    ntop = side < 0 ? (p >> 1) + offN - 1 : (p >> 1) + offN
+    for j in 0:1, k in 0:1
+        Wj = j == 0 ? MG.W6M : MG.W6P
+        Wk = k == 0 ? MG.W6M : MG.W6P
+        h0 = MG.uhat_pl(utop, d, side < 0 ? ntop - 2 : ntop, at, bt, Wj, Wk)
+        h1 = MG.uhat_pl(utop, d, side < 0 ? ntop - 1 : ntop + 1, at, bt, Wj, Wk)
+        h2 = MG.uhat_pl(utop, d, side < 0 ? ntop : ntop + 2, at, bt, Wj, Wk)
+        a = a0 + j; b = b0 + k
+        if side < 0
+            f3 = ld3(u, d, p, a, b); f4 = ld3(u, d, p + 1, a, b); f5 = ld3(u, d, p + 2, a, b); f6 = ld3(u, d, p + 3, a, b)
+            st3!(u, d, p - 1, a, b, MG.dot7(MG.WL1, h0, h1, h2, f3, f4, f5, f6) |> T)
+            st3!(u, d, p - 2, a, b, MG.dot7(MG.WL2, h0, h1, h2, f3, f4, f5, f6) |> T)
+            st3!(u, d, p - 3, a, b, MG.dot7(MG.WL3, h0, h1, h2, f3, f4, f5, f6) |> T)
+        else
+            g0 = ld3(u, d, p - 4, a, b); g1 = ld3(u, d, p - 3, a, b); g2 = ld3(u, d, p - 2, a, b); g3 = ld3(u, d, p - 1, a, b)
+            st3!(u, d, p, a, b, MG.dot7(MG.WL1, h2, h1, h0, g3, g2, g1, g0) |> T)
+            st3!(u, d, p + 1, a, b, MG.dot7(MG.WL2, h2, h1, h0, g3, g2, g1, g0) |> T)
+            st3!(u, d, p + 2, a, b, MG.dot7(MG.WL3, h2, h1, h0, g3, g2, g1, g0) |> T)
+        end
+    end
+    fine = zero(T)
+    for j in 0:1, k in 0:1
+        fine += side < 0 ? MG.lflux(d, -1, u, p, a0 + j, b0 + k) : MG.lflux(d, +1, u, p, a0 + j, b0 + k)
+    end
+    fine /= T(4)
+    coarse = side < 0 ? MG.lflux(d, -1, utop, ntop + 1, at, bt) / T(2) : MG.lflux(d, +1, utop, ntop, at, bt) / T(2)
+    dflux = coarse - fine
+    for j in 0:1, k in 0:1
+        a = a0 + j; b = b0 + k
+        if side < 0
+            for l in 1:3
+                st3!(u, d, p - l, a, b, ld3(u, d, p - l, a, b) + ffac * dflux)
+            end
+        else
+            for l in 0:2
+                st3!(u, d, p + l, a, b, ld3(u, d, p + l, a, b) + ffac * dflux)
+            end
+        end
+    end
+end
+
 # ---- ghost fill: tricubic over the whole NB shell
 @kernel function k_cubic_sp!(u, V, ox, oy, oz)
     k, j, i = @index(Global, NTuple)       # padded box (nz+2NB, ny+2NB, nx+2NB) from -NB
@@ -392,9 +608,25 @@ end
         end
     end
 end
-function interp_cf_sp!(mg, L::Int)
+const LISTS = Ref(get(ENV, "M2G_LISTS", "1") == "1")
+function interp_cf_sp!(mg, L::Int; cubic::Bool=true)
     uf = mg.u[L+1]; uc = mg.u[L]; gf = mg.geo[L+1]
     be = mg.backend; nx, ny, nz = gf.n; ox, oy, oz = gf.off
+    if LISTS[] && uf.sh == 4
+        s = REG[objectid(uf.tab)]
+        if cubic
+            gl, ng = ghost_list!(be, s)
+            ng > 0 && launch(k_cubic_l!, be, ng * 4096, uf, uc, gl, ox, oy, oz)
+        end
+        (ox == 0 && oy == 0 && oz == 0) && return
+        fl = face_lists!(be, s)
+        for d in 1:3, side in (-1, +1)
+            A, Bq = d == 1 ? (2, 3) : (d == 2 ? (1, 3) : (1, 2))
+            lst, m = fl[(d, side)]
+            m > 0 && launch(k_flux_l!, be, m, uf, uc, lst, d, side, gf.off[d], gf.off[A], gf.off[Bq], mg.ffac)
+        end
+        return
+    end
     launch(k_cubic_sp!, be, size(uf), uf, uc, ox, oy, oz)
     (ox == 0 && oy == 0 && oz == 0) && return
     B = 1 << Int(uf.sh)
@@ -405,7 +637,7 @@ function interp_cf_sp!(mg, L::Int)
         launch(k_flux_sp!, be, (nBq ÷ 2, nA ÷ 2, npl), uf, uc, d, side, gf.off[d], gf.off[A], gf.off[Bq], mg.ffac, B, npl)
     end
 end
-interp_cf!(mg, L) = mg.u[L+1] isa TA ? interp_cf_sp!(mg, L) : MG.interp_cf!(mg, L)
+interp_cf!(mg, L; cubic::Bool=true) = mg.u[L+1] isa TA ? interp_cf_sp!(mg, L; cubic) : MG.interp_cf!(mg, L)
 
 # ------------------------------------------------------------------------------------------------------------------------------ multigrid (sparse-aware copy of MG.twogrid!/solve!)
 mutable struct MGS{B}
@@ -457,10 +689,11 @@ function gauss_seidel!(mg, L::Int)
         launch(k_gs_blk!, mg.backend, (ny, nx), u, f, h2, c0, color, t, m, nq, nz)
     end
 end
+const CACHE_CUBIC = Ref(get(ENV, "M2G_CACHECUBIC", "1") == "1")
 function smooth!(mg, L::Int, nsweep::Int)
     g = mg.geo[L+1]
-    for _ in 1:nsweep
-        L > mg.lmin && interp_cf!(mg, L)
+    for sw in 1:nsweep
+        L > mg.lmin && interp_cf!(mg, L; cubic=(sw == 1 || !CACHE_CUBIC[]))
         gauss_seidel!(mg, L)
         L <= mg.lmin && MG.make_periodic!(mg, mg.u[L+1], g)
     end
@@ -478,6 +711,17 @@ function twogrid!(mg, L::Int)
     uf = mg.u[L+1]; ff = mg.f[L+1]; uc = mg.u[L]; fc = mg.f[L]
     per && MG.make_periodic!(mg, uf, gf)
     smooth!(mg, L, mg.npre)
+    if uf isa TA && LISTS[] && uf.sh == 4
+        be = mg.backend; il, ni = itl_of(be, uf); usave = mg.usave[L]
+        launch(k_restrict_t!, be, ni * 512, uc, usave, uf, il, ox, oy, oz)
+        interp_cf!(mg, L)
+        launch(k_fcfuse_t!, be, ni * 512, fc, ff, uf, uc, il, ox, oy, oz, h2)
+        L == 1 && launch(k_set0!, be, 1, uc)
+        L == 1 || twogrid!(mg, L - 1)
+        launch(k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+        smooth!(mg, L, mg.npost)
+        return nothing
+    end
     restrict!(mg, uf, uc, gf)
     if per
         MG.make_periodic!(mg, uc, mg.geo[L])
@@ -532,6 +776,14 @@ function psi_stats(mg)
         hasf = L < mg.lmax
         gf = hasf ? mg.geo[L+2] : g
         uf = hasf ? mg.u[L+2] : mg.u[L+1]
+        if mg.u[L+1] isa TA && LISTS[] && mg.u[L+1].sh == 4
+            il, ni = itl_of(be, mg.u[L+1])
+            sd = KernelAbstractions.zeros(be, Float64, ni * 256); su = similar(sd); sr = similar(sd); sf = similar(sd)
+            launch(k_psi_t!, be, ni * 256, sd, su, sr, sf, mg.u[L+1], mg.uprev[L+1], mg.f[L+1], uf, il, h2, gf.off[1], gf.off[2], gf.off[3], gf.n[1], gf.n[2], gf.n[3], hasf)
+            Sd = Float64(sum(sd)); Su = Float64(sum(su))
+            push!(out, (Su > 0 ? sqrt(Sd / Su) : 0.0, Float64(sum(sr)), Float64(sum(sf))))
+            continue
+        end
         sd = KernelAbstractions.zeros(be, Float64, nz, ny); su = similar(sd); sr = similar(sd); sf = similar(sd)
         launch(k_psi!, be, (nz, ny), sd, su, sr, sf, mg.u[L+1], mg.uprev[L+1], mg.f[L+1], uf, h2, nx, gf.off[1], gf.off[2], gf.off[3], gf.n[1], gf.n[2], gf.n[3], hasf)
         Sd = fsum_(sd); Su = fsum_(su)
@@ -608,12 +860,32 @@ function mixed_cycle!(mg, m32)
         u = mg.u[L+1]
         L > lmin ? interp_cf!(mg, L) : MG.make_periodic!(mg, u, g)
         r = m32.f[L+1]; zer!(r)
-        launch(k_resfield!, be, (nz, ny, nx), r, u, mg.f[L+1], h2)
+        if u isa TA && LISTS[] && u.sh == 4
+            il, ni = itl_of(be, u); launch(k_resfield_t!, be, ni * 4096, r, u, mg.f[L+1], il, h2)
+        else
+            launch(k_resfield!, be, (nz, ny, nx), r, u, mg.f[L+1], h2)
+        end
     end
     twogrid!(m32, lmax)
+    if get(ENV, "M2G_DBGE", "0") == "1"
+        for L in lmin:lmax
+            e = Array(dat(m32.u[L+1])); r = Array(dat(m32.f[L+1])); u = Array(dat(mg.u[L+1])); ee = filter(isfinite, vec(e)); rr = filter(isfinite, vec(r)); uu = filter(isfinite, vec(u))
+            let g = mg.geo[L+1], ee_ = m32.u[L+1], ff_ = m32.f[L+1]
+                rr_ = ee_ isa TA ? similar_ta(ee_, Float64) : KernelAbstractions.zeros(be, Float64, size(ee_)...)
+                launch(k_resfield!, be, (g.n[3], g.n[2], g.n[1]), rr_, ee_, ff_, exp2(-2.0 * L))
+                R = filter(isfinite, vec(Array(dat(rr_)))); Fv = filter(isfinite, vec(Float64.(Array(dat(ff_)))))
+                @printf("[dbge] L%d F32-problem residual rms %.3e  rms f %.3e  ratio %.3e\n", L, sqrt(sum(abs2, R) / length(R)), sqrt(sum(abs2, Fv) / length(Fv)), sqrt(sum(abs2, R) / max(sum(abs2, Fv), eps())))
+            end
+            @printf("[dbge] L%d rms e %.3e max e %.3e  rms h2 r %.3e   rms u %.3e\n", L, sqrt(sum(abs2, Float64.(ee)) / length(ee)), maximum(abs, ee), exp2(-2.0 * L) * sqrt(sum(abs2, Float64.(rr)) / length(rr)), sqrt(sum(abs2, uu) / length(uu)))
+        end
+    end
     for L in lmin:lmax
         g = mg.geo[L+1]; nx, ny, nz = g.n
-        launch(k_addcorr!, be, (nz, ny, nx), mg.u[L+1], m32.u[L+1])
+        if mg.u[L+1] isa TA && LISTS[] && mg.u[L+1].sh == 4
+            il, ni = itl_of(be, mg.u[L+1]); launch(k_addcorr_t!, be, ni * 4096, mg.u[L+1], m32.u[L+1], il)
+        else
+            launch(k_addcorr!, be, (nz, ny, nx), mg.u[L+1], m32.u[L+1])
+        end
     end
     for L in lmin:lmax
         L > lmin ? interp_cf!(mg, L) : MG.make_periodic!(mg, mg.u[L+1], mg.geo[L+1])
