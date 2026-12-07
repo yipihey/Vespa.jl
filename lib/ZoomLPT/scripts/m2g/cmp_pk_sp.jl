@@ -19,7 +19,8 @@ for l in lo:lmax
     pn = meta.lev[l].pn
     cl = local_cells(meta, d, l)
     lo_ = ntuple(a -> max(minimum(cl[a, :]) - 16, 0), 3); hi_ = ntuple(a -> min(maximum(cl[a, :]) + 16, pn[a] - 1), 3); cr = ntuple(a -> hi_[a] - lo_[a] + 1, 3)
-    cr = ntuple(a -> cr[a] - cr[a] % 2, 3)
+    smooth(n) = (while true; m = n; for q in (2, 3, 5, 7); while m % q == 0; m ÷= q; end; end; m == 1 && return n; n -= 1; end)
+    cr = ntuple(a -> smooth(cr[a]), 3)
     mask = trues(cr[3], cr[2], cr[1])
     if haskey(D, l)
         S = D[l]

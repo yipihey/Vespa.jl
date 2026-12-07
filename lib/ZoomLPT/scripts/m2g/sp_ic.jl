@@ -94,6 +94,7 @@ function keep_u(tag)
     return u1, f1
 end
 keep = Dict{Symbol,Any}()
+M2GSP.PROF[] = get(ENV, "M2G_PROF", "0") == "1"
 for s in RUN
     tm("f -> device $s") do; load_f!(FH[s]); end; FH[s] = nothing; GC.gc()
     n1 = tm("MG u1 $s") do; solver(mg; syncf=be -> spin(), tag=string(s)); end
@@ -134,6 +135,12 @@ for s in RUN
         error("debug exit")
     end
     keep[s] = keep_u(s)
+    if M2GSP.PROF[]
+        println("[prof] kernel time by name for the solve of $s (sync after every launch):")
+        for (k, v) in sort(collect(M2GSP.PROFT); by=x -> -x[2][1]); @printf("[prof]   %-16s %8.2f s %8d launches %8.1f us/launch\n", k, v[1], v[2], 1e6 * v[1] / v[2]); end
+        empty!(M2GSP.PROFT)
+        get(ENV, "M2G_PROF_EXIT", "1") == "1" && error("profile exit")
+    end
 end
 # ---------------------------------------------------------------------------------------------------------------- DM (MUSIC x_from_delta branch: v from theta, x from delta, each with its own 2LPT term)
 f2fin = alloc_like(mg.f[lmax+1], Float64)          # finest-level 2LPT source (the other levels live in mg.f only: saves 8 B/cell)
