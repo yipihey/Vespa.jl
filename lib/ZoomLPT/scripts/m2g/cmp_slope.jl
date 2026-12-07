@@ -10,7 +10,9 @@ function st(a, b)
     a = a .- mean(a; dims=2); b = b .- mean(b; dims=2); n = sum(abs2, a); s = sum(a .* b) / n
     return s, sqrt(sum(abs2, b .- a) / n), sqrt(sum(abs2, b .- s .* a) / n)
 end
+# no level-mean removal at all (only the frame bulk constant that ics_write already removed): rms(dB - dA) / rms(dA)
+raw(a, b) = sqrt(sum(abs2, b .- a) / sum(abs2, a))
 for l in sort(unique(A.level))
     id = findall(==(l), A.level); sx = st(dA[:, id], dB[:, id]); sp = st(A.prel[:, id], B.prel[:, id])
-    lg(@sprintf("L%2d %9d | %.5f %.3e %.3e | %.5f %.3e %.3e", l, length(id), sx..., sp...))
+    lg(@sprintf("L%2d %9d | %.5f %.3e %.3e | %.5f %.3e %.3e | x raw (no mean removal) %.3e", l, length(id), sx..., sp..., raw(dA[:, id], dB[:, id])))
 end
