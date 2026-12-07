@@ -230,8 +230,8 @@ function psi_level(mg, L, stubs, hook=nothing)
             il, ni = M2GSP.itl_of(be, u)
             sd = KernelAbstractions.zeros(be, Float64, ni * 256); su = similar(sd); sr = similar(sd); sf = similar(sd)
             M2GSP.launch(M2GSP.k_psi_t!, be, ni * 256, sd, su, sr, sf, u, up, f, uf, il, h2, gf.off[1], gf.off[2], gf.off[3], gf.n[1], gf.n[2], gf.n[3], hasf)
-            Sd = Float64(sum(sd)); Su = Float64(sum(su))
-            (Su > 0 ? sqrt(Sd / Su) : 0.0, Float64(sum(sr)), Float64(sum(sf)))
+            Sd = Float64(sum(sd)); Su = Float64(sum(su)); r_ = (Su > 0 ? sqrt(Sd / Su) : 0.0, Float64(sum(sr)), Float64(sum(sf)))
+            foreach(CUDA.unsafe_free!, (sd, su, sr, sf)); r_
         else
             sd = KernelAbstractions.zeros(be, Float64, nz, ny); su = similar(sd); sr = similar(sd); sf = similar(sd)
             M2GSP.launch(M2GSP.k_psi!, be, (nz, ny), sd, su, sr, sf, u, up, f, uf, h2, nx, gf.off[1], gf.off[2], gf.off[3], gf.n[1], gf.n[2], gf.n[3], hasf)

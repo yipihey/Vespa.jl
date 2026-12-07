@@ -190,7 +190,7 @@ alloc_like(a, T) = a isa M2GSP.TA ? M2GSP.similar_ta(a, T) : KernelAbstractions.
 alloc_lev(L, T) = haskey(slev, L) ? M2GSP.alloc_ta(be, T, slev[L]) : KernelAbstractions.zeros(be, T, MG_.dims(geo[L])...)
 # first-order potentials are kept on the HOST (pinned-free plain arrays; 8 B/cell each) and uploaded level by level: GPU memory = MG state only
 struct HL; h::Dict{Int,Any}; end
-getlev(x::HL, L) = (a = alloc_lev(L, Float64); copyto!(vec(M2GSP.dat(a)), vec(x.h[L])); a)
+getlev(x::HL, L) = (MS_.make_room!(cache, 8 * length(x.h[L])); a = alloc_lev(L, Float64); copyto!(vec(M2GSP.dat(a)), vec(x.h[L])); a)
 putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
     u1 = HL(Dict(L => ((CHUNK && L == lmax) ? M2GST.tconv!(M2GST.pinned(Float64, size(CHL.u)...), CHL.u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
