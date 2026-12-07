@@ -219,6 +219,16 @@ function tri_tables()
     end
     return tri, offs
 end
+@inline function load_tile!(sh, ru, tid)
+    idx = tid
+    while idx < 22 * 22 * 22
+        kk = idx % 22; r = idx ÷ 22; jj = r % 22; ii = r ÷ 22
+        il = ii - 3; jl = jj - 3; kl = kk - 3
+        nout = ((il < 0) | (il > 15)) + ((jl < 0) | (jl > 15)) + ((kl < 0) | (kl > 15))
+        nout <= 1 && (@inbounds sh[kk+1, jj+1, ii+1] = rd(ru, il, jl, kl))
+        idx += 256
+    end
+end
 function k_gs_smem!(ud, fd, lst, nl, h2, c0, nx, ny, nz, tri, offs, dense::Val{DN}) where {DN}
     wt = CUDA.blockIdx().x
     tid = CUDA.threadIdx().x - 1
@@ -232,14 +242,7 @@ function k_gs_smem!(ud, fd, lst, nl, h2, c0, nx, ny, nz, tri, offs, dense::Val{D
         ru = SpR(ud, s, nb); rf = SpR(fd, s, nb)
     end
     rs = ShR(sh)
-    idx = tid
-    while idx < 22 * 22 * 22
-        kk = idx % 22; r = idx ÷ 22; jj = r % 22; ii = r ÷ 22
-        il = ii - 3; jl = jj - 3; kl = kk - 3
-        nout = ((il < 0) | (il > 15)) + ((jl < 0) | (jl > 15)) + ((kl < 0) | (kl > 15))
-        nout <= 1 && (@inbounds sh[kk+1, jj+1, ii+1] = rd(ru, il, jl, kl))
-        idx += 256
-    end
+    load_tile!(sh, ru, tid)
     CUDA.sync_threads()
     for color in 0:1, w in 0:21
         lo = Int(offs[w+1]); n = 4 * (Int(offs[w+2]) - lo)
@@ -265,6 +268,50 @@ function k_gs_smem!(ud, fd, lst, nl, h2, c0, nx, ny, nz, tri, offs, dense::Val{D
     end
     return nothing
 end
+
+# fused restrict-f / tLu / f_c update with the fine u tile staged in shared memory (8 laps per coarse cell read smem, not scattered global loads)
+function k_fcfuse_smem!(fc, ffd, ufd, uc, lst, nl, ox, oy, oz, h2, nx, ny, nz)
+    wt = CUDA.blockIdx().x; tid = CUDA.threadIdx().x - 1
+    T = eltype(ufd)
+    sh = CUDA.CuDynamicSharedArray(T, (SM_LD, 22, 22))
+    tx = Int(lst[1, wt]); ty = Int(lst[2, wt]); tz = Int(lst[3, wt])
+    s = lst[4, wt]; nb = (lst[5, wt], lst[6, wt], lst[7, wt], lst[8, wt], lst[9, wt], lst[10, wt])
+    ru = SpR(ufd, s, nb); rff = SpR(ffd, s, nb); rs = ShR(sh)
+    load_tile!(sh, ru, tid)
+    CUDA.sync_threads()
+    q = tid
+    while q < 512
+        ic = q >> 6; jc = (q >> 3) & 7; kc = q & 7
+        il = 2ic; jl = 2jc; kl = 2kc
+        ii = tx * 16 + il; jj = ty * 16 + jl; kk = tz * 16 + kl
+        if ii < nx && jj < ny && kk < nz
+            rf = T(0.125) * (rd(rff, il + 1, jl, kl) + rd(rff, il, jl + 1, kl) + rd(rff, il, jl, kl + 1) + rd(rff, il + 1, jl + 1, kl) +
+                             rd(rff, il + 1, jl, kl + 1) + rd(rff, il + 1, jl + 1, kl + 1) + rd(rff, il, jl + 1, kl + 1) + rd(rff, il, jl, kl))
+            sm = lap_t(T, rs, il, jl, kl) + lap_t(T, rs, il, jl, kl + 1) + lap_t(T, rs, il, jl + 1, kl) + lap_t(T, rs, il, jl + 1, kl + 1) +
+                 lap_t(T, rs, il + 1, jl, kl) + lap_t(T, rs, il + 1, jl, kl + 1) + lap_t(T, rs, il + 1, jl + 1, kl) + lap_t(T, rs, il + 1, jl + 1, kl + 1)
+            tl = T(0.125) * sm / h2
+            ix = tx * 8 + ic + ox; iy = ty * 8 + jc + oy; iz = tz * 8 + kc + oz
+            st!(fc, ix, iy, iz, rf + (tl - lap_apply(T, uc, ix, iy, iz) / (T(4) * h2)))
+        end
+        q += 256
+    end
+    return nothing
+end
+function launch_fcfuse_smem!(be, fc, ff::TA, uf::TA, uc, ox, oy, oz, h2)
+    s = REG[objectid(uf.tab)]; a, ni = full_list!(be, s)
+    T = eltype(uf.d); bytes = SM_LD * 22 * 22 * sizeof(T)
+    kk = CUDA.@cuda launch = false k_fcfuse_smem!(fc, ff.d, uf.d, uc, a, ni, ox, oy, oz, h2, Int(uf.nx), Int(uf.ny), Int(uf.nz))
+    CUDA.attributes(kk.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = bytes
+    kk(fc, ff.d, uf.d, uc, a, ni, ox, oy, oz, h2, Int(uf.nx), Int(uf.ny), Int(uf.nz); threads=256, blocks=ni, shmem=bytes)
+end
+function full_list!(be, s::SLev)
+    haskey(s.ex, :fl10) && return s.ex[:fl10]
+    wl = warp_lists!(be, s)
+    h = hcat(Array(wl[1][1])[:, 1:wl[1][2]], Array(wl[2][1])[:, 1:wl[2][2]])
+    a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h)
+    s.ex[:fl10] = (a, size(h, 2)); return s.ex[:fl10]
+end
+const FCSMEM = Ref(get(ENV, "M2G_FCSMEM", "1") == "1")
 const GSSMEM = Ref(get(ENV, "M2G_GSSMEM", "1") == "1")
 const TRIDEV = Dict{Any,Any}()
 function launch_smem!(be, ud, fd, a, nl, h2, c0, nx, ny, nz, dn::Val)
@@ -785,7 +832,12 @@ function restrict!(mg, v, V, gv::Geo)
     nx, ny, nz = gv.n; ox, oy, oz = gv.off
     launch(k_restrict!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), V, v, ox, oy, oz)
 end
+const LEVT = Ref(get(ENV, "M2G_LEVT", "0") == "1")
+const LEVTAB = Dict{Int,Float64}(); const LEVT0 = Dict{Int,Float64}()
+function lt_resume(mg, L); LEVT[] || return; KernelAbstractions.synchronize(mg.backend); LEVT0[L] = time(); end
+function lt_pause(mg, L); LEVT[] || return; KernelAbstractions.synchronize(mg.backend); LEVTAB[L] = get(LEVTAB, L, 0.0) + time() - LEVT0[L]; end
 function twogrid!(mg, L::Int)
+    lt_resume(mg, L)
     gf = mg.geo[L+1]
     T = eltype(mg.u[L+1])
     h2 = T(exp2(-2.0 * L))
@@ -798,11 +850,12 @@ function twogrid!(mg, L::Int)
         be = mg.backend; il, ni = itl_of(be, uf); usave = mg.usave[L]
         launch(k_restrict_t!, be, ni * 512, uc, usave, uf, il, ox, oy, oz)
         interp_cf!(mg, L)
-        launch(k_fcfuse_t!, be, ni * 512, fc, ff, uf, uc, il, ox, oy, oz, h2)
+        FCSMEM[] && be isa CUDA.CUDABackend ? launch_fcfuse_smem!(be, fc, ff, uf, uc, ox, oy, oz, h2) : launch(k_fcfuse_t!, be, ni * 512, fc, ff, uf, uc, il, ox, oy, oz, h2)
         L == 1 && launch(k_set0!, be, 1, uc)
-        L == 1 || twogrid!(mg, L - 1)
+        lt_pause(mg, L); L == 1 || twogrid!(mg, L - 1); lt_resume(mg, L)
         launch(k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
         smooth!(mg, L, mg.npost)
+        lt_pause(mg, L)
         return nothing
     end
     restrict!(mg, uf, uc, gf)
@@ -818,10 +871,11 @@ function twogrid!(mg, L::Int)
     usave = mg.usave[L]
     cpy!(usave, uc)
     L == 1 && launch(k_set0!, mg.backend, 1, uc)
-    L == 1 || twogrid!(mg, L - 1)
+    lt_pause(mg, L); L == 1 || twogrid!(mg, L - 1); lt_resume(mg, L)
     launch(k_prolong_add!, mg.backend, (nz, ny, nx), uf, uc, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
     per && MG.make_periodic!(mg, uf, gf)
     smooth!(mg, L, mg.npost)
+    lt_pause(mg, L)
     return nothing
 end
 

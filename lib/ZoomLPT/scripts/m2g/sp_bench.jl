@@ -40,7 +40,7 @@ if get(ENV, "M2G_CUPROF", "0") == "1"
     pr = CUDA.@profile solver(mg; syncf=be -> spin(), tag="prof"); show(stdout, MIME("text/plain"), pr); println()
     exit(0)
 end
-t = time(); n = solver(mg; syncf=be -> spin(), tag="bench"); tw = time() - t
+empty!(M2GSP.LEVTAB); t = time(); n = solver(mg; syncf=be -> spin(), tag="bench"); tw = time() - t
 # per-cycle time is in the [psi] lines; here: total
 global chk = 0.0; global chk2 = 0.0
 for L in Ls
@@ -49,4 +49,13 @@ for L in Ls
 end
 @printf("CHECKSUM %.17e %.17e\n", chk, chk2)
 @printf("BENCH ncycles %d wall %.3f s  ns/stored-cell/cycle %.3f  ns/interior-cell/cycle %.3f\n", n[1], tw, 1e9 * tw / n[1] / nstore, 1e9 * tw / n[1] / ncell)
+if M2GSP.LEVT[]
+    ts = 0.0; td = 0.0; cs = 0; cd = 0
+    for L in Ls
+        t = get(M2GSP.LEVTAB, L, 0.0) / n[1]; n_ = haskey(slev, L) ? (length(slev[L].it) + length(slev[L].gt)) * B^3 : prod(geo[L].n)
+        @printf("[levt] L%02d %s %.4e stored cells  %.4f s/cycle  %.2f ns/cell\n", L, haskey(slev, L) ? "sparse" : "dense ", n_, t, 1e9 * t / n_)
+        if haskey(slev, L); global ts += t; global cs += n_; else global td += t; global cd += n_; end
+    end
+    @printf("[levt] SPARSE levels: %.4f s/cycle over %.4e stored cells = %.3f ns/cell/cycle ; dense levels: %.4f s over %.4e = %.3f ns/cell\n", ts, cs, 1e9 * ts / cs, td, cd, 1e9 * td / cd)
+end
 println("===== DONE =====")
