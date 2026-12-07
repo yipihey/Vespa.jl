@@ -29,10 +29,9 @@ for l in lo:lmax
     PA = zeros(length(edges) - 1); PB = copy(PA); PX = copy(PA)
     wz, wy, wx = hann(cr[3]), hann(cr[2]), hann(cr[1]); w = reshape(wz, :, 1, 1) .* reshape(wy, 1, :, 1) .* reshape(wx, 1, 1, :)
     for c in 0:2
-        A = open(io -> Mmap.mmap(io, Array{Float32,3}, (pn[3] + 8, pn[2] + 8, pn[1] + 8)), joinpath(xA, @sprintf("x_%d_L%02d.f32", c, l)))
-        Bm = open(io -> Mmap.mmap(io, Array{Float32,3}, (pn[3] + 8, pn[2] + 8, pn[1] + 8)), joinpath(xB, @sprintf("x_%d_L%02d.f32", c, l)))
-        rng = (5+lo_[3]:4+lo_[3]+cr[3], 5+lo_[2]:4+lo_[2]+cr[2], 5+lo_[1]:4+lo_[1]+cr[1])
-        a = Float32.(A[rng...]); b = Float32.(Bm[rng...])
+        A = open_level(joinpath(xA, @sprintf("x_%d_L%02d", c, l)), pn); Bm = open_level(joinpath(xB, @sprintf("x_%d_L%02d", c, l)), pn)
+        rdn(X) = Float32[(v = lvget(X, lo_[1] + i - 1, lo_[2] + j - 1, lo_[3] + k - 1); isnan(v) ? 0f0 : v) for k in 1:cr[3], j in 1:cr[2], i in 1:cr[1]]
+        a = rdn(A); b = rdn(Bm)
         ma = sum(a[mask]) / count(mask); mb = sum(b[mask]) / count(mask)
         a .= ifelse.(mask, a .- ma, 0f0) .* w; b .= ifelse.(mask, b .- mb, 0f0) .* w
         fa = rfft(a); fb = rfft(b); nz, ny, nx = cr[3], cr[2], cr[1]

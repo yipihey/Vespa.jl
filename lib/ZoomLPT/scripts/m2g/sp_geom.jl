@@ -15,7 +15,7 @@ function test_layout(ics27::AbstractString, lmax_run::Int)
     for l in d.levs
         l > lmax_run && continue
         idx = findall(==(l), d.lev); tt = d.tt[:, idx]
-        if l == lmax_run
+        if l == lmax_run && lsrc > lmax_run
             allc = tt
             for l2 in l+1:lsrc; allc = hcat(allc, d.tt[:, findall(==(l2), d.lev)] .>> (l2 - l)); end
             key = [(Int128(allc[1, e]) << 52) | (Int128(allc[2, e]) << 26) | Int128(allc[3, e]) for e in 1:size(allc, 2)]

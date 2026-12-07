@@ -117,7 +117,8 @@ function make_slev(n::NTuple{3,Int}, B::Int, tiles)
     return SLev(B, n, it, gt, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}())
 end
 ntiles(s::SLev) = length(s.it) + length(s.gt)
-const REG = Dict{UInt,SLev}()
+const REG = Dict{UInt,SLev}(); const REGLOCK = ReentrantLock()      # (the JIT warm-up task and the pipeline register tile tables concurrently)
+reg_get(x) = lock(() -> REG[objectid(x)], REGLOCK)
 const GSMODE = Ref(Symbol(get(ENV, "M2G_GS", "wave")))      # :wave = exact serial order restricted to D (bounding-box launches), :tile = in-tile serial order, tiles of one colour in parallel
 function tile_lists!(be, s::SLev)
     s.cl !== nothing && return s.cl
@@ -127,7 +128,7 @@ function tile_lists!(be, s::SLev)
     return s.cl
 end
 function alloc_ta(be, ::Type{T}, s::SLev) where {T}
-    s.tabd === nothing && (s.tabd = KernelAbstractions.allocate(be, Int32, size(s.tab)...); copyto!(s.tabd, s.tab); REG[objectid(s.tabd)] = s)
+    s.tabd === nothing && (s.tabd = KernelAbstractions.allocate(be, Int32, size(s.tab)...); copyto!(s.tabd, s.tab); lock(() -> (REG[objectid(s.tabd)] = s), REGLOCK))
     d = KernelAbstractions.zeros(be, T, s.B, s.B, s.B, ntiles(s))
     sh = trailing_zeros(s.B)
     return TA(d, s.tabd, Int32(s.lo[1]), Int32(s.lo[2]), Int32(s.lo[3]), Int32(s.nt[1]), Int32(s.nt[2]), Int32(s.nt[3]), Int32(sh), Int32(length(s.it)), Int32(s.n[1]), Int32(s.n[2]), Int32(s.n[3]))
@@ -298,7 +299,7 @@ function k_fcfuse_smem!(fc, ffd, ufd, uc, lst, nl, ox, oy, oz, h2, nx, ny, nz)
     return nothing
 end
 function launch_fcfuse_smem!(be, fc, ff::TA, uf::TA, uc, ox, oy, oz, h2)
-    s = REG[objectid(uf.tab)]; a, ni = full_list!(be, s)
+    s = reg_get(uf.tab); a, ni = full_list!(be, s)
     T = eltype(uf.d); bytes = SM_LD * 22 * 22 * sizeof(T)
     kk = CUDA.@cuda launch = false k_fcfuse_smem!(fc, ff.d, uf.d, uc, a, ni, ox, oy, oz, h2, Int(uf.nx), Int(uf.ny), Int(uf.nz))
     CUDA.attributes(kk.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = bytes
@@ -356,7 +357,7 @@ end
 const KINFO = Ref(get(ENV, "M2G_KINFO", "0") == "1"); const KINFO_DONE = Ref(false)
 const GSWARP = Ref(get(ENV, "M2G_GSWARP", "1") == "1")
 function gs_warp!(mg, L, u::TA, f, h2, c0)
-    s = REG[objectid(u.tab)]; wl = warp_lists!(mg.backend, s)
+    s = reg_get(u.tab); wl = warp_lists!(mg.backend, s)
     for tc in 1:2
         a, nl = wl[tc]; nl == 0 && continue
         if KINFO[] && !KINFO_DONE[]
@@ -466,7 +467,7 @@ function itl!(be, s::SLev)
     s.ex[:itl] = (a, length(s.it))
     return s.ex[:itl]
 end
-itl_of(be, u::TA) = itl!(be, REG[objectid(u.tab)])
+itl_of(be, u::TA) = itl!(be, reg_get(u.tab))
 # thread -> fine cell (global i0,j0,k0) of interior tile list `il` (4096 cells per tile), and -> coarse cell (512 per tile)
 @inline function fcell(g, il)
     t = ((g - 1) >> 12) + 1; r = (g - 1) & 4095
@@ -743,7 +744,7 @@ function interp_cf_sp!(mg, L::Int; cubic::Bool=true)
     uf = mg.u[L+1]; uc = mg.u[L]; gf = mg.geo[L+1]
     be = mg.backend; nx, ny, nz = gf.n; ox, oy, oz = gf.off
     if LISTS[] && uf.sh == 4
-        s = REG[objectid(uf.tab)]
+        s = reg_get(uf.tab)
         if cubic
             gl, ng = ghost_list!(be, s)
             ng > 0 && launch(k_cubic_l!, be, ng * 4096, uf, uc, gl, ox, oy, oz)
@@ -790,7 +791,7 @@ function make_mgs(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}, slev::Dic
     u = fields(); f = fields()
     # tLu is only used by the dense twogrid path; the sparse path fuses it into k_fcfuse (no array)
     tlf() = Any[(haskey(slev, L) && LISTS[]) ? KernelAbstractions.zeros(backend, T, 1, 1, 1) : mk(L) for L in 0:lmax]
-    us = role == :f64 ? dummy() : fields(); tl = role == :f64 ? dummy() : tlf(); up = role == :f32 ? dummy() : fields()
+    us = role == :f64 ? dummy() : Any[L == lmax ? KernelAbstractions.zeros(backend, T, 1, 1, 1) : mk(L) for L in 0:lmax]; tl = role == :f64 ? dummy() : tlf(); up = role == :f32 ? dummy() : fields()
     mg = MG.MG{Vector{Any},typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, up, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
     return mg
 end
@@ -807,7 +808,7 @@ function gauss_seidel!(mg, L::Int)
         return
     end
     if GSMODE[] === :tile && u isa TA
-        s = REG[objectid(u.tab)]; B = s.B; cl = tile_lists!(mg.backend, s)
+        s = reg_get(u.tab); B = s.B; cl = tile_lists!(mg.backend, s)
         for tc in 0:1, color in 0:1
             nl = cl[3+tc]; nl == 0 && continue
             for t in 0:B-2
@@ -860,7 +861,7 @@ end
 function flux_pass!(mg, L, uf, uc)
     be = mg.backend; gf = mg.geo[L+1]; ox, oy, oz = gf.off
     (ox == 0 && oy == 0 && oz == 0) && return
-    s = REG[objectid(uf.tab)]; fl = face_lists!(be, s)
+    s = reg_get(uf.tab); fl = face_lists!(be, s)
     for d in 1:3, side in (-1, +1)
         A, Bq = d == 1 ? (2, 3) : (d == 2 ? (1, 3) : (1, 2))
         lst, m = fl[(d, side)]
@@ -871,7 +872,7 @@ function smooth_defect!(mg, L::Int, nsweep::Int)
     be = mg.backend; u = mg.u[L+1]; f = mg.f[L+1]; g = mg.geo[L+1]
     d, dl, zp = def_ws!(mg, L)
     interp_cf!(mg, L)
-    s = REG[objectid(u.tab)]; a, ni = full_list!(be, s)
+    s = reg_get(u.tab); a, ni = full_list!(be, s)
     h2 = exp2(-2.0 * L); T32 = Float32
     bytes = SM_LD * 22 * 22 * sizeof(Float64)
     kk = CUDA.@cuda launch = false k_defect_smem!(d.d, u.d, f.d, a, ni, h2, Int(u.nx), Int(u.ny), Int(u.nz))
@@ -888,7 +889,7 @@ function smooth_defect!(mg, L::Int, nsweep::Int)
     flux_pass!(mg, L, u, mg.u[L])        # ghosts consistent with the new u (the plain path leaves them one sweep stale)
 end
 function gs_warp_args!(mg, u::TA, f::TA, h2, c0)
-    s = REG[objectid(u.tab)]; wl = warp_lists!(mg.backend, s)
+    s = reg_get(u.tab); wl = warp_lists!(mg.backend, s)
     for tc in 1:2
         a, nl = wl[tc]; nl == 0 && continue
         launch_smem!(mg.backend, u.d, f.d, a, nl, h2, c0, Int(u.nx), Int(u.ny), Int(u.nz), Val(false))
@@ -1188,5 +1189,31 @@ function hybrid_sp!(hy, out, f, lo::NTuple{3,Int}, n::NTuple{3,Int}, dir::Int)
     launch(k_extract!, be, (n[3], n[2], n[1]), out, hy.cube, lo[1], lo[2], lo[3], bnd)
 end
 export fd6_sp!, hybrid_sp!, sub_const!, scale_all!, sim, cpy!, zer!, dat, restrict!, interp_cf!, level_mean
+
+
+"""
+    hybrid_blk!(hy, out, f, s::SLev, dir; S=96, Hh=16)
+
+Block-wise poisson_hybrid on the finest sparse level (no bounding box): the interior tiles are grouped into cores of S^3 cells (tile aligned); for each core the source f of the
+cube core + Hh halo (cells outside D count as zero source, as in `hybrid_sp!`) is embedded in `hy` (nmax = S + 2 Hh, zero padding HYB_BOUNDARY), transformed with the same kernel,
+and only the core cells of D are written.  The spectral-minus-FD6 kernel decays like r^-8, so a halo of ~16 cells is converged (gate: vs `hybrid_sp!`).
+"""
+function hybrid_blk!(hy, out, f, s::SLev, dir::Int; S::Int=96, Hh::Int=16)
+    n = S + 2Hh; bnd = M2GIC.HYB_BOUNDARY; be = hy.backend
+    @assert n + 2bnd == hy.N "hybrid cube: N = $(hy.N) != S + 2Hh + 64"
+    kt = S ÷ s.B; cores = Set{NTuple{3,Int}}()
+    for t in s.it; push!(cores, (fld(t[1], kt), fld(t[2], kt), fld(t[3], kt))); end
+    for c in sort!(collect(cores))
+        c0 = (c[1] * S, c[2] * S, c[3] * S)
+        fill!(hy.cube, 0)
+        launch(k_embed!, be, (n, n, n), hy.cube, f, c0[1] - Hh, c0[2] - Hh, c0[3] - Hh, bnd)
+        mul!(hy.Fc, hy.pf, hy.cube)
+        N = hy.N
+        launch(M2GIC.k_hybmul!, be, size(hy.Fc), hy.Fc, hy.kv..., hy.Lv..., hy.gv[dir+1], dir, N, 1.0 / (Float64(N) * Float64(N) * Float64(N)))
+        mul!(hy.cube, hy.pb, hy.Fc)
+        launch(k_extract!, be, (S, S, S), out, hy.cube, c0[1], c0[2], c0[3], bnd + Hh)
+    end
+end
+export hybrid_blk!
 
 end # module

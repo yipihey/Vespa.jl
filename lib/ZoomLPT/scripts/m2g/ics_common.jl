@@ -53,37 +53,92 @@ function cover_depth(meta, d)
 end
 
 using Mmap
+"tile-format level dump of sp_ic.jl (<name>.tiles): B^3 tiles of the sparse set D, Float32 cells in (z, y, x) order; cells outside D read NaN"
+struct TileLevel
+    B::Int; n::NTuple{3,Int}; lo::NTuple{3,Int}; nt::NTuple{3,Int}; tab::Array{Int32,3}; d::Array{Float32,4}
+end
+function open_tiles(path; copy::Bool=false)
+    io = open(path, "r"); h = read!(io, Vector{Int64}(undef, 8)); B = Int(h[2]); ni = Int(h[3]); tc = read!(io, Matrix{Int32}(undef, 3, ni)); pos = position(io); close(io)
+    d = open(io -> Mmap.mmap(io, Array{Float32,4}, (B, B, B, ni), pos), path, "r")
+    lo = ntuple(a -> Int(minimum(tc[a, :])), 3); hi = ntuple(a -> Int(maximum(tc[a, :])), 3); nt = ntuple(a -> hi[a] - lo[a] + 1, 3)
+    tab = zeros(Int32, nt[3], nt[2], nt[1])
+    for s in 1:ni; tab[tc[3, s]-lo[3]+1, tc[2, s]-lo[2]+1, tc[1, s]-lo[1]+1] = s; end
+    return TileLevel(B, (Int(h[4]), Int(h[5]), Int(h[6])), lo, nt, tab, copy ? Array(d) : d)
+end
+@inline function tslot(t::TileLevel, i, j, k)          # 0-based box cell -> slot (0 = not stored)
+    x = (i >> 4) - t.lo[1] + 1; y = (j >> 4) - t.lo[2] + 1; z = (k >> 4) - t.lo[3] + 1
+    (x < 1 || x > t.nt[1] || y < 1 || y > t.nt[2] || z < 1 || z > t.nt[3]) && return 0
+    return Int(@inbounds t.tab[z, y, x])
+end
+@inline function tget(t::TileLevel, i, j, k)
+    s = tslot(t, i, j, k); s == 0 && return NaN32
+    return @inbounds t.d[(k&15)+1, (j&15)+1, (i&15)+1, s]
+end
+"open one level/component dump: the dense padded file (<base>.f32, Mmap) or the tile file (<base>.tiles)"
+function open_level(base, pn; NB=4)
+    isfile(base * ".tiles") && return open_tiles(base * ".tiles")
+    dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
+    return open(io -> Mmap.mmap(io, Array{Float32,3}, dims), base * ".f32")
+end
+@inline lvget(A::TileLevel, i, j, k; NB=4) = tget(A, i, j, k)
+@inline lvget(A::AbstractArray, i, j, k; NB=4) = @inbounds A[k+1+NB, j+1+NB, i+1+NB]
+"""
+    fine_average(A, prev, st, pn, nl, prev_st, prev_pn, prev_l) -> A'
+
+cmode "fine": every cell of level l whose 8 children (level l+1 data `prev`, already averaged) lie inside the level-(l+1) box becomes their mean (dense or tile levels).
+"""
+function fine_average(A, prev, st, pn, nl, pst, ppn, pl; NB=4)
+    n1 = 2^pl; hn = n1 ÷ 2
+    function child_mean(i, j, k)
+        ri = mod(2 * mod(st[1] + i, nl) - pst[1], n1); ri >= hn && (ri -= n1); (ri >= 0 && ri + 1 < ppn[1]) || return NaN32
+        rj = mod(2 * mod(st[2] + j, nl) - pst[2], n1); rj >= hn && (rj -= n1); (rj >= 0 && rj + 1 < ppn[2]) || return NaN32
+        rk = mod(2 * mod(st[3] + k, nl) - pst[3], n1); rk >= hn && (rk -= n1); (rk >= 0 && rk + 1 < ppn[3]) || return NaN32
+        a = 0.0
+        for dk in 0:1, dj in 0:1, di in 0:1; a += lvget(prev, ri + di, rj + dj, rk + dk; NB); end
+        return Float32(a / 8)
+    end
+    if A isa TileLevel
+        d2 = Array(A.d); B = A.B
+        # tile coordinates of each slot
+        tc = Vector{NTuple{3,Int}}(undef, size(d2, 4))
+        for z in 1:A.nt[3], y in 1:A.nt[2], x in 1:A.nt[1]; s = A.tab[z, y, x]; s > 0 && (tc[s] = (x - 1 + A.lo[1], y - 1 + A.lo[2], z - 1 + A.lo[3])); end
+        Threads.@threads for sl in 1:length(tc)
+            t = tc[sl]
+            for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                gi = t[1] * B + i; gj = t[2] * B + j; gk = t[3] * B + k
+                (gi < pn[1] && gj < pn[2] && gk < pn[3]) || continue
+                v = child_mean(gi, gj, gk); isnan(v) || (@inbounds d2[k+1, j+1, i+1, sl] = v)
+            end
+        end
+        return TileLevel(A.B, A.n, A.lo, A.nt, A.tab, d2)
+    end
+    dims = size(A); Bm = Array{Float32,3}(undef, dims); copyto!(Bm, A)
+    Threads.@threads for i in 0:pn[1]-1
+        for j in 0:pn[2]-1, k in 0:pn[3]-1
+            v = child_mean(i, j, k); isnan(v) || (@inbounds Bm[k+1+NB, j+1+NB, i+1+NB] = v)
+        end
+    end
+    return Bm
+end
 """
     gather_xv(meta, d, xvDir; cmode="fine") -> (X, V)   (3 x N Float64, box units)
 
-x, v of every particle cell of the dense layout `d` from a run's per-level dumps (x_c_Lxx.f32 / v_c_Lxx.f32); covered cells = 8-mean of the finest covering level (cmode "fine", as ics_write.jl), "mg" = the dump as is.
+x, v of every particle cell of the dense layout `d` from a run's per-level dumps (x_c_Lxx.f32 dense or .tiles sparse); covered cells = 8-mean of the finest covering level (cmode "fine", as ics_write.jl), "mg" = the dump as is.
 """
 function gather_xv(meta, d, xvDir; cmode="fine", NB=4)
     N = d.N; X = zeros(3, N); V = zeros(3, N); ranges = Dict(l => findfirst(==(l), d.lev):findlast(==(l), d.lev) for l in d.levs)
     for c in 0:2, (nm, dst) in (("x", X), ("v", V))
         prev = nothing
         for l in sort(d.levs; rev=true)
-            st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l]; dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
-            A = open(io -> Mmap.mmap(io, Array{Float32,3}, dims), joinpath(xvDir, @sprintf("%s_%d_L%02d.f32", nm, c, l)))
+            st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l]
+            A = open_level(joinpath(xvDir, @sprintf("%s_%d_L%02d", nm, c, l)), pn; NB)
             if cmode == "fine" && prev !== nothing && l <= d.levs[end] - 2
-                B = Array{Float32,3}(undef, dims); copyto!(B, A); pv, pst, ppn, pl = prev; n1 = 2^pl; hn = n1 ÷ 2
-                Threads.@threads for i in 0:pn[1]-1
-                    ri = mod(2 * mod(st[1] + i, nl) - pst[1], n1); ri >= hn && (ri -= n1); (ri >= 0 && ri + 1 < ppn[1]) || continue
-                    for j in 0:pn[2]-1
-                        rj = mod(2 * mod(st[2] + j, nl) - pst[2], n1); rj >= hn && (rj -= n1); (rj >= 0 && rj + 1 < ppn[2]) || continue
-                        for k in 0:pn[3]-1
-                            rk = mod(2 * mod(st[3] + k, nl) - pst[3], n1); rk >= hn && (rk -= n1); (rk >= 0 && rk + 1 < ppn[3]) || continue
-                            a = 0.0
-                            for dk in 0:1, dj in 0:1, di in 0:1; a += pv[rk+dk+1+NB, rj+dj+1+NB, ri+di+1+NB]; end
-                            @inbounds B[k+1+NB, j+1+NB, i+1+NB] = Float32(a / 8)
-                        end
-                    end
-                end
-                A = B
+                pv, pst, ppn, pl = prev
+                A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB)
             end
             Threads.@threads for e in r
                 i = mod(d.tt[1, e] - st[1], nl); j = mod(d.tt[2, e] - st[2], nl); k = mod(d.tt[3, e] - st[3], nl)
-                @inbounds dst[c+1, e] = A[k+1+NB, j+1+NB, i+1+NB]
+                @inbounds dst[c+1, e] = lvget(A, i, j, k; NB)
             end
             prev = (A, st, pn, l)
         end
