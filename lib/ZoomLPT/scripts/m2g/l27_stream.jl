@@ -75,6 +75,9 @@ budget_mg = Int(floor(TOT - slack)); budget_hy = Int(floor(TOT - slack - hy_byte
 
 hk = CudaHooks(); store = M.Cache(hk, budget_mg); stores[] = store; M.reset_stats!(store)
 mg = MG_.make_mg(be, Tm, lmin, lmax, geo; store)
+MIXED = get(ENV, "M2G_MIXED", "0") == "1"      # Float64 u / residual, Float32 correction V-cycle (needs Tm = Float64)
+m32 = MIXED ? MG_.make_mg(be, Float32, lmin, lmax, geo; store) : nothing
+solver = MIXED ? ((m; kw...) -> MG_.solve_mixed!(m, m32; kw...)) : ((m; kw...) -> MG_.solve!(m; kw...))
 tmrec("f -> host slots", be) do
     for L in Ls; MG_.set_f!(mg, L, Tm.(fh[L])); end
 end
@@ -104,7 +107,7 @@ HIST = Any[]
 t0 = time()
 # M2G_PRE_DIR: also write level lmax-1 x,v BEFORE the lmax -> lmax-1 restriction (MUSIC's own level-(lmax-1) solution in covered cells), for the covered-cell study
 pre_cb = haskey(ENV, "M2G_PRE_DIR") ? ((nm, vec) -> (mkpath(ENV["M2G_PRE_DIR"]); for c in 1:3; A = M.host_get!(vec[c], lmax - 1); open(io -> write(io, A), joinpath(ENV["M2G_PRE_DIR"], @sprintf("%s_%d_L%02d.f32", nm, c - 1, lmax - 1)), "w"); end)) : nothing
-ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; keep_cb, precoarsen_cb=pre_cb, solve_kw=(; hist=HIST, syncf=be -> (s = CUDA.stream(); while !CUDA.isdone(s); end)), tm=tmrec, freehybrid=freeh)
+ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; keep_cb, precoarsen_cb=pre_cb, solve_kw=(; hist=HIST, syncf=be -> (s = CUDA.stream(); while !CUDA.isdone(s); end)), tm=tmrec, freehybrid=freeh, solver)
 twall = time() - t0
 @printf("run_ic_stream! wall %.1f s  cycles u1 %d u2 %d (final err %.3e %.3e)\n", twall, ns[1][1], ns[2][1], ns[1][2], ns[2][2])
 # ---------------------------------------------------------------------------------------------------------------- dump outputs for the offline gate B

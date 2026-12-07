@@ -54,6 +54,7 @@ tmrec("noise+conv", be) do
 end
 lmin, lmax = meta.levelmin, meta.levelmax; Ls = lmin:lmax
 geo = Dict(L => MG_.Geo(meta.lev[L].p_n, meta.lev[L].p_off) for L in Ls)
+open(joinpath(psidir, "meta.txt"), "w") do io; println(io, "lamr0 $lamr0\nlmax $lmax\nlmin $lmin"); end
 gL = geo[lmax]; Nh = maximum(gL.n) + 64; hy_bytes = Nh^3 * 4 + (Nh ÷ 2 + 1) * Nh^2 * 8 + Nh^3 * 4
 slack = 2.0 * 2^30; budget_mg = Int(floor(TOT - slack)); budget_hy = Int(floor(TOT - slack - hy_bytes))
 hk = CudaHooks(); store = M.Cache(hk, budget_mg); stores[] = store; M.reset_stats!(store)
@@ -81,6 +82,7 @@ function do_species(s)
             A = M.host_get!(out[c], L); open(io -> write(io, A), joinpath(psidir, @sprintf("%s_%d_L%02d.f32", s, c - 1, L)), "w")
         end
     end
+    open(joinpath(psidir, "$(s).done"), "w") do io; println(io, "ok"); end          # species_post.jl gathers this species while the GPU continues
 end
 # DM: u1 = (c/h/vfact)(w_c u_Gc + w_b u_Gb) (linear combination of the Gc, Gb solutions; the f of the hybrid correction likewise), then MUSIC's 2LPT with ONE more solve.
 # M2G_DMDIRECT=1: u1 from its own solve of the combined f instead (the reference path; identical to 2e-12 rel, gated)
@@ -109,7 +111,6 @@ end
 for s in (:Gc, :Gb); s in RUN && do_species(s); end
 do_dm()
 for s in (:dc, :db); s in RUN && do_species(s); end
-open(joinpath(psidir, "meta.txt"), "w") do io; println(io, "lamr0 $lamr0\nlmax $lmax\nlmin $lmin"); end
 open(joinpath(outdir, "DONE"), "w") do io; println(io, "all dumped"); end
 tot = time() - T00
 println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\n", r.name, r.te - r.ts); end

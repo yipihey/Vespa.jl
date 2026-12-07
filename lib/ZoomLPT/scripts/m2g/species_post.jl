@@ -11,12 +11,16 @@ include(joinpath(@__DIR__, "..", "p12", "tiered.jl"))
 include(joinpath(@__DIR__, "ics_common.jl"))
 include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
 psidir, noisedir, icsdir, refsp, outdir = ARGS[1:5]; mkpath(outdir)
+# 6th arg (optional): the DENSE reference ics.h5 -- the particle layout, V and origin are identical to ours, so the gathers (the bulk of the work) start before our ics.h5 exists (overlap with ics_write.jl / the GPU);
+# calibration and the CDM correction wait for <icsdir>/run.toml (written last by ics_write.jl).
+dense_ip = length(ARGS) >= 6 ? ARGS[6] : nothing
+waitfile(f; poll=2.0) = (while !isfile(f); sleep(poll); end)
 LOG = open(joinpath(outdir, "species_post.log"), "a"); lg(args...) = (s = string(args...); println(s); println(LOG, s); flush(LOG))
 cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "fine") || error("M2G_COVERED")   # "mg": the dumps as written (ic_all.jl with M2G_COVERED=fine already did the recursion on the device)
 T0 = time(); lg("== species_post ", psidir, " covered=", cmode)
 mt = Dict(split(l)[1] => parse(Int, split(l)[2]) for l in eachline(joinpath(psidir, "meta.txt"))); lamr0 = mt["lamr0"]; lmax = mt["lmax"]
 meta = read_m2g_meta(noisedir); Lbox = meta.L
-ip = joinpath(icsdir, "ics.h5"); d = dense_cells(ip); ic = ZL.read_deep_zoom_ics(ip); cfg = TOML.parsefile(joinpath(icsdir, "run.toml"))
+ip = dense_ip === nothing ? (waitfile(joinpath(icsdir, "run.toml")); joinpath(icsdir, "ics.h5")) : dense_ip; d = dense_cells(ip); ic = ZL.read_deep_zoom_ics(ip)
 a0 = ic.a_start; N = d.N; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h
 R = deserialize(refsp); qref = Float64.(R.q_ref); org = ic.origin
 ranges = Dict(l => findfirst(==(l), d.lev):findlast(==(l), d.lev) for l in d.levs)
@@ -56,7 +60,8 @@ for l in lamr0:lmax
 end
 lg(@sprintf("reference crop windows inside our boxes (levels %d..%d) [%.1f s]", lamr0, lmax, time() - T0))
 part = Dict{Symbol,Matrix{Float64}}(); crops = Dict{Symbol,Dict{Int,Any}}()
-for s in (:dc, :db, :Gc, :Gb)
+for s in (:Gc, :Gb, :dc, :db)
+    waitfile(joinpath(psidir, "$(s).done"))
     P = zeros(3, N); store = s in (:db, :Gb); crops[s] = Dict{Int,Any}()
     cr = store ? Dict(l => Array{Float32,4}(undef, cropgeo[l].n..., 3) for l in lamr0:lmax) : nothing
     for c in 0:2
@@ -104,6 +109,10 @@ for s in (:dc, :db, :Gc, :Gb)
         end
     end
     lg(@sprintf("  %s done [%.1f s]", s, time() - T0))
+end
+# (our ics.h5 is needed from here on)
+if dense_ip !== nothing
+    waitfile(joinpath(icsdir, "run.toml")); ic = ZL.read_deep_zoom_ics(joinpath(icsdir, "ics.h5")); lg(@sprintf("our ics.h5 read [%.1f s]", time() - T0))
 end
 Vw = ic.V ./ sum(ic.V)
 mean_abs = Dict{Symbol,Vector{Float64}}(s => [sum(Vw .* part[s][a, :]) for a in 1:3] for s in (:dc, :db, :Gc, :Gb))
