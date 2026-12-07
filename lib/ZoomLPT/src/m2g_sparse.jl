@@ -168,38 +168,114 @@ end
     return (S(2) * s3 - S(27) * s2 + S(270) * s1) / S(180)
 end
 function k_gs_warp!(ud, fd, lst, nl, h2, c0, nx, ny, nz, dense::Val{DN}) where {DN}
-    w = ((CUDA.blockIdx().x - 1) << 2) + ((CUDA.threadIdx().x - 1) >> 5) + 1
+    wt = ((CUDA.blockIdx().x - 1) << 2) + ((CUDA.threadIdx().x - 1) >> 5) + 1
     lane = (CUDA.threadIdx().x - 1) & 31
-    if w <= nl
+    if wt <= nl
         T = eltype(ud)
-        tx = Int(lst[1, w]); ty = Int(lst[2, w]); tz = Int(lst[3, w])
+        tx = Int(lst[1, wt]); ty = Int(lst[2, wt]); tz = Int(lst[3, wt])
         if DN
             ru = DnR(ud, Int32(tx * 16), Int32(ty * 16), Int32(tz * 16)); rf = DnR(fd, Int32(tx * 16), Int32(ty * 16), Int32(tz * 16))
         else
-            s = lst[4, w]; nb = (lst[5, w], lst[6, w], lst[7, w], lst[8, w], lst[9, w], lst[10, w])
+            s = lst[4, wt]; nb = (lst[5, wt], lst[6, wt], lst[7, wt], lst[8, wt], lst[9, wt], lst[10, wt])
             ru = SpR(ud, s, nb); rf = SpR(fd, s, nb)
         end
-        z0 = tz * 16
-        for color in 0:1, t in 0:14
-            np = min(t, 14 - t) + 1
-            if lane < 4 * np
-                p = lane >> 2; sub = lane & 3
-                a = max(0, t - 7) + p; b = t - a
-                il = 2a + (sub & 1); jl = 2b + (sub >> 1)
-                i0 = tx * 16 + il; j0 = ty * 16 + jl
-                kl = mod(color - i0 - j0 - z0, 2)
-                while kl < 16
-                    k = z0 + kl
+        # anti-diagonal wavefront w = a + b + kk of the lattice (a = il>>1, b = jl>>1, kk = k pair index): every dependency of the serial order
+        # (same colour, axis distance 2 -> one of a, b, kk differs by exactly 1) points to a lower w, so any linear extension gives the same result.
+        for color in 0:1, w in 0:21
+            for r in 0:7
+                idx = lane + 32 * r
+                ab = idx >> 2; sub = idx & 3
+                a = ab >> 3; b = ab & 7; kk = w - a - b
+                if kk >= 0 && kk <= 7
+                    il = 2a + (sub & 1); jl = 2b + (sub >> 1)
+                    kl = ((color + il + jl) & 1) + 2kk
+                    i0 = tx * 16 + il; j0 = ty * 16 + jl; k = tz * 16 + kl
                     if i0 < nx && j0 < ny && k < nz
                         wr!(ru, il, jl, kl, rd(ru, il, jl, kl) + c0 * (lap_t(T, ru, il, jl, kl) + h2 * rd(rf, il, jl, kl)))
                     end
-                    kl += 2
                 end
             end
             CUDA.sync_warp()
         end
     end
     return nothing
+end
+
+# ---- shared-memory variant: one block (256 threads) per tile; tile + 3-cell face halo staged in shared memory (the stencil is axis-aligned: no edge/corner halo),
+# the same anti-diagonal order; the L1/L2 traffic of 19 scattered loads per cell (the limit of the warp kernel) becomes one coalesced load/store per cell and sweep.
+struct ShR{A}
+    sh::A
+end
+@inline rd(r::ShR, il, jl, kl) = @inbounds r.sh[kl + 4, jl + 4, il + 4]
+@inline wr!(r::ShR, il, jl, kl, v) = @inbounds r.sh[kl + 4, jl + 4, il + 4] = v
+const SM_LD = 23
+function tri_tables()
+    tri = UInt16[]; offs = Int32[0]
+    for w in 0:21
+        for a in 0:7, b in 0:7, kk in 0:7
+            a + b + kk == w && push!(tri, UInt16(a << 6 | b << 3 | kk))
+        end
+        push!(offs, Int32(length(tri)))
+    end
+    return tri, offs
+end
+function k_gs_smem!(ud, fd, lst, nl, h2, c0, nx, ny, nz, tri, offs, dense::Val{DN}) where {DN}
+    wt = CUDA.blockIdx().x
+    tid = CUDA.threadIdx().x - 1
+    T = eltype(ud)
+    sh = CUDA.CuDynamicSharedArray(T, (SM_LD, 22, 22))
+    tx = Int(lst[1, wt]); ty = Int(lst[2, wt]); tz = Int(lst[3, wt])
+    if DN
+        ru = DnR(ud, Int32(tx * 16), Int32(ty * 16), Int32(tz * 16)); rf = DnR(fd, Int32(tx * 16), Int32(ty * 16), Int32(tz * 16))
+    else
+        s = lst[4, wt]; nb = (lst[5, wt], lst[6, wt], lst[7, wt], lst[8, wt], lst[9, wt], lst[10, wt])
+        ru = SpR(ud, s, nb); rf = SpR(fd, s, nb)
+    end
+    rs = ShR(sh)
+    idx = tid
+    while idx < 22 * 22 * 22
+        kk = idx % 22; r = idx ÷ 22; jj = r % 22; ii = r ÷ 22
+        il = ii - 3; jl = jj - 3; kl = kk - 3
+        nout = ((il < 0) | (il > 15)) + ((jl < 0) | (jl > 15)) + ((kl < 0) | (kl > 15))
+        nout <= 1 && (@inbounds sh[kk+1, jj+1, ii+1] = rd(ru, il, jl, kl))
+        idx += 256
+    end
+    CUDA.sync_threads()
+    for color in 0:1, w in 0:21
+        lo = Int(offs[w+1]); n = 4 * (Int(offs[w+2]) - lo)
+        idx = tid
+        while idx < n
+            q = Int(tri[lo + (idx >> 2) + 1]); sub = idx & 3
+            a = q >> 6; b = (q >> 3) & 7; kk = q & 7
+            il = 2a + (sub & 1); jl = 2b + (sub >> 1)
+            kl = ((color + il + jl) & 1) + 2kk
+            i0 = tx * 16 + il; j0 = ty * 16 + jl; k = tz * 16 + kl
+            if i0 < nx && j0 < ny && k < nz
+                wr!(rs, il, jl, kl, rd(rs, il, jl, kl) + c0 * (lap_t(T, rs, il, jl, kl) + h2 * rd(rf, il, jl, kl)))
+            end
+            idx += 256
+        end
+        CUDA.sync_threads()
+    end
+    idx = tid
+    while idx < 4096
+        kl = idx & 15; jl = (idx >> 4) & 15; il = idx >> 8
+        wr!(ru, il, jl, kl, rd(rs, il, jl, kl))
+        idx += 256
+    end
+    return nothing
+end
+const GSSMEM = Ref(get(ENV, "M2G_GSSMEM", "1") == "1")
+const TRIDEV = Dict{Any,Any}()
+function launch_smem!(be, ud, fd, a, nl, h2, c0, nx, ny, nz, dn::Val)
+    T = eltype(ud)
+    tri, offs = get!(TRIDEV, be) do
+        t, o = tri_tables(); ta = KernelAbstractions.allocate(be, UInt16, length(t)); copyto!(ta, t); oa = KernelAbstractions.allocate(be, Int32, length(o)); copyto!(oa, o); (ta, oa)
+    end
+    bytes = SM_LD * 22 * 22 * sizeof(T)
+    kk = CUDA.@cuda launch = false k_gs_smem!(ud, fd, a, nl, h2, c0, nx, ny, nz, tri, offs, dn)
+    CUDA.attributes(kk.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = bytes
+    kk(ud, fd, a, nl, h2, c0, nx, ny, nz, tri, offs, dn; threads=256, blocks=nl, shmem=bytes)
 end
 # tile list for the warp GS: rows tx,ty,tz,slot,xm,xp,ym,yp,zm,zp ; tile parity colour tc
 function warp_lists!(be, s::SLev)
@@ -230,11 +306,17 @@ function warp_lists_dense!(be, n::NTuple{3,Int})
     DENSE_WL[n] = out
     return out
 end
+const KINFO = Ref(get(ENV, "M2G_KINFO", "0") == "1"); const KINFO_DONE = Ref(false)
 const GSWARP = Ref(get(ENV, "M2G_GSWARP", "1") == "1")
 function gs_warp!(mg, L, u::TA, f, h2, c0)
     s = REG[objectid(u.tab)]; wl = warp_lists!(mg.backend, s)
     for tc in 1:2
         a, nl = wl[tc]; nl == 0 && continue
+        if KINFO[] && !KINFO_DONE[]
+            kk = CUDA.@cuda launch = false k_gs_warp!(u.d, f.d, a, nl, h2, c0, Int(u.nx), Int(u.ny), Int(u.nz), Val(false))
+            @printf("[kinfo] k_gs_warp %s: regs %d local %d B shared %d B maxthreads %d\n", string(eltype(u)), CUDA.registers(kk), CUDA.memory(kk).local, CUDA.memory(kk).shared, CUDA.maxthreads(kk)); KINFO_DONE[] = true
+        end
+        GSSMEM[] ? launch_smem!(mg.backend, u.d, f.d, a, nl, h2, c0, Int(u.nx), Int(u.ny), Int(u.nz), Val(false)) :
         CUDA.@cuda threads = 128 blocks = cld(nl, 4) k_gs_warp!(u.d, f.d, a, nl, h2, c0, Int(u.nx), Int(u.ny), Int(u.nz), Val(false))
     end
 end
@@ -243,6 +325,7 @@ function gs_warp!(mg, L, u::AbstractArray, f, h2, c0)
     wl = warp_lists_dense!(mg.backend, g.n)
     for tc in 1:2
         a, nl = wl[tc]; nl == 0 && continue
+        GSSMEM[] ? launch_smem!(mg.backend, u, f, a, nl, h2, c0, nx, ny, nz, Val(true)) :
         CUDA.@cuda threads = 128 blocks = cld(nl, 4) k_gs_warp!(u, f, a, nl, h2, c0, nx, ny, nz, Val(true))
     end
 end
