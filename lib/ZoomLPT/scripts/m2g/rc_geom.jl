@@ -5,7 +5,7 @@
 #   julia -t 8 rc_geom.jl <lo> <hi> <name:dump:xv> ... <ref name:dump:xv>      (first run = mask run; last = reference)
 using Printf, Mmap
 include(joinpath(@__DIR__, "ar_common.jl"))
-const NB = 4; lo = parse(Int, ARGS[1]); hi = parse(Int, ARGS[2])
+const BOTHLEAF = get(ENV, "RC_BOTHLEAF", "0") == "1"; const NB = 4; lo = parse(Int, ARGS[1]); hi = parse(Int, ARGS[2])
 runs = [(s = split(a, ':'); (name = s[1], m = meta(s[2]), xv = s[3])) for a in ARGS[3:end]]
 edges = [16, 32, 64, 10^6]
 function composite(run, c)
@@ -27,7 +27,7 @@ acc = Dict((l, r, k) => zeros(5) for l in lo:hi, r in 1:length(runs)-1, k in 1:(
 for c in 0:2
     Cref = composite(ref, c); Cr = [composite(runs[r], c) for r in 1:length(runs)-1]
     for l in lo:hi
-        n0 = m0[l].p_n; a0 = m0[l].p_abs; cov0 = l < hi ? cov(m0, l + 1) : nothing; covr = Any[l < hi ? cov(runs[r].m, l + 1) : nothing for r in 1:length(runs)-1]
+        n0 = m0[l].p_n; a0 = m0[l].p_abs; cov0 = l < hi ? cov(m0, l + 1) : nothing; covref = l < hi ? cov(ref.m, l + 1) : nothing; covr = Any[l < hi ? cov(runs[r].m, l + 1) : nothing for r in 1:length(runs)-1]
         for r in 1:length(runs)-1
             mr = runs[r].m[l]; off = a0 .- mr.p_abs; or = a0 .- ref.m[l].p_abs; nr = mr.p_n; X = Cr[r][l]; Y = Cref[l]; X0 = X
             T = Threads.maxthreadid(); loc = [zeros(5, nb + 3) for _ in 1:T]
@@ -36,6 +36,7 @@ for c in 0:2
                 for j in 1:n0[2], k in 1:n0[3]
                     (cov0 !== nothing && k in cov0[1] && j in cov0[2] && i in cov0[3]) && continue
                     ir = (i + off[1], j + off[2], k + off[3]); iy = (i + or[1], j + or[2], k + or[3])
+                    (BOTHLEAF && covref !== nothing && iy[3] in covref[1] && iy[2] in covref[2] && iy[1] in covref[3]) && continue
                     dist = min(ir[1] - 1, nr[1] - ir[1], ir[2] - 1, nr[2] - ir[2], ir[3] - 1, nr[3] - ir[3])
                     b = findfirst(e -> dist < e, edges)
                     iscov = covr[r] !== nothing && ir[3] in covr[r][1] && ir[2] in covr[r][2] && ir[1] in covr[r][3]
