@@ -97,6 +97,7 @@ mutable struct SLev
     tab::Array{Int32,3}                # (tz,ty,tx)
     tabd::Any                          # device copy (set by alloc_ta)
     cl::Any                            # tile colour lists (device), built on demand
+    ex::Dict{Symbol,Any}               # cached device lists (GS warp lists, ghost/face lists, ...)
 end
 full_tiles(n, B) = [(x, y, z) for z in 0:cld(n[3], B)-1, y in 0:cld(n[2], B)-1, x in 0:cld(n[1], B)-1] |> vec
 function make_slev(n::NTuple{3,Int}, B::Int, tiles)
@@ -113,7 +114,7 @@ function make_slev(n::NTuple{3,Int}, B::Int, tiles)
     nt = ntuple(a -> hi[a] - lo[a] + 1, 3)
     tab = zeros(Int32, nt[3], nt[2], nt[1])
     for (s, t) in enumerate(all_); tab[t[3]-lo[3]+1, t[2]-lo[2]+1, t[1]-lo[1]+1] = s; end
-    return SLev(B, n, it, gt, lo, nt, tab, nothing, nothing)
+    return SLev(B, n, it, gt, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}())
 end
 ntiles(s::SLev) = length(s.it) + length(s.gt)
 const REG = Dict{UInt,SLev}()
@@ -138,6 +139,115 @@ sim(a::AbstractArray) = similar(a)
 cpy!(dst::TA, src::TA) = (copyto!(dst.d, src.d); dst)
 cpy!(dst::AbstractArray, src::AbstractArray) = copyto!(dst, src)
 zer!(a) = (fill!(dat(a), 0); a)
+
+# ------------------------------------------------------------------------------------------------------------------------------ warp-per-tile Gauss-Seidel (step 4c)
+# One warp owns one B=16 tile and runs the exact in-tile wave order of k_gs_tile! (colour 0/1 outer, wave t = (il>>1)+(jl>>1), whole k column of the colour serial)
+# with the lanes compacted onto the active columns of the wave; tiles of one parity colour run in parallel (a tile's face neighbours have the other colour).
+# Neighbour-tile slots are resolved once per tile; arithmetic is that of lap_apply (same expression order), so results are identical to k_gs_tile!.
+struct SpR{D,N}
+    d::D; s::Int32; nb::N          # nb = (xm,xp,ym,yp,zm,zp) slots of the face-neighbour tiles
+end
+struct DnR{D}
+    d::D; i0::Int32; j0::Int32; z0::Int32
+end
+@inline function rd(r::SpR{D}, il, jl, kl) where {D}
+    sl = il < 0 ? r.nb[1] : (il > 15 ? r.nb[2] : (jl < 0 ? r.nb[3] : (jl > 15 ? r.nb[4] : (kl < 0 ? r.nb[5] : (kl > 15 ? r.nb[6] : r.s)))))
+    sl == 0 && return eltype(r.d)(NaN)
+    @inbounds r.d[(kl&15)+1, (jl&15)+1, (il&15)+1, sl]
+end
+@inline function wr!(r::SpR, il, jl, kl, v)
+    @inbounds r.d[kl+1, jl+1, il+1, r.s] = v
+end
+@inline rd(r::DnR, il, jl, kl) = @inbounds r.d[Int(r.z0) + kl + NB + 1, Int(r.j0) + jl + NB + 1, Int(r.i0) + il + NB + 1]
+@inline wr!(r::DnR, il, jl, kl, v) = @inbounds r.d[Int(r.z0) + kl + NB + 1, Int(r.j0) + jl + NB + 1, Int(r.i0) + il + NB + 1] = v
+@inline function lap_t(S, r, il, jl, kl)
+    c = S(rd(r, il, jl, kl))
+    s3 = (S(rd(r, il - 3, jl, kl)) - c) + (S(rd(r, il + 3, jl, kl)) - c) + (S(rd(r, il, jl - 3, kl)) - c) + (S(rd(r, il, jl + 3, kl)) - c) + (S(rd(r, il, jl, kl - 3)) - c) + (S(rd(r, il, jl, kl + 3)) - c)
+    s2 = (S(rd(r, il - 2, jl, kl)) - c) + (S(rd(r, il + 2, jl, kl)) - c) + (S(rd(r, il, jl - 2, kl)) - c) + (S(rd(r, il, jl + 2, kl)) - c) + (S(rd(r, il, jl, kl - 2)) - c) + (S(rd(r, il, jl, kl + 2)) - c)
+    s1 = (S(rd(r, il - 1, jl, kl)) - c) + (S(rd(r, il + 1, jl, kl)) - c) + (S(rd(r, il, jl - 1, kl)) - c) + (S(rd(r, il, jl + 1, kl)) - c) + (S(rd(r, il, jl, kl - 1)) - c) + (S(rd(r, il, jl, kl + 1)) - c)
+    return (S(2) * s3 - S(27) * s2 + S(270) * s1) / S(180)
+end
+function k_gs_warp!(ud, fd, lst, nl, h2, c0, nx, ny, nz, dense::Val{DN}) where {DN}
+    w = ((CUDA.blockIdx().x - 1) << 2) + ((CUDA.threadIdx().x - 1) >> 5) + 1
+    lane = (CUDA.threadIdx().x - 1) & 31
+    if w <= nl
+        T = eltype(ud)
+        tx = Int(lst[1, w]); ty = Int(lst[2, w]); tz = Int(lst[3, w])
+        if DN
+            ru = DnR(ud, Int32(tx * 16), Int32(ty * 16), Int32(tz * 16)); rf = DnR(fd, Int32(tx * 16), Int32(ty * 16), Int32(tz * 16))
+        else
+            s = lst[4, w]; nb = (lst[5, w], lst[6, w], lst[7, w], lst[8, w], lst[9, w], lst[10, w])
+            ru = SpR(ud, s, nb); rf = SpR(fd, s, nb)
+        end
+        z0 = tz * 16
+        for color in 0:1, t in 0:14
+            np = min(t, 14 - t) + 1
+            if lane < 4 * np
+                p = lane >> 2; sub = lane & 3
+                a = max(0, t - 7) + p; b = t - a
+                il = 2a + (sub & 1); jl = 2b + (sub >> 1)
+                i0 = tx * 16 + il; j0 = ty * 16 + jl
+                kl = mod(color - i0 - j0 - z0, 2)
+                while kl < 16
+                    k = z0 + kl
+                    if i0 < nx && j0 < ny && k < nz
+                        wr!(ru, il, jl, kl, rd(ru, il, jl, kl) + c0 * (lap_t(T, ru, il, jl, kl) + h2 * rd(rf, il, jl, kl)))
+                    end
+                    kl += 2
+                end
+            end
+            CUDA.sync_warp()
+        end
+    end
+    return nothing
+end
+# tile list for the warp GS: rows tx,ty,tz,slot,xm,xp,ym,yp,zm,zp ; tile parity colour tc
+function warp_lists!(be, s::SLev)
+    haskey(s.ex, :wl) && return s.ex[:wl]
+    out = ntuple(tc -> begin
+        v = [(sl, t) for (sl, t) in enumerate(s.it) if (t[1] + t[2] + t[3]) & 1 == tc - 1]
+        h = zeros(Int32, 10, max(length(v), 1))
+        sl_of(q) = (x = q[1] - s.lo[1] + 1; y = q[2] - s.lo[2] + 1; z = q[3] - s.lo[3] + 1; (x < 1 || x > s.nt[1] || y < 1 || y > s.nt[2] || z < 1 || z > s.nt[3]) ? 0 : Int(s.tab[z, y, x]))
+        for (e, (sl, t)) in enumerate(v)
+            h[1:4, e] .= (t[1], t[2], t[3], sl)
+            h[5, e] = sl_of((t[1] - 1, t[2], t[3])); h[6, e] = sl_of((t[1] + 1, t[2], t[3]))
+            h[7, e] = sl_of((t[1], t[2] - 1, t[3])); h[8, e] = sl_of((t[1], t[2] + 1, t[3]))
+            h[9, e] = sl_of((t[1], t[2], t[3] - 1)); h[10, e] = sl_of((t[1], t[2], t[3] + 1))
+        end
+        a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h); (a, length(v))
+    end, 2)
+    s.ex[:wl] = out
+    return out
+end
+const DENSE_WL = Dict{Tuple{Int,Int,Int},Any}()
+function warp_lists_dense!(be, n::NTuple{3,Int})
+    haskey(DENSE_WL, n) && return DENSE_WL[n]
+    out = ntuple(tc -> begin
+        v = [(x, y, z) for z in 0:n[3]÷16-1, y in 0:n[2]÷16-1, x in 0:n[1]÷16-1 if (x + y + z) & 1 == tc - 1]
+        h = zeros(Int32, 10, max(length(v), 1)); for (e, t) in enumerate(v); h[1:3, e] .= t; end
+        a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h); (a, length(v))
+    end, 2)
+    DENSE_WL[n] = out
+    return out
+end
+const GSWARP = Ref(get(ENV, "M2G_GSWARP", "1") == "1")
+function gs_warp!(mg, L, u::TA, f, h2, c0)
+    s = REG[objectid(u.tab)]; wl = warp_lists!(mg.backend, s)
+    for tc in 1:2
+        a, nl = wl[tc]; nl == 0 && continue
+        CUDA.@cuda threads = 128 blocks = cld(nl, 4) k_gs_warp!(u.d, f.d, a, nl, h2, c0, Int(u.nx), Int(u.ny), Int(u.nz), Val(false))
+    end
+end
+function gs_warp!(mg, L, u::AbstractArray, f, h2, c0)
+    g = mg.geo[L+1]; nx, ny, nz = g.n
+    wl = warp_lists_dense!(mg.backend, g.n)
+    for tc in 1:2
+        a, nl = wl[tc]; nl == 0 && continue
+        CUDA.@cuda threads = 128 blocks = cld(nl, 4) k_gs_warp!(u, f, a, nl, h2, c0, nx, ny, nz, Val(true))
+    end
+end
+warp_ok(mg, u::TA) = GSWARP[] && mg.backend isa CUDA.CUDABackend && u.sh == 4
+warp_ok(mg, u::AbstractArray) = GSWARP[] && GSMODE[] === :tile && mg.backend isa CUDA.CUDABackend && get(ENV, "M2G_GSDENSE", "1") == "1" && all(n -> n % 32 == 0, size(u) .- 2NB)
 
 # ------------------------------------------------------------------------------------------------------------------------------ kernels (guarded copies of the dense kernels of m2g_mg.jl)
 @kernel function k_gs_blk!(u, f, h2, c0, color, t, m, nq, nz)
@@ -326,6 +436,12 @@ function gauss_seidel!(mg, L::Int)
     T = eltype(u)
     h2 = T(exp2(-2.0 * L)); c0 = T(180 / 1470)
     nx, ny, nz = g.n
+    if GSMODE[] === :tile && warp_ok(mg, u)
+        PROF[] && KernelAbstractions.synchronize(mg.backend)
+        t0 = time(); gs_warp!(mg, L, u, f, h2, c0)
+        if PROF[]; KernelAbstractions.synchronize(mg.backend); a = get(PROFT, "gs_warp", (0.0, 0)); PROFT["gs_warp"] = (a[1] + time() - t0, a[2] + 1); end
+        return
+    end
     if GSMODE[] === :tile && u isa TA
         s = REG[objectid(u.tab)]; B = s.B; cl = tile_lists!(mg.backend, s)
         for tc in 0:1, color in 0:1
