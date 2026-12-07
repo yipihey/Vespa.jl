@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "../../src/m2g_ic.jl")); using .M2GIC
 include(joinpath(@__DIR__, "../../src/m2g_sparse.jl")); using .M2GSP
 include(joinpath(@__DIR__, "../../src/m2g_cosmo.jl")); using .M2GCosmo
 import ZoomLPT; const ZL = ZoomLPT; const DD = ZL.DeepDisp; const SP = ZL.Species
+using HDF5: attributes
 include(joinpath(@__DIR__, "sp_geom.jl"))
 const MG_ = M2GIC.M2GMG; const P = Panphasia; const NB = 4
 noisedir = ARGS[1]; outdir = ARGS[2]; mode = ARGS[3]; H = parse(Int, ARGS[4]); lsp = parse(Int, ARGS[5]); lamr0 = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 19
@@ -74,7 +75,7 @@ end
 @printf("cells total: dense %.3e  sparse-hybrid %.3e  (%.3fx)\n", cellsDense, cellsD, cellsDense / cellsD)
 # ---------------------------------------------------------------------------------------------------------------- MG
 mg = M2GSP.make_mgs(be, Float64, lmin, lmax, geo, slev; role=MIXED ? :f64 : :full)
-m32 = MIXED ? M2GSP.make_mgs(be, Float32, lmin, lmax, geo, slev; role=:f32) : nothing
+m32 = MIXED ? M2GSP.make_mgs(be, get(ENV, "M2G_M32T", "32") == "64" ? Float64 : Float32, lmin, lmax, geo, slev; role=:f32) : nothing
 solver = MIXED ? ((m; kw...) -> M2GSP.solve_mixed_sp!(m, m32; kw...)) : ((m; kw...) -> M2GSP.solve_sp!(m; kw...))
 function load_f!(A)
     for L in Ls
@@ -83,8 +84,12 @@ function load_f!(A)
     end
 end
 alloc_like(a, T) = a isa M2GSP.TA ? M2GSP.similar_ta(a, T) : KernelAbstractions.zeros(be, T, size(a)...)
+# first-order potentials are kept on the HOST (pinned-free plain arrays; 8 B/cell each) and uploaded level by level: GPU memory = MG state only
+struct HL; h::Dict{Int,Any}; end
+getlev(x::HL, L) = (a = alloc_like(mg.u[L+1], Float64); copyto!(M2GSP.dat(a), x.h[L]); a)
+putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
-    u1 = Dict(L => (a = alloc_like(mg.u[L+1], Float64); M2GSP.cpy!(a, mg.u[L+1]); a) for L in Ls)
+    u1 = HL(Dict(L => Array(M2GSP.dat(mg.u[L+1])) for L in Ls))
     f1 = (a = alloc_like(mg.f[lmax+1], Float64); M2GSP.cpy!(a, mg.f[lmax+1]); a)
     return u1, f1
 end
@@ -93,21 +98,55 @@ for s in RUN
     tm("f -> device $s") do; load_f!(FH[s]); end; FH[s] = nothing; GC.gc()
     n1 = tm("MG u1 $s") do; solver(mg; syncf=be -> spin(), tag=string(s)); end
     @printf("  %s: MG cycles %d final dpsi %.3e\n", s, n1[1], n1[2])
+    if get(ENV, "M2G_DEBUG_RES", "0") == "1"
+        for L in (lmax, lmax - 1, lmax - 4, lmin + 1)
+            haskey(slev, L) || continue
+            u = mg.u[L+1]; f = mg.f[L+1]; r = alloc_like(u, Float64); g = geo[L]
+            MG_.launch(M2GSP.k_resfield!, be, (g.n[3], g.n[2], g.n[1]), r, u, f, exp2(-2.0 * L))
+            R = M2GSP.get_ta(r, slev[L]); F = M2GSP.get_ta(f, slev[L]); S = slev[L]
+            msk = .!isnan.(R); rr = abs.(R[msk]); ff = abs.(F[msk])
+            @printf("[dbg] L%d cells %d  rms res %.3e rms f %.3e max res %.3e\n", L, length(rr), sqrt(sum(abs2, rr) / length(rr)), sqrt(sum(abs2, ff) / length(ff)), maximum(rr))
+            # distance (in tiles) to the boundary of D
+            iset = Set(S.it); dist = Dict{NTuple{3,Int},Int}(); fr = NTuple{3,Int}[]
+            for t in S.it
+                for dz in -1:1, dy in -1:1, dx in -1:1
+                    (t[1] + dx, t[2] + dy, t[3] + dz) in iset || (dist[t] = 1; push!(fr, t); @goto nx)
+                end
+                @label nx
+            end
+            while !isempty(fr)
+                nf = NTuple{3,Int}[]
+                for t in fr, dz in -1:1, dy in -1:1, dx in -1:1
+                    q = (t[1] + dx, t[2] + dy, t[3] + dz); (q in iset && !haskey(dist, q)) && (dist[q] = dist[t] + 1; push!(nf, q))
+                end
+                fr = nf
+            end
+            sums = Dict{Int,Tuple{Float64,Int}}()
+            for (sl, t) in enumerate(S.it)
+                x0 = t[1] * B; y0 = t[2] * B; z0 = t[3] * B; dd = min(dist[t], 6)
+                blk = view(R, z0+1:min(z0 + B, g.n[3]), y0+1:min(y0 + B, g.n[2]), x0+1:min(x0 + B, g.n[1]))
+                a, nn = get(sums, dd, (0.0, 0)); sums[dd] = (a + sum(abs2, blk), nn + length(blk))
+            end
+            println("[dbg]   rms res by tile distance: ", join([@sprintf("d%d %.2e (%d)", k, sqrt(v[1] / v[2]), v[2]) for (k, v) in sort(collect(sums))], "  "))
+            # location of the max
+            ci = argmax(abs.(replace(R, NaN => 0.0))); println("[dbg]   max at (k,j,i)=", Tuple(ci) .- 1)
+        end
+        error("debug exit")
+    end
     keep[s] = keep_u(s)
 end
 # ---------------------------------------------------------------------------------------------------------------- DM (MUSIC x_from_delta branch: v from theta, x from delta, each with its own 2LPT term)
-f2 = Dict(L => alloc_like(mg.u[L+1], Float64) for L in Ls)
+f2fin = alloc_like(mg.f[lmax+1], Float64)          # finest-level 2LPT source (the other levels live in mg.f only: saves 8 B/cell)
 function lpt2!(uin, tag)
     tm("src2 $tag") do
         for L in Ls
-            g = geo[L]; M2GSP.zer!(f2[L])
-            launch = MG_.launch
-            launch(M2GIC.k_src2!, be, (g.n[3], g.n[2], g.n[1]), f2[L], uin[L], (2.0^L)^2 / 144.0)
+            g = geo[L]; M2GSP.zer!(mg.f[L+1])
+            MG_.launch(M2GIC.k_src2!, be, (g.n[3], g.n[2], g.n[1]), mg.f[L+1], getlev(uin, L), (2.0^L)^2 / 144.0)
         end
-        for L in lmax:-1:lmin+1; M2GSP.restrict!(mg, f2[L], f2[L-1], geo[L]); end
-        m = M2GSP.level_mean(f2[lmin], geo[lmin])
-        for L in Ls; M2GSP.sub_const!(be, f2[L], geo[L], m); end
-        for L in Ls; M2GSP.cpy!(mg.f[L+1], f2[L]); end
+        for L in lmax:-1:lmin+1; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end
+        m = M2GSP.level_mean(mg.f[lmin+1], geo[lmin])
+        for L in Ls; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end
+        M2GSP.cpy!(f2fin, mg.f[lmax+1])
     end
     n = tm("MG u2 $tag") do; solver(mg; syncf=be -> spin(), tag="u2" * tag); end
     @printf("  u2(%s): MG cycles %d final dpsi %.3e\n", tag, n[1], n[2])
@@ -145,9 +184,9 @@ function out_comp!(nm, c, u1c, ffin, scale)
     o = outbuf[lmax]
     M2GSP.hybrid_sp!(h, o, ffin, lo, nbb, c)
     M2GSP.scale_all!(be, o, 1.0 / 2.0^lmax)
-    M2GSP.fd6_sp!(be, o, u1c[lmax], geo[lmax], lmax, c; scale)
+    M2GSP.fd6_sp!(be, o, getlev(u1c, lmax), geo[lmax], lmax, c; scale)
     for L in lmin:lmax-1
-        M2GSP.zer!(outbuf[L]); M2GSP.fd6_sp!(be, outbuf[L], u1c[L], geo[L], L, c; scale)
+        M2GSP.zer!(outbuf[L]); M2GSP.fd6_sp!(be, outbuf[L], getlev(u1c, L), geo[L], L, c; scale)
     end
     M2GSP.restrict!(mg, outbuf[lmax], outbuf[lmax-1], geo[lmax])
     m = M2GSP.level_mean(outbuf[lmin], geo[lmin]); M2GSP.sub_const!(be, outbuf[lmin], geo[lmin], m)
@@ -160,17 +199,17 @@ n2v = lpt2!(u1v, "v")
 fvfin = alloc_like(mg.f[lmax+1], Float64)
 tm("combine v") do
     for L in Ls
-        a = M2GSP.dat(mg.u[L+1]); c = M2GSP.dat(u1v[L]); @. c = c + a * (6.0 / 7.0)
+        a = M2GSP.dat(mg.u[L+1]); ca = getlev(u1v, L); c = M2GSP.dat(ca); @. c = c + a * (6.0 / 7.0); putlev!(u1v, L, ca)
     end
-    a = M2GSP.dat(f2[lmax]); b = M2GSP.dat(fvfin); x1 = M2GSP.dat(f1v); @. b = x1 + a * (6.0 / 7.0)
+    a = M2GSP.dat(f2fin); b = M2GSP.dat(fvfin); x1 = M2GSP.dat(f1v); @. b = x1 + a * (6.0 / 7.0)
 end
 t0 = time(); tm("hybrid+FD+coarsen v (all comps, excl dump)") do; for c in 0:2; out_comp!("v", c, u1v, fvfin, vfact); end; end
 n2x = lpt2!(u1x, "x")
 tm("combine d") do
     for L in Ls
-        a = M2GSP.dat(mg.u[L+1]); c = M2GSP.dat(u1x[L]); @. c = c + a * (3.0 / 7.0)
+        a = M2GSP.dat(mg.u[L+1]); ca = getlev(u1x, L); c = M2GSP.dat(ca); @. c = c + a * (3.0 / 7.0); putlev!(u1x, L, ca)
     end
-    a = M2GSP.dat(f2[lmax]); b = M2GSP.dat(fvfin); x1 = M2GSP.dat(f1x); @. b = x1 + a * (3.0 / 7.0)
+    a = M2GSP.dat(f2fin); b = M2GSP.dat(fvfin); x1 = M2GSP.dat(f1x); @. b = x1 + a * (3.0 / 7.0)
 end
 tm("hybrid+FD+coarsen d (all comps, excl dump)") do; for c in 0:2; out_comp!("x", c, u1x, fvfin, 1.0); end; end
 @printf("dump time (in the two stages above): %.1f s\n", tdumps[1])

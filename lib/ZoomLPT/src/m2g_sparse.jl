@@ -16,7 +16,18 @@ import CUDA
 const Adapt = CUDA.Adapt
 const M2GIC = parentmodule(@__MODULE__).M2GIC
 const MG = M2GIC.M2GMG
-import .MG: Geo, NB, ld, st!, ld3, st3!, launch, lap_apply, dims
+import .MG: Geo, NB, ld, st!, ld3, st3!, lap_apply, dims
+const PROF = Ref(false)
+const PROFT = Dict{String,Tuple{Float64,Int}}()
+function launch(k, backend, nd, args...)
+    if PROF[]
+        KernelAbstractions.synchronize(backend); t0 = time()
+        k(backend, 64)(args...; ndrange=nd); KernelAbstractions.synchronize(backend)
+        nm = string(nameof(k)); a = get(PROFT, nm, (0.0, 0)); PROFT[nm] = (a[1] + time() - t0, a[2] + 1)
+    else
+        k(backend, 64)(args...; ndrange=nd)
+    end
+end
 export TA, SLev, make_slev, full_tiles, alloc_ta, isdom, MGS, make_mgs, solve_sp!, solve_mixed_sp!, host_tiles!
 
 # ------------------------------------------------------------------------------------------------------------------------------ tile array
@@ -85,6 +96,7 @@ mutable struct SLev
     lo::NTuple{3,Int}; nt::NTuple{3,Int}
     tab::Array{Int32,3}                # (tz,ty,tx)
     tabd::Any                          # device copy (set by alloc_ta)
+    cl::Any                            # tile colour lists (device), built on demand
 end
 full_tiles(n, B) = [(x, y, z) for z in 0:cld(n[3], B)-1, y in 0:cld(n[2], B)-1, x in 0:cld(n[1], B)-1] |> vec
 function make_slev(n::NTuple{3,Int}, B::Int, tiles)
@@ -101,11 +113,20 @@ function make_slev(n::NTuple{3,Int}, B::Int, tiles)
     nt = ntuple(a -> hi[a] - lo[a] + 1, 3)
     tab = zeros(Int32, nt[3], nt[2], nt[1])
     for (s, t) in enumerate(all_); tab[t[3]-lo[3]+1, t[2]-lo[2]+1, t[1]-lo[1]+1] = s; end
-    return SLev(B, n, it, gt, lo, nt, tab, nothing)
+    return SLev(B, n, it, gt, lo, nt, tab, nothing, nothing)
 end
 ntiles(s::SLev) = length(s.it) + length(s.gt)
+const REG = Dict{UInt,SLev}()
+const GSMODE = Ref(Symbol(get(ENV, "M2G_GS", "wave")))      # :wave = exact serial order restricted to D (bounding-box launches), :tile = in-tile serial order, tiles of one colour in parallel
+function tile_lists!(be, s::SLev)
+    s.cl !== nothing && return s.cl
+    ls = ntuple(c -> [t for t in s.it if (t[1] + t[2] + t[3]) & 1 == c - 1], 2)
+    mk(v) = (h = isempty(v) ? zeros(Int32, 3, 1) : Int32[t[q] for q in 1:3, t in v]; a = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(a, h); a)
+    s.cl = (mk(ls[1]), mk(ls[2]), length(ls[1]), length(ls[2]))
+    return s.cl
+end
 function alloc_ta(be, ::Type{T}, s::SLev) where {T}
-    s.tabd === nothing && (s.tabd = KernelAbstractions.allocate(be, Int32, size(s.tab)...); copyto!(s.tabd, s.tab))
+    s.tabd === nothing && (s.tabd = KernelAbstractions.allocate(be, Int32, size(s.tab)...); copyto!(s.tabd, s.tab); REG[objectid(s.tabd)] = s)
     d = KernelAbstractions.zeros(be, T, s.B, s.B, s.B, ntiles(s))
     sh = trailing_zeros(s.B)
     return TA(d, s.tabd, Int32(s.lo[1]), Int32(s.lo[2]), Int32(s.lo[3]), Int32(s.nt[1]), Int32(s.nt[2]), Int32(s.nt[3]), Int32(sh), Int32(length(s.it)), Int32(s.n[1]), Int32(s.n[2]), Int32(s.n[3]))
@@ -131,6 +152,23 @@ zer!(a) = (fill!(dat(a), 0); a)
             if k < nz && isdom(u, i0, j0, k)
                 st!(u, i0, j0, k, ld(u, i0, j0, k) + c0 * (lap_apply(T, u, i0, j0, k) + h2 * ld(f, i0, j0, k)))
             end
+        end
+    end
+end
+@kernel function k_gs_tile!(u, f, h2, c0, color, t, tl, B)
+    g = @index(Global) - 1
+    it = g ÷ (B * B) + 1; r = g % (B * B); jl = r ÷ B; il = r % B
+    if t == (il >> 1) + (jl >> 1)
+        T = eltype(u)
+        tx = Int(tl[1, it]); ty = Int(tl[2, it]); tz = Int(tl[3, it])
+        i0 = tx * B + il; j0 = ty * B + jl; z0 = tz * B
+        kl = mod(color - i0 - j0 - z0, 2)
+        while kl < B
+            k = z0 + kl
+            if isdom(u, i0, j0, k)
+                st!(u, i0, j0, k, ld(u, i0, j0, k) + c0 * (lap_apply(T, u, i0, j0, k) + h2 * ld(f, i0, j0, k)))
+            end
+            kl += 2
         end
     end
 end
@@ -288,6 +326,16 @@ function gauss_seidel!(mg, L::Int)
     T = eltype(u)
     h2 = T(exp2(-2.0 * L)); c0 = T(180 / 1470)
     nx, ny, nz = g.n
+    if GSMODE[] === :tile && u isa TA
+        s = REG[objectid(u.tab)]; B = s.B; cl = tile_lists!(mg.backend, s)
+        for tc in 0:1, color in 0:1
+            nl = cl[3+tc]; nl == 0 && continue
+            for t in 0:B-2
+                launch(k_gs_tile!, mg.backend, nl * B * B, u, f, h2, c0, color, t, cl[tc+1], B)
+            end
+        end
+        return
+    end
     m = MG.GS_M[]; nq = (nz + 1) >> 1; nQ = cld(nq, m)
     for color in 0:1, t in 0:((nx - 1) >> 1)+((ny - 1) >> 1)+nQ-1
         launch(k_gs_blk!, mg.backend, (ny, nx), u, f, h2, c0, color, t, m, nq, nz)
@@ -395,6 +443,7 @@ function solve_sp!(mg; hist=nothing, syncf=sync_spin, cycle=nothing, tag="")
         res = sqrt(sum(p -> p[2], ps) / sum(p -> p[3], ps))
         rho = niter > 1 && maxd_prev > 0 ? maxd / maxd_prev : 0.0
         @printf("[psi] %s solve %d cycle %2d max dpsi %.4e (L%d) res %.4e rho %.3f  cycle wall %.2f s\n", tag, MG.FORCE_CALLS[], niter, maxd, argmax(dps) + mg.lmin - 1, res, rho, tc)
+        get(ENV, "M2G_PSIL", "0") == "1" && @printf("[psiL] %s cycle %2d %s\n", tag, niter, join([@sprintf("L%d d %.2e r %.2e", L, p[1], sqrt(p[2] / max(p[3], eps()))) for (L, p) in zip(mg.lmin:mg.lmax, ps)], " | "))
         err = maxd
         if niter > 1
             nbad = res >= res_prev ? nbad + 1 : 0
