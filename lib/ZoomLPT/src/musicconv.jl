@@ -91,21 +91,31 @@ end
     @inbounds Y[i, j, k] = X[i, j, k] * TT(fac)
 end
 
-@inline function _meyer(k, kmax)
+# IC definition option (Tom, 7 Dec 2026; MUSIC [setup] splice_window): :meyer = MUSIC's linear ramp nu(t) = t (default, bit-faithful), :cinf = the C-infinity step
+# s(t) = e^{-1/t} / (e^{-1/t} + e^{-1/(1-t)}) on the same transition band (s(t) + s(1-t) = 1 like nu); env M2G_SPLICE=meyer|cinf (read at module load)
+const SPLICE_CINF = Ref{Union{Nothing,Bool}}(nothing)      # nothing = read the env at call time (not at precompile time)
+set_splice_window!(w::Symbol) = (w in (:meyer, :cinf) || error("splice window $w"); SPLICE_CINF[] = (w === :cinf); w)
+_splice_cinf() = SPLICE_CINF[] === nothing ? get(ENV, "M2G_SPLICE", "meyer") == "cinf" : SPLICE_CINF[]
+@inline function _cinf_step(t)
+    t <= 0 && return 0.0
+    t >= 1 && return 1.0
+    a = exp(-1 / t); b = exp(-1 / (1 - t)); return a / (a + b)
+end
+@inline function _meyer(k, kmax, cinf::Bool=false)
     x = abs(k) / kmax * 2π
     x < 2π / 3 && return 1.0
-    x < 4π / 3 && return cos(0.5π * clamp(3x / (2π) - 1, 0.0, 1.0))
+    x < 4π / 3 && (t = clamp(3x / (2π) - 1, 0.0, 1.0); return cos(0.5π * (cinf ? _cinf_step(t) : t)))
     return 0.0
 end
 # fine half spectrum (n1 = nz_f/2+1 along the halved Julia axis 1 = MUSIC z): blend with 8 e^{i phase} x coarse (half spectrum of the (nc1..3) block)
-@kernel function _splice_k!(F, @Const(C), nf1::Int, nf2::Int, nf3::Int, nc1::Int, nc2::Int, nc3::Int)
+@kernel function _splice_k!(F, @Const(C), nf1::Int, nf2::Int, nf3::Int, nc1::Int, nc2::Int, nc3::Int, cinf::Bool)
     i, j, k = @index(Global, NTuple)
     # signed fine frequencies (Julia axis 1 = z half axis, 2 = y, 3 = x)
     fz = i - 1; fy = j - 1 > nf2 ÷ 2 ? j - 1 - nf2 : j - 1; fx = k - 1 > nf3 ÷ 2 ? k - 1 - nf3 : k - 1
     # coarse modes visited by MUSIC: kz in 0..nc/2, ky, kx in (-nc/2, nc/2] (i <= nc/2 positive)
     inz = fz <= nc1 ÷ 2; iny = (fy <= nc2 ÷ 2) & (fy > -(nc2 ÷ 2)) | (fy == nc2 ÷ 2); inx = (fx <= nc3 ÷ 2) & (fx > -(nc3 ÷ 2)) | (fx == nc3 ÷ 2)
     if inz & iny & inx
-        b = _meyer(Float64(fx), Float64(nc3 ÷ 4)) * _meyer(Float64(fy), Float64(nc2 ÷ 4)) * _meyer(Float64(fz), Float64(nc1 ÷ 4))     # MUSIC: nxc / 4 is an int division
+        b = _meyer(Float64(fx), Float64(nc3 ÷ 4), cinf) * _meyer(Float64(fy), Float64(nc2 ÷ 4), cinf) * _meyer(Float64(fz), Float64(nc1 ÷ 4), cinf)     # MUSIC: nxc / 4 is an int division
         if b > 0
             ci = fz + 1; cj = fy >= 0 ? fy + 1 : fy + nc2 + 1; ck = fx >= 0 ? fx + 1 : fx + nc3 + 1
             ph = -0.5π * (fx / nc3 + fy / nc2 + fz / nc1)
@@ -141,7 +151,7 @@ end
 # y' = IFFT_unnorm[(1 - b) X T fftnorm + b 8 e^{i ph} C / N] -- no second transform pair of the np^3 grid; the same per-mode Float64 arithmetic otherwise
 # (_conv_k! factor, _splice_k! weights / phases).  Round-off differs from the in-core path (different FFT factorisation, one transform pair less).
 @kernel function _conv_ooc_k!(Y, @Const(X), i0::Int, P1h::Int, n2::Int, n3::Int, kfac::Float64, fftnorm::Float64, @Const(lt), u0::Float64, du::Float64, nt::Int,
-                              splice::Bool, @Const(C), nc1::Int, nc2::Int, nc3::Int, invN::Float64, K2::Int, K3::Int)
+                              splice::Bool, @Const(C), nc1::Int, nc2::Int, nc3::Int, invN::Float64, K2::Int, K3::Int, cinf::Bool)
     il, j, k = @index(Global, NTuple)
     i = i0 + il
     TT = typeof(real(X[1]))
@@ -156,7 +166,7 @@ end
             fz = f1; fy = f2; fx = f3
             inz = fz <= nc1 ÷ 2; iny = (fy <= nc2 ÷ 2) & (fy > -(nc2 ÷ 2)) | (fy == nc2 ÷ 2); inx = (fx <= nc3 ÷ 2) & (fx > -(nc3 ÷ 2)) | (fx == nc3 ÷ 2)
             if inz & iny & inx
-                b = _meyer(Float64(fx), Float64(nc3 ÷ 4)) * _meyer(Float64(fy), Float64(nc2 ÷ 4)) * _meyer(Float64(fz), Float64(nc1 ÷ 4))
+                b = _meyer(Float64(fx), Float64(nc3 ÷ 4), cinf) * _meyer(Float64(fy), Float64(nc2 ÷ 4), cinf) * _meyer(Float64(fz), Float64(nc1 ÷ 4), cinf)
                 if b > 0
                     ci = fz + 1; cj = fy >= 0 ? fy + 1 : fy + 2K2 + 2; ck = fx >= 0 ? fx + 1 : fx + 2K3 + 2      # IC-fast 5: C cropped to |f| <= K (_conv_crop)
                     ph = -0.5π * (fx / nc3 + fy / nc2 + fz / nc1)
@@ -309,7 +319,7 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
             outs = [StreamFFT.Out(dests[t]; off=(fin && !top) ? (m, m, m) : (0, 0, 0)) for t in 1:nT]
             P1h = jn[1] ÷ 2 + 1
             kmul = (io, y, x, i0, c) -> (tb = tabs[io]; _launch!(_conv_ooc_k!, backend, size(y), y, x, i0, P1h, jn[2], jn[3], kfac, fftnorm, dlt[io], tb.u0, tb.du, tb.n,
-                                                                  !top, Cs[io], jc..., 1.0 / Nf, KC[2], KC[3]))
+                                                                  !top, Cs[io], jc..., 1.0 / Nf, KC[2], KC[3], _splice_cinf()))
             if spb === nothing
                 StreamFFT.spectral_apply!(eng, h, outs; P=jn, kmul); h = nothing
             else
@@ -352,7 +362,7 @@ function music_conv(dir; backend, T=Float64, tfs=nothing, tabs=nothing, wait::Bo
                 coarse[t] isa Array ? copyto!(cb, coarse[t][o[3]+1:o[3]+jc[1], o[2]+1:o[2]+jc[2], o[1]+1:o[1]+jc[3]]) : _launch!(_cblock_k!, backend, jc, cb, coarse[t], o[3], o[2], o[1])
                 C = KA.allocate(backend, Complex{T}, jc[1] ÷ 2 + 1, jc[2], jc[3]); mul!(C, plan_rfft(cb), cb); _free!(cb)
                 F = KA.allocate(backend, Complex{T}, jn[1] ÷ 2 + 1, jn[2], jn[3]); mul!(F, pf, y)
-                _launch!(_splice_k!, backend, size(F), F, C, jn..., jc...)
+                _launch!(_splice_k!, backend, size(F), F, C, jn..., jc..., _splice_cinf())
                 _free!(C)
                 mul!(y, pb, F); _free!(F)
                 _launch!(_scale_k!, backend, length(y), y, 1.0 / (Float64(np[1]) * np[2] * np[3]))

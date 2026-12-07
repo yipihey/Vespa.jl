@@ -12,6 +12,12 @@
 # The three spectra live on the device when they fit (`storage = :device`), else in host memory (`:host`, ky-blocks/x-slabs staged through
 # the device).  Arithmetic: Float64 throughout; differs from MUSIC only by FFT factorisation / summation order (round-off).
 
+# IC definition option (Tom, 7 Dec 2026; MUSIC [random] nyquist = patch|zero): zero = the Nyquist-plane modes of the patch (any |k_a| = n/2) are set to 0
+# instead of keeping the p000 field's raw FFT (patch-geometry dependent).  env PANPHASIA_NYQUIST=zero (read at call time) or `set_nyquist!(:zero)`.
+const NYQUIST_ZERO = Ref{Union{Nothing,Bool}}(nothing)
+set_nyquist!(m::Symbol) = (m in (:patch, :zero) || error("nyquist $m"); NYQUIST_ZERO[] = (m === :zero); m)
+nyquist_zero() = NYQUIST_ZERO[] === nothing ? get(ENV, "PANPHASIA_NYQUIST", "patch") == "zero" : NYQUIST_ZERO[]
+
 "1-D kernel factors of an axis of length n: f[i+1] = sin(a)/a, gi[i+1] = (a cos a - sin a)/a^2 (g = i gi), a = pi k / n, k the signed index of i"
 function axis_factors(n::Int, len::Int=n)
     f = ones(Float64, len); gi = zeros(Float64, len)
@@ -28,7 +34,7 @@ end
 
 const SQ3 = sqrt(3.0)
 
-@kernel function _acc_k!(A0, A1, G, @Const(W), f::Int, @Const(fz), @Const(gz), @Const(fy), @Const(gy), n::Int)
+@kernel function _acc_k!(A0, A1, G, @Const(W), f::Int, @Const(fz), @Const(gz), @Const(fy), @Const(gy), n::Int, zq::Bool)
     kz, ky, xs = @index(Global, NTuple)
     @inbounds begin
         nyq = (kz - 1 == n ÷ 2) | (ky - 1 == n ÷ 2)
@@ -40,7 +46,7 @@ const SQ3 = sqrt(3.0)
             ox = j >> 2; oy = (j >> 1) & 1; oz = j & 1
             if nyq
                 if f == 1
-                    A0[kz, ky, xs] = w; A1[kz, ky, xs] = zero(w)
+                    A0[kz, ky, xs] = zq ? zero(w) : w; A1[kz, ky, xs] = zero(w)
                 end
             else
                 hy = oy == 0 ? ComplexF64(fy[ky], 0.0) : ComplexF64(0.0, SQ3 * gy[ky])
@@ -55,11 +61,11 @@ const SQ3 = sqrt(3.0)
         end
     end
 end
-@kernel function _pny_k!(Pny, @Const(W), x0::Int, sx::Int)
+@kernel function _pny_k!(Pny, @Const(W), x0::Int, sx::Int, zq::Bool)
     kz, ky = @index(Global, NTuple)
     @inbounds begin
         s = zero(eltype(Pny))
-        for xs in 1:sx
+        for xs in 1:(zq ? 0 : sx)
             s = isodd(x0 + xs - 1) ? s - W[kz, ky, xs] : s + W[kz, ky, xs]
         end
         Pny[kz, ky] += s
@@ -197,6 +203,7 @@ level_spectrum(e::Engine, g::LevelGeom; nspec::Int=3, sx::Int=0, nb::Int=0, time
 # pass 1: x-slabs -> the (kz, ky)-spectra; which = :all (A0, A1, G), :legendre (A0, A1, Pny), :indep (G only)
 function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which, Tw::Type=Float64, cells=nothing)
     be = e.backend; n = g.n[1]; nh = n ÷ 2 + 1; T = Complex{Tw}
+    zq = nyquist_zero()
     dfz, dgz, dfn, dgn = fac
     mk(s) = (F = [KA.allocate(be, Float64, n, n, s) for _ in 1:9], W = KA.allocate(be, T, nh, n, s),
              S = [As[k] === nothing ? nothing : KA.allocate(be, T, nh, n, s) for k in 1:3],
@@ -211,8 +218,8 @@ function _pass1!(e, g, As, Pny, fac, sx, dev, timer, which, Tw::Type=Float64, ce
         tf = time()
         for f in fs
             if B.Fw === nothing; mul!(B.W, B.pf, B.F[f]); else; B.Fw .= B.F[f]; mul!(B.W, B.pf, B.Fw); end
-            _acc_k!(be)(S0, S1, SG, B.W, f, dfz, dgz, dfn, dgn, n; ndrange=size(B.W))
-            f == 1 && _pny_k!(be)(Pny, B.W, x0, s; ndrange=(nh, n))
+            _acc_k!(be)(S0, S1, SG, B.W, f, dfz, dgz, dfn, dgn, n, zq; ndrange=size(B.W))
+            f == 1 && _pny_k!(be)(Pny, B.W, x0, s, zq; ndrange=(nh, n))
         end
         KA.synchronize(be); tfft += time() - tf
         off = nh * n * x0 + 1; len = nh * n * s
