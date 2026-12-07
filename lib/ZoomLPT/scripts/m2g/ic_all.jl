@@ -54,7 +54,26 @@ FH = Dict{Symbol,Any}(); meta = nothing
 tmrec("noise+conv", be) do
     rc = DD.music_conv(noisedir; backend=be, T=Float32, wait=false, noise, dc_fix=false, tabs=[TABS[s] for s in RUN])
     println("music_conv times: ", rc.times, "  panphasia timer: ", ntimer); global meta = rc.meta
-    tfin = time(); mc = meta; dat = rc.data      # the four finishes (coarsen / cut / normalise, host) are independent: run them concurrently
+    # AUDIT (halo study): M2G_YCROP=<noise dir of a LARGER geometry> replaces each level's convolved+spliced TF field y_L by the crop of the
+    # large-geometry y_L (BEFORE coarsen/cut/normalise, so f stays FAS-consistent); the Poisson/MG geometry stays this run's -> isolates f vs MG geometry.
+    # M2G_YCROP_LMIN (default levelmin+1): only levels >= this are substituted.
+    if haskey(ENV, "M2G_YCROP")
+        ydir = ENV["M2G_YCROP"]; pmB = P.music_meta(ydir)
+        noiseB = (l, np) -> (g = P.level_geom(pmB, l); Tuple(g.n) == Tuple(np) || error("geomB $l"); P.level_noise(pe, g; Tw=NTW, device_gib=16))
+        rB = DD.music_conv(ydir; backend=be, T=Float32, wait=false, noise=noiseB, dc_fix=false, tabs=[TABS[s] for s in RUN])
+        l0 = parse(Int, get(ENV, "M2G_YCROP_LMIN", string(rc.meta.levelmin + 1)))
+        for it in eachindex(RUN), l in l0:rc.meta.levelmax
+            a = rc.meta.lev[l]; b = rB.meta.lev[l]
+            rel = ntuple(r -> (x = mod(a.tf_abs[r] - b.tf_abs[r], 2^l); x >= 2^(l - 1) ? x - 2^l : x), 3)
+            all(r -> rel[r] >= 0 && rel[r] + a.tf_n[r] <= b.tf_n[r], 1:3) || error("YCROP L$l: box not inside: rel $rel")
+            Y = rB.data[it][l]; X = rc.data[it][l]; size(X) == (a.tf_n[3], a.tf_n[2], a.tf_n[1]) || error("YCROP L$l: size $(size(X))")
+            d = maximum(abs, X .- Y[rel[3]+1:rel[3]+a.tf_n[3], rel[2]+1:rel[2]+a.tf_n[2], rel[1]+1:rel[1]+a.tf_n[1]])
+            X .= Y[rel[3]+1:rel[3]+a.tf_n[3], rel[2]+1:rel[2]+a.tf_n[2], rel[1]+1:rel[1]+a.tf_n[1]]
+            @printf("YCROP L%02d rel %s  max|y_small - y_large| %.3e\n", l, rel, d)
+        end
+        rB = nothing; GC.gc()
+    end
+    tfin = time(); mc = meta; dat = rc.data     # the four finishes (coarsen / cut / normalise, host) are independent: run them concurrently
     fres = Vector{Any}(undef, length(RUN)); @sync for it in eachindex(RUN); Threads.@spawn (fres[it] = DD.music_conv_finish(mc, dat[it])); end
     for (it, s) in enumerate(RUN); FH[s] = fres[it]; end
     println("music_conv_finish x", length(RUN), " (parallel): ", round(time() - tfin, digits=2), " s")
