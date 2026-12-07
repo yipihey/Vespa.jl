@@ -14,6 +14,7 @@ import ZoomLPT; const ZL = ZoomLPT; const DD = ZL.DeepDisp; const SP = ZL.Specie
 include(joinpath(@__DIR__, "..", "p13b", "lin13.jl"))
 const MG_ = M2GIC.M2GMG; const M = MG_.M2GStore; const P = Panphasia; const NB = 4
 noisedir = ARGS[1]; TOT = parse(Float64, ARGS[2]) * 2^30; outdir = ARGS[3]; lamr0 = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 19
+XDELTA = get(ENV, "M2G_XFROM", "delta") == "delta"      # DM displacement from the DENSITY transfer (dc, db), velocity from the VELOCITY transfer (Gc, Gb); M2G_XFROM=theta: MUSIC's single-field 2LPT branch (x and v both from theta)
 MIXED = get(ENV, "M2G_MIXED", "1") == "1"; TABN = parse(Int, get(ENV, "M2G_TABN", string(1 << 20)))
 FINE = get(ENV, "M2G_COVERED", "mg") == "fine" ? lamr0 : 0       # covered cells = 8-mean of the finest covering level, done on the device (dumps are then read with cmode mg)
 xvdir = joinpath(outdir, "xv"); psidir = joinpath(outdir, "psi"); mkpath(xvdir); mkpath(psidir); be = CUDABackend()
@@ -63,7 +64,7 @@ m32 = MIXED ? MG_.make_mg(be, Float32, lmin, lmax, geo; store) : nothing
 solver = MIXED ? ((m; kw...) -> MG_.solve_mixed!(m, m32; kw...)) : ((m; kw...) -> MG_.solve!(m; kw...))
 dvL = NTuple{3,Int}[MG_.dims(mg.geo[L+1]) for L in 1:lmax]; dv1 = NTuple{3,Int}[MG_.dims(mg.geo[lmax+1])]
 outb = [M.LevelVec(store, Symbol(:psi_out, c), Float32, dvL) for c in 1:3]
-keepu = Dict(s => (M.LevelVec(store, Symbol(:keep_u, s), Float64, dvL), M.LevelVec(store, Symbol(:keep_f, s), Float64, dv1)) for s in (:Gc, :Gb))
+keepu = Dict(s => (M.LevelVec(store, Symbol(:keep_u, s), Float64, dvL), M.LevelVec(store, Symbol(:keep_f, s), Float64, dv1)) for s in (XDELTA ? (:dc, :db, :Gc, :Gb) : (:Gc, :Gb)))
 shared = M2GIC.psi_bufs(mg, geo, store; out=outb)
 bufs = Dict(s => (haskey(keepu, s) ? (; u1=keepu[s][1], f1fin=keepu[s][2], out=outb) : shared) for s in RUN)
 mkh = () -> (M.drain!(store); store.budget = budget_hy; M.make_room!(store, 0); M.drain!(store); M2GIC.make_hybrid(be, Float32, maximum(gL.n)))
@@ -97,7 +98,17 @@ function do_dm()
             for L in Ls; sc() do; a = M.ro(keepu[:Gc][1], L); b = M.ro(keepu[:Gb][1], L); o = u1[L]; @. o = al * a + be_ * b; end; end
             sc() do; a = M.ro(keepu[:Gc][2], 1); b = M.ro(keepu[:Gb][2], 1); o = f1[1]; @. o = al * a + be_ * b; end
         end
-        ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1, fine_to=FINE)
+        if XDELTA
+            # x from the density transfer: u1x = w_c u_dc + w_b u_db (box-unit displacement potentials, coefficient 1), v from u1 above; 2LPT source from u1x
+            u1x = M.LevelVec(store, :u1x, Float64, dvL); f1x = M.LevelVec(store, :f1x, Float64, dv1)
+            tmrec("DM u1x = comb(dc,db)", be) do
+                for L in Ls; sc() do; a = M.ro(keepu[:dc][1], L); b = M.ro(keepu[:db][1], L); o = u1x[L]; @. o = wc * a + wb * b; end; end
+                sc() do; a = M.ro(keepu[:dc][2], 1); b = M.ro(keepu[:db][2], 1); o = f1x[1]; @. o = wc * a + wb * b; end
+            end
+            ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1x, f1in=f1x, u1v=u1, f1v=f1, fine_to=FINE)
+        else
+            ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1, fine_to=FINE)
+        end
     end
     @printf("  DM: u2 MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2])
     tmrec("dump x,v", be) do
@@ -108,9 +119,15 @@ function do_dm()
     open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end       # the CPU stage (ics_write.jl) can start while dc, db are still being solved
 end
 # order: Gc, Gb (needed by the DM), the DM (x, v), then dc, db (psi only) -- ics_write.jl overlaps with the dc, db solves
-for s in (:Gc, :Gb); s in RUN && do_species(s); end
-do_dm()
-for s in (:dc, :db); s in RUN && do_species(s); end
+if XDELTA
+    all(s -> s in RUN, (:dc, :db, :Gc, :Gb)) && !DMDIRECT || error("M2G_XFROM=delta needs all four species and no M2G_DMDIRECT")
+    for s in (:Gc, :Gb, :dc, :db); do_species(s); end       # (the DM needs all four u1)
+    do_dm()
+else
+    for s in (:Gc, :Gb); s in RUN && do_species(s); end
+    do_dm()
+    for s in (:dc, :db); s in RUN && do_species(s); end
+end
 open(joinpath(outdir, "DONE"), "w") do io; println(io, "all dumped"); end
 tot = time() - T00
 println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\n", r.name, r.te - r.ts); end

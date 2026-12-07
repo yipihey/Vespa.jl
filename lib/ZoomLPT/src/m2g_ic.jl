@@ -461,7 +461,7 @@ end
 # P6b: the SAME sequence of kernels as `run_ic!`, with every hierarchy a streamed `LevelVec` (device cache over pinned host memory; src/m2g_store.jl).
 # Differences from run_ic! are only (i) containers, (ii) `scoped` blocks bounding which levels are pinned, (iii) the hybrid FFT cube is created for the
 # hybrid stages and released after them, (iv) read-only acquisitions (`ro`).  Arithmetic and kernel order are unchanged (bitwise gate A).
-function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing, fine_to::Int=0)
+function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing, u1v=nothing, f1v=nothing, fine_to::Int=0)
     M = M2GMG.M2GStore
     be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
     Ls = lmin:lmax
@@ -472,6 +472,8 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
     mkv(name, TT) = M.LevelVec(store, name, TT, dvL)
     one_(name, TT) = M.LevelVec(store, name, TT, NTuple{3,Int}[dv[lmax+1]])
     sc(f) = M.scoped(f, store)
+    # u1v/f1v (optional, with u1in/f1in): SEPARATE first-order potential for the velocity (velocity transfer theta); u1in/f1in is then the displacement potential (density transfer delta) and the source of the 2LPT term:
+    #   x = grad(u1in + 3/7 u2'), v = vfact grad(u1v + 6/7 u2')  (MUSIC's baryon branch likewise takes displacement from delta and velocity from theta)
     # u1in/f1in: first-order potential (all levels, LevelVec on dvL) and its finest-level f supplied by the caller (linear combination of species solutions); u1 is overwritten (combined with u2)
     n1 = (0, 0.0)
     if u1in === nothing
@@ -516,13 +518,13 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
             sc() do
                 a = M.ro(mg.u, L + 1); b = u2s[L]
                 @. b = a * (6.0 / 7.0)
-                c = u1[L]
+                c = u1v === nothing ? u1[L] : u1v[L]
                 @. c = c + b
             end
         end
         sc() do
             a = f2s[1]; x2 = M.ro(f2, lmax); @. a = x2 * (6.0 / 7.0)
-            b = fvfin[1]; x1 = M.ro(f1fin, 1); @. b = x1 + a
+            b = fvfin[1]; x1 = u1v === nothing ? M.ro(f1fin, 1) : M.ro(f1v, 1); @. b = x1 + a
         end
     end
     outv = [mkv(Symbol(:outv, c), Float32) for c in 1:3]
@@ -536,12 +538,12 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
                 o = outv[c+1][lmax]
                 hybrid!(hy, o, M.ro(fvfin, 1), gfin, c)
                 hyb_scale!(be, o, gfin, lmax)
-                fd6!(be, o, M.ro(u1, lmax), geo[lmax], lmax, c; scale=vfact)
+                fd6!(be, o, M.ro(u1v === nothing ? u1 : u1v, lmax), geo[lmax], lmax, c; scale=vfact)
             end
             for L in lmin:lmax-1
                 sc() do
                     o = outv[c+1][L]; fill!(o, 0)
-                    fd6!(be, o, M.ro(u1, L), geo[L], L, c; scale=vfact)
+                    fd6!(be, o, M.ro(u1v === nothing ? u1 : u1v, L), geo[L], L, c; scale=vfact)
                 end
             end
         end
@@ -560,12 +562,12 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
         for L in Ls
             sc() do
                 b = u2s[L]; @. b = b * 0.5
-                c = u1[L]; @. c = c - b
+                c = u1[L]; u1v === nothing ? (@. c = c - b) : (@. c = c + b)
             end
         end
         sc() do
             a = f2s[1]; @. a = a * 0.5
-            b = fvfin[1]; @. b = b - a
+            b = fvfin[1]; if u1v === nothing; @. b = b - a; else; x1 = M.ro(f1fin, 1); @. b = x1 + a; end
         end
     end
     tm("hybrid+FD d", be) do
