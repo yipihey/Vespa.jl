@@ -390,7 +390,7 @@ end
 
 MUSIC's coarsen_density(rh_Poisson, f, false, true) + normalize_density on one hierarchy (TF grids, Julia (z, y, x) order) -> the Poisson-grid levels.
 """
-function music_conv_finish(meta, d; alloc=nothing, lmax_data=nothing)
+function music_conv_finish(meta, d; alloc=nothing, lmax_data=nothing, rcons=get(ENV, "M2G_RCONS", "0") == "1")
     lmin = meta.levelmin; lmax = lmax_data === nothing ? meta.levelmax : lmax_data; lev = meta.lev          # R7: lmax_data < levelmax: no restriction of the (absent) finest level; levels <= lmax - 1 are those of the full hierarchy for lmax <= levelmax - 1
     g = d                                                                # (consumed: the TF-grid arrays are modified / replaced in place)
     off = Dict(l => lev[l].tf_off for l in lmin:lmax)                  # current relative offsets (MUSIC x, y, z) of level l in its parent
@@ -444,7 +444,49 @@ function music_conv_finish(meta, d; alloc=nothing, lmax_data=nothing)
     _tadd!(g[lmin], -_topmean(g[lmin]))
     smean = _topmean(g[lmin])
     for l in lmin:lmax; _tadd!(g[l], -smean); end
+    rcons && restrict_consistent!(g, Dict(l => lev[l].p_off for l in lmin+1:lmax), lmin, lmax)
     return g
+end
+"""
+    restrict_consistent!(g, poff, lmin, lmax; verbose=true)
+
+[setup] restrict_consistent = yes (MUSIC `restrict_consistent_sources`): for L = lmin ... lmax-1 in order, f_{L+1} -= P (R f_{L+1} - f_L) over the whole fine patch,
+R = MUSIC's 8-cell mean (same summation order as mg_straight), P = piecewise-constant injection of the coarse-cell correction d (each of the 8 children -= d), so R P = I
+exactly up to round-off.  `poff[l]` = Poisson-box offset (MUSIC x, y, z) of level l in level l-1 (coarse cells); g[l] is (z, y, x).  Returns per-level (max|d| before, max|R f - f_c| after).
+"""
+function restrict_consistent!(g, poff, lmin, lmax; verbose=true)
+    stats = Tuple{Int,Float64,Float64}[]
+    for L in lmin:lmax-1
+        F = g[L+1]; C = g[L]; o = poff[L+1]; n = size(F)          # n = (nz, ny, nx)
+        nz, ny, nx = n .÷ 2
+        dm = zeros(nx); rm = zeros(nx)
+        Threads.@threads for i in 0:nx-1
+            i2 = 2i; a = 0.0
+            @inbounds for j in 0:ny-1, k in 0:nz-1
+                j2 = 2j; k2 = 2k
+                vv(p, q, r) = F[r+1, q+1, p+1]
+                r = 0.125 * (vv(i2 + 1, j2, k2) + vv(i2, j2 + 1, k2) + vv(i2, j2, k2 + 1) + vv(i2 + 1, j2 + 1, k2) +
+                             vv(i2 + 1, j2, k2 + 1) + vv(i2 + 1, j2 + 1, k2 + 1) + vv(i2, j2 + 1, k2 + 1) + vv(i2, j2, k2))
+                dd = r - C[k+o[3]+1, j+o[2]+1, i+o[1]+1]; a = max(a, abs(dd))
+                for p in 0:1, q in 0:1, r_ in 0:1; F[k2+r_+1, j2+q+1, i2+p+1] -= dd; end
+            end
+            dm[i+1] = a
+        end
+        Threads.@threads for i in 0:nx-1
+            i2 = 2i; a = 0.0
+            @inbounds for j in 0:ny-1, k in 0:nz-1
+                j2 = 2j; k2 = 2k
+                vv(p, q, r) = F[r+1, q+1, p+1]
+                r = 0.125 * (vv(i2 + 1, j2, k2) + vv(i2, j2 + 1, k2) + vv(i2, j2, k2 + 1) + vv(i2 + 1, j2 + 1, k2) +
+                             vv(i2 + 1, j2, k2 + 1) + vv(i2 + 1, j2 + 1, k2 + 1) + vv(i2, j2 + 1, k2 + 1) + vv(i2, j2, k2))
+                a = max(a, abs(r - C[k+o[3]+1, j+o[2]+1, i+o[1]+1]))
+            end
+            rm[i+1] = a
+        end
+        push!(stats, (L + 1, maximum(dm), maximum(rm)))
+        verbose && println("restrict_consistent L$(L+1): max|R f_fine - f| before ", maximum(dm), "  after ", maximum(rm))
+    end
+    return stats
 end
 "mean of a (z, y, x) top grid: per-x-plane partial sums added in plane order (MUSIC's deterministic reduction)"
 function _topmean(A::Array{Float64,3})
