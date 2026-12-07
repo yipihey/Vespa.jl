@@ -33,8 +33,15 @@ a0 = 1 / 201.0; h = 0.67742; cf = 299792.458 / h; Om = 0.3099; Ob = 0.048891054;
 bg, lt = load_lin13()
 tf1 = DD.read_tf_table(joinpath(noisedir, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
 DMDIRECT = get(ENV, "M2G_DMDIRECT", "0") == "1"       # DM u1 by its own solve of the combined f (the validated reference path) instead of the linear combination of the species u
-RUN = get(ENV, "M2G_ONLYG", "0") == "1" ? (:Gc, :Gb) : (:Gc, :Gb, :dc, :db)       # M2G_ONLYG=1: debugging (DM only)
-TABS = Dict(s => SP.kernel_table(lt, s, a0; n=TABN, u1=max(SP.KERNEL_U1, tfu1), ref=tf1) for s in RUN)
+# DM transfer functions (XDELTA): M2G_DMTF=music (default) = MUSIC's own camb_file kernels delta_matter / theta_matter (file spline, SP.music_file_kernel; validated 1e-14 vs MUSIC's kern_0/kern_3 dumps) for the DM x and v;
+# M2G_DMTF=class = linear combinations of the CLASS species solutions (differs from MUSIC's spline interpolation by 1.8e-4 rms, 5e-4 max in k = 0.1-1 h/Mpc).  M2G_TFFILE = the camb_file.
+DMTF = XDELTA ? get(ENV, "M2G_DMTF", "music") : "class"
+TFFILE = get(ENV, "M2G_TFFILE", "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/tf_inside_class.txt")
+ONLYDM = get(ENV, "M2G_ONLYG", "0") == "1"       # DM only (no species): music -> (Dt, Tt); class -> (Gc, Gb)
+RUN = ONLYDM ? (DMTF == "music" ? (:Dt, :Tt) : (:Gc, :Gb)) : (DMTF == "music" ? (:Gc, :Gb, :dc, :db, :Dt, :Tt) : (:Gc, :Gb, :dc, :db))
+mktab(s) = s === :Dt ? SP.music_file_kernel(TFFILE, :delta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1)) : s === :Tt ? SP.music_file_kernel(TFFILE, :theta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1)) :
+    SP.kernel_table(lt, s, a0; n=TABN, u1=max(SP.KERNEL_U1, tfu1), ref=tf1)
+TABS = Dict(s => mktab(s) for s in RUN)
 RAD = get(ENV, "M2G_RAD", "1") == "1"
 cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=!RAD))
 vfact, _ = vfact_music(cosmo, 200.0)
@@ -64,7 +71,7 @@ m32 = MIXED ? MG_.make_mg(be, Float32, lmin, lmax, geo; store) : nothing
 solver = MIXED ? ((m; kw...) -> MG_.solve_mixed!(m, m32; kw...)) : ((m; kw...) -> MG_.solve!(m; kw...))
 dvL = NTuple{3,Int}[MG_.dims(mg.geo[L+1]) for L in 1:lmax]; dv1 = NTuple{3,Int}[MG_.dims(mg.geo[lmax+1])]
 outb = [M.LevelVec(store, Symbol(:psi_out, c), Float32, dvL) for c in 1:3]
-keepu = Dict(s => (M.LevelVec(store, Symbol(:keep_u, s), Float64, dvL), M.LevelVec(store, Symbol(:keep_f, s), Float64, dv1)) for s in (XDELTA ? (:dc, :db, :Gc, :Gb) : (:Gc, :Gb)))
+keepu = Dict(s => (M.LevelVec(store, Symbol(:keep_u, s), Float64, dvL), M.LevelVec(store, Symbol(:keep_f, s), Float64, dv1)) for s in (XDELTA ? (DMTF == "music" ? RUN : (:dc, :db, :Gc, :Gb)) : (:Gc, :Gb)))
 shared = M2GIC.psi_bufs(mg, geo, store; out=outb)
 bufs = Dict(s => (haskey(keepu, s) ? (; u1=keepu[s][1], f1fin=keepu[s][2], out=outb) : shared) for s in RUN)
 mkh = () -> (M.drain!(store); store.budget = budget_hy; M.make_room!(store, 0); M.drain!(store); M2GIC.make_hybrid(be, Float32, maximum(gL.n)))
@@ -72,12 +79,14 @@ freeh = hy -> (CUDA.unsafe_free!(hy.cube); CUDA.unsafe_free!(hy.Fc); GC.gc(); CU
 # ---------------------------------------------------------------------------------------------------------------- stages
 sc(f) = M.scoped(f, store)
 function do_species(s)
+    auxdm = s in (:Dt, :Tt)       # DM-only kernels: u1 and f only (no psi output / dump)
     tmrec("f -> slots $s", be) do; for L in Ls; MG_.set_f!(mg, L, Float64.(FH[s][L])); end; end
     (DMDIRECT && s in (:Gc, :Gb)) || (FH[s] = nothing); GC.gc()
     ns, out = tmrec("MG+psi $s", be) do
-        M2GIC.run_psi_stream!(mg, geo, store, mkh, bufs[s]; solve_kw=(; syncf=be -> spin()), tm=(f, nm, be) -> f(), freehybrid=freeh, solver, fine_to=FINE)
+        M2GIC.run_psi_stream!(mg, geo, store, mkh, bufs[s]; solve_kw=(; syncf=be -> spin()), tm=(f, nm, be) -> f(), freehybrid=freeh, solver, fine_to=FINE, psi=!auxdm)
     end
     @printf("  %s: MG cycles %d final dpsi %.3e\n", s, ns[1], ns[2])
+    auxdm && return
     tmrec("dump psi $s", be) do
         for L in lamr0:lmax, c in 1:3
             A = M.host_get!(out[c], L); open(io -> write(io, A), joinpath(psidir, @sprintf("%s_%d_L%02d.f32", s, c - 1, L)), "w")
@@ -90,7 +99,10 @@ end
 function do_dm()
     u1 = M.LevelVec(store, :u1d, Float64, dvL); f1 = M.LevelVec(store, :f1d, Float64, dv1)
     al = cf / vfact * wc; be_ = cf / vfact * wb
-    if DMDIRECT
+    if DMTF == "music"
+        # MUSIC's own transfer functions: u1x = u[delta_matter] (displacement + 2LPT source), u1v = u[theta_matter] (velocity); each with its own 2LPT term (MUSIC passes 1 and 2)
+        ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=keepu[:Dt][1], f1in=keepu[:Dt][2], u1v=keepu[:Tt][1], f1v=keepu[:Tt][2], fine_to=FINE)
+    elseif DMDIRECT
         tmrec("f -> slots DM", be) do; for L in Ls; MG_.set_f!(mg, L, al .* Float64.(FH[:Gc][L]) .+ be_ .* Float64.(FH[:Gb][L])); end; end
         ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, fine_to=FINE)
     else
@@ -111,7 +123,7 @@ function do_dm()
             ns, outx, outv, ex = M2GIC.run_ic_stream!(mg, geo, store, mkh, vfact; solve_kw=(; syncf=be -> spin()), tm=tmrec, freehybrid=freeh, solver, u1in=u1, f1in=f1, fine_to=FINE)
         end
     end
-    @printf("  DM: u2 MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2])
+    @printf("  DM: u2(x) MG cycles %d final dpsi %.3e\n", ns[2][1], ns[2][2]); ns[3] === nothing || @printf("  DM: u2(v) MG cycles %d final dpsi %.3e\n", ns[3][1], ns[3][2])
     tmrec("dump x,v", be) do
         for L in Ls, c in 1:3, (nm, vec) in (("x", outx), ("v", outv))
             A = M.host_get!(vec[c], L); open(io -> write(io, A), joinpath(xvdir, @sprintf("%s_%d_L%02d.f32", nm, c - 1, L)), "w")
@@ -120,7 +132,11 @@ function do_dm()
     open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end       # the CPU stage (ics_write.jl) can start while dc, db are still being solved
 end
 # order: Gc, Gb (needed by the DM), the DM (x, v), then dc, db (psi only) -- ics_write.jl overlaps with the dc, db solves
-if XDELTA
+if XDELTA && DMTF == "music"
+    for s in (:Dt, :Tt); do_species(s); end
+    do_dm()
+    for s in RUN; s in (:Dt, :Tt) || do_species(s); end       # species psi dumps (ics_write.jl overlaps with them)
+elseif XDELTA
     all(s -> s in RUN, (:dc, :db, :Gc, :Gb)) && !DMDIRECT || error("M2G_XFROM=delta needs all four species and no M2G_DMDIRECT")
     for s in (:Gc, :Gb, :dc, :db); do_species(s); end       # (the DM needs all four u1)
     do_dm()

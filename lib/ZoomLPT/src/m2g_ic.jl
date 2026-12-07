@@ -399,7 +399,7 @@ First-order species field of Part B (the f of `mg` is already loaded): MG solve 
 correction, and MUSIC's coarsen_density (lmax -> lmax-1 restriction, levelmin mean removed).  Identical kernels and order as the u1 / "hybrid+FD d" parts of `run_ic_stream!`, no 2LPT, no
 vfact.  psi = + grad u, lap u = -f in box units (displacement / box length).  `out[c]` (a `LevelVec` of `bufs`) holds psi_c on every level (padded).
 """
-function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity, solver=M2GMG.solve!, fine_to::Int=0)
+function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage, freehybrid=identity, solver=M2GMG.solve!, fine_to::Int=0, psi::Bool=true)
     M = M2GMG.M2GStore; be = mg.backend; lmin = mg.lmin; lmax = mg.lmax; Ls = lmin:lmax
     sc(f) = M.scoped(f, store); empty!(stage_table)
     n1 = tm("MG u1", be) do; solver(mg; solve_kw...); end
@@ -408,6 +408,7 @@ function run_psi_stream!(mg, geo, store, mkhybrid, bufs; solve_kw=(;), tm=stage,
         for L in Ls; sc() do; copyto!(u1[L], M.ro(mg.u, L + 1)); end; end
         sc() do; copyto!(f1fin[1], M.ro(mg.f, lmax + 1)); end
     end
+    psi || return n1, out          # u1 only (auxiliary DM kernels): no psi / hybrid output
     gfin = geo[lmax]; hy = nothing
     tm("hybrid+FD", be) do
         hy = mkhybrid()
@@ -461,7 +462,7 @@ end
 # P6b: the SAME sequence of kernels as `run_ic!`, with every hierarchy a streamed `LevelVec` (device cache over pinned host memory; src/m2g_store.jl).
 # Differences from run_ic! are only (i) containers, (ii) `scoped` blocks bounding which levels are pinned, (iii) the hybrid FFT cube is created for the
 # hybrid stages and released after them, (iv) read-only acquisitions (`ro`).  Arithmetic and kernel order are unchanged (bitwise gate A).
-function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing, u1v=nothing, f1v=nothing, fine_to::Int=0)
+function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_kw=(;), tm=stage, freehybrid=identity, precoarsen_cb=nothing, solver=M2GMG.solve!, u1in=nothing, f1in=nothing, u1v=nothing, f1v=nothing, fine_to::Int=0, v2lpt::Bool=true)
     M = M2GMG.M2GStore
     be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
     Ls = lmin:lmax
@@ -490,29 +491,39 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
     end
     keep_cb === nothing || keep_cb(:u1, u1, f1fin)
     f2 = mkv(:f2, T)
-    tm("src2", be) do
-        for L in Ls
-            g = geo[L]
-            sc() do
-                a = f2[L]; fill!(a, 0)
-                M2GMG.launch(k_src2!, be, (g.n[3], g.n[2], g.n[1]), a, M.ro(u1, L), (2.0^L)^2 / 144.0)
+    # 2LPT source of the first-order potential `uin` -> mg.f (restrict, mean-subtract), then the u2 solve (u from zero, as MUSIC's u2LPT = f; zero())
+    function lpt2!(uin, tag)
+        tm("src2 $tag", be) do
+            for L in Ls
+                g = geo[L]
+                sc() do
+                    a = f2[L]; fill!(a, 0)
+                    M2GMG.launch(k_src2!, be, (g.n[3], g.n[2], g.n[1]), a, M.ro(uin, L), (2.0^L)^2 / 144.0)
+                end
+            end
+            for L in lmax:-1:lmin+1
+                sc() do; restrict_covered!(be, f2[L-1], M.ro(f2, L), geo[L]); end
+            end
+            m = sc() do; level_mean(M.ro(f2, lmin), geo[lmin]); end
+            for L in Ls
+                sc() do; subtract_const!(be, f2[L], geo[L], m); end
             end
         end
-        for L in lmax:-1:lmin+1
-            sc() do; restrict_covered!(be, f2[L-1], M.ro(f2, L), geo[L]); end
+        tm("load src2 $tag", be) do
+            for L in Ls; sc() do; copyto!(mg.f[L+1], M.ro(f2, L)); end; end
         end
-        m = sc() do; level_mean(M.ro(f2, lmin), geo[lmin]); end
-        for L in Ls
-            sc() do; subtract_const!(be, f2[L], geo[L], m); end
+        return tm("MG u2 $tag", be) do
+            solver(mg; solve_kw...)
         end
     end
-    tm("load src2", be) do
-        for L in Ls; sc() do; copyto!(mg.f[L+1], M.ro(f2, L)); end; end
-    end
-    n2 = tm("MG u2", be) do
-        solver(mg; solve_kw...)
-    end
+    sep = u1v !== nothing && v2lpt      # MUSIC x_from_delta: the velocity potential has its OWN 2LPT term (source from the theta first-order potential, first pass), x the delta one (second pass)
+    n2 = nothing; n2v = nothing
     u2s = mkv(:u2s, T); f2s = one_(:f2s, T); fvfin = one_(:fvfin, T)
+    if sep
+        n2v = lpt2!(u1v, "v")
+    else
+        n2 = lpt2!(u1, "")
+    end
     tm("combine v", be) do
         for L in Ls
             sc() do
@@ -558,6 +569,13 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
             fine_chain!(be, outv[c], geo, lmax, fine_to, sc)
         end
     end
+    if sep
+        n2 = lpt2!(u1, "x")
+        tm("u2 x scale", be) do
+            for L in Ls; sc() do; a = M.ro(mg.u, L + 1); b = u2s[L]; @. b = a * (6.0 / 7.0); end; end      # (combine d takes 1/2 of this = 3/7 u2x)
+            sc() do; a = f2s[1]; x2 = M.ro(f2, lmax); @. a = x2 * (6.0 / 7.0); end
+        end
+    end
     tm("combine d", be) do
         for L in Ls
             sc() do
@@ -600,7 +618,7 @@ function run_ic_stream!(mg, geo, store, mkhybrid, vfact; keep_cb=nothing, solve_
     tm("flush", be) do
         M.flush_all!(store)
     end
-    return (n1, n2), outx, outv, (; u1, f2, u2=mg.u)
+    return (n1, n2, n2v), outx, outv, (; u1, f2, u2=mg.u)
 end
 
 end # module
