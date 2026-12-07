@@ -850,12 +850,31 @@ function k_defect_smem!(dd, ufd, ffd, lst, nl, h2, nx, ny, nz)
 end
 const DEFWS = Dict{Tuple{UInt,Int},Any}()
 const DEFECT = Ref(get(ENV, "M2G_DEFECT", "0") == "1")
+# The workspaces d, dl (Float32, level size) and zp (the all-zero parent of the flux pass) are SHARED by all levels of an mg (a smoothing visit uses one level at a time; dl is zeroed per visit,
+# d is overwritten on the interior tiles and zeroed here, zp is never written): sized by the largest level instead of the sum over levels (L28: 7.5 GB -> 3.4 GB).
+const DEFSH = Dict{Tuple{UInt,Symbol},Any}()
+function ta_shared(u::TA, buf)
+    d = reshape(view(buf, 1:length(u.d)), size(u.d))
+    return TA(d, u.tab, u.tx0, u.ty0, u.tz0, u.ntx, u.nty, u.ntz, u.sh, u.ni, u.nx, u.ny, u.nz)
+end
 function def_ws!(mg, L)
     key = (objectid(mg), L)
     haskey(DEFWS, key) && return DEFWS[key]
+    be = mg.backend
+    if !haskey(DEFSH, (objectid(mg), :d))
+        nd = 0; nz = 0; nzd = 0
+        for l in mg.lmin+1:mg.lmax
+            u = mg.u[l+1]; u isa TA || continue; nd = max(nd, length(u.d))
+            uc = mg.u[l]; uc isa TA ? (nz = max(nz, length(uc.d))) : (nzd = max(nzd, length(uc)))
+        end
+        DEFSH[(objectid(mg), :d)] = KernelAbstractions.zeros(be, Float32, nd)
+        DEFSH[(objectid(mg), :dl)] = KernelAbstractions.zeros(be, Float32, nd)
+        DEFSH[(objectid(mg), :zp)] = KernelAbstractions.zeros(be, Float32, nz)
+        DEFSH[(objectid(mg), :zpd)] = KernelAbstractions.zeros(be, Float32, nzd)
+    end
     u = mg.u[L+1]; uc = mg.u[L]
-    zp = uc isa TA ? similar_ta(uc, Float32) : KernelAbstractions.zeros(mg.backend, Float32, size(uc)...)
-    DEFWS[key] = (similar_ta(u, Float32), similar_ta(u, Float32), zp)
+    zp = uc isa TA ? ta_shared(uc, DEFSH[(objectid(mg), :zp)]) : reshape(view(DEFSH[(objectid(mg), :zpd)], 1:length(uc)), size(uc))
+    DEFWS[key] = (ta_shared(u, DEFSH[(objectid(mg), :d)]), ta_shared(u, DEFSH[(objectid(mg), :dl)]), zp)
     return DEFWS[key]
 end
 function flux_pass!(mg, L, uf, uc)
@@ -871,6 +890,7 @@ end
 function smooth_defect!(mg, L::Int, nsweep::Int)
     be = mg.backend; u = mg.u[L+1]; f = mg.f[L+1]; g = mg.geo[L+1]
     d, dl, zp = def_ws!(mg, L)
+    zer!(d)
     interp_cf!(mg, L)
     s = reg_get(u.tab); a, ni = full_list!(be, s)
     h2 = exp2(-2.0 * L); T32 = Float32

@@ -18,7 +18,7 @@ function warm_mg(; be)
         n = geo[L].n; A = randn(rng, n[3], n[2], n[1]); L == lmin && (A .-= sum(A) / length(A))
         haskey(slev, L) ? M2GSP.set_ta!(mg.f[L+1], slev[L], A) : MG_.set_f!(mg, L, A)
     end
-    M2GSP.solve_sp!(mg; syncf=be -> nothing, tag="warm")
+    try; M2GSP.solve_sp!(mg; syncf=be -> nothing, tag="warm"); catch e; end       # (random f: the stagnation rule may stop it; the kernels are compiled either way)
     for L in lmin:lmax
         g = geo[L]; M2GSP.zer!(mg.f[L+1])
         MG_.launch(M2GIC.k_src2!, be, (g.n[3], g.n[2], g.n[1]), mg.f[L+1], mg.u[L+1], (2.0^L)^2 / 144.0)

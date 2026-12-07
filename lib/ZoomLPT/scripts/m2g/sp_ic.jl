@@ -21,8 +21,8 @@ spin() = (s = CUDA.stream(); while !CUDA.isdone(s); end)
 rss_hwm() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
 T00 = time(); TLAUNCH = parse(Float64, get(ENV, "M2G_T_LAUNCH", string(T00)))
 LASTEND = Ref(T00); GAPS = Ref(0.0); SUB = Dict{String,Float64}()
-function tm(f, name)
-    KernelAbstractions.synchronize(be); ts = time(); gap = ts - LASTEND[]; GAPS[] += gap; r = f(); KernelAbstractions.synchronize(be); te = time(); LASTEND[] = te
+function tm(f, name; sync::Bool=true)
+    sync && KernelAbstractions.synchronize(be); ts = time(); gap = ts - LASTEND[]; GAPS[] += gap; r = f(); sync && KernelAbstractions.synchronize(be); te = time(); LASTEND[] = te
     push!(rows, (; name, t=te - ts, gap, t0=ts - T00)); @printf("[stage] %-30s %8.2f s  (+%.2f s unaccounted before; at t=%.1f; GPU pool used %.2f GiB)\n", name, te - ts, gap, ts - T00, (CUDA.total_memory() - CUDA.free_memory()) / 2^30); flush(stdout); r
 end
 sub(f, name) = (KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); SUB[name] = get(SUB, name, 0.0) + time() - t0; r)
@@ -33,37 +33,42 @@ TABN = parse(Int, get(ENV, "M2G_TABN", string(1 << 20)))
 tf1 = DD.read_tf_table(joinpath(noisedir, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
 RUN = (:Dt, :Tt)
 mktab(s) = s === :Dt ? SP.music_file_kernel(TFFILE, :delta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1)) : SP.music_file_kernel(TFFILE, :theta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1))
-tm("setup: kernel tables") do; global TABS = Dict(s => mktab(s) for s in RUN); end
-cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=false))
-vfact, _ = vfact_music(cosmo, 200.0)
+tm("setup: kernel tables"; sync=false) do; global TABS = Dict(s => mktab(s) for s in RUN); end
+tm("setup: cosmology + vfact"; sync=false) do
+global cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=false))
+global vfact, _ = vfact_music(cosmo, 200.0)
+end
 @printf("== sp_ic %s mode %s H %d lsp %d B %d mixed %s vfact %.10f\n", noisedir, mode, H, lsp, B, MIXED, vfact)
 tm("setup: panphasia engine") do; global pm = P.music_meta(noisedir); global pe = P.Engine(be); end
 include(joinpath(@__DIR__, "sp_warm.jl"))
 WARM = get(ENV, "M2G_WARM", "1") == "1"
-WARMT = WARM ? Threads.@spawn((tw = time(); try; warm_conv(; be, pm, tabs=[TABS[s] for s in RUN]); catch e; @warn "warm_conv failed" exception = (e, catch_backtrace()); end; tc = time() - tw; try; warm_mg(; be); catch e; @warn "warm_mg failed" exception = (e, catch_backtrace()); end; (tc, time() - tw))) : nothing
+tm("setup: spawn JIT warm-up"; sync=false) do; global WARMT = WARM ? Threads.@spawn((tw = time(); try; warm_conv(; be, pm, tabs=[TABS[s] for s in RUN]); catch e; @warn "warm_conv failed" exception = (e, catch_backtrace()); end; tc = time() - tw; try; warm_mg(; be); catch e; @warn "warm_mg failed" exception = (e, catch_backtrace()); end; (tc, time() - tw))) : nothing; end
 noise = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
 FH = Dict{Symbol,Any}(); FB = Dict{Symbol,Any}()
-meta0 = DD.noise_meta(noisedir); lmin = meta0.levelmin; lmax = meta0.levelmax
-geoT = Dict(L => (meta0.lev[L].p_n, meta0.lev[L].p_off) for L in lmin:lmax)
-Ls = lmin:lmax
-geo = Dict(L => MG_.Geo(geoT[L][1], geoT[L][2]) for L in Ls)
+tm("setup: noise meta + geometry tables"; sync=false) do
+global meta0 = DD.noise_meta(noisedir); global lmin = meta0.levelmin; global lmax = meta0.levelmax
+global geoT = Dict(L => (meta0.lev[L].p_n, meta0.lev[L].p_off) for L in lmin:lmax)
+global Ls = lmin:lmax
+global geo = Dict(L => MG_.Geo(geoT[L][1], geoT[L][2]) for L in Ls)
+end
 # ---------------------------------------------------------------------------------------------------------------- geometry
-m2 = read_m2g_meta(noisedir)
 slev = Dict{Int,M2GSP.SLev}()
 if mode == "full"
     for L in lsp:lmax; slev[L] = M2GSP.make_slev(geo[L].n, B, M2GSP.full_tiles(geo[L].n, B)); end
 else
-    tm("geometry (tile sets)") do
+    tm("geometry (tile sets)"; sync=false) do
         D = build_D(ICS, noisedir, lmax, lsp, B, H; geo)
         for L in lsp:lmax; slev[L] = M2GSP.make_slev(geo[L].n, B, D[L]); end
     end
 end
 global cellsD = 0; global cellsDense = 0
+tm("setup: cell report"; sync=false) do
 for L in Ls
     nd = prod(geo[L].n); cd = haskey(slev, L) ? length(slev[L].it) * B^3 : nd; global cellsD += cd; global cellsDense += nd
     @printf("  L%02d box %s  dense %.3e cells  %s %.3e cells (%d tiles + %d ghost)  fill %.3f\n", L, string(geo[L].n), nd, haskey(slev, L) ? "sparse" : "dense ", cd, haskey(slev, L) ? length(slev[L].it) : 0, haskey(slev, L) ? length(slev[L].gt) : 0, cd / nd)
 end
 @printf("cells total: dense %.3e  sparse-hybrid %.3e  (%.3fx)\n", cellsDense, cellsD, cellsDense / cellsD)
+end
 # ---------------------------------------------------------------------------------------------------------------- noise + convolution
 # M2G_LB = first block-wise level (0: all levels dense as before); levels < LB: dense music_conv + finish; levels >= LB: M2GConv.blk_conv (patches S + 2 Hc) + level means
 LB = parse(Int, get(ENV, "M2G_LB", "0")); CS = parse(Int, get(ENV, "M2G_CONV_S", "96")); CH = parse(Int, get(ENV, "M2G_CONV_H", "32"))
@@ -79,6 +84,7 @@ if LB > 0
         fres = Vector{Any}(undef, length(RUN)); dat_ = rc.data
         @sync for it in eachindex(RUN); Threads.@spawn (fres[it] = DD.music_conv_finish(rc.meta, dat_[it]; lmax_data=LB - 1)); end
         for (it, s) in enumerate(RUN); FH[s] = fres[it]; end
+        println("[dense conv] ", join([@sprintf("%s %.1f s", k, v) for (k, v) in sort(collect(rc.times))], ", "))
         rc = nothing; GC.gc(); CUDA.reclaim()
       end
     end
@@ -91,6 +97,7 @@ if LB > 0
         @printf("[blkconv] %d patches, noise %.1f s, conv+splice %.1f s\n", st["patches"], st["noise"], st["conv"])
         foreach(KernelAbstractions.unsafe_free!, parent)
     end
+    GC.gc(); CUDA.reclaim()
 elseif !isempty(FC) && isfile(joinpath(FC, "f.jls"))
     tm("load f cache") do
         c = Serialization.deserialize(joinpath(FC, "f.jls")); global FH = c.FH
@@ -109,6 +116,7 @@ end
 # ---------------------------------------------------------------------------------------------------------------- MG
 tm("warm-up join (JIT of conv + MG kernels, overlapped)") do
     if WARMT !== nothing; r = fetch(WARMT); @printf("[warm] conv kernels ready after %.1f s, MG kernels after %.1f s (from spawn)\n", r[1], r[2]); end
+    GC.gc(); CUDA.reclaim()
 end
 tm("setup: make_mgs") do
 global mg = M2GSP.make_mgs(be, Float64, lmin, lmax, geo, slev; role=MIXED ? :f64 : :full)
@@ -149,7 +157,7 @@ getlev(x::HL, L) = (a = alloc_lev(L, Float64); copyto!(M2GSP.dat(a), x.h[L]); a)
 putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
     u1 = HL(Dict(L => Array(M2GSP.dat(mg.u[L+1])) for L in Ls))
-    f1 = (a = alloc_lev(lmax, Float32); M2GSP.dat(a) .= M2GSP.dat(mg.f[lmax+1]); a)       # the finest f is Float32 data: kept in Float32
+    f1 = (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h)       # the finest f is Float32 data: kept on the host in Float32
     return u1, f1
 end
 keep = Dict{Symbol,Any}()
@@ -202,17 +210,19 @@ for s in RUN
     end
 end
 # ---------------------------------------------------------------------------------------------------------------- DM (MUSIC x_from_delta branch: v from theta, x from delta, each with its own 2LPT term)
-f2fin = alloc_lev(lmax, Float32)          # finest-level 2LPT source (the other levels live in mg.f only: saves 8 B/cell)
+f2fin = nothing          # finest-level 2LPT source (the other levels live in mg.f only: saves 8 B/cell)
 function lpt2!(uin, tag)
     tm("src2 $tag") do
         for L in Ls
             g = geo[L]; M2GSP.zer!(mg.f[L+1])
-            MG_.launch(M2GIC.k_src2!, be, (g.n[3], g.n[2], g.n[1]), mg.f[L+1], getlev(uin, L), (2.0^L)^2 / 144.0)
+            ul = getlev(uin, L)
+            MG_.launch(M2GIC.k_src2!, be, (g.n[3], g.n[2], g.n[1]), mg.f[L+1], ul, (2.0^L)^2 / 144.0)
+            KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
         end
         for L in lmax:-1:lmin+1; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end
         m = M2GSP.level_mean(mg.f[lmin+1], geo[lmin])
         for L in Ls; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end
-        M2GSP.dat(f2fin) .= M2GSP.dat(mg.f[lmax+1])
+        global f2fin = (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h)
     end
     n = tm("MG u2 $tag") do; solver(mg; syncf=be -> spin(), tag="u2" * tag); end
     @printf("  u2(%s): MG cycles %d final dpsi %.3e\n", tag, n[1], n[2])
@@ -245,7 +255,8 @@ function dump_level(path, a, L)
         open(io -> write(io, Array(a)), path, "w")
     end
 end
-function out_comp!(nm, c, u1c, ffin, scale)
+function out_comp!(nm, c, u1c, ffin_h, scale)
+    ffin = alloc_lev(lmax, Float32); copyto!(M2GSP.dat(ffin), ffin_h)
     h = sub(mkhy, "out: make_hybrid")
     o = outbuf[lmax]
     sub("out: hybrid FFT") do
@@ -253,42 +264,40 @@ function out_comp!(nm, c, u1c, ffin, scale)
         else M2GSP.hybrid_sp!(h, o, ffin, lo, nbb, c); end
     end
     M2GSP.scale_all!(be, o, 1.0 / 2.0^lmax)
-    sub(() -> M2GSP.fd6_sp!(be, o, getlev(u1c, lmax), geo[lmax], lmax, c; scale), "out: getlev+fd6 (finest)")
+    sub("out: getlev+fd6 (finest)") do; ul = getlev(u1c, lmax); M2GSP.fd6_sp!(be, o, ul, geo[lmax], lmax, c; scale); KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul)); end
     sub("out: getlev+fd6 (levels)") do
         for L in lmin:lmax-1
-            M2GSP.zer!(outbuf[L]); M2GSP.fd6_sp!(be, outbuf[L], getlev(u1c, L), geo[L], L, c; scale)
+            M2GSP.zer!(outbuf[L]); ul = getlev(u1c, L); M2GSP.fd6_sp!(be, outbuf[L], ul, geo[L], L, c; scale); KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
         end
     end
     sub("out: restrict+mean") do
         M2GSP.restrict!(mgb, outbuf[lmax], outbuf[lmax-1], geo[lmax])
         m = M2GSP.level_mean(outbuf[lmin], geo[lmin]); M2GSP.sub_const!(be, outbuf[lmin], geo[lmin], m)
     end
-    KernelAbstractions.synchronize(be)
+    KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ffin))
     tdump = @elapsed sub("out: dump (D2H + mmap write)") do; for L in lamr0:lmax; dump_level(joinpath(xvd, @sprintf("%s_%d_L%02d.f32", nm, c, L)), outbuf[L], L); end; end
     tdumps[1] += tdump
 end
 tdumps = [0.0]
 n2v = lpt2!(u1v, "v")
-fvfin_v = alloc_lev(lmax, Float32)
-tm("combine v") do
-    for L in Ls
-        a = M2GSP.dat(mg.u[L+1]); ca = getlev(u1v, L); c = M2GSP.dat(ca); @. c = c + a * (6.0 / 7.0); putlev!(u1v, L, ca)
+function combine_host!(u1, fa, f1, f2, w, nm)      # u1 += w u2 (all levels, host), finest source f1 + w f2 -> Float32 host array
+    tm("combine $nm") do
+        for L in Ls
+            a = Array(M2GSP.dat(mg.u[L+1])); h = u1.h[L]
+            Threads.@threads for i in eachindex(h); @inbounds h[i] += a[i] * w; end
+        end
+        fa = similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
+        fa
     end
-    a = M2GSP.dat(f2fin); b = M2GSP.dat(fvfin_v); x1 = M2GSP.dat(f1v); @. b = Float32(Float64(x1) + Float64(a) * (6.0 / 7.0))
 end
+fvfin_v = combine_host!(u1v, nothing, f1v, f2fin, 6.0 / 7.0, "v")
 n2x = lpt2!(u1x, "x")
-fvfin_x = alloc_lev(lmax, Float32)
-tm("combine d") do
-    for L in Ls
-        a = M2GSP.dat(mg.u[L+1]); ca = getlev(u1x, L); c = M2GSP.dat(ca); @. c = c + a * (3.0 / 7.0); putlev!(u1x, L, ca)
-    end
-    a = M2GSP.dat(f2fin); b = M2GSP.dat(fvfin_x); x1 = M2GSP.dat(f1x); @. b = Float32(Float64(x1) + Float64(a) * (3.0 / 7.0))
-end
+fvfin_x = combine_host!(u1x, nothing, f1x, f2fin, 3.0 / 7.0, "d")
 # the MG state is no longer needed: free it before the output stage (u1 hierarchies live on the host)
 tm("free MG state") do
     global mg = nothing; global m32 = nothing; global f2fin = nothing; global f1v = nothing; global f1x = nothing
     for sl in values(slev); empty!(sl.ex); sl.cl = nothing; end       # cached device lists (GS warp lists, ghost/face lists)
-    empty!(M2GSP.DENSE_WL); empty!(M2GSP.DEFWS)
+    empty!(M2GSP.DENSE_WL); empty!(M2GSP.DEFWS); empty!(M2GSP.DEFSH)
     GC.gc(); CUDA.reclaim()
 end
 mgb = (backend=be,)
