@@ -1,0 +1,541 @@
+# MUSIC2 GPU port, step 4b: block-sparse fine levels.
+#
+# A sparse level stores its cells in B^3 tiles (B = 16) addressed through a tile table; the kernels of the dense MG (m2g_mg.jl) are reused through
+# the same `ld`/`st!` accessors (a `TA` is an AbstractArray whose getindex/setindex! resolve the tile).  The cell set D of a level is
+#   D = (union of the interior tiles) intersected with the level box [0,n);
+# every other cell of an allocated tile (ghost tiles = the 26-neighbourhood of the interior tiles, and the part of a partial tile beyond n) is a ghost cell.
+# Ghost cells within NB=4 (Chebyshev) of D are filled from the parent exactly as the dense `interp_cf!` does for a box:
+# tricubic for the whole shell, then the flux-corrected O7 override of the three face layers of every exposed face block (MUSIC interp_O7_fluxcorr).
+# Only operators change, not their discretisation: the dense solver is the special case D = box.
+#
+# Reading a cell outside every allocated tile returns NaN (so a geometry that is too small contaminates the solution visibly instead of silently).
+module M2GSP
+
+using KernelAbstractions, Printf
+import CUDA
+const Adapt = CUDA.Adapt
+const M2GIC = parentmodule(@__MODULE__).M2GIC
+const MG = M2GIC.M2GMG
+import .MG: Geo, NB, ld, st!, ld3, st3!, launch, lap_apply, dims
+export TA, SLev, make_slev, full_tiles, alloc_ta, isdom, MGS, make_mgs, solve_sp!, solve_mixed_sp!, host_tiles!
+
+# ------------------------------------------------------------------------------------------------------------------------------ tile array
+struct TA{T,D<:AbstractArray{T,4},Tb<:AbstractArray{Int32,3}} <: AbstractArray{T,3}
+    d::D
+    tab::Tb
+    tx0::Int32; ty0::Int32; tz0::Int32
+    ntx::Int32; nty::Int32; ntz::Int32
+    sh::Int32; ni::Int32
+    nx::Int32; ny::Int32; nz::Int32
+end
+Adapt.adapt_structure(to, a::TA) = TA(Adapt.adapt(to, a.d), Adapt.adapt(to, a.tab), a.tx0, a.ty0, a.tz0, a.ntx, a.nty, a.ntz, a.sh, a.ni, a.nx, a.ny, a.nz)
+Base.size(a::TA) = (Int(a.nz) + 2NB, Int(a.ny) + 2NB, Int(a.nx) + 2NB)
+Base.IndexStyle(::Type{<:TA}) = IndexCartesian()
+
+@inline function tslot(a::TA, tx, ty, tz)
+    x = tx - Int(a.tx0) + 1; y = ty - Int(a.ty0) + 1; z = tz - Int(a.tz0) + 1
+    (x < 1 || x > a.ntx || y < 1 || y > a.nty || z < 1 || z > a.ntz) && return 0
+    @inbounds Int(a.tab[z, y, x])
+end
+@inline cslot(a::TA, i, j, k) = tslot(a, i >> a.sh, j >> a.sh, k >> a.sh)
+@inline function Base.getindex(a::TA{T}, kp::Integer, jp::Integer, ip::Integer) where {T}
+    i = ip - NB - 1; j = jp - NB - 1; k = kp - NB - 1
+    s = cslot(a, i, j, k)
+    s == 0 && return T(NaN)
+    m = (1 << a.sh) - 1
+    @inbounds a.d[(k&m)+1, (j&m)+1, (i&m)+1, s]
+end
+@inline function Base.setindex!(a::TA{T}, v, kp::Integer, jp::Integer, ip::Integer) where {T}
+    i = ip - NB - 1; j = jp - NB - 1; k = kp - NB - 1
+    s = cslot(a, i, j, k)
+    s == 0 && return v
+    m = (1 << a.sh) - 1
+    @inbounds a.d[(k&m)+1, (j&m)+1, (i&m)+1, s] = v
+    return v
+end
+isdom(::AbstractArray, i, j, k) = true
+@inline function isdom(a::TA, i, j, k)
+    (i >= 0 && j >= 0 && k >= 0 && i < a.nx && j < a.ny && k < a.nz) || return false
+    s = cslot(a, i, j, k)
+    return s > 0 && s <= a.ni
+end
+# a D cell within Chebyshev distance NB of (i,j,k)?
+@inline function near_dom(a::TA, i, j, k)
+    sh = a.sh; B = 1 << sh
+    ilo = i - NB; ihi = i + NB; jlo = j - NB; jhi = j + NB; klo = k - NB; khi = k + NB
+    for tx in (ilo>>sh):(ihi>>sh), ty in (jlo>>sh):(jhi>>sh), tz in (klo>>sh):(khi>>sh)
+        s = tslot(a, tx, ty, tz)
+        (s > 0 && s <= a.ni) || continue
+        xl = max(ilo, tx << sh, 0); xh = min(ihi, (tx << sh) + B - 1, Int(a.nx) - 1)
+        yl = max(jlo, ty << sh, 0); yh = min(jhi, (ty << sh) + B - 1, Int(a.ny) - 1)
+        zl = max(klo, tz << sh, 0); zh = min(khi, (tz << sh) + B - 1, Int(a.nz) - 1)
+        (xl <= xh && yl <= yh && zl <= zh) && return true
+    end
+    return false
+end
+dat(a::TA) = a.d
+dat(a::AbstractArray) = a
+
+# ------------------------------------------------------------------------------------------------------------------------------ host geometry
+mutable struct SLev
+    B::Int
+    n::NTuple{3,Int}
+    it::Vector{NTuple{3,Int}}          # interior tiles (tx,ty,tz) -> slots 1..ni
+    gt::Vector{NTuple{3,Int}}          # ghost tiles
+    lo::NTuple{3,Int}; nt::NTuple{3,Int}
+    tab::Array{Int32,3}                # (tz,ty,tx)
+    tabd::Any                          # device copy (set by alloc_ta)
+end
+full_tiles(n, B) = [(x, y, z) for z in 0:cld(n[3], B)-1, y in 0:cld(n[2], B)-1, x in 0:cld(n[1], B)-1] |> vec
+function make_slev(n::NTuple{3,Int}, B::Int, tiles)
+    all(iseven, n) || error("level box must be even")
+    it = sort!(collect(tiles); by=t -> (t[3], t[2], t[1]))
+    iset = Set(it); gset = Set{NTuple{3,Int}}()
+    for t in it, dz in -1:1, dy in -1:1, dx in -1:1
+        q = (t[1] + dx, t[2] + dy, t[3] + dz)
+        q in iset || push!(gset, q)
+    end
+    gt = sort!(collect(gset); by=t -> (t[3], t[2], t[1]))
+    all_ = vcat(it, gt)
+    lo = ntuple(a -> minimum(t[a] for t in all_), 3); hi = ntuple(a -> maximum(t[a] for t in all_), 3)
+    nt = ntuple(a -> hi[a] - lo[a] + 1, 3)
+    tab = zeros(Int32, nt[3], nt[2], nt[1])
+    for (s, t) in enumerate(all_); tab[t[3]-lo[3]+1, t[2]-lo[2]+1, t[1]-lo[1]+1] = s; end
+    return SLev(B, n, it, gt, lo, nt, tab, nothing)
+end
+ntiles(s::SLev) = length(s.it) + length(s.gt)
+function alloc_ta(be, ::Type{T}, s::SLev) where {T}
+    s.tabd === nothing && (s.tabd = KernelAbstractions.allocate(be, Int32, size(s.tab)...); copyto!(s.tabd, s.tab))
+    d = KernelAbstractions.zeros(be, T, s.B, s.B, s.B, ntiles(s))
+    sh = trailing_zeros(s.B)
+    return TA(d, s.tabd, Int32(s.lo[1]), Int32(s.lo[2]), Int32(s.lo[3]), Int32(s.nt[1]), Int32(s.nt[2]), Int32(s.nt[3]), Int32(sh), Int32(length(s.it)), Int32(s.n[1]), Int32(s.n[2]), Int32(s.n[3]))
+end
+similar_ta(a::TA, ::Type{T}) where {T} = TA(KernelAbstractions.zeros(KernelAbstractions.get_backend(a.d), T, size(a.d)...), a.tab, a.tx0, a.ty0, a.tz0, a.ntx, a.nty, a.ntz, a.sh, a.ni, a.nx, a.ny, a.nz)
+similar_ta(a::TA) = similar_ta(a, eltype(a))
+sim(a::TA) = similar_ta(a)
+sim(a::AbstractArray) = similar(a)
+cpy!(dst::TA, src::TA) = (copyto!(dst.d, src.d); dst)
+cpy!(dst::AbstractArray, src::AbstractArray) = copyto!(dst, src)
+zer!(a) = (fill!(dat(a), 0); a)
+
+# ------------------------------------------------------------------------------------------------------------------------------ kernels (guarded copies of the dense kernels of m2g_mg.jl)
+@kernel function k_gs_blk!(u, f, h2, c0, color, t, m, nq, nz)
+    j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1
+    Q = t - (i0 >> 1) - (j0 >> 1)
+    if Q >= 0 && Q * m < nq
+        T = eltype(u)
+        par = mod(color - i0 - j0, 2)
+        for q in Q*m:min(Q * m + m, nq)-1
+            k = 2q + par
+            if k < nz && isdom(u, i0, j0, k)
+                st!(u, i0, j0, k, ld(u, i0, j0, k) + c0 * (lap_apply(T, u, i0, j0, k) + h2 * ld(f, i0, j0, k)))
+            end
+        end
+    end
+end
+@kernel function k_restrict!(V, v, ox, oy, oz)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    i2 = 2 * i0; j2 = 2 * j0; k2 = 2 * k0
+    if isdom(v, i2, j2, k2)
+        T = eltype(V)
+        st!(V, i0 + ox, j0 + oy, k0 + oz, T(0.125) * (ld(v, i2 + 1, j2, k2) + ld(v, i2, j2 + 1, k2) + ld(v, i2, j2, k2 + 1) + ld(v, i2 + 1, j2 + 1, k2) +
+                                                      ld(v, i2 + 1, j2, k2 + 1) + ld(v, i2 + 1, j2 + 1, k2 + 1) + ld(v, i2, j2 + 1, k2 + 1) + ld(v, i2, j2, k2)))
+    end
+end
+@kernel function k_tlu!(tLu, uf, ox, oy, oz, h2)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    ii = 2 * i0; jj = 2 * j0; kk = 2 * k0
+    if isdom(uf, ii, jj, kk)
+        T = eltype(tLu)
+        s = lap_apply(T, uf, ii, jj, kk) + lap_apply(T, uf, ii, jj, kk + 1) + lap_apply(T, uf, ii, jj + 1, kk) + lap_apply(T, uf, ii, jj + 1, kk + 1) +
+            lap_apply(T, uf, ii + 1, jj, kk) + lap_apply(T, uf, ii + 1, jj, kk + 1) + lap_apply(T, uf, ii + 1, jj + 1, kk) + lap_apply(T, uf, ii + 1, jj + 1, kk + 1)
+        st!(tLu, i0 + ox, j0 + oy, k0 + oz, T(0.125) * s / h2)
+    end
+end
+@kernel function k_fcupd!(fc, tLu, uc, uf, ox, oy, oz, h2)
+    k, j, i = @index(Global, NTuple)       # fine box / 2 : coarse covered cell (i-1+ox, ...)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    if isdom(uf, 2 * i0, 2 * j0, 2 * k0)
+        ix = i0 + ox; iy = j0 + oy; iz = k0 + oz
+        T = eltype(fc)
+        st!(fc, ix, iy, iz, ld(fc, ix, iy, iz) + (ld(tLu, ix, iy, iz) - lap_apply(T, uc, ix, iy, iz) / (T(4) * h2)))
+    end
+end
+@kernel function k_prolong_add!(uf, uc, ucsave, ox, oy, oz, nx2, ny2, nz2)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    if i0 < nx2 && j0 < ny2 && k0 < nz2 && isdom(uf, i0, j0, k0)
+        p = (i0 >> 1) + ox; q = (j0 >> 1) + oy; r = (k0 >> 1) + oz
+        st!(uf, i0, j0, k0, ld(uf, i0, j0, k0) + (ld(uc, p, q, r) - ld(ucsave, p, q, r)))
+    end
+end
+@kernel function k_set0!(u)
+    t = @index(Global)
+    t == 1 && st!(u, 0, 0, 0, zero(eltype(u)))
+end
+
+# ---- ghost fill: tricubic over the whole NB shell
+@kernel function k_cubic_sp!(u, V, ox, oy, oz)
+    k, j, i = @index(Global, NTuple)       # padded box (nz+2NB, ny+2NB, nx+2NB) from -NB
+    i0 = i - 1 - NB; j0 = j - 1 - NB; k0 = k - 1 - NB
+    if cslot(u, i0, j0, k0) > 0 && !isdom(u, i0, j0, k0) && near_dom(u, i0, j0, k0)
+        st!(u, i0, j0, k0, MG.interp_cubic(V, (i0 >> 1) + ox, (j0 >> 1) + oy, (k0 >> 1) + oz, i0 & 1, j0 & 1, k0 & 1))
+    end
+end
+# ---- flux-corrected O7 override of one exposed face block (body of MG.k_flux!, generalised from the box faces to any tile boundary p)
+# thread = (ib, ia, pl): transverse 2x2 block (a0,b0) and candidate interface plane p (multiple of B, or n_d).  side < 0: p = first interior plane (cell p-1 outside);
+# side > 0: p = first outside plane (cell p-1 interior).
+@kernel function k_flux_sp!(u, utop, d, side, offN, offA, offB, ffac, B, nplane)
+    ib, ia, pl = @index(Global, NTuple)
+    T = eltype(u)
+    a0 = 2 * (ia - 1); b0 = 2 * (ib - 1)
+    nN = d == 1 ? Int(u.nx) : (d == 2 ? Int(u.ny) : Int(u.nz))
+    p = min((pl - 1) * B, nN)
+    # exposed face?  (4 cells of the block on the interior side, neighbour plane outside)
+    ok = false
+    if side < 0
+        ok = p < nN && isdom(u, d == 1 ? p : a0, d == 2 ? p : (d == 1 ? a0 : b0), d == 3 ? p : b0) && !isdom(u, d == 1 ? p - 1 : a0, d == 2 ? p - 1 : (d == 1 ? a0 : b0), d == 3 ? p - 1 : b0)
+    else
+        ok = p > 0 && isdom(u, d == 1 ? p - 1 : a0, d == 2 ? p - 1 : (d == 1 ? a0 : b0), d == 3 ? p - 1 : b0) && !isdom(u, d == 1 ? p : a0, d == 2 ? p : (d == 1 ? a0 : b0), d == 3 ? p : b0)
+    end
+    if ok
+        at = (a0 >> 1) + offA; bt = (b0 >> 1) + offB
+        ntop = side < 0 ? (p >> 1) + offN - 1 : (p >> 1) + offN
+        for j in 0:1, k in 0:1
+            Wj = j == 0 ? MG.W6M : MG.W6P
+            Wk = k == 0 ? MG.W6M : MG.W6P
+            h0 = MG.uhat_pl(utop, d, side < 0 ? ntop - 2 : ntop, at, bt, Wj, Wk)
+            h1 = MG.uhat_pl(utop, d, side < 0 ? ntop - 1 : ntop + 1, at, bt, Wj, Wk)
+            h2 = MG.uhat_pl(utop, d, side < 0 ? ntop : ntop + 2, at, bt, Wj, Wk)
+            a = a0 + j; b = b0 + k
+            if side < 0
+                f3 = ld3(u, d, p, a, b); f4 = ld3(u, d, p + 1, a, b); f5 = ld3(u, d, p + 2, a, b); f6 = ld3(u, d, p + 3, a, b)
+                st3!(u, d, p - 1, a, b, MG.dot7(MG.WL1, h0, h1, h2, f3, f4, f5, f6) |> T)
+                st3!(u, d, p - 2, a, b, MG.dot7(MG.WL2, h0, h1, h2, f3, f4, f5, f6) |> T)
+                st3!(u, d, p - 3, a, b, MG.dot7(MG.WL3, h0, h1, h2, f3, f4, f5, f6) |> T)
+            else
+                g0 = ld3(u, d, p - 4, a, b); g1 = ld3(u, d, p - 3, a, b); g2 = ld3(u, d, p - 2, a, b); g3 = ld3(u, d, p - 1, a, b)
+                st3!(u, d, p, a, b, MG.dot7(MG.WL1, h2, h1, h0, g3, g2, g1, g0) |> T)
+                st3!(u, d, p + 1, a, b, MG.dot7(MG.WL2, h2, h1, h0, g3, g2, g1, g0) |> T)
+                st3!(u, d, p + 2, a, b, MG.dot7(MG.WL3, h2, h1, h0, g3, g2, g1, g0) |> T)
+            end
+        end
+        fine = zero(T)
+        for j in 0:1, k in 0:1
+            fine += side < 0 ? MG.lflux(d, -1, u, p, a0 + j, b0 + k) : MG.lflux(d, +1, u, p, a0 + j, b0 + k)
+        end
+        fine /= T(4)
+        coarse = side < 0 ? MG.lflux(d, -1, utop, ntop + 1, at, bt) / T(2) : MG.lflux(d, +1, utop, ntop, at, bt) / T(2)
+        dflux = coarse - fine
+        for j in 0:1, k in 0:1
+            a = a0 + j; b = b0 + k
+            if side < 0
+                for l in 1:3
+                    st3!(u, d, p - l, a, b, ld3(u, d, p - l, a, b) + ffac * dflux)
+                end
+            else
+                for l in 0:2
+                    st3!(u, d, p + l, a, b, ld3(u, d, p + l, a, b) + ffac * dflux)
+                end
+            end
+        end
+    end
+end
+function interp_cf_sp!(mg, L::Int)
+    uf = mg.u[L+1]; uc = mg.u[L]; gf = mg.geo[L+1]
+    be = mg.backend; nx, ny, nz = gf.n; ox, oy, oz = gf.off
+    launch(k_cubic_sp!, be, size(uf), uf, uc, ox, oy, oz)
+    (ox == 0 && oy == 0 && oz == 0) && return
+    B = 1 << Int(uf.sh)
+    for d in 1:3, side in (-1, +1)
+        A, Bq = d == 1 ? (2, 3) : (d == 2 ? (1, 3) : (1, 2))
+        nA = gf.n[A]; nBq = gf.n[Bq]; nd = gf.n[d]
+        npl = cld(nd, B) + 1
+        launch(k_flux_sp!, be, (nBq ÷ 2, nA ÷ 2, npl), uf, uc, d, side, gf.off[d], gf.off[A], gf.off[Bq], mg.ffac, B, npl)
+    end
+end
+interp_cf!(mg, L) = mg.u[L+1] isa TA ? interp_cf_sp!(mg, L) : MG.interp_cf!(mg, L)
+
+# ------------------------------------------------------------------------------------------------------------------------------ multigrid (sparse-aware copy of MG.twogrid!/solve!)
+mutable struct MGS{B}
+    mg::MG.MG{Vector{Any},B}      # u, f, usave, tLu, uprev: per level (index L+1), dense arrays or TA
+end
+
+function make_mgs(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}, slev::Dict{Int,SLev}; npre=3, npost=3, role::Symbol=:full) where {T}
+    geo = Geo[]
+    for L in 0:lmax
+        push!(geo, L < lmin ? Geo((1 << L, 1 << L, 1 << L), (0, 0, 0)) : geos[L])
+    end
+    function mk(L)
+        g = geo[L+1]
+        haskey(slev, L) && return alloc_ta(backend, T, slev[L])
+        return KernelAbstractions.zeros(backend, T, dims(g)...)
+    end
+    fields() = Any[mk(L) for L in 0:lmax]
+    dummy() = Any[KernelAbstractions.zeros(backend, T, 1, 1, 1) for L in 0:lmax]
+    # role :f64 = the Float64 iterate of the mixed-precision scheme (u, f, uprev only), :f32 = its Float32 correction hierarchy (u, f, usave, tLu), :full = a plain MG
+    u = fields(); f = fields()
+    us = role == :f64 ? dummy() : fields(); tl = role == :f64 ? dummy() : fields(); up = role == :f32 ? dummy() : fields()
+    mg = MG.MG{Vector{Any},typeof(backend)}(backend, lmin, lmax, geo, u, f, us, tl, up, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
+    return mg
+end
+
+function gauss_seidel!(mg, L::Int)
+    g = mg.geo[L+1]; u = mg.u[L+1]; f = mg.f[L+1]
+    T = eltype(u)
+    h2 = T(exp2(-2.0 * L)); c0 = T(180 / 1470)
+    nx, ny, nz = g.n
+    m = MG.GS_M[]; nq = (nz + 1) >> 1; nQ = cld(nq, m)
+    for color in 0:1, t in 0:((nx - 1) >> 1)+((ny - 1) >> 1)+nQ-1
+        launch(k_gs_blk!, mg.backend, (ny, nx), u, f, h2, c0, color, t, m, nq, nz)
+    end
+end
+function smooth!(mg, L::Int, nsweep::Int)
+    g = mg.geo[L+1]
+    for _ in 1:nsweep
+        L > mg.lmin && interp_cf!(mg, L)
+        gauss_seidel!(mg, L)
+        L <= mg.lmin && MG.make_periodic!(mg, mg.u[L+1], g)
+    end
+end
+function restrict!(mg, v, V, gv::Geo)
+    nx, ny, nz = gv.n; ox, oy, oz = gv.off
+    launch(k_restrict!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), V, v, ox, oy, oz)
+end
+function twogrid!(mg, L::Int)
+    gf = mg.geo[L+1]
+    T = eltype(mg.u[L+1])
+    h2 = T(exp2(-2.0 * L))
+    nx, ny, nz = gf.n; ox, oy, oz = gf.off
+    per = L <= mg.lmin
+    uf = mg.u[L+1]; ff = mg.f[L+1]; uc = mg.u[L]; fc = mg.f[L]
+    per && MG.make_periodic!(mg, uf, gf)
+    smooth!(mg, L, mg.npre)
+    restrict!(mg, uf, uc, gf)
+    if per
+        MG.make_periodic!(mg, uc, mg.geo[L])
+    else
+        interp_cf!(mg, L)
+    end
+    tLu = mg.tLu[L]
+    launch(k_tlu!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), tLu, uf, ox, oy, oz, h2)
+    restrict!(mg, ff, fc, gf)
+    launch(k_fcupd!, mg.backend, (nz ÷ 2, ny ÷ 2, nx ÷ 2), fc, tLu, uc, uf, ox, oy, oz, h2)
+    usave = mg.usave[L]
+    cpy!(usave, uc)
+    L == 1 && launch(k_set0!, mg.backend, 1, uc)
+    L == 1 || twogrid!(mg, L - 1)
+    launch(k_prolong_add!, mg.backend, (nz, ny, nx), uf, uc, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+    per && MG.make_periodic!(mg, uf, gf)
+    smooth!(mg, L, mg.npost)
+    return nothing
+end
+
+# psi stopping rule (see MG.psi_stats): leaf cells = D cells not covered by the next finer level's D
+@inline function g6d(u, i, j, k, di, dj, dk)
+    return (-Float64(ld(u, i - 3di, j - 3dj, k - 3dk)) + 9.0 * Float64(ld(u, i - 2di, j - 2dj, k - 2dk)) - 45.0 * Float64(ld(u, i - di, j - dj, k - dk)) +
+            45.0 * Float64(ld(u, i + di, j + dj, k + dk)) - 9.0 * Float64(ld(u, i + 2di, j + 2dj, k + 2dk)) + Float64(ld(u, i + 3di, j + 3dj, k + 3dk))) / 60.0
+end
+@kernel function k_psi!(sd, su, sr, sf, u, up, f, uf, h2, nx, ox, oy, oz, nxf, nyf, nzf, hasf)
+    k, j = @index(Global, NTuple)
+    j0 = j - 1; k0 = k - 1
+    d = 0.0; q = 0.0; r = 0.0; w = 0.0
+    for i0 in 0:nx-1
+        isdom(u, i0, j0, k0) || continue
+        if hasf
+            ci = 2 * (i0 - ox); cj = 2 * (j0 - oy); ck = 2 * (k0 - oz)
+            (ci >= 0 && cj >= 0 && ck >= 0 && ci < nxf && cj < nyf && ck < nzf && isdom(uf, ci, cj, ck)) && continue
+        end
+        for (di, dj, dk) in ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+            gn = g6d(u, i0, j0, k0, di, dj, dk); go = g6d(up, i0, j0, k0, di, dj, dk)
+            d += (gn - go)^2; q += gn^2
+        end
+        fv = Float64(ld(f, i0, j0, k0))
+        res = (lap_apply(Float64, u, i0, j0, k0) + h2 * fv) / h2
+        r += res * res; w += fv * fv
+    end
+    sd[k, j] = d; su[k, j] = q; sr[k, j] = r; sf[k, j] = w
+end
+fsum_(A) = (s = 0.0; for x in Array(A); s += x; end; s)
+function psi_stats(mg)
+    out = Tuple{Float64,Float64,Float64}[]
+    be = mg.backend
+    for L in mg.lmin:mg.lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n; h2 = exp2(-2.0 * L)
+        hasf = L < mg.lmax
+        gf = hasf ? mg.geo[L+2] : g
+        uf = hasf ? mg.u[L+2] : mg.u[L+1]
+        sd = KernelAbstractions.zeros(be, Float64, nz, ny); su = similar(sd); sr = similar(sd); sf = similar(sd)
+        launch(k_psi!, be, (nz, ny), sd, su, sr, sf, mg.u[L+1], mg.uprev[L+1], mg.f[L+1], uf, h2, nx, gf.off[1], gf.off[2], gf.off[3], gf.n[1], gf.n[2], gf.n[3], hasf)
+        Sd = fsum_(sd); Su = fsum_(su)
+        push!(out, (Su > 0 ? sqrt(Sd / Su) : 0.0, fsum_(sr), fsum_(sf)))
+    end
+    return out
+end
+sync_spin(be) = KernelAbstractions.synchronize(be)
+
+function solve_sp!(mg; hist=nothing, syncf=sync_spin, cycle=nothing, tag="")
+    MG.FORCE_CALLS[] += 1
+    fl = get(ENV, "M2G_FORCE", ""); force = isempty(fl) ? 0 : (v = parse.(Int, split(fl, ",")); MG.FORCE_CALLS[] <= length(v) ? v[MG.FORCE_CALLS[]] : 0)
+    for a in mg.u; zer!(a); end
+    ptol = parse(Float64, get(ENV, "M2G_PSI_TOL", "1e-6"))
+    for a in mg.uprev; zer!(a); end
+    niter = 0; err = 0.0; res_prev = Inf; maxd_prev = 0.0; nbad = 0
+    while true
+        tc = time()
+        cycle === nothing ? twogrid!(mg, mg.lmax) : cycle()
+        syncf(mg.backend)
+        tc = time() - tc
+        niter += 1
+        ps = psi_stats(mg)
+        dps = [p[1] for p in ps]; maxd = maximum(dps)
+        res = sqrt(sum(p -> p[2], ps) / sum(p -> p[3], ps))
+        rho = niter > 1 && maxd_prev > 0 ? maxd / maxd_prev : 0.0
+        @printf("[psi] %s solve %d cycle %2d max dpsi %.4e (L%d) res %.4e rho %.3f  cycle wall %.2f s\n", tag, MG.FORCE_CALLS[], niter, maxd, argmax(dps) + mg.lmin - 1, res, rho, tc)
+        err = maxd
+        if niter > 1
+            nbad = res >= res_prev ? nbad + 1 : 0
+            nbad >= 2 && error("Poisson stagnation (psi rule): composite residual did not decrease for two cycles (res=$res)")
+        end
+        res_prev = res; maxd_prev = maxd
+        stopnow = false
+        if force > 0 ? niter >= force : (niter >= 2 && maxd < ptol)
+            stopnow = true
+        elseif force == 0 && niter >= 15
+            error("Poisson solver did not converge in 15 cycles (max dpsi $maxd)")
+        end
+        stopnow || for L in mg.lmin:mg.lmax; cpy!(mg.uprev[L+1], mg.u[L+1]); end
+        hist === nothing || push!(hist, [(sqrt(p[2] / max(p[3], eps())), p[1]) for p in ps])
+        stopnow && break
+    end
+    for L in mg.lmax:-1:1
+        restrict!(mg, mg.f[L+1], mg.f[L], mg.geo[L+1])
+    end
+    return niter, err
+end
+
+# mixed precision: Float64 iterate in mg, Float32 correction V-cycle in m32 (MG.mixed_cycle!)
+@kernel function k_resfield!(r, u, f, h2)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    if isdom(u, i0, j0, k0)
+        st!(r, i0, j0, k0, eltype(r)(Float64(ld(f, i0, j0, k0)) + lap_apply(Float64, u, i0, j0, k0) / h2))
+    end
+end
+@kernel function k_addcorr!(u, e)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    if isdom(u, i0, j0, k0)
+        st!(u, i0, j0, k0, Float64(ld(u, i0, j0, k0)) + Float64(ld(e, i0, j0, k0)))
+    end
+end
+function mixed_cycle!(mg, m32)
+    be = mg.backend; lmin = mg.lmin; lmax = mg.lmax
+    for L in lmax:-1:lmin+1
+        restrict!(mg, mg.u[L+1], mg.u[L], mg.geo[L+1])
+    end
+    for a in m32.u; zer!(a); end
+    for L in lmin:lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n; h2 = exp2(-2.0 * L)
+        u = mg.u[L+1]
+        L > lmin ? interp_cf!(mg, L) : MG.make_periodic!(mg, u, g)
+        r = m32.f[L+1]; zer!(r)
+        launch(k_resfield!, be, (nz, ny, nx), r, u, mg.f[L+1], h2)
+    end
+    twogrid!(m32, lmax)
+    for L in lmin:lmax
+        g = mg.geo[L+1]; nx, ny, nz = g.n
+        launch(k_addcorr!, be, (nz, ny, nx), mg.u[L+1], m32.u[L+1])
+    end
+    for L in lmin:lmax
+        L > lmin ? interp_cf!(mg, L) : MG.make_periodic!(mg, mg.u[L+1], mg.geo[L+1])
+    end
+    return nothing
+end
+solve_mixed_sp!(mg, m32; kw...) = solve_sp!(mg; cycle=() -> mixed_cycle!(mg, m32), kw...)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ host <-> tile transfers (interior cells of D only)
+"set the interior cells of `ta` from the host array A (nz,ny,nx) (cells outside D are not stored)"
+function set_ta!(ta::TA, s::SLev, A::AbstractArray)
+    B = s.B; nx, ny, nz = s.n
+    size(A) == (nz, ny, nx) || error("set_ta!: size")
+    H = Array(ta.d)
+    for (sl, t) in enumerate(s.it)
+        x0 = t[1] * B; y0 = t[2] * B; z0 = t[3] * B
+        nxx = min(B, nx - x0); nyy = min(B, ny - y0); nzz = min(B, nz - z0)
+        view(H, 1:nzz, 1:nyy, 1:nxx, sl) .= eltype(H).(view(A, z0+1:z0+nzz, y0+1:y0+nyy, x0+1:x0+nxx))
+    end
+    copyto!(ta.d, H)
+    return ta
+end
+"read the interior cells of `ta` into a host array (nz,ny,nx); cells outside D are `fill`"
+function get_ta(ta::TA, s::SLev; fill=NaN)
+    B = s.B; nx, ny, nz = s.n
+    H = Array(ta.d); A = Base.fill(Float64(fill), nz, ny, nx)
+    for (sl, t) in enumerate(s.it)
+        x0 = t[1] * B; y0 = t[2] * B; z0 = t[3] * B
+        nxx = min(B, nx - x0); nyy = min(B, ny - y0); nzz = min(B, nz - z0)
+        view(A, z0+1:z0+nzz, y0+1:y0+nyy, x0+1:x0+nxx) .= view(H, 1:nzz, 1:nyy, 1:nxx, sl)
+    end
+    return A
+end
+export set_ta!, get_ta
+
+# ------------------------------------------------------------------------------------------------------------------------------ gradient / hybrid / 2LPT helpers on mixed dense + tile levels
+using LinearAlgebra
+@kernel function k_subc!(a, c)
+    k, j, i = @index(Global, NTuple)
+    if isdom(a, i - 1, j - 1, k - 1)
+        st!(a, i - 1, j - 1, k - 1, ld(a, i - 1, j - 1, k - 1) - eltype(a)(c))
+    end
+end
+sub_const!(be, a, g::Geo, c) = launch(k_subc!, be, (g.n[3], g.n[2], g.n[1]), a, c)
+level_mean(a, g::Geo) = M2GIC.level_mean(a, g)          # dense levels only (levelmin)
+@kernel function k_fd6!(out, u, dir, hh, scale)
+    k, j, i = @index(Global, NTuple)
+    i0 = i - 1; j0 = j - 1; k0 = k - 1
+    if isdom(u, i0, j0, k0)
+        di = dir == 0 ? 1 : 0; dj = dir == 1 ? 1 : 0; dk = dir == 2 ? 1 : 0
+        s = (-M2GIC.g6(u, i0, j0, k0, di, dj, dk, -3) + 9.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, -2) - 45.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, -1) +
+             45.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, 1) - 9.0 * M2GIC.g6(u, i0, j0, k0, di, dj, dk, 2) + M2GIC.g6(u, i0, j0, k0, di, dj, dk, 3)) * hh
+        st!(out, i0, j0, k0, eltype(out)((Float64(ld(out, i0, j0, k0)) + s) * scale))
+    end
+end
+fd6_sp!(be, out, u, g::Geo, L::Int, dir::Int; scale::Float64=1.0) = launch(k_fd6!, be, (g.n[3], g.n[2], g.n[1]), out, u, dir, 2.0^L / 60.0, scale)
+@kernel function k_scale!(a, s)
+    t = @index(Global)
+    a[t] = eltype(a)(Float64(a[t]) * s)
+end
+scale_all!(be, a, s) = launch(k_scale!, be, length(dat(a)), vec(dat(a)), s)
+
+@kernel function k_embed!(cube, f, lx, ly, lz, bnd)
+    k, j, i = @index(Global, NTuple)
+    cube[k+bnd, j+bnd, i+bnd] = isdom(f, i - 1 + lx, j - 1 + ly, k - 1 + lz) ? eltype(cube)(ld(f, i - 1 + lx, j - 1 + ly, k - 1 + lz)) : zero(eltype(cube))
+end
+@kernel function k_extract!(out, cube, lx, ly, lz, bnd)
+    k, j, i = @index(Global, NTuple)
+    isdom(out, i - 1 + lx, j - 1 + ly, k - 1 + lz) && st!(out, i - 1 + lx, j - 1 + ly, k - 1 + lz, eltype(out)(cube[k+bnd, j+bnd, i+bnd]))
+end
+"""
+    hybrid_sp!(hy, out, f, lo, n, dir)
+
+poisson_hybrid on the bounding box (lo, n) of the finest level's D (cells outside D count as zero source): out(D) = FFT-spectral gradient minus FD gradient of the zero-padded source.
+"""
+function hybrid_sp!(hy, out, f, lo::NTuple{3,Int}, n::NTuple{3,Int}, dir::Int)
+    @assert maximum(n) + 2 * M2GIC.HYB_BOUNDARY == hy.N
+    be = hy.backend; bnd = M2GIC.HYB_BOUNDARY
+    fill!(hy.cube, 0)
+    launch(k_embed!, be, (n[3], n[2], n[1]), hy.cube, f, lo[1], lo[2], lo[3], bnd)
+    mul!(hy.Fc, hy.pf, hy.cube)
+    N = hy.N
+    launch(M2GIC.k_hybmul!, be, size(hy.Fc), hy.Fc, hy.kv..., hy.Lv..., hy.gv[dir+1], dir, N, 1.0 / (Float64(N) * Float64(N) * Float64(N)))
+    mul!(hy.cube, hy.pb, hy.Fc)
+    launch(k_extract!, be, (n[3], n[2], n[1]), out, hy.cube, lo[1], lo[2], lo[3], bnd)
+end
+export fd6_sp!, hybrid_sp!, sub_const!, scale_all!, sim, cpy!, zer!, dat, restrict!, interp_cf!, level_mean
+
+end # module
