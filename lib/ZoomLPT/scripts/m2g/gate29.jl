@@ -66,7 +66,7 @@ qs = (0.5, 0.9, 0.99, 0.999); off0 = nothing
 for l in levs
     dp = XR[l] .- Q[l]; dm = Dm[l]; ok = vec(all(isfinite.(dm); dims=1)); nbad = count(!, ok)
     dpo = dp[:, ok]; dmo = dm[:, ok]; d = dmo .- dpo; dxl = Lbox / 2.0^l
-    off = vec(mean(d; dims=2)); global off0 === nothing && (global off0 = off)
+    off = vec(mean(d; dims=2)); if off0 === nothing; global off0 = off; end
     rel = off .- off0
     r = sqrt(mean(abs2, d)) / sqrt(mean(abs2, dpo)); r0 = sqrt(mean(abs2, d .- off)) / sqrt(mean(abs2, dpo))
     aa = sort(vec(sqrt.(sum(abs2, d .- off; dims=1)))) ./ dxl; qv = [aa[clamp(ceil(Int, q * length(aa)), 1, length(aa))] for q in qs]
