@@ -275,14 +275,16 @@ end
 const CHHOOK = Ref{Any}(nothing)
 "the hook object consumed by solve_st! / twogrid_st! / psi_level"
 function chunk_hook(h::ChunkLevel)
-    hk = (active=(L -> L == h.L), twogrid!=((mg, L) -> twogrid_chunk!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
-          zero!=(() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev!=(L -> tcopy!(h.uprev, h.u)), restrict_f!=((mg, L) -> restrict_f_chunk!(mg, h, L)))
+    hk = (active=(L -> L == h.L), twogrid! = ((mg, L) -> twogrid_chunk!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
+          zero! = (() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev! = (L -> tcopy!(h.uprev, h.u)), restrict_f! = ((mg, L) -> restrict_f_chunk!(mg, h, L)))
     CHHOOK[] = hk
     return hk
 end
 
 # ------------------------------------------------------------------------------------------------------------------------------ list-based kernels of the chunked finest level
 const a8 = M2GIC.a8
+const st! = M2GSP.st!
+const ld = M2GSP.ld
 @kernel function k_src2_t!(f, @Const(u), il, h2_144)
     g = @index(Global)
     ix, iy, iz = M2GSP.fcell(g, il)
@@ -395,4 +397,16 @@ function out_finest!(h::ChunkLevel, hy, c::Int, u1h, ffin_h, outcoarse, L::Int, 
         KernelAbstractions.synchronize(be)
         write(io, Array(view(o.d, :, :, :, ch.pr)))
     end
+end
+
+"host F64/F32 (nz, ny, nx) array of the level box -> tile storage of the interior tiles (cells outside the box stay 0)"
+function set_dense!(Dt, s::SLev, A)
+    B = s.B; nx, ny, nz = s.n
+    size(A) == (nz, ny, nx) || error("set_dense!: size")
+    Threads.@threads for sl in 1:length(s.it)
+        t = s.it[sl]; x0 = t[1] * B; y0 = t[2] * B; z0 = t[3] * B
+        nxx = min(B, nx - x0); nyy = min(B, ny - y0); nzz = min(B, nz - z0)
+        view(Dt, 1:nzz, 1:nyy, 1:nxx, sl) .= eltype(Dt).(view(A, z0+1:z0+nzz, y0+1:y0+nyy, x0+1:x0+nxx))
+    end
+    return Dt
 end

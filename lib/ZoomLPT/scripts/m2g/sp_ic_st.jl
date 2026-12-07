@@ -73,6 +73,7 @@ end
 end
 # ---------------------------------------------------------------------------------------------------------------- noise + convolution
 # M2G_LB = first block-wise level (0: all levels dense as before); levels < LB: dense music_conv + finish; levels >= LB: M2GConv.blk_conv (patches S + 2 Hc) + level means
+CHUNK = get(ENV, "M2G_CHUNK", "0") == "1"; CHT = parse(Int, get(ENV, "M2G_CHUNK_TILES", "30000"))
 LB = parse(Int, get(ENV, "M2G_LB", "0")); CS = parse(Int, get(ENV, "M2G_CONV_S", "96")); CH = parse(Int, get(ENV, "M2G_CONV_H", "32"))
 FREF = get(ENV, "M2G_FREF", "")      # dense f cache (f.jls) used as the reference of the f gate
 FC = get(ENV, "M2G_FCACHE", "")
@@ -92,9 +93,9 @@ if LB > 0
     end
     tm("noise+conv (block-wise L>=LB)") do
         parent = [(A = FH[s][LB-1]; d = KernelAbstractions.allocate(be, Float32, size(A)...); copyto!(d, Float32.(A)); d) for s in RUN]
-        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo)
+        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo, hostlev=CHUNK ? [lmax] : Int[], hostalloc=(T, d...) -> (A = Array{T}(undef, d...); CUDA.pin(A); M2GST.tfill!(A, zero(T)); A))
         for (it, s) in enumerate(RUN)          # stage the block-wise levels on the host (F32 tile storage) until the MG state exists
-            FB[s] = Dict(L => Array(ta.d) for (L, ta) in out[it]); for (_, ta) in out[it]; CUDA.unsafe_free!(ta.d); end
+            FB[s] = Dict(L => (ta isa Array ? ta : Array(ta.d)) for (L, ta) in out[it]); for (_, ta) in out[it]; ta isa Array || CUDA.unsafe_free!(ta.d); end
         end
         @printf("[blkconv] %d patches, noise %.1f s, conv+splice %.1f s\n", st["patches"], st["noise"], st["conv"])
         foreach(KernelAbstractions.unsafe_free!, parent)
@@ -125,25 +126,32 @@ MIXED && error("sp_ic_st: streaming supports the plain Float64 MG only (M2G_MIXE
 global CGIB = parse(Float64, get(ENV, "M2G_CACHE_GIB", "24"))
 global hooks = M2GST.CudaHooks(); global cache = MS_.Cache(hooks, round(Int, CGIB * 2^30))
 M2GST.SC[] = cache
-global mg = M2GST.make_mgs_paged(be, cache, lmin, lmax, geo, slev)
-M2GST.prepare_defect_ws!(mg, slev)
+global mg = M2GST.make_mgs_paged(be, cache, lmin, lmax, geo, slev; chunked=CHUNK)
+M2GST.prepare_defect_ws!(mg, slev; chunked=CHUNK)
+global CHL = nothing; global HOOK = nothing
+if CHUNK
+    global CHL = M2GST.make_chunklevel(be, lmax, slev[lmax], CHT; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B); global HOOK = M2GST.chunk_hook(CHL)
+    @printf("[chunk] finest L%d: %d chunks (target %d tiles), max %d tiles/chunk, device buffers %.2f GiB, host arrays %.1f GiB\n", lmax, length(CHL.chunks), CHT, CHL.nmax, M2GST.chunk_bytes(CHL) / 2^30, 5 * 8 * 4096 * CHL.ntot / 2^30)
+end
 global stubs = Dict{Int,Any}(L + 1 => M2GST.stub_ta(be, slev[L]) for L in Ls if haskey(slev, L))
 for L in Ls; haskey(slev, L) || (stubs[L+1] = KernelAbstractions.zeros(be, Float32, 1, 1, 1)); end
 global m32 = nothing
 end
-solver = ((m; syncf=nothing, tag="") -> M2GST.solve_st!(m, cache, stubs; syncf=be -> spin(), tag))
+solver = ((m; syncf=nothing, tag="") -> M2GST.solve_st!(m, cache, stubs; hook=HOOK, syncf=be -> spin(), tag))
 function load_f!(A, s)
   MS_.scoped(cache) do
     for L in Ls
-        if LB > 0 && L >= LB
+        if CHUNK && L == lmax
+            LB > 0 ? M2GST.tconv!(CHL.f, FB[s][L]) : M2GST.set_dense!(CHL.f, slev[L], A[L])
+        elseif LB > 0 && L >= LB
             h = FB[s][L]; tmp = KernelAbstractions.allocate(be, Float32, size(h)...); copyto!(tmp, h); mg.f[L+1].d .= tmp; CUDA.unsafe_free!(tmp)
         elseif haskey(slev, L); M2GSP.set_ta!(mg.f[L+1], slev[L], Float64.(A[L]))
         else MG_.set_f!(mg, L, Float64.(A[L])); end
     end
     if LB > 0
-        M2GSP.restrict!(mg, mg.f[lmax+1], mg.f[lmax], geo[lmax])         # coarsen_density: the finest level's 8-means replace the cells under it in lmax-1
+        CHUNK ? M2GST.restrict_f_chunk!(mg, CHL, lmax) : M2GSP.restrict!(mg, mg.f[lmax+1], mg.f[lmax], geo[lmax])         # coarsen_density: the finest level's 8-means replace the cells under it in lmax-1
         for L in LB:lmax
-            c = M2GConv.level_shift!(be, mg.f[L+1], slev[L], mg.f[L], geo[L].off, geo[L].n)
+            c = (CHUNK && L == lmax) ? M2GST.shift_chunk!(mg, CHL, mg.f[L], geo[L].off, geo[L].n) : M2GConv.level_shift!(be, mg.f[L+1], slev[L], mg.f[L], geo[L].off, geo[L].n)
             @printf("  [fshift] %s L%d mean-enforcement constant %.4e\n", s, L, c)
         end
         FB[s] = nothing
@@ -167,8 +175,8 @@ struct HL; h::Dict{Int,Any}; end
 getlev(x::HL, L) = (a = alloc_lev(L, Float64); copyto!(vec(M2GSP.dat(a)), vec(x.h[L])); a)
 putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
-    u1 = HL(Dict(L => copy(MS_.host_get!(mg.u, L + 1)) for L in Ls))
-    f1 = MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
+    u1 = HL(Dict(L => ((CHUNK && L == lmax) ? M2GST.tconv!(M2GST.pinned(Float64, size(CHL.u)...), CHL.u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
+    f1 = CHUNK ? M2GST.tf32(CHL.f) : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
     return u1, f1
 end
 keep = Dict{Symbol,Any}()
@@ -225,6 +233,7 @@ f2fin = nothing          # finest-level 2LPT source (the other levels live in mg
 function lpt2!(uin, tag)
     tm("src2 $tag") do
         for L in Ls
+            (CHUNK && L == lmax) && (M2GST.src2_chunk!(CHL, uin.h[L], L); continue)
             MS_.scoped(cache) do
             g = geo[L]; M2GSP.zer!(mg.f[L+1])
             ul = getlev(uin, L)
@@ -232,10 +241,10 @@ function lpt2!(uin, tag)
             KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
             end
         end
-        for L in lmax:-1:lmin+1; MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end; end
+        for L in lmax:-1:lmin+1; (CHUNK && L == lmax) ? M2GST.restrict_f_chunk!(mg, CHL, L) : MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end; end
         m = MS_.scoped(cache) do; M2GSP.level_mean(mg.f[lmin+1], geo[lmin]); end
-        for L in Ls; MS_.scoped(cache) do; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end; end
-        global f2fin = MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end
+        for L in Ls; (CHUNK && L == lmax) ? M2GST.subc_chunk!(CHL, m) : MS_.scoped(cache) do; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end; end
+        global f2fin = CHUNK ? M2GST.tf32(CHL.f) : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end
     end
     n = tm("MG u2 $tag") do; solver(mg; syncf=be -> spin(), tag="u2" * tag); end
     @printf("  u2(%s): MG cycles %d final dpsi %.3e\n", tag, n[1], n[2])
@@ -268,7 +277,28 @@ function dump_level(path, a, L)
         open(io -> write(io, Array(a)), path, "w")
     end
 end
+function out_comp_chunk!(nm, c, u1c, ffin_h, scale)
+    h = sub(mkhy, "out: make_hybrid")
+    sub("out: getlev+fd6 (levels)") do
+        for L in lmin:lmax-1
+            M2GSP.zer!(outbuf[L]); ul = getlev(u1c, L); M2GSP.fd6_sp!(be, outbuf[L], ul, geo[L], L, c; scale); KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
+        end
+    end
+    sub("out: finest (chunked hybrid+fd6+restrict+write)") do
+        s = slev[lmax]; ni = length(s.it); g = geo[lmax]; tc = Int32[t[q] for q in 1:3, t in s.it]
+        open(joinpath(xvd, @sprintf("%s_%d_L%02d.tiles", nm, c, lmax)), "w") do io
+            write(io, Int64[0x4d32475449, s.B, ni, g.n[1], g.n[2], g.n[3], 0, 0]); write(io, tc)
+            M2GST.out_finest!(CHL, h, c, u1c.h[lmax], ffin_h, outbuf[lmax-1], lmax, g.off, scale, HS, HH, io)
+        end
+    end
+    sub("out: restrict+mean") do
+        m = M2GSP.level_mean(outbuf[lmin], geo[lmin]); M2GSP.sub_const!(be, outbuf[lmin], geo[lmin], m)
+    end
+    tdump = @elapsed sub("out: dump (D2H + mmap write)") do; for L in lamr0:lmax-1; dump_level(joinpath(xvd, @sprintf("%s_%d_L%02d.f32", nm, c, L)), outbuf[L], L); end; end
+    tdumps[1] += tdump
+end
 function out_comp!(nm, c, u1c, ffin_h, scale)
+    CHUNK && return out_comp_chunk!(nm, c, u1c, ffin_h, scale)
     ffin = alloc_lev(lmax, Float32); copyto!(M2GSP.dat(ffin), ffin_h)
     h = sub(mkhy, "out: make_hybrid")
     o = outbuf[lmax]
@@ -296,7 +326,7 @@ n2v = lpt2!(u1v, "v")
 function combine_host!(u1, fa, f1, f2, w, nm)      # u1 += w u2 (all levels, host), finest source f1 + w f2 -> Float32 host array
     tm("combine $nm") do
         for L in Ls
-            a = MS_.host_get!(mg.u, L + 1); h = u1.h[L]
+            a = (CHUNK && L == lmax) ? CHL.u : MS_.host_get!(mg.u, L + 1); h = u1.h[L]
             Threads.@threads for i in eachindex(h); @inbounds h[i] += a[i] * w; end
         end
         fa = similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
@@ -314,7 +344,7 @@ tm("free MG state") do
     GC.gc(); CUDA.reclaim()
 end
 mgb = (backend=be,)
-tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in Ls); end       # one component at a time (4 B/cell)
+tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in Ls if !(CHUNK && L == lmax)); end       # one component at a time (4 B/cell)
 tm("hybrid+FD+coarsen v (all comps, excl dump)") do; for c in 0:2; out_comp!("v", c, u1v, fvfin_v, vfact); end; end
 tm("hybrid+FD+coarsen d (all comps, excl dump)") do; for c in 0:2; out_comp!("x", c, u1x, fvfin_x, 1.0); end; end
 @printf("dump time (in the two stages above): %.1f s\n", tdumps[1])
