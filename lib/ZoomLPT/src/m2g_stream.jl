@@ -246,7 +246,7 @@ end
 
 `M2GSP.solve_sp!` for a PagedVec hierarchy (plain Float64 MG, psi stopping rule, same cycle count / tolerances).  `hook` (m2g_chunk.jl) supplies the chunked finest level.
 """
-const FMG = Ref(get(ENV, "M2G_FMG", "0") == "1")
+const FMG = Ref(get(ENV, "M2G_FMG", "1") == "1")      # default on; M2G_FMG=0 = V-cycles from zero
 "FMG initial guess of level L: u_L += (u_{L-1} - usave) on the processed tiles (usave = 0: injection of the parent solution)"
 function fmg_init!(mg, L::Int, hook)
     be = mg.backend; gf = mg.geo[L+1]; ox, oy, oz = gf.off; nx, ny, nz = gf.n

@@ -138,7 +138,7 @@ end
 # dl <- dl + c0 (lap(dl) + d) with the frozen defect d, same pre/post sweep count, flux pass of dl between sweeps; only the cell visiting order differs from MUSIC's tile-wavefront GS.
 # Dependency depth in CELLS (a colour pass: 3, the ghost flux pass: F, defect: 3, ghost fill of u: F) => halo of 4 tile layers instead of 11; the final ghost write-back is owned
 # per z-layer ([z0, z1], first/last chunk open-ended), which needs the D layer z0-1 / z1+1 valid only (mfin cells).
-const CELLRB = Ref(get(ENV, "M2G_CELLRB", "0") == "1")
+const CELLRB = Ref(get(ENV, "M2G_CELLRB", "1") == "1")      # default on (needs the temporal-blocking path, M2G_TB_TILES>0); M2G_CELLRB=0 = exact MUSIC-order tile-wavefront GS
 const CELLF = parse(Int, get(ENV, "M2G_CELLRB_F", "8"))
 "layer radii per colour pass p = 1..4ns (cells m_p -> tile layers), defect radius, halo H"
 function cellrb_plan(ns::Int; F::Int=CELLF, mfin::Int=5)
