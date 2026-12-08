@@ -158,6 +158,14 @@ function make_room!(c::Cache, bytes::Int; block::Bool=true)
     return true
 end
 
+function evict_unpinned!(c::Cache)      # step 4h: make room for the (lazily allocated) chunk buffers: every slot not pinned goes back to the host
+    reap!(c)
+    for s in c.slots
+        (s.dev !== nothing && !s.pending && s.pins == 0) && evict!(c, s)
+    end
+    while !isempty(c.pending); wait_oldest_pending!(c); end
+    return nothing
+end
 drain!(c::Cache) = (while !isempty(c.pending); wait_oldest_pending!(c); end; nothing)
 
 function pin!(c::Cache, s::Slot)

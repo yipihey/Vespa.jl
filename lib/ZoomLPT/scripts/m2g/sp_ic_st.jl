@@ -149,9 +149,9 @@ if CHUNK
     TBT_ = parse(Int, get(ENV, "M2G_TB_TILES", "0")); nfin = length(slev[lmax].it)
     for L in CHSET
         sc_ = length(slev[L].it) / nfin; tbl = TBT_ > 0 ? max(M2G_TBMIN, round(Int, TBT_ * sc_)) : 0; cht = max(M2G_TBMIN, round(Int, CHT * sc_))
-        CHLS[L] = M2GST.make_chunklevel(be, L, slev[L], L == lmax ? CHT : cht; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=L == lmax ? TBT_ : tbl, tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", M2GST.CELLRB[] ? string(M2GST.cellrb_plan(3).H) : "11")), par=get(CHLS, L - 1, nothing), off=geo[L].off)
+        CHLS[L] = M2GST.make_chunklevel(be, L, slev[L], L == lmax ? CHT : cht; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=L == lmax ? TBT_ : tbl, tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", M2GST.CELLRB[] ? string(M2GST.cellrb_plan(3).H) : "11")), par=get(CHLS, L - 1, nothing), off=geo[L].off, f32=(L == lmax && M2GST.F32F[]))
         h_ = CHLS[L]
-        @printf("[chunk] L%d%s: %d halo-2 chunks, %d TB chunks (target %d tiles), max %d tiles/chunk (TB max %d), device buffers %.2f GiB + parent slabs %.2f GiB (%d tiles), host arrays %.1f GiB\n", L, L == lmax ? " (finest)" : "", length(h_.chunks), h_.tb === nothing ? 0 : length(h_.tb.chunks), L == lmax ? TBT_ : tbl, h_.nmax, h_.tb === nothing ? 0 : maximum(M2GST.ntile(t.ch) for t in h_.tb.chunks), M2GST.chunk_bytes(h_) / 2^30, M2GST.parent_bytes(h_) / 2^30, h_.pnmax, (4 + (h_.par === nothing ? 0 : 1)) * 8 * 4096 * h_.ntot / 2^30)
+        @printf("[chunk] L%d%s: %d halo-2 chunks, %d TB chunks (target %d tiles), max %d tiles/chunk (TB max %d), device buffers %.2f GiB + parent slabs %.2f GiB (%d tiles), host arrays %.1f GiB\n", L, L == lmax ? " (finest)" : "", length(h_.chunks), h_.tb === nothing ? 0 : length(h_.tb.chunks), L == lmax ? TBT_ : tbl, h_.nmax, h_.tb === nothing ? 0 : maximum(M2GST.ntile(t.ch) for t in h_.tb.chunks), M2GST.chunk_bytes(h_) / 2^30, M2GST.parent_bytes(h_) / 2^30, h_.pnmax, (3 * 8 + sizeof(h_.ft) + (h_.par === nothing ? 0 : 8)) * 4096 * h_.ntot / 2^30)
     end
     global CHL = CHLS[lmax]; global HOOK = M2GST.chunk_hook([CHLS[L] for L in CHSET])
 end

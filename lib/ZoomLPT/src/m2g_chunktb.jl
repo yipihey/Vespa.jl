@@ -165,7 +165,7 @@ function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; 
     be = h.be; ch = t.ch; h2 = exp2(-2.0 * L); c0 = Float32(180 / 1470); T32 = Float32; H = h.tb.H
     n = ntile(ch) * B3
     uf = ub_ta(h, ch); ff = fb_ta(h, ch); d = d_ta(h, ch)
-    dlbuf = reinterpret(Float32, view(h.fb, 1:cld(n, 2)))        # dl shares the f buffer (f is consumed by the defect)
+    dlbuf = h.ft === Float32 ? view(h.fb, 1:n) : reinterpret(Float32, view(h.fb, 1:cld(n, 2)))        # dl shares the f buffer (f is consumed by the defect)
     dl = ta_of(h.be, ch.s, reshape(view(dlbuf, 1:n), 16, 16, 16, ntile(ch)))
     if prolong !== nothing
         ucp, usv, ox, oy, oz, nx2, ny2, nz2 = prolong
@@ -268,6 +268,7 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     tb = h.tb; H = tb.H; hp = h.par !== nothing       # hp: the parent level is chunked too (host arrays, paged as slabs)
     zpbuf = M2GSP.DEFSH[(objectid(mg), :zp)]
     t00 = time()
+    alloc_bufs!(h)
     # ---- A1: pre-smoothing visit + restriction into usave
     t0 = time()
     A1body(t, ucro, usave, zp) = begin
@@ -338,8 +339,10 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     tbt("A2", t0)
     tbt("A_total", t00)
     t0 = time()
+    free_bufs!(h)
     M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
     tbt("coarse", t0)
+    alloc_bufs!(h)
     # ---- B: prolong + post-smoothing visit + ghost consistency
     t0 = time()
     Bbody(t, ucro, usave, zp) = begin
@@ -368,6 +371,7 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
         end
     end
     swap_u!(h); KernelAbstractions.synchronize(be)
+    free_bufs!(h)
     tbt("B", t0)
     tbt("total_tb", t00)
 end

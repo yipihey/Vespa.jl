@@ -37,7 +37,12 @@ mutable struct ChunkLevel
     par::Any; usave::Any; off::NTuple{3,Int}
     itz::Vector{Int}; gtz::Vector{Int}
     pu::Any; pus::Any; pf::Any; pnmax::Int; pcache::Dict{UInt,Any}
+    ft::DataType            # element type of f (host h.f and device fb): Float32 for the finest level (step 4h, M2G_F32F), else Float64
+    bsz::NTuple{4,Int}      # element counts of the device buffers (ub, fb, wb, pu)
+    lazy::Bool              # device buffers allocated per use (alloc_bufs! / free_bufs!), the cache evicted around them
 end
+const F32F = Ref(get(ENV, "M2G_F32F", "1") == "1")
+const LAZYBUF = Ref(get(ENV, "M2G_LAZYBUF", "1") == "1")
 
 "slab plan: z-cores of kt layers (hybrid cores) grouped until `target` tiles"
 function make_chunks(be, s::SLev, target::Int; kt::Int=6, halo::Int=2)
@@ -88,7 +93,7 @@ function pinned(::Type{T}, dims...) where {T}
     A = Array{T}(undef, dims...); CUDA.pin(A); A
 end
 
-function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target::Int=0, tb_halo::Int=11, par=nothing, off::NTuple{3,Int}=(0, 0, 0))
+function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target::Int=0, tb_halo::Int=11, par=nothing, off::NTuple{3,Int}=(0, 0, 0), f32::Bool=false)
     chunks = make_chunks(be, s, target; kt)
     nit = length(s.it); ntot = nit + length(s.gt); B = s.B
     tb = tb_target > 0 ? make_tbplan(be, s, tb_target, tb_halo) : nothing
@@ -96,27 +101,54 @@ function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target:
     nmtb = tb === nothing ? 0 : maximum(ntile(t.ch) for t in tb.chunks)
     nall = max(nmax, nmtb)
     A(T) = pinned(T, B, B, B, ntot)
-    # ub, fb: F64 per cell of the largest chunk; wb: d and dl (F32) of the halo-2 chunks, or d alone for a temporal-blocking chunk (its dl lives in fb after the defect: f is not needed any more)
-    ub = KernelAbstractions.zeros(be, Float64, B^3 * nall); fb = KernelAbstractions.zeros(be, Float64, B^3 * nall); wb = KernelAbstractions.zeros(be, Float32, max(2 * nmax, nmtb) * B^3)
-    tb === nothing || (tb.u2 = A(Float64); if OVERLAP[]; tb.ub2 = KernelAbstractions.zeros(be, Float64, B^3 * nall); tb.fb2 = KernelAbstractions.zeros(be, Float64, B^3 * nall); end)
-    h = ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb,
-                   par, nothing, off, Int[t[3] for t in s.it], Int[t[3] for t in s.gt], nothing, nothing, nothing, 0, Dict{UInt,Any}())
+    ft = f32 ? Float32 : Float64; lazy = LAZYBUF[] && tb !== nothing
+    # ub: F64 per cell of the largest chunk; fb: f (ft), later dl (F32) of a temporal-blocking visit (f is consumed by the defect); wb: d and dl (F32) of the halo-2 chunks, or d alone for a TB chunk
+    nub = B^3 * nall; nfb = B^3 * nall; nwb = max(2 * nmax, nmtb) * B^3
+    ub = lazy ? nothing : KernelAbstractions.zeros(be, Float64, nub); fb = lazy ? nothing : KernelAbstractions.zeros(be, ft, nfb); wb = lazy ? nothing : KernelAbstractions.zeros(be, Float32, nwb)
+    tb === nothing || (tb.u2 = A(Float64); if OVERLAP[] && !lazy; tb.ub2 = KernelAbstractions.zeros(be, Float64, nub); tb.fb2 = KernelAbstractions.zeros(be, ft, nfb); end)
+    h = ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(ft), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb,
+                   par, nothing, off, Int[t[3] for t in s.it], Int[t[3] for t in s.gt], nothing, nothing, nothing, 0, Dict{UInt,Any}(), ft, (nub, nfb, nwb, 0), lazy)
     if par !== nothing
         tb === nothing && error("multi-level chunking needs the temporal-blocking path (M2G_TB_TILES > 0)")
         pn = 0
         for ch in chunks; pn = max(pn, ntile(par_chunk(h, ch.s ))); end
         for t in tb.chunks; pn = max(pn, ntile(par_chunk(h, t.ch.s))); end
-        h.pnmax = pn
-        h.pu = KernelAbstractions.zeros(be, Float64, B^3 * pn); h.pus = KernelAbstractions.zeros(be, Float64, B^3 * pn); h.pf = KernelAbstractions.zeros(be, Float64, B^3 * pn)
+        h.pnmax = pn; h.bsz = (nub, nfb, nwb, B^3 * pn)
+        if !lazy
+            h.pu = KernelAbstractions.zeros(be, Float64, B^3 * pn); h.pus = KernelAbstractions.zeros(be, Float64, B^3 * pn); h.pf = h.pus        # pf aliases pus: never live together
+        end
         h.usave = A_par(par, B)
     end
     return h
 end
 A_par(par, B) = pinned(Float64, B, B, B, par.ntot)
-parent_bytes(h::ChunkLevel) = h.par === nothing ? 0 : 3 * 8 * B3 * h.pnmax
+parent_bytes(h::ChunkLevel) = h.par === nothing ? 0 : 2 * 8 * B3 * h.pnmax
 function chunk_bytes(h::ChunkLevel)
-    nall = max(h.nmax, h.tb === nothing ? 0 : maximum(ntile(t.ch) for t in h.tb.chunks))
-    return 16 * 4096 * nall + 4 * max(2 * h.nmax, nall) * 4096 + (h.tb !== nothing && h.tb.ub2 !== nothing ? 16 * 4096 * nall : 0)
+    nub, nfb, nwb, npu = h.bsz
+    return 8 * nub + sizeof(h.ft) * nfb + 4 * nwb + 8 * npu * 2 + (h.tb !== nothing && OVERLAP[] ? 8 * nub + sizeof(h.ft) * nfb : 0)
+end
+"allocate the device buffers of a lazy ChunkLevel (the device cache is emptied first); returns true if they were allocated here (the caller then frees them)"
+function alloc_bufs!(h::ChunkLevel)
+    (h.lazy && h.ub === nothing) || return false
+    c = SC[]; c === nothing || MS.evict_unpinned!(c)
+    be = h.be; nub, nfb, nwb, npu = h.bsz
+    h.ub = KernelAbstractions.zeros(be, Float64, nub); h.fb = KernelAbstractions.zeros(be, h.ft, nfb); h.wb = KernelAbstractions.zeros(be, Float32, nwb)
+    if h.tb !== nothing && OVERLAP[]; h.tb.ub2 = KernelAbstractions.zeros(be, Float64, nub); h.tb.fb2 = KernelAbstractions.zeros(be, h.ft, nfb); end
+    if h.par !== nothing; h.pu = KernelAbstractions.zeros(be, Float64, npu); h.pus = KernelAbstractions.zeros(be, Float64, npu); h.pf = h.pus; end
+    return true
+end
+function free_bufs!(h::ChunkLevel)
+    h.lazy || return
+    KernelAbstractions.synchronize(h.be)
+    for a in (h.ub, h.fb, h.wb, h.tb === nothing ? nothing : h.tb.ub2, h.tb === nothing ? nothing : h.tb.fb2, h.pu, h.pus); a === nothing || CUDA.unsafe_free!(a); end
+    h.ub = nothing; h.fb = nothing; h.wb = nothing; h.pu = nothing; h.pus = nothing; h.pf = nothing
+    h.tb === nothing || (h.tb.ub2 = nothing; h.tb.fb2 = nothing)
+    CUDA.reclaim()
+    return
+end
+function withbufs(f, h::ChunkLevel)
+    ab = alloc_bufs!(h)
+    try; return f(); finally; ab && free_bufs!(h); end
 end
 
 # ------------------------------------------------------------------------------------------------------------------------------ step 4h: parent slabs
@@ -297,7 +329,7 @@ function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
     KernelAbstractions.synchronize(be); TBT["old_B"] = get(TBT, "old_B", 0.0) + time() - t0
 end
 
-function psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing)
+function _psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing)
     be = h.be; g = mg.geo[L+1]; h2 = exp2(-2.0 * L); hasf = L < mg.lmax
     gf = hasf ? mg.geo[L+2] : g
     Sd = 0.0; Su = 0.0; Sr = 0.0; Sf = 0.0
@@ -319,7 +351,7 @@ function psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing)
 end
 
 "restrict the f of chunked level L onto level L-1 (end of a solve); the parent is the device level `mg.f[L]` or, if chunked, its host f paged as slabs"
-function restrict_f_chunk!(mg, h::ChunkLevel, L::Int)
+function _restrict_f_chunk!(mg, h::ChunkLevel, L::Int)
     be = h.be; gf = mg.geo[L+1]; ox, oy, oz = gf.off
     if h.par !== nothing
         for ch in h.chunks
@@ -352,7 +384,7 @@ end
 end
 
 "FMG initial guess of a chunked level: u = injection of the parent solution on the processed tiles"
-function fmg_chunk!(mg, h::ChunkLevel, L::Int)
+function _fmg_chunk!(mg, h::ChunkLevel, L::Int)
     be = h.be; gf = mg.geo[L+1]; ox, oy, oz = gf.off; nx, ny, nz = gf.n
     function one(ch, uc, usave)
         n = ntile(ch) * B3; zero_range!(h.ub, n); uf = ub_ta(h, ch)
@@ -454,7 +486,7 @@ end
 tf32(S; name::String="f32") = tconv!(hostbuf(Float32, size(S)...; name), S)
 
 "MUSIC cut_patch mean enforcement of the finest level: f += c, c = mean over the D cells of (parent value - f); returns c"
-function shift_chunk!(mg, h::ChunkLevel, par, goff, n)
+function _shift_chunk!(mg, h::ChunkLevel, par, goff, n)
     be = h.be; sd_ = 0.0; sn_ = 0
     function one(ch, parta)
         up_f!(h, ch); ff = fb_ta(h, ch); il, ni = M2GSP.itl_of(be, ff)
@@ -481,7 +513,7 @@ function shift_chunk!(mg, h::ChunkLevel, par, goff, n)
 end
 
 "2LPT source of the first-order potential u1 (host F64 tile storage of the full level) -> h.f on D (zero elsewhere)"
-function src2_chunk!(h::ChunkLevel, u1h, L::Int)
+function _src2_chunk!(h::ChunkLevel, u1h, L::Int)
     be = h.be; tfill!(h.f, 0.0)
     for ch in h.chunks
         n = ntile(ch) * B3; zero_range!(h.ub, n); zero_range!(h.fb, n)
@@ -492,7 +524,7 @@ function src2_chunk!(h::ChunkLevel, u1h, L::Int)
         down_proc!(h, h.f, h.fb, ch)
     end
 end
-function subc_chunk!(h::ChunkLevel, c::Float64)
+function _subc_chunk!(h::ChunkLevel, c::Float64)
     be = h.be
     for ch in h.chunks
         n = ntile(ch) * B3; zero_range!(h.fb, n); ff = fb_ta(h, ch); up_f!(h, ch)
@@ -508,7 +540,7 @@ end
 Finest-level output of component c: hybrid FFT (blocks of the processed cores) -> x 2^-L -> + fd6 of u1 -> restrict onto the covered cells of `outcoarse` (device TA, level L-1) and
 the tile data of the processed tiles written to `io` (in slot order).  The device buffers of the MG (u / d / dl halves of wb) are reused: the MG state is gone by then.
 """
-function out_finest!(h::ChunkLevel, hy, c::Int, u1h, ffin_h, outcoarse, L::Int, off, scale::Float64, S::Int, Hh::Int, io)
+function _out_finest!(h::ChunkLevel, hy, c::Int, u1h, ffin_h, outcoarse, L::Int, off, scale::Float64, S::Int, Hh::Int, io)
     be = h.be; ox, oy, oz = off
     for ch in h.chunks
         n = ntile(ch) * B3
@@ -537,5 +569,15 @@ function set_dense!(Dt, s::SLev, A)
     end
     return Dt
 end
+
+
+# ---- step 4h: lazily allocated device buffers: every public chunk operation runs under withbufs (buffers + cache eviction; no-ops for eager levels)
+psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing) = withbufs(() -> _psi_chunk(mg, h, L, stubs), h)
+restrict_f_chunk!(mg, h::ChunkLevel, L::Int) = withbufs(() -> _restrict_f_chunk!(mg, h, L), h)
+fmg_chunk!(mg, h::ChunkLevel, L::Int) = withbufs(() -> _fmg_chunk!(mg, h, L), h)
+shift_chunk!(mg, h::ChunkLevel, par, goff, n) = withbufs(() -> _shift_chunk!(mg, h, par, goff, n), h)
+src2_chunk!(h::ChunkLevel, u1h, L::Int) = withbufs(() -> _src2_chunk!(h, u1h, L), h)
+subc_chunk!(h::ChunkLevel, c::Float64) = withbufs(() -> _subc_chunk!(h, c), h)
+out_finest!(h::ChunkLevel, args...) = withbufs(() -> _out_finest!(h, args...), h)
 
 include(joinpath(@__DIR__, "m2g_chunktb.jl"))
