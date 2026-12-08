@@ -89,7 +89,7 @@ end
 end
 # ---------------------------------------------------------------------------------------------------------------- noise + convolution
 # M2G_LB = first block-wise level (0: all levels dense as before); levels < LB: dense music_conv + finish; levels >= LB: M2GConv.blk_conv (patches S + 2 Hc) + level means
-CHUNK = get(ENV, "M2G_CHUNK", "0") == "1"; NCHUNK = parse(Int, get(ENV, "M2G_NCHUNK", "1")); CHSET = CHUNK ? collect(lmax-NCHUNK+1:lmax) : Int[]; const CHLS = Dict{Int,Any}(); const M2G_TBMIN = 1500
+REUSE_FB = get(ENV, "M2G_REUSE_FB", ""); CHUNK = get(ENV, "M2G_CHUNK", "0") == "1"; NCHUNK = parse(Int, get(ENV, "M2G_NCHUNK", "1")); CHSET = CHUNK ? collect(lmax-NCHUNK+1:lmax) : Int[]; const CHLS = Dict{Int,Any}(); const M2G_TBMIN = 1500
 CHT = parse(Int, get(ENV, "M2G_CHUNK_TILES", "30000"))
 LB = parse(Int, get(ENV, "M2G_LB", "0")); CS = parse(Int, get(ENV, "M2G_CONV_S", "96")); CH = parse(Int, get(ENV, "M2G_CONV_H", "32"))
 FREF = get(ENV, "M2G_FREF", "")      # dense f cache (f.jls) used as the reference of the f gate
@@ -112,9 +112,17 @@ elseif LB > 0
     end
     tm("noise+conv (block-wise L>=LB)") do
         parent = [(A = FH[s][LB-1]; d = KernelAbstractions.allocate(be, Float32, size(A)...); copyto!(d, Float32.(A)); d) for s in RUN]
-        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo, hostlev=CHSET, hostalloc=(T, d...) -> (A = M2GST.hostbuf(T, d...; name="fb"); M2GST.tfill!(A, zero(T)); A))
+        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax=(isempty(REUSE_FB) ? lmax : minimum(CHSET) - 1), S=CS, Hc=CH, parent, geo, hostlev=CHSET, hostalloc=(T, d...) -> (A = M2GST.hostbuf(T, d...; name="fb"); M2GST.tfill!(A, zero(T)); A))
         for (it, s) in enumerate(RUN)          # stage the block-wise levels on the host (F32 tile storage) until the MG state exists
             FB[s] = Dict(L => (ta isa Array ? ta : Array(ta.d)) for (L, ta) in out[it]); for (_, ta) in out[it]; ta isa Array || CUDA.unsafe_free!(ta.d); end
+        end
+        if !isempty(REUSE_FB)        # step 4h: the host-staged block-conv outputs of an earlier run (spill files fb_<n>.bin, n = (level index) * nT + table, written in that order)
+            for (it, s) in enumerate(RUN), (q, L) in enumerate(CHSET)
+                path = joinpath(REUSE_FB, "fb_$((q - 1) * length(RUN) + it).bin"); dims_ = (slev[L].B, slev[L].B, slev[L].B, M2GSP.ntiles(slev[L]))
+                filesize(path) == prod(dims_) * 4 || error("reuse: $path has the wrong size")
+                FB[s][L] = open(io -> Mmap.mmap(io, Array{Float32,4}, dims_; shared=true), path, "r+")
+            end
+            println("[blkconv] block-conv outputs of levels ", CHSET, " reused from ", REUSE_FB)
         end
         @printf("[blkconv] %d patches, noise %.1f s, conv+splice %.1f s\n", st["patches"], st["noise"], st["conv"])
         foreach(KernelAbstractions.unsafe_free!, parent)

@@ -128,13 +128,13 @@ function chunk_bytes(h::ChunkLevel)
     return 8 * nub + sizeof(h.ft) * nfb + 4 * nwbn + 8 * npu * 2 + (h.tb !== nothing && OVERLAP[] ? 8 * nub + sizeof(h.ft) * nfb : 0)
 end
 "allocate the device buffers of a lazy ChunkLevel (the device cache is emptied first); returns true if they were allocated here (the caller then frees them)"
-function alloc_bufs!(h::ChunkLevel; wide::Bool=false)
+function alloc_bufs!(h::ChunkLevel; wide::Bool=false, slabs::Bool=true)
     (h.lazy && h.ub === nothing) || return false
     c = SC[]; c === nothing || MS.evict_unpinned!(c)
     be = h.be; nub, nfb, nwb, npu, nwbn = h.bsz
     h.ub = KernelAbstractions.zeros(be, Float64, nub); h.fb = KernelAbstractions.zeros(be, h.ft, nfb); h.wb = KernelAbstractions.zeros(be, Float32, wide ? nwb : nwbn)
     if h.tb !== nothing && OVERLAP[]; h.tb.ub2 = KernelAbstractions.zeros(be, Float64, nub); h.tb.fb2 = KernelAbstractions.zeros(be, h.ft, nfb); end
-    if h.par !== nothing; h.pu = KernelAbstractions.zeros(be, Float64, npu); h.pus = KernelAbstractions.zeros(be, Float64, npu); h.pf = h.pus; end
+    if h.par !== nothing && slabs; h.pu = KernelAbstractions.zeros(be, Float64, npu); h.pus = KernelAbstractions.zeros(be, Float64, npu); h.pf = h.pus; end
     return true
 end
 function free_bufs!(h::ChunkLevel)
@@ -146,8 +146,8 @@ function free_bufs!(h::ChunkLevel)
     CUDA.reclaim()
     return
 end
-function withbufs(f, h::ChunkLevel; wide::Bool=false)
-    ab = alloc_bufs!(h; wide)
+function withbufs(f, h::ChunkLevel; wide::Bool=false, slabs::Bool=true)
+    ab = alloc_bufs!(h; wide, slabs)
     try; return f(); finally; ab && free_bufs!(h); end
 end
 
@@ -572,12 +572,12 @@ end
 
 
 # ---- step 4h: lazily allocated device buffers: every public chunk operation runs under withbufs (buffers + cache eviction; no-ops for eager levels)
-psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing) = withbufs(() -> _psi_chunk(mg, h, L, stubs), h; wide=true)
+psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing) = withbufs(() -> _psi_chunk(mg, h, L, stubs), h; wide=true, slabs=false)
 restrict_f_chunk!(mg, h::ChunkLevel, L::Int) = withbufs(() -> _restrict_f_chunk!(mg, h, L), h)
 fmg_chunk!(mg, h::ChunkLevel, L::Int) = withbufs(() -> _fmg_chunk!(mg, h, L), h)
 shift_chunk!(mg, h::ChunkLevel, par, goff, n) = withbufs(() -> _shift_chunk!(mg, h, par, goff, n), h)
-src2_chunk!(h::ChunkLevel, u1h, L::Int) = withbufs(() -> _src2_chunk!(h, u1h, L), h)
-subc_chunk!(h::ChunkLevel, c::Float64) = withbufs(() -> _subc_chunk!(h, c), h)
-out_finest!(h::ChunkLevel, args...) = withbufs(() -> _out_finest!(h, args...), h; wide=true)
+src2_chunk!(h::ChunkLevel, u1h, L::Int) = withbufs(() -> _src2_chunk!(h, u1h, L), h; slabs=false)
+subc_chunk!(h::ChunkLevel, c::Float64) = withbufs(() -> _subc_chunk!(h, c), h; slabs=false)
+out_finest!(h::ChunkLevel, args...) = withbufs(() -> _out_finest!(h, args...), h; wide=true, slabs=false)
 
 include(joinpath(@__DIR__, "m2g_chunktb.jl"))
