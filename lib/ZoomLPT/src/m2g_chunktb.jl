@@ -215,7 +215,11 @@ the results of chunk i-1 are downloaded by another task.  `body!(t)` computes on
 function tb_loop!(h::ChunkLevel, chunks, body!, post!)
     be = h.be; tb = h.tb
     if !OVERLAP[]
-        for t in chunks; tb_load!(h, t.ch); body!(t); post!(t, h.ub); end
+        for t in chunks
+            t0 = time(); tb_load!(h, t.ch); KernelAbstractions.synchronize(be); tbt("loop_load", t0)
+            t0 = time(); body!(t); KernelAbstractions.synchronize(be); tbt("loop_body", t0)
+            t0 = time(); post!(t, h.ub); KernelAbstractions.synchronize(be); tbt("loop_post", t0)
+        end
         return
     end
     n = length(chunks); tb_load!(h, chunks[1].ch); dl = nothing

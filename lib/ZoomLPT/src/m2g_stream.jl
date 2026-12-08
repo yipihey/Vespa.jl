@@ -315,6 +315,8 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
             end
         end
         hist === nothing || push!(hist, [(sqrt(p[2] / max(p[3], eps())), p[1]) for p in ps])
+        # the psi rule never returns unconverged: a forced cycle count (M2G_FORCE, bit-identity / timing tests only) must be allowed explicitly
+        stopnow && maxd >= ptol && get(ENV, "M2G_ALLOW_UNCONVERGED", "0") != "1" && error("psi rule: solve stopped by M2G_FORCE with max dpsi $maxd >= tol $ptol (set M2G_ALLOW_UNCONVERGED=1 for forced-cycle tests)")
         stopnow && break
     end
     for L in lmax:-1:1
