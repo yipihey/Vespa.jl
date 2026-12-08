@@ -265,46 +265,75 @@ end
 
 function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     be = h.be; gf = mg.geo[L+1]; h2 = exp2(-2.0 * L); ox, oy, oz = gf.off; nx, ny, nz = gf.n
-    tb = h.tb; H = tb.H
+    tb = h.tb; H = tb.H; hp = h.par !== nothing       # hp: the parent level is chunked too (host arrays, paged as slabs)
+    zpbuf = M2GSP.DEFSH[(objectid(mg), :zp)]
     t00 = time()
     # ---- A1: pre-smoothing visit + restriction into usave
     t0 = time()
-    sc() do
-        ucro = MS.ro(mg.u, L); usave = mg.usave[L]
-        zp = M2GSP.ta_shared(ucro, M2GSP.DEFSH[(objectid(mg), :zp)])
+    A1body(t, ucro, usave, zp) = begin
+        uf, ff = tb_smooth!(mg, h, t, L, mg.npre, ucro, zp)
+        L2 = tb_lists!(be, t, CELLRB[] ? 0 : 2)
+        L2.n > 0 && M2GSP.launch(M2GSP.k_restrict_t!, be, L2.n * 512, usave, usave, uf, L2.il, ox, oy, oz)
+    end
+    if hp
         tb_loop!(h, tb.chunks, function (t)
-                uf, ff = tb_smooth!(mg, h, t, L, mg.npre, ucro, zp)
-                L2 = tb_lists!(be, t, CELLRB[] ? 0 : 2)
-                L2.n > 0 && M2GSP.launch(M2GSP.k_restrict_t!, be, L2.n * 512, usave, usave, uf, L2.il, ox, oy, oz)
+                pc = par_chunk(h, t.ch.s); pup!(h, h.pu, h.par.u, pc); pup!(h, h.pus, h.usave, pc)
+                ucv = pta(h, pc, h.pu); usv = pta(h, pc, h.pus)
+                A1body(t, ucv, usv, M2GSP.ta_shared(ucv, zpbuf)); KernelAbstractions.synchronize(be)
+                pdown!(h, h.usave, h.pus, pc)
             end, (t, ub) -> down_u!(h, t.ch, ub))
+    else
+        sc() do
+            ucro = MS.ro(mg.u, L); usave = mg.usave[L]
+            zp = M2GSP.ta_shared(ucro, zpbuf)
+            tb_loop!(h, tb.chunks, t -> A1body(t, ucro, usave, zp), (t, ub) -> down_u!(h, t.ch, ub))
+        end
     end
     swap_u!(h); KernelAbstractions.synchronize(be)
     tbt("A1", t0)
     t0 = time()
-    sc() do
-        uc = mg.u[L]; usave = mg.usave[L]
+    if hp
         for t in tb.chunks
+            pc = par_chunk(h, t.ch.s); pup!(h, h.pu, h.par.u, pc); pup!(h, h.pus, h.usave, pc)
             L2 = tb_lists!(be, t, CELLRB[] ? 0 : 2)
-            L2.n > 0 && M2GSP.launch(k_applyrestrict!, be, L2.n * 512, uc, usave, ub_ta(h, t.ch), L2.il, ox, oy, oz)
+            L2.n > 0 && M2GSP.launch(k_applyrestrict!, be, L2.n * 512, pta(h, pc, h.pu), pta(h, pc, h.pus), ub_ta(h, t.ch), L2.il, ox, oy, oz)
+            KernelAbstractions.synchronize(be); pdown!(h, h.par.u, h.pu, pc)
         end
-        KernelAbstractions.synchronize(be)
+    else
+        sc() do
+            uc = mg.u[L]; usave = mg.usave[L]
+            for t in tb.chunks
+                L2 = tb_lists!(be, t, CELLRB[] ? 0 : 2)
+                L2.n > 0 && M2GSP.launch(k_applyrestrict!, be, L2.n * 512, uc, usave, ub_ta(h, t.ch), L2.il, ox, oy, oz)
+            end
+            KernelAbstractions.synchronize(be)
+        end
     end
     tbt("apply", t0)
     # ---- A2: ghost fill with the new uc + fcfuse (old chunks with halo 2)
     t0 = time()
-    sc() do
-        uc = mg.u[L]; fc = mg.f[L]
+    A2body(t, uc, fc) = begin
+        ch = t.ch; n = ntile(ch) * B3
+        zero_range!(h.ub, n); uf = ub_ta(h, ch)
+        # u of the processed tiles and the held halo: 2 layers around [z0, z1] are enough (ghost flux reads D within one tile of a ghost)
+        tb_up_range!(h, t, 2)
+        M2GSP.interp_cf_ta!(mg, L, uf, uc)
+        up_range_f!(h, t, 0); ff = fb_ta(h, ch)
+        L0 = tb_lists!(be, t, 0)
+        launch_fcfuse!(be, fc, ff, uf, uc, L0.full, L0.nf, ox, oy, oz, h2)
+    end
+    if hp
         for t in tb.chunks
-            ch = t.ch; n = ntile(ch) * B3
-            zero_range!(h.ub, n); uf = ub_ta(h, ch)
-            # u of the processed tiles and the held halo: 2 layers around [z0, z1] are enough (ghost flux reads D within one tile of a ghost)
-            tb_up_range!(h, t, 2)
-            M2GSP.interp_cf_ta!(mg, L, uf, uc)
-            up_range_f!(h, t, 0); ff = fb_ta(h, ch)
-            L0 = tb_lists!(be, t, 0)
-            launch_fcfuse!(be, fc, ff, uf, uc, L0.full, L0.nf, ox, oy, oz, h2)
+            pc = par_chunk(h, t.ch.s); pup!(h, h.pu, h.par.u, pc); pup!(h, h.pf, h.par.f, pc)
+            A2body(t, pta(h, pc, h.pu), pta(h, pc, h.pf)); KernelAbstractions.synchronize(be)
+            pdown!(h, h.par.f, h.pf, pc)
         end
-        KernelAbstractions.synchronize(be)
+    else
+        sc() do
+            uc = mg.u[L]; fc = mg.f[L]
+            for t in tb.chunks; A2body(t, uc, fc); end
+            KernelAbstractions.synchronize(be)
+        end
     end
     tbt("A2", t0)
     tbt("A_total", t00)
@@ -313,21 +342,30 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     tbt("coarse", t0)
     # ---- B: prolong + post-smoothing visit + ghost consistency
     t0 = time()
-    sc() do
-        ucro = MS.ro(mg.u, L); usave = mg.usave[L]
-        zp = M2GSP.ta_shared(ucro, M2GSP.DEFSH[(objectid(mg), :zp)])
+    Bbody(t, ucro, usave, zp) = begin
+        uf, ff = tb_smooth!(mg, h, t, L, mg.npost, ucro, zp; prolong=(ucro, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2)))
+        M2GSP.flux_pass!(mg, L, uf, ucro)
+    end
+    Bpost(t, ub) = begin
+        ch = t.ch
+        down_u!(h, ch, ub)
+        if !isempty(t.gdn)
+            t1 = time(); ng = length(t.gdn)
+            copyto!(h.tb.u2, (h.nit + first(ch.ga) - 1 + first(t.gdn) - 1) * B3 + 1, ub, (ch.nit + first(t.gdn) - 1) * B3 + 1, ng * B3)
+            h.bytes_down += ng * B3 * 8; h.t_down += time() - t1
+        end
+    end
+    if hp
         tb_loop!(h, tb.chunks, function (t)
-                uf, ff = tb_smooth!(mg, h, t, L, mg.npost, ucro, zp; prolong=(ucro, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2)))
-                M2GSP.flux_pass!(mg, L, uf, ucro)
-            end, function (t, ub)
-                ch = t.ch
-                down_u!(h, ch, ub)
-                if !isempty(t.gdn)
-                    t1 = time(); ng = length(t.gdn)
-                    copyto!(h.tb.u2, (h.nit + first(ch.ga) - 1 + first(t.gdn) - 1) * B3 + 1, ub, (ch.nit + first(t.gdn) - 1) * B3 + 1, ng * B3)
-                    h.bytes_down += ng * B3 * 8; h.t_down += time() - t1
-                end
-            end)
+                pc = par_chunk(h, t.ch.s); pup!(h, h.pu, h.par.u, pc); pup!(h, h.pus, h.usave, pc)
+                ucv = pta(h, pc, h.pu); Bbody(t, ucv, pta(h, pc, h.pus), M2GSP.ta_shared(ucv, zpbuf))
+            end, Bpost)
+    else
+        sc() do
+            ucro = MS.ro(mg.u, L); usave = mg.usave[L]
+            zp = M2GSP.ta_shared(ucro, zpbuf)
+            tb_loop!(h, tb.chunks, t -> Bbody(t, ucro, usave, zp), Bpost)
+        end
     end
     swap_u!(h); KernelAbstractions.synchronize(be)
     tbt("B", t0)

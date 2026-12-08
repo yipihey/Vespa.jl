@@ -111,17 +111,18 @@ end
 
 Same hierarchy as `M2GSP.make_mgs(be, Float64, ...; role=:full)`: u, f, uprev (all levels), usave[i] of level i-1 (the finest slot is a dummy), tLu dummy for tile levels.
 """
-function make_mgs_paged(be, cache, lmin, lmax, geos::Dict{Int,Geo}, slev::Dict{Int,SLev}; npre=3, npost=3, chunked::Bool=false)
+function make_mgs_paged(be, cache, lmin, lmax, geos::Dict{Int,Geo}, slev::Dict{Int,SLev}; npre=3, npost=3, chunked=false)
+    chunkset = chunked isa Bool ? (chunked ? Set([lmax]) : Set{Int}()) : Set{Int}(chunked)
     geo = Geo[]
     for L in 0:lmax
         push!(geo, L < lmin ? Geo((1 << L, 1 << L, 1 << L), (0, 0, 0)) : geos[L])
     end
     T = Float64
-    dm = L -> chunked && L == lmax
+    dm = L -> L in chunkset
     u = make_paged(cache, be, :u, T, lmin, lmax, geo, slev; dummy=dm)
     f = make_paged(cache, be, :f, T, lmin, lmax, geo, slev; dummy=dm)
     up = make_paged(cache, be, :uprev, T, lmin, lmax, geo, slev; dummy=dm)
-    us = make_paged(cache, be, :usave, T, lmin, lmax, geo, slev; dummy=(L -> L == lmax))
+    us = make_paged(cache, be, :usave, T, lmin, lmax, geo, slev; dummy=(L -> L == lmax || (L in chunkset && (L + 1) in chunkset)))      # usave slot of level L belongs to level L+1: host (ChunkLevel.usave) when both are chunked
     tl = make_paged(cache, be, :tLu, T, lmin, lmax, geo, slev; dummy=(L -> haskey(slev, L) && M2GSP.LISTS[]))
     return MG.MG{typeof(u),typeof(be)}(be, lmin, lmax, geo, u, f, us, tl, up, npre, npost, (nothing, nothing, nothing), Float32(180 / 222))
 end
@@ -131,14 +132,15 @@ const SC = Ref{Any}(nothing)      # the cache of the running solve (scoped block
 sc(f) = MS.scoped(f, SC[])
 
 "ghost-fill / smoothing workspaces shared by all tile levels: sizes from the SLev geometry (no array access)"
-function prepare_defect_ws!(mg, slev::Dict{Int,SLev}; extra_nd::Int=0, chunked::Bool=false)
+function prepare_defect_ws!(mg, slev::Dict{Int,SLev}; extra_nd::Int=0, chunked=false, extra_nz::Int=0)
+    chunkset = chunked isa Bool ? (chunked ? Set([mg.lmax]) : Set{Int}()) : Set{Int}(chunked)
     be = mg.backend; key(s) = (objectid(mg), s)
     haskey(M2GSP.DEFSH, key(:d)) && return
-    nd = extra_nd; nz = 0; nzd = 0
+    nd = extra_nd; nz = extra_nz; nzd = 0
     for l in mg.lmin+1:mg.lmax
         haskey(slev, l) || continue
-        (chunked && l == mg.lmax) || (nd = max(nd, M2GSP.ntiles(slev[l]) * slev[l].B^3))
-        if haskey(slev, l - 1); nz = max(nz, M2GSP.ntiles(slev[l-1]) * slev[l-1].B^3)
+        (l in chunkset) || (nd = max(nd, M2GSP.ntiles(slev[l]) * slev[l].B^3))
+        if haskey(slev, l - 1); (l - 1) in chunkset && (l in chunkset) || (nz = max(nz, M2GSP.ntiles(slev[l-1]) * slev[l-1].B^3))
         else nzd = max(nzd, prod(dims(mg.geo[l]))); end
     end
     M2GSP.DEFSH[key(:d)] = KernelAbstractions.zeros(be, Float32, nd)
@@ -275,6 +277,7 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
     if FMG[]     # step 4g: full-multigrid start (coarse to fine: u_L = injection of the coarse solution, one V-cycle topped at L), then the usual V-cycles from lmax
         tf0 = time()
         MS.zero_levels!(mg.usave)
+        hook !== nothing && hook.zero_usave!()
         for Lt in lmin:lmax
             Lt > lmin && fmg_init!(mg, Lt, hook)
             twogrid_st!(mg, Lt, hook)

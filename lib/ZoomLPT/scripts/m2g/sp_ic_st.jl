@@ -89,7 +89,8 @@ end
 end
 # ---------------------------------------------------------------------------------------------------------------- noise + convolution
 # M2G_LB = first block-wise level (0: all levels dense as before); levels < LB: dense music_conv + finish; levels >= LB: M2GConv.blk_conv (patches S + 2 Hc) + level means
-CHUNK = get(ENV, "M2G_CHUNK", "0") == "1"; CHT = parse(Int, get(ENV, "M2G_CHUNK_TILES", "30000"))
+CHUNK = get(ENV, "M2G_CHUNK", "0") == "1"; NCHUNK = parse(Int, get(ENV, "M2G_NCHUNK", "1")); CHSET = CHUNK ? collect(lmax-NCHUNK+1:lmax) : Int[]; const CHLS = Dict{Int,Any}(); const M2G_TBMIN = 1500
+CHT = parse(Int, get(ENV, "M2G_CHUNK_TILES", "30000"))
 LB = parse(Int, get(ENV, "M2G_LB", "0")); CS = parse(Int, get(ENV, "M2G_CONV_S", "96")); CH = parse(Int, get(ENV, "M2G_CONV_H", "32"))
 FREF = get(ENV, "M2G_FREF", "")      # dense f cache (f.jls) used as the reference of the f gate
 FC = get(ENV, "M2G_FCACHE", "")
@@ -109,7 +110,7 @@ if LB > 0
     end
     tm("noise+conv (block-wise L>=LB)") do
         parent = [(A = FH[s][LB-1]; d = KernelAbstractions.allocate(be, Float32, size(A)...); copyto!(d, Float32.(A)); d) for s in RUN]
-        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo, hostlev=CHUNK ? [lmax] : Int[], hostalloc=(T, d...) -> (A = M2GST.hostbuf(T, d...; name="fb"); M2GST.tfill!(A, zero(T)); A))
+        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo, hostlev=CHSET, hostalloc=(T, d...) -> (A = M2GST.hostbuf(T, d...; name="fb"); M2GST.tfill!(A, zero(T)); A))
         for (it, s) in enumerate(RUN)          # stage the block-wise levels on the host (F32 tile storage) until the MG state exists
             FB[s] = Dict(L => (ta isa Array ? ta : Array(ta.d)) for (L, ta) in out[it]); for (_, ta) in out[it]; ta isa Array || CUDA.unsafe_free!(ta.d); end
         end
@@ -142,13 +143,19 @@ MIXED && error("sp_ic_st: streaming supports the plain Float64 MG only (M2G_MIXE
 global CGIB = parse(Float64, get(ENV, "M2G_CACHE_GIB", "24"))
 global hooks = M2GST.CudaHooks(); global cache = MS_.Cache(hooks, round(Int, CGIB * 2^30))
 M2GST.SC[] = cache
-global mg = M2GST.make_mgs_paged(be, cache, lmin, lmax, geo, slev; chunked=CHUNK)
-M2GST.prepare_defect_ws!(mg, slev; chunked=CHUNK)
+global mg = M2GST.make_mgs_paged(be, cache, lmin, lmax, geo, slev; chunked=CHSET)
 global CHL = nothing; global HOOK = nothing
 if CHUNK
-    global CHL = M2GST.make_chunklevel(be, lmax, slev[lmax], CHT; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=parse(Int, get(ENV, "M2G_TB_TILES", "0")), tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", M2GST.CELLRB[] ? string(M2GST.cellrb_plan(3).H) : "11"))); global HOOK = M2GST.chunk_hook(CHL)
-    @printf("[chunk] finest L%d: %d chunks (target %d tiles), max %d tiles/chunk, device buffers %.2f GiB, host arrays %.1f GiB\n", lmax, length(CHL.chunks), CHT, CHL.nmax, M2GST.chunk_bytes(CHL) / 2^30, 5 * 8 * 4096 * CHL.ntot / 2^30)
+    TBT_ = parse(Int, get(ENV, "M2G_TB_TILES", "0")); nfin = length(slev[lmax].it)
+    for L in CHSET
+        sc_ = length(slev[L].it) / nfin; tbl = TBT_ > 0 ? max(M2G_TBMIN, round(Int, TBT_ * sc_)) : 0; cht = max(M2G_TBMIN, round(Int, CHT * sc_))
+        CHLS[L] = M2GST.make_chunklevel(be, L, slev[L], L == lmax ? CHT : cht; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=L == lmax ? TBT_ : tbl, tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", M2GST.CELLRB[] ? string(M2GST.cellrb_plan(3).H) : "11")), par=get(CHLS, L - 1, nothing), off=geo[L].off)
+        h_ = CHLS[L]
+        @printf("[chunk] L%d%s: %d halo-2 chunks, %d TB chunks (target %d tiles), max %d tiles/chunk (TB max %d), device buffers %.2f GiB + parent slabs %.2f GiB (%d tiles), host arrays %.1f GiB\n", L, L == lmax ? " (finest)" : "", length(h_.chunks), h_.tb === nothing ? 0 : length(h_.tb.chunks), L == lmax ? TBT_ : tbl, h_.nmax, h_.tb === nothing ? 0 : maximum(M2GST.ntile(t.ch) for t in h_.tb.chunks), M2GST.chunk_bytes(h_) / 2^30, M2GST.parent_bytes(h_) / 2^30, h_.pnmax, (4 + (h_.par === nothing ? 0 : 1)) * 8 * 4096 * h_.ntot / 2^30)
+    end
+    global CHL = CHLS[lmax]; global HOOK = M2GST.chunk_hook([CHLS[L] for L in CHSET])
 end
+M2GST.prepare_defect_ws!(mg, slev; chunked=CHSET, extra_nz=maximum((h_.pnmax * B^3 for h_ in values(CHLS) if h_.par !== nothing); init=0))
 global stubs = Dict{Int,Any}(L + 1 => M2GST.stub_ta(be, slev[L]) for L in Ls if haskey(slev, L))
 for L in Ls; haskey(slev, L) || (stubs[L+1] = KernelAbstractions.zeros(be, Float32, 1, 1, 1)); end
 global m32 = nothing
@@ -158,8 +165,8 @@ function load_f!(A, s)
   begin
     for L in Ls
       MS_.scoped(cache) do
-        if CHUNK && L == lmax
-            LB > 0 ? M2GST.tconv!(CHL.f, FB[s][L]) : M2GST.set_dense!(CHL.f, slev[L], A[L])
+        if haskey(CHLS, L)
+            LB > 0 ? M2GST.tconv!(CHLS[L].f, FB[s][L]) : M2GST.set_dense!(CHLS[L].f, slev[L], A[L])
         elseif LB > 0 && L >= LB
             h = FB[s][L]; tmp = KernelAbstractions.allocate(be, Float32, size(h)...); copyto!(tmp, h); mg.f[L+1].d .= tmp; CUDA.unsafe_free!(tmp)
         elseif haskey(slev, L); M2GSP.set_ta!(mg.f[L+1], slev[L], Float64.(A[L]))
@@ -170,7 +177,7 @@ function load_f!(A, s)
         CHUNK ? M2GST.restrict_f_chunk!(mg, CHL, lmax) : MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[lmax+1], mg.f[lmax], geo[lmax]); end         # coarsen_density: the finest level's 8-means replace the cells under it in lmax-1
         for L in LB:lmax
           c = MS_.scoped(cache) do
-            (CHUNK && L == lmax) ? M2GST.shift_chunk!(mg, CHL, mg.f[L], geo[L].off, geo[L].n) : M2GConv.level_shift!(be, mg.f[L+1], slev[L], mg.f[L], geo[L].off, geo[L].n)
+            haskey(CHLS, L) ? M2GST.shift_chunk!(mg, CHLS[L], mg.f[L], geo[L].off, geo[L].n) : M2GConv.level_shift!(be, mg.f[L+1], slev[L], mg.f[L], geo[L].off, geo[L].n)
           end
             @printf("  [fshift] %s L%d mean-enforcement constant %.4e\n", s, L, c)
         end
@@ -195,7 +202,7 @@ struct HL; h::Dict{Int,Any}; end
 getlev(x::HL, L) = (cache === nothing || MS_.make_room!(cache, 8 * length(x.h[L])); a = alloc_lev(L, Float64); copyto!(vec(M2GSP.dat(a)), vec(x.h[L])); a)
 putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
-    u1 = HL(Dict(L => ((CHUNK && L == lmax) ? M2GST.tconv!(M2GST.hostbuf(Float64, size(CHL.u)...; name="u1_$tag"), CHL.u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
+    u1 = HL(Dict(L => (haskey(CHLS, L) ? M2GST.tconv!(M2GST.hostbuf(Float64, size(CHLS[L].u)...; name="u1_$(tag)_L$L"), CHLS[L].u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
     f1 = CHUNK ? M2GST.tf32(CHL.f; name="f1_$tag") : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
     return u1, f1
 end
@@ -253,7 +260,7 @@ f2fin = nothing          # finest-level 2LPT source (the other levels live in mg
 function lpt2!(uin, tag)
     tm("src2 $tag") do
         for L in Ls
-            (CHUNK && L == lmax) && (M2GST.src2_chunk!(CHL, uin.h[L], L); continue)
+            haskey(CHLS, L) && (M2GST.src2_chunk!(CHLS[L], uin.h[L], L); continue)
             MS_.scoped(cache) do
             g = geo[L]; M2GSP.zer!(mg.f[L+1])
             ul = getlev(uin, L)
@@ -261,9 +268,9 @@ function lpt2!(uin, tag)
             KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
             end
         end
-        for L in lmax:-1:lmin+1; (CHUNK && L == lmax) ? M2GST.restrict_f_chunk!(mg, CHL, L) : MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end; end
+        for L in lmax:-1:lmin+1; haskey(CHLS, L) ? M2GST.restrict_f_chunk!(mg, CHLS[L], L) : MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end; end
         m = MS_.scoped(cache) do; M2GSP.level_mean(mg.f[lmin+1], geo[lmin]); end
-        for L in Ls; (CHUNK && L == lmax) ? M2GST.subc_chunk!(CHL, m) : MS_.scoped(cache) do; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end; end
+        for L in Ls; haskey(CHLS, L) ? M2GST.subc_chunk!(CHLS[L], m) : MS_.scoped(cache) do; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end; end
         global f2fin = CHUNK ? M2GST.tf32(CHL.f; name="f2fin_$tag") : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end
     end
     n = tm("MG u2 $tag") do; solver(mg; syncf=be -> spin(), tag="u2" * tag); end
@@ -346,7 +353,7 @@ n2v = lpt2!(u1v, "v")
 function combine_host!(u1, fa, f1, f2, w, nm)      # u1 += w u2 (all levels, host), finest source f1 + w f2 -> Float32 host array
     tm("combine $nm") do
         for L in Ls
-            a = (CHUNK && L == lmax) ? CHL.u : MS_.host_get!(mg.u, L + 1); h = u1.h[L]
+            a = haskey(CHLS, L) ? CHLS[L].u : MS_.host_get!(mg.u, L + 1); h = u1.h[L]
             Threads.@threads for i in eachindex(h); @inbounds h[i] += a[i] * w; end
         end
         fa = CHUNK ? M2GST.hostbuf(Float32, size(f1)...; name="fvfin_$nm") : similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
@@ -368,6 +375,7 @@ tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in
 tm("hybrid+FD+coarsen v (all comps, excl dump)") do; for c in 0:2; out_comp!("v", c, u1v, fvfin_v, vfact); end; end
 tm("hybrid+FD+coarsen d (all comps, excl dump)") do; for c in 0:2; out_comp!("x", c, u1x, fvfin_x, 1.0); end; end
 @printf("dump time (in the two stages above): %.1f s\n", tdumps[1])
+for (L_, h_) in sort(collect(CHLS); by=first); @printf("[chunk-xfer] L%d up %.1f s %.1f GB, down %.1f s %.1f GB\n", L_, h_.t_up, h_.bytes_up / 1e9, h_.t_down, h_.bytes_down / 1e9); end
 if CHUNK && CHL !== nothing; println("[tb] ", join([@sprintf("%s %.1f s", k, v) for (k, v) in sort(collect(M2GST.TBT))], ", ")); @printf("[chunk-xfer] up %.1f s %.1f GB, down %.1f s %.1f GB\n", CHL.t_up, CHL.bytes_up / 1e9, CHL.t_down, CHL.bytes_down / 1e9); end
 @printf("GPU stages done; pool used %.2f GiB; wall %.1f s\n", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, time() - T00)
 open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end

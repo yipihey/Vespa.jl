@@ -78,6 +78,23 @@ const CUBE = 32
     end
 end
 
+"TA (device) holding the interior tiles of host tile storage `A` (B,B,B,ntot; slot order of `sP`) that overlap the cell box [cs, cs+nc)^3"
+function host_coarse_ta(be, A::AbstractArray{Float32,4}, sP::SLev, cs, nc::Int)
+    B = sP.B; tlo = ntuple(a -> fld(cs[a], B), 3); thi = ntuple(a -> fld(cs[a] + nc - 1, B), 3)
+    nt = ntuple(a -> thi[a] - tlo[a] + 1, 3); nit = length(sP.it)
+    tab = zeros(Int32, nt[3], nt[2], nt[1]); hs = Int[]
+    for tz in tlo[3]:thi[3], ty in tlo[2]:thi[2], tx in tlo[1]:thi[1]
+        x = tx - sP.lo[1] + 1; y = ty - sP.lo[2] + 1; z = tz - sP.lo[3] + 1
+        (x < 1 || x > sP.nt[1] || y < 1 || y > sP.nt[2] || z < 1 || z > sP.nt[3]) && continue
+        sl = Int(sP.tab[z, y, x]); (sl > 0 && sl <= nit) || continue
+        push!(hs, sl); tab[tz-tlo[3]+1, ty-tlo[2]+1, tx-tlo[1]+1] = length(hs)
+    end
+    dat = Array{Float32}(undef, B, B, B, max(length(hs), 1))
+    for (q, sl) in enumerate(hs); copyto!(view(dat, :, :, :, q), view(A, :, :, :, sl)); end
+    d = KA.allocate(be, Float32, size(dat)...); copyto!(d, dat); td = KA.allocate(be, Int32, size(tab)...); copyto!(td, tab)
+    return TA(d, td, Int32(tlo[1]), Int32(tlo[2]), Int32(tlo[3]), Int32(nt[1]), Int32(nt[2]), Int32(nt[3]), Int32(trailing_zeros(B)), Int32(length(hs)), Int32(sP.n[1]), Int32(sP.n[2]), Int32(sP.n[3]))
+end
+
 # ------------------------------------------------------------------------------------------------ the block loop
 """
     blk_conv(; backend, noisedir_meta=pm, meta, tabs, slev, lb, lmax, S, Hc, parent, noise_T, verbose) -> (out, stats)
@@ -162,6 +179,8 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
                 # coarse block under the patch: parent Poisson cells (goff + (c0 - Hc)/2 ...), nc per axis
                 cs = ntuple(a -> go[a] + (c0[a] - Hc) ÷ 2, 3)
                 par = L == lb ? parent[t] : out[t][L-1]
+                parhost = par isa Array ? host_coarse_ta(backend, par, slev[L-1], cs, nc) : nothing      # step 4h: host-staged parent level (chunked): only the tiles under this patch go to the device
+                parhost === nothing || (par = parhost)
                 if par isa TA
                     DD._launch!(k_cg_ta!, backend, (nc, nc, nc), cb, par, cs[1], cs[2], cs[3])
                     ok = .!isnan.(cb); cnt = count(ok); sm = sum(x -> isnan(x) ? 0.0 : Float64(x), cb)
@@ -170,6 +189,7 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
                     pnz, pny, pnx = size(par)
                     DD._launch!(k_cg_dense!, backend, (nc, nc, nc), cb, par, cs[1], cs[2], cs[3], pnx, pny, pnz)
                 end
+                parhost === nothing || (KA.unsafe_free!(par.d); KA.unsafe_free!(par.tab))
                 mul!(C, pfc, cb)
                 mul!(F, pf, y)
                 DD._launch!(DD._splice_k!, backend, size(F), F, C, n, n, n, nc, nc, nc, DD._splice_cinf())

@@ -32,6 +32,11 @@ mutable struct ChunkLevel
     ub::Any; fb::Any; wb::Any          # device chunk buffers (F64, F64, F32 x 2 nmax*4096)
     t_up::Float64; t_down::Float64; bytes_up::Int; bytes_down::Int
     tb::Any                 # temporal-blocking plan (m2g_chunktb.jl) or nothing
+    # step 4h: multi-level chunking.  `par` = the ChunkLevel of level L-1 when that level is chunked too (its u / f live on the host: the parent values a chunk needs are paged in as a
+    # z-slab of tiles, `par_chunk`); `usave` = host copy of the saved restricted u of the parent (parent tile storage); `off` = Poisson offset of this level inside the parent.
+    par::Any; usave::Any; off::NTuple{3,Int}
+    itz::Vector{Int}; gtz::Vector{Int}
+    pu::Any; pus::Any; pf::Any; pnmax::Int; pcache::Dict{UInt,Any}
 end
 
 "slab plan: z-cores of kt layers (hybrid cores) grouped until `target` tiles"
@@ -83,7 +88,7 @@ function pinned(::Type{T}, dims...) where {T}
     A = Array{T}(undef, dims...); CUDA.pin(A); A
 end
 
-function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target::Int=0, tb_halo::Int=11)
+function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target::Int=0, tb_halo::Int=11, par=nothing, off::NTuple{3,Int}=(0, 0, 0))
     chunks = make_chunks(be, s, target; kt)
     nit = length(s.it); ntot = nit + length(s.gt); B = s.B
     tb = tb_target > 0 ? make_tbplan(be, s, tb_target, tb_halo) : nothing
@@ -94,11 +99,59 @@ function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target:
     # ub, fb: F64 per cell of the largest chunk; wb: d and dl (F32) of the halo-2 chunks, or d alone for a temporal-blocking chunk (its dl lives in fb after the defect: f is not needed any more)
     ub = KernelAbstractions.zeros(be, Float64, B^3 * nall); fb = KernelAbstractions.zeros(be, Float64, B^3 * nall); wb = KernelAbstractions.zeros(be, Float32, max(2 * nmax, nmtb) * B^3)
     tb === nothing || (tb.u2 = A(Float64); if OVERLAP[]; tb.ub2 = KernelAbstractions.zeros(be, Float64, B^3 * nall); tb.fb2 = KernelAbstractions.zeros(be, Float64, B^3 * nall); end)
-    return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb)
+    h = ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb,
+                   par, nothing, off, Int[t[3] for t in s.it], Int[t[3] for t in s.gt], nothing, nothing, nothing, 0, Dict{UInt,Any}())
+    if par !== nothing
+        tb === nothing && error("multi-level chunking needs the temporal-blocking path (M2G_TB_TILES > 0)")
+        pn = 0
+        for ch in chunks; pn = max(pn, ntile(par_chunk(h, ch.s ))); end
+        for t in tb.chunks; pn = max(pn, ntile(par_chunk(h, t.ch.s))); end
+        h.pnmax = pn
+        h.pu = KernelAbstractions.zeros(be, Float64, B^3 * pn); h.pus = KernelAbstractions.zeros(be, Float64, B^3 * pn); h.pf = KernelAbstractions.zeros(be, Float64, B^3 * pn)
+        h.usave = A_par(par, B)
+    end
+    return h
 end
+A_par(par, B) = pinned(Float64, B, B, B, par.ntot)
+parent_bytes(h::ChunkLevel) = h.par === nothing ? 0 : 3 * 8 * B3 * h.pnmax
 function chunk_bytes(h::ChunkLevel)
     nall = max(h.nmax, h.tb === nothing ? 0 : maximum(ntile(t.ch) for t in h.tb.chunks))
     return 16 * 4096 * nall + 4 * max(2 * h.nmax, nall) * 4096 + (h.tb !== nothing && h.tb.ub2 !== nothing ? 16 * 4096 * nall : 0)
+end
+
+# ------------------------------------------------------------------------------------------------------------------------------ step 4h: parent slabs
+# A chunk of level L reads / writes the level-(L-1) cells around its tiles (ghost fill, restriction, fcfuse, prolongation).  When level L-1 is chunked too (its u, f, usave on the host), the
+# values a chunk needs are those of the parent TILES of its z-range (+ stencil reach), which are paged as one z-slab: all interior tiles and all ghost tiles of the parent with tz in
+# [ca, cb] (contiguous slot ranges of the parent's host arrays), exposed as a TA with its own tile table.  Parent cell of a fine cell i: (i >> 1) + off.
+function par_chunk(h::ChunkLevel, s::SLev)
+    k = objectid(s); haskey(h.pcache, k) && return h.pcache[k]
+    P = h.par; sP = P.s; oz = h.off[3]
+    zlo = s.lo[3]; zhi = s.lo[3] + s.nt[3] - 1
+    c0 = ((16 * zlo - NB) >> 1) + oz - NB; c1 = ((16 * (zhi + 1) + NB - 1) >> 1) + oz + NB
+    ca = fld(c0, 16); cb = fld(c1, 16)
+    ia = searchsortedfirst(P.itz, ca):searchsortedlast(P.itz, cb); ga = searchsortedfirst(P.gtz, ca):searchsortedlast(P.gtz, cb)
+    it_c = sP.it[ia]; gt_c = sP.gt[ga]; all_ = vcat(it_c, gt_c)
+    lo = ntuple(q -> isempty(all_) ? 0 : minimum(t[q] for t in all_), 3); hi = ntuple(q -> isempty(all_) ? 0 : maximum(t[q] for t in all_), 3)
+    nt = ntuple(q -> hi[q] - lo[q] + 1, 3)
+    tab = zeros(Int32, nt[3], nt[2], nt[1])
+    for (sl, t) in enumerate(all_); tab[t[3]-lo[3]+1, t[2]-lo[2]+1, t[1]-lo[1]+1] = sl; end
+    sc_ = SLev(sP.B, sP.n, it_c, gt_c, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}(), 1:length(it_c))
+    pc = Chunk(sc_, ia, ga, 1:length(it_c), ia, length(it_c), length(gt_c))
+    h.pcache[k] = pc
+    return pc
+end
+pta(h::ChunkLevel, pc::Chunk, buf) = ta_of(h.be, pc.s, reshape(view(buf, 1:ntile(pc)*B3), 16, 16, 16, ntile(pc)))
+"parent host array A (tile storage of the parent level) -> device buffer: interior range + ghost range of the slab"
+function pup!(h::ChunkLevel, buf, A, pc::Chunk; ghost::Bool=true)
+    t0 = time(); P = h.par
+    n = length(pc.ia) * B3; n > 0 && copyto!(buf, 1, A, (first(pc.ia) - 1) * B3 + 1, n)
+    ghost && pc.ng > 0 && copyto!(buf, pc.nit * B3 + 1, A, (P.nit + first(pc.ga) - 1) * B3 + 1, pc.ng * B3)
+    h.bytes_up += (n + (ghost ? pc.ng * B3 : 0)) * 8; h.t_up += time() - t0
+end
+"device buffer -> parent host array: the interior tiles of the slab (restriction / fcfuse / apply write interior cells only)"
+function pdown!(h::ChunkLevel, A, buf, pc::Chunk)
+    t0 = time(); n = length(pc.ia) * B3
+    n > 0 && copyto!(A, (first(pc.ia) - 1) * B3 + 1, buf, 1, n); h.bytes_down += n * 8; h.t_down += time() - t0
 end
 
 # --- device views of a chunk
@@ -244,8 +297,9 @@ function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
     KernelAbstractions.synchronize(be); TBT["old_B"] = get(TBT, "old_B", 0.0) + time() - t0
 end
 
-function psi_chunk(mg, h::ChunkLevel, L::Int)
-    be = h.be; g = mg.geo[L+1]; h2 = exp2(-2.0 * L)
+function psi_chunk(mg, h::ChunkLevel, L::Int, stubs=nothing)
+    be = h.be; g = mg.geo[L+1]; h2 = exp2(-2.0 * L); hasf = L < mg.lmax
+    gf = hasf ? mg.geo[L+2] : g
     Sd = 0.0; Su = 0.0; Sr = 0.0; Sf = 0.0
     for ch in h.chunks
         n = ntile(ch) * B3; zero_range!(h.ub, n)
@@ -257,16 +311,26 @@ function psi_chunk(mg, h::ChunkLevel, L::Int)
         h.t_up += time() - t0; h.bytes_up += (length(ch.ia) + ch.ng) * B3 * 8
         il, ni = M2GSP.itl_of(be, uf)
         sd = KernelAbstractions.zeros(be, Float64, ni * 256); su = similar(sd); sr = similar(sd); sf = similar(sd)
-        M2GSP.launch(M2GSP.k_psi_t!, be, ni * 256, sd, su, sr, sf, uf, upv, ff, uf, il, h2, g.off[1], g.off[2], g.off[3], g.n[1], g.n[2], g.n[3], false)
+        M2GSP.launch(M2GSP.k_psi_t!, be, ni * 256, sd, su, sr, sf, uf, upv, ff, hasf ? stubs[L+2] : uf, il, h2, gf.off[1], gf.off[2], gf.off[3], gf.n[1], gf.n[2], gf.n[3], hasf)
         Sd += Float64(sum(sd)); Su += Float64(sum(su)); Sr += Float64(sum(sr)); Sf += Float64(sum(sf))
         CUDA.unsafe_free!(sd); CUDA.unsafe_free!(su); CUDA.unsafe_free!(sr); CUDA.unsafe_free!(sf)
     end
     return (Su > 0 ? sqrt(Sd / Su) : 0.0, Sr, Sf)
 end
 
-"restrict the finest f onto level L-1 (end of a solve)"
+"restrict the f of chunked level L onto level L-1 (end of a solve); the parent is the device level `mg.f[L]` or, if chunked, its host f paged as slabs"
 function restrict_f_chunk!(mg, h::ChunkLevel, L::Int)
     be = h.be; gf = mg.geo[L+1]; ox, oy, oz = gf.off
+    if h.par !== nothing
+        for ch in h.chunks
+            pc = par_chunk(h, ch.s); pup!(h, h.pf, h.par.f, pc); V = pta(h, pc, h.pf)
+            up_f!(h, ch); ff = fb_ta(h, ch)
+            il, ni = M2GSP.itl_of(be, ff)
+            M2GSP.launch(k_restrict_tl!, be, ni * 512, V, ff, il, ox, oy, oz)
+            KernelAbstractions.synchronize(be); pdown!(h, h.par.f, h.pf, pc)
+        end
+        return
+    end
     sc() do
         V = mg.f[L]
         for ch in h.chunks
@@ -287,24 +351,35 @@ end
     end
 end
 
-"FMG initial guess of the chunked finest level: u = injection of the parent solution on the processed tiles"
+"FMG initial guess of a chunked level: u = injection of the parent solution on the processed tiles"
 function fmg_chunk!(mg, h::ChunkLevel, L::Int)
     be = h.be; gf = mg.geo[L+1]; ox, oy, oz = gf.off; nx, ny, nz = gf.n
+    function one(ch, uc, usave)
+        n = ntile(ch) * B3; zero_range!(h.ub, n); uf = ub_ta(h, ch)
+        il, ni = M2GSP.itl_of(be, uf)
+        M2GSP.launch(M2GSP.k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+        down_proc!(h, h.u, h.ub, ch)
+    end
+    if h.par !== nothing
+        for ch in h.chunks
+            pc = par_chunk(h, ch.s); pup!(h, h.pu, h.par.u, pc); pup!(h, h.pus, h.usave, pc)
+            one(ch, pta(h, pc, h.pu), pta(h, pc, h.pus)); KernelAbstractions.synchronize(be)
+        end
+        return
+    end
     sc() do
         uc = mg.u[L]; usave = mg.usave[L]
-        for ch in h.chunks
-            n = ntile(ch) * B3; zero_range!(h.ub, n); uf = ub_ta(h, ch)
-            il, ni = M2GSP.itl_of(be, uf)
-            M2GSP.launch(M2GSP.k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
-            down_proc!(h, h.u, h.ub, ch)
-        end
+        for ch in h.chunks; one(ch, uc, usave); end
     end
 end
 const CHHOOK = Ref{Any}(nothing)
-"the hook object consumed by solve_st! / twogrid_st! / psi_level"
-function chunk_hook(h::ChunkLevel)
-    hk = (active=(L -> L == h.L), twogrid! = ((mg, L) -> h.tb === nothing ? twogrid_chunk!(mg, h, L) : twogrid_tb!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
-          zero! = (() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev! = (L -> tcopy!(h.uprev, h.u)), restrict_f! = ((mg, L) -> restrict_f_chunk!(mg, h, L)), fmg! = ((mg, L) -> fmg_chunk!(mg, h, L)))
+"the hook object consumed by solve_st! / twogrid_st! / psi_level: one ChunkLevel per chunked level"
+chunk_hook(h::ChunkLevel) = chunk_hook([h])
+function chunk_hook(hs::Vector{ChunkLevel})
+    by = Dict(h.L => h for h in hs)
+    hk = (active=(L -> haskey(by, L)), twogrid! = ((mg, L) -> (h = by[L]; h.tb === nothing ? twogrid_chunk!(mg, h, L) : twogrid_tb!(mg, h, L))), psi=((mg, L, stubs) -> psi_chunk(mg, by[L], L, stubs)),
+          zero! = (() -> for h in hs; tfill!(h.u, 0.0); tfill!(h.uprev, 0.0); end), zero_usave! = (() -> for h in hs; h.usave === nothing || tfill!(h.usave, 0.0); end),
+          cpy_prev! = (L -> tcopy!(by[L].uprev, by[L].u)), restrict_f! = ((mg, L) -> restrict_f_chunk!(mg, by[L], L)), fmg! = ((mg, L) -> fmg_chunk!(mg, by[L], L)), levels=sort!(collect(keys(by))), by=by)
     CHHOOK[] = hk
     return hk
 end
@@ -381,13 +456,20 @@ tf32(S; name::String="f32") = tconv!(hostbuf(Float32, size(S)...; name), S)
 "MUSIC cut_patch mean enforcement of the finest level: f += c, c = mean over the D cells of (parent value - f); returns c"
 function shift_chunk!(mg, h::ChunkLevel, par, goff, n)
     be = h.be; sd_ = 0.0; sn_ = 0
-    sc() do
+    function one(ch, parta)
+        up_f!(h, ch); ff = fb_ta(h, ch); il, ni = M2GSP.itl_of(be, ff)
+        sd = KernelAbstractions.zeros(be, Float64, ni); sn = KernelAbstractions.zeros(be, Int, ni)
+        Main_.M2GConv.DD._launch!(Main_.M2GConv.k_shift_sums!, be, ni, sd, sn, ff.d, parta, il, n[1], n[2], n[3], goff[1], goff[2], goff[3])
+        KernelAbstractions.synchronize(be)
+        a = Array(sd); b = Array(sn); for q in eachindex(a); sd_ += a[q]; sn_ += b[q]; end
+    end
+    if h.par !== nothing
         for ch in h.chunks
-            up_f!(h, ch); ff = fb_ta(h, ch); il, ni = M2GSP.itl_of(be, ff)
-            sd = KernelAbstractions.zeros(be, Float64, ni); sn = KernelAbstractions.zeros(be, Int, ni)
-            Main_.M2GConv.DD._launch!(Main_.M2GConv.k_shift_sums!, be, ni, sd, sn, ff.d, par, il, n[1], n[2], n[3], goff[1], goff[2], goff[3])
-            KernelAbstractions.synchronize(be)
-            a = Array(sd); b = Array(sn); for q in eachindex(a); sd_ += a[q]; sn_ += b[q]; end
+            pc = par_chunk(h, ch.s); pup!(h, h.pf, h.par.f, pc); one(ch, pta(h, pc, h.pf))
+        end
+    else
+        sc() do
+            for ch in h.chunks; one(ch, par); end
         end
     end
     c = sd_ / sn_
