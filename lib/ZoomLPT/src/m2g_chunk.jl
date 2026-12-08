@@ -90,10 +90,10 @@ function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target:
     nmax = max(maximum(ntile(c) for c in chunks), tb === nothing ? 0 : maximum(ntile(t.ch) for t in tb.chunks))
     A(T) = pinned(T, B, B, B, ntot)
     ub = KernelAbstractions.zeros(be, Float64, B^3 * nmax); fb = KernelAbstractions.zeros(be, Float64, B^3 * nmax); wb = KernelAbstractions.zeros(be, Float32, 2 * B^3 * nmax)
-    tb === nothing || (tb.u2 = A(Float64))
-    return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), A(Float32), A(Float32), ub, fb, wb, 0.0, 0.0, 0, 0, tb)
+    tb === nothing || (tb.u2 = A(Float64); if OVERLAP[]; tb.ub2 = KernelAbstractions.zeros(be, Float64, B^3 * nmax); tb.fb2 = KernelAbstractions.zeros(be, Float64, B^3 * nmax); end)
+    return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb)
 end
-chunk_bytes(h::ChunkLevel) = 8 * 4096 * h.nmax * 2 + 4 * 2 * 4096 * h.nmax
+chunk_bytes(h::ChunkLevel) = 8 * 4096 * h.nmax * 2 + 4 * 2 * 4096 * h.nmax + (h.tb !== nothing && h.tb.ub2 !== nothing ? 16 * 4096 * h.nmax : 0)
 
 # --- device views of a chunk
 const B3 = 4096
@@ -340,7 +340,24 @@ function tconv!(D, S)       # D .= S (threaded, element-type conversion)
     end
     return D
 end
-tf32(S) = tconv!(pinned(Float32, size(S)...), S)
+"""
+host buffers of the big per-level keeps (u1 finest, f1, fvfin, f2fin, block-conv outputs).  With `SPILL[]` set (a directory on the scratch disk) they are memory-mapped files
+(page cache, reclaimable: they do not count as anonymous RSS and are written back instead of swapped); otherwise plain (pinned) host arrays.
+"""
+const SPILL = Ref("")
+const SPILLN = Ref(0)
+function hostbuf(::Type{T}, dims...; name::String="buf") where {T}
+    isempty(SPILL[]) && return pinned(T, dims...)
+    mkpath(SPILL[]); SPILLN[] += 1
+    path = joinpath(SPILL[], @sprintf("%s_%d.bin", name, SPILLN[]))
+    A = open(io -> Mmap.mmap(io, Array{T,length(dims)}, dims; grow=true, shared=true), path, "w+")
+    return A
+end
+function spill_free!(A)
+    isempty(SPILL[]) && return
+    try; finalize(A); catch; end
+end
+tf32(S; name::String="f32") = tconv!(hostbuf(Float32, size(S)...; name), S)
 
 "MUSIC cut_patch mean enforcement of the finest level: f += c, c = mean over the D cells of (parent value - f); returns c"
 function shift_chunk!(mg, h::ChunkLevel, par, goff, n)

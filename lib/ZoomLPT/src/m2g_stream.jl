@@ -7,7 +7,7 @@
 # Part 2 (m2g_chunk.jl): tile-slab chunking of the finest level for levels that do not fit the device even alone.
 module M2GST
 
-using KernelAbstractions, CUDA, Printf
+using KernelAbstractions, CUDA, Printf, Mmap
 const Main_ = parentmodule(@__MODULE__)
 const M2GSP = Main_.M2GSP
 const M2GIC = Main_.M2GIC

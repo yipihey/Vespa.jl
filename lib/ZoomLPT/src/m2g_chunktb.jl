@@ -24,6 +24,7 @@ end
 mutable struct TBPlan
     chunks::Vector{TBChunk}
     H::Int
+    ub2::Any; fb2::Any
     u2::Any          # second host u array: a visit reads halo tiles of the OLD u (the neighbouring chunk's result must not be visible), results go here, swapped after the loop
 end
 
@@ -58,7 +59,7 @@ function make_tbplan(be, s::SLev, target::Int, H::Int)
         end
     end
     a <= zmax && emit(a, zmax)
-    return TBPlan(out, H, nothing)
+    return TBPlan(out, H, nothing, nothing, nothing)
 end
 
 "tile lists of the interior tiles with tz in [z0-r, z1+r]: il (4 x n: tx,ty,tz,slot), full / wl[1..2] (10 x n warp-list rows, colour = parity of tx+ty+tz)"
@@ -162,8 +163,58 @@ function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; 
     return uf, ff
 end
 
-function down_u!(h::ChunkLevel, ch::Chunk)
-    down_proc!(h, h.tb.u2, h.ub, ch)
+function down_u!(h::ChunkLevel, ch::Chunk, ub=h.ub)
+    t0 = time(); n = length(ch.pr) * B3
+    copyto!(h.tb.u2, (first(ch.pg) - 1) * B3 + 1, ub, (first(ch.pr) - 1) * B3 + 1, n); h.bytes_down += n * 8; h.t_down += time() - t0
+end
+const OVMODE = parse(Int, get(ENV, "M2G_TB_OVERLAP", "1"))
+const OVERLAP = Ref(OVMODE > 0)
+"""
+Chunk loop with the copies overlapped with the kernels: while chunk i computes on the buffer set (ub, fb), chunk i+1 is uploaded into the second set (ub2, fb2) by a task (own CUDA stream) and
+the results of chunk i-1 are downloaded by another task.  `body!(t)` computes on the loaded buffers (h.ub, h.fb); `post!(t, ub)` copies the results out of `ub`.
+"""
+function tb_loop!(h::ChunkLevel, chunks, body!, post!)
+    be = h.be; tb = h.tb
+    if !OVERLAP[]
+        for t in chunks; tb_load!(h, t.ch); body!(t); post!(t, h.ub); end
+        return
+    end
+    n = length(chunks); tb_load!(h, chunks[1].ch); dl = nothing
+    for i in 1:n
+        t = chunks[i]; pre = nothing
+        if i < n
+            tn = chunks[i+1]
+            dl === nothing || wait(dl)            # the download of chunk i-1 reads the set that chunk i+1 is uploaded into (set parity i+1 == i-1)
+            ubn = tb.ub2; fbn = tb.fb2
+            if OVMODE == 3; tb_load_into!(h, tn.ch, ubn, fbn); CUDA.synchronize(); pre = Threads.@spawn nothing
+            else pre = Threads.@spawn (tb_load_into!(h, tn.ch, ubn, fbn); CUDA.synchronize()); end
+        end
+        if get(ENV, "M2G_TB_DEBUG", "0") == "1"
+            ch = t.ch; m = length(ch.ia) * B3
+            du = Array(view(h.ub, 1:m)); hu = vec(view(h.u, :, :, :, ch.ia)); df = Array(view(h.fb, 1:m)); hf = vec(view(h.f, :, :, :, ch.ia))
+            println("[tbdebug] chunk ", i, " u match ", du == hu, " f match ", df == hf, " zghost ", all(iszero, Array(view(h.ub, m+1:ntile(ch)*B3))))
+        end
+        body!(t); KernelAbstractions.synchronize(be)
+        ubc = h.ub
+        dl_prev = dl
+        if OVMODE == 2
+            post!(t, ubc); dl = nothing
+        else
+            dl = Threads.@spawn (post!(t, ubc); CUDA.synchronize())
+        end
+        if pre !== nothing
+            wait(pre)
+            h.ub, tb.ub2 = tb.ub2, h.ub; h.fb, tb.fb2 = tb.fb2, h.fb
+        end
+    end
+    dl === nothing || wait(dl)
+end
+function tb_load_into!(h::ChunkLevel, ch::Chunk, ub, fb)
+    n = ntile(ch) * B3
+    zero_range!(ub, n)
+    t0 = time(); m = length(ch.ia) * B3
+    copyto!(ub, 1, h.u, (first(ch.ia) - 1) * B3 + 1, m); copyto!(fb, 1, h.f, (first(ch.ia) - 1) * B3 + 1, m)
+    h.bytes_up += 2 * m * 8; h.t_up += time() - t0
 end
 function swap_u!(h::ChunkLevel)
     tb = h.tb; h.u, tb.u2 = tb.u2, h.u
@@ -178,14 +229,11 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     sc() do
         ucro = MS.ro(mg.u, L); usave = mg.usave[L]
         zp = M2GSP.ta_shared(ucro, M2GSP.DEFSH[(objectid(mg), :zp)])
-        for t in tb.chunks
-            ch = t.ch
-            tb_load!(h, ch)
-            uf, ff = tb_smooth!(mg, h, t, L, mg.npre, ucro, zp)
-            L2 = tb_lists!(be, t, 2)
-            L2.n > 0 && M2GSP.launch(M2GSP.k_restrict_t!, be, L2.n * 512, usave, usave, uf, L2.il, ox, oy, oz)
-            down_u!(h, ch)
-        end
+        tb_loop!(h, tb.chunks, function (t)
+                uf, ff = tb_smooth!(mg, h, t, L, mg.npre, ucro, zp)
+                L2 = tb_lists!(be, t, 2)
+                L2.n > 0 && M2GSP.launch(M2GSP.k_restrict_t!, be, L2.n * 512, usave, usave, uf, L2.il, ox, oy, oz)
+            end, (t, ub) -> down_u!(h, t.ch, ub))
     end
     swap_u!(h); KernelAbstractions.synchronize(be)
     tbt("A1", t0)
@@ -225,19 +273,18 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     sc() do
         ucro = MS.ro(mg.u, L); usave = mg.usave[L]
         zp = M2GSP.ta_shared(ucro, M2GSP.DEFSH[(objectid(mg), :zp)])
-        for t in tb.chunks
-            ch = t.ch
-            tb_load!(h, ch)
-            uf, ff = tb_smooth!(mg, h, t, L, mg.npost, ucro, zp; prolong=(ucro, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2)))
-            M2GSP.flux_pass!(mg, L, uf, ucro)
-            down_u!(h, ch)
-            # ghost tiles of layers [z0-1, z1+1]
-            if !isempty(t.gdn)
-                t1 = time(); ng = length(t.gdn)
-                copyto!(h.tb.u2, (h.nit + first(ch.ga) - 1 + first(t.gdn) - 1) * B3 + 1, h.ub, (ch.nit + first(t.gdn) - 1) * B3 + 1, ng * B3)
-                h.bytes_down += ng * B3 * 8; h.t_down += time() - t1
-            end
-        end
+        tb_loop!(h, tb.chunks, function (t)
+                uf, ff = tb_smooth!(mg, h, t, L, mg.npost, ucro, zp; prolong=(ucro, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2)))
+                M2GSP.flux_pass!(mg, L, uf, ucro)
+            end, function (t, ub)
+                ch = t.ch
+                down_u!(h, ch, ub)
+                if !isempty(t.gdn)
+                    t1 = time(); ng = length(t.gdn)
+                    copyto!(h.tb.u2, (h.nit + first(ch.ga) - 1 + first(t.gdn) - 1) * B3 + 1, ub, (ch.nit + first(t.gdn) - 1) * B3 + 1, ng * B3)
+                    h.bytes_down += ng * B3 * 8; h.t_down += time() - t1
+                end
+            end)
     end
     swap_u!(h); KernelAbstractions.synchronize(be)
     tbt("B", t0)

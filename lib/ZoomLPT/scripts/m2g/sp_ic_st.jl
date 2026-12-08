@@ -17,10 +17,12 @@ const MG_ = M2GIC.M2GMG; const P = Panphasia; const NB = 4
 noisedir = ARGS[1]; outdir = ARGS[2]; mode = ARGS[3]; H = parse(Int, ARGS[4]); lsp = parse(Int, ARGS[5]); lamr0 = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 19
 B = parse(Int, get(ENV, "M2G_B", "16")); MIXED = get(ENV, "M2G_MIXED", "1") == "1"
 ICS = get(ENV, "M2G_ICYML", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/maskic/l27/ics.h5")
-xvdir = joinpath(outdir, "xv"); mkpath(xvdir); be = CUDABackend()
+xvdir = joinpath(outdir, "xv"); mkpath(xvdir); get(ENV, "M2G_SPILL", "0") == "1" && (M2GST.SPILL[] = joinpath(outdir, "spill")); be = CUDABackend()
 rows = Any[]
 const PEAK = Ref(0); const PEAKON = Ref(true)
-Threads.@spawn (while PEAKON[]; PEAK[] = max(PEAK[], CUDA.used_memory()); sleep(0.05); end)
+const ANONPK = Ref(0.0)
+anon_gib() = (for l in eachline("/proc/self/status"); startswith(l, "RssAnon") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
+Threads.@spawn (k = 0; while PEAKON[]; PEAK[] = max(PEAK[], CUDA.used_memory()); (k += 1) % 20 == 0 && (ANONPK[] = max(ANONPK[], anon_gib())); sleep(0.05); end)
 spin() = (s = CUDA.stream(); while !CUDA.isdone(s); end)
 rss_hwm() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
 T00 = time(); TLAUNCH = parse(Float64, get(ENV, "M2G_T_LAUNCH", string(T00)))
@@ -107,7 +109,7 @@ if LB > 0
     end
     tm("noise+conv (block-wise L>=LB)") do
         parent = [(A = FH[s][LB-1]; d = KernelAbstractions.allocate(be, Float32, size(A)...); copyto!(d, Float32.(A)); d) for s in RUN]
-        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo, hostlev=CHUNK ? [lmax] : Int[], hostalloc=(T, d...) -> (A = Array{T}(undef, d...); CUDA.pin(A); M2GST.tfill!(A, zero(T)); A))
+        out, st = M2GConv.blk_conv(; backend=be, pm, meta=meta0, tabs=[TABS[s] for s in RUN], slev, lb=LB, lmax, S=CS, Hc=CH, parent, geo, hostlev=CHUNK ? [lmax] : Int[], hostalloc=(T, d...) -> (A = M2GST.hostbuf(T, d...; name="fb"); M2GST.tfill!(A, zero(T)); A))
         for (it, s) in enumerate(RUN)          # stage the block-wise levels on the host (F32 tile storage) until the MG state exists
             FB[s] = Dict(L => (ta isa Array ? ta : Array(ta.d)) for (L, ta) in out[it]); for (_, ta) in out[it]; ta isa Array || CUDA.unsafe_free!(ta.d); end
         end
@@ -193,8 +195,8 @@ struct HL; h::Dict{Int,Any}; end
 getlev(x::HL, L) = (cache === nothing || MS_.make_room!(cache, 8 * length(x.h[L])); a = alloc_lev(L, Float64); copyto!(vec(M2GSP.dat(a)), vec(x.h[L])); a)
 putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
-    u1 = HL(Dict(L => ((CHUNK && L == lmax) ? M2GST.tconv!(M2GST.pinned(Float64, size(CHL.u)...), CHL.u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
-    f1 = CHUNK ? M2GST.tf32(CHL.f) : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
+    u1 = HL(Dict(L => ((CHUNK && L == lmax) ? M2GST.tconv!(M2GST.hostbuf(Float64, size(CHL.u)...; name="u1_$tag"), CHL.u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
+    f1 = CHUNK ? M2GST.tf32(CHL.f; name="f1_$tag") : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
     return u1, f1
 end
 keep = Dict{Symbol,Any}()
@@ -262,7 +264,7 @@ function lpt2!(uin, tag)
         for L in lmax:-1:lmin+1; (CHUNK && L == lmax) ? M2GST.restrict_f_chunk!(mg, CHL, L) : MS_.scoped(cache) do; M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], geo[L]); end; end
         m = MS_.scoped(cache) do; M2GSP.level_mean(mg.f[lmin+1], geo[lmin]); end
         for L in Ls; (CHUNK && L == lmax) ? M2GST.subc_chunk!(CHL, m) : MS_.scoped(cache) do; M2GSP.sub_const!(be, mg.f[L+1], geo[L], m); end; end
-        global f2fin = CHUNK ? M2GST.tf32(CHL.f) : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end
+        global f2fin = CHUNK ? M2GST.tf32(CHL.f; name="f2fin_$tag") : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end
     end
     n = tm("MG u2 $tag") do; solver(mg; syncf=be -> spin(), tag="u2" * tag); end
     @printf("  u2(%s): MG cycles %d final dpsi %.3e\n", tag, n[1], n[2])
@@ -347,7 +349,7 @@ function combine_host!(u1, fa, f1, f2, w, nm)      # u1 += w u2 (all levels, hos
             a = (CHUNK && L == lmax) ? CHL.u : MS_.host_get!(mg.u, L + 1); h = u1.h[L]
             Threads.@threads for i in eachindex(h); @inbounds h[i] += a[i] * w; end
         end
-        fa = similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
+        fa = CHUNK ? M2GST.hostbuf(Float32, size(f1)...; name="fvfin_$nm") : similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
         fa
     end
 end
@@ -373,5 +375,6 @@ println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\t(gap before %.2f)\n", r
 @printf("sum of stages %.1f s, sum of inter-stage gaps %.1f s, tail after last stage %.1f s\n", sum(r.t for r in rows), GAPS[], time() - LASTEND[])
 println("SUBSTAGES (inside the out/hybrid stages)"); for (k, v) in sort(collect(SUB)); @printf("%-34s %8.2f s\n", k, v); end
 PEAKON[] = false
-@printf("sp_ic total %.1f s; host RSS HWM %.1f GiB; GPU pool now %.2f GiB; CUDA.jl pool peak (sampled 50 ms) %.2f GiB\n", time() - T00, rss_hwm(), (CUDA.total_memory() - CUDA.free_memory()) / 2^30, PEAK[] / 2^30)
+@printf("sp_ic total %.1f s; host RSS HWM %.1f GiB (anon peak %.1f GiB, sampled 1 s); GPU pool now %.2f GiB; CUDA.jl pool peak (sampled 50 ms) %.2f GiB\n", time() - T00, rss_hwm(), ANONPK[], (CUDA.total_memory() - CUDA.free_memory()) / 2^30, PEAK[] / 2^30)
+isdir(joinpath(outdir, "spill")) && rm(joinpath(outdir, "spill"); recursive=true)
 println("===== DONE =====")
