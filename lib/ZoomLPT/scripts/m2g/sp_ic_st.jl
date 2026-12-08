@@ -119,6 +119,9 @@ global geo = Dict(L => MG_.Geo(geoT[L][1], geoT[L][2]) for L in Ls)
 end
 # ---------------------------------------------------------------------------------------------------------------- geometry
 slev = Dict{Int,M2GSP.SLev}()
+# M2G_FULLFROM=<L0>: levels L0..lsp-1 are FULL tile levels (every tile of the box) instead of dense padded boxes: same unknowns as dense L<lsp, but the tile kernels (warp GS, fused restrict/fc) are ~10x
+# faster than the dense wavefront GS (0.7 s per level visit at 382^3), so dense coarse levels (no sparse-truncation bulk offset) stop costing 4x the MG wall.  The lowest level lmin stays dense (periodic).
+FULLFROM = parse(Int, get(ENV, "M2G_FULLFROM", "0"))
 if mode == "full"
     for L in lsp:lmax; slev[L] = M2GSP.make_slev(geo[L].n, B, M2GSP.full_tiles(geo[L].n, B)); end
 else
@@ -127,6 +130,7 @@ else
         for L in lsp:lmax; slev[L] = M2GSP.make_slev(geo[L].n, B, D[L]); end
     end
 end
+FULLFROM > 0 && for L in max(FULLFROM, first(Ls) + 1):lsp-1; slev[L] = M2GSP.make_slev(geo[L].n, B, M2GSP.full_tiles(geo[L].n, B)); end
 global cellsD = 0; global cellsDense = 0
 tm("setup: cell report"; sync=false) do
 for L in Ls

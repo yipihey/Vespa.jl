@@ -5,7 +5,9 @@ function build_D(ICS, noisedir, lmax, lsp, B, H; geo, covlow::Int=parse(Int, get
     m2 = read_m2g_meta(noisedir)
     # step 5 (species): the baryon Lagrangian region = the tier region shifted by -d_b (R7 crop windows = tier region + shifted copy + pad); M2G_DBSHIFT = "dx,dy,dz" [Mpc/h], M2G_DBLMIN = first level (default 19)
     dbs = get(ENV, "M2G_DBSHIFT", ""); dbl = parse(Int, get(ENV, "M2G_DBLMIN", "19"))
-    gkey = bytes2hex(sha1(join((dbs, dbl, ICS, stat(ICS).mtime, stat(ICS).size, lmax, lsp, B, H, covlow, noisedir, stat(joinpath(noisedir, "meta.txt")).mtime), "|")))
+    hlow = parse(Int, get(ENV, "M2G_HLOW", "0")); hlowmax = parse(Int, get(ENV, "M2G_HLOWMAX", "19"))        # larger halo (cells) for the coarse sparse levels L < hlowmax: the sparse-truncation bulk offset shrinks with it
+    Hf = hlow > 0 ? (L -> L < hlowmax ? max(H, hlow) : H) : H
+    gkey = bytes2hex(sha1(join((dbs, dbl, (hlow > 0 ? (hlow, hlowmax) : ())..., ICS, stat(ICS).mtime, stat(ICS).size, lmax, lsp, B, H, covlow, noisedir, stat(joinpath(noisedir, "meta.txt")).mtime), "|")))
     gfile = joinpath(get(ENV, "M2G_GEOCACHE", "/zpool/nvme/data/tabel_scratch/music_gpu_port/sparse_l28/geocache"), gkey * ".jls")
     if isfile(gfile)
         println("[geometry] tile sets from cache ", gfile); return Serialization.deserialize(gfile)
@@ -25,7 +27,7 @@ function build_D(ICS, noisedir, lmax, lsp, B, H; geo, covlow::Int=parse(Int, get
             out
         end
     end
-    D = mask_tiles(L -> cells[L], geo, lsp, lmax, B, H; extra)
+    D = mask_tiles(L -> cells[L], geo, lsp, lmax, B, Hf; extra)
     # covering tiles (levels lsp..covlow): the cells of level L under the level-(L+1) Poisson box, whose f is the RESTRICTION of the finer level in the dense solve (FAS covered cells); without them the
     # ring between the needed set and the finer box keeps the coarse f, a coherent dipole difference that shows up as a rigid shift of the whole zoom region (cmp: raw bulk shift 1.9e-3 -> see M2G_COVLOW)
     for L in lsp:min(covlow, lmax - 1)

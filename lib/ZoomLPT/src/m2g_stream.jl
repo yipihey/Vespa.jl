@@ -160,6 +160,8 @@ function interp_cf_st!(mg, L; cubic::Bool=true)
     end
 end
 
+const LSTOP = Ref(0)      # FMG start only: V-cycles do not descend below this level (M2G_FMG_DEPTH = levels below the top level of each FMG V-cycle; 0 = full V-cycles)
+const FMGD = Ref(parse(Int, get(ENV, "M2G_FMG_DEPTH", "0")))
 function twogrid_st!(mg, L::Int, hook=nothing)
     M2GSP.lt_resume(mg, L)
     gf = mg.geo[L+1]
@@ -197,7 +199,7 @@ function twogrid_st!(mg, L::Int, hook=nothing)
         end
     end
     tapath || MS.discard!(mg.tLu, L)      # tLu is a within-visit temporary: never written back, never uploaded
-    M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, hook); M2GSP.lt_resume(mg, L)
+    M2GSP.lt_pause(mg, L); L == 1 || L - 1 < LSTOP[] || twogrid_st!(mg, L - 1, hook); M2GSP.lt_resume(mg, L)
     sc() do
         uf = mg.u[L+1]; uc = MS.ro(mg.u, L); usave = MS.ro(mg.usave, L)
         if tapath
@@ -281,11 +283,15 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
         hook !== nothing && hook.zero_usave!()
         for Lt in lmin:lmax
             Lt > lmin && fmg_init!(mg, Lt, hook)
+            LSTOP[] = FMGD[] > 0 ? max(lmin, Lt - FMGD[]) : 0
             twogrid_st!(mg, Lt, hook)
+            LSTOP[] = 0
             syncf(mg.backend)
         end
-        for L in lmin:lmax
-            (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], MS.ro(mg.u, L+1)))
+        MS.untouched(cache) do
+            for L in lmin:lmax
+                (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], MS.ro(mg.u, L+1)))
+            end
         end
         @printf("[fmg] %s solve %d: FMG start %.2f s\n", tag, MG.FORCE_CALLS[], time() - tf0); flush(stdout)
     end
@@ -295,7 +301,7 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
         syncf(mg.backend)
         tc = time() - tc
         niter += 1
-        ps = [psi_level(mg, L, stubs, hook) for L in lmin:lmax]
+        ps = MS.untouched(cache) do; [psi_level(mg, L, stubs, hook) for L in lmin:lmax]; end
         dps = [p[1] for p in ps]; maxd = maximum(dps)
         res = sqrt(sum(p -> p[2], ps) / sum(p -> p[3], ps))
         rho = niter > 1 && maxd_prev > 0 ? maxd / maxd_prev : 0.0
@@ -314,8 +320,10 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
             error("Poisson solver did not converge in 15 cycles (max dpsi $maxd)")
         end
         if !stopnow
-            for L in lmin:lmax
-                (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], MS.ro(mg.u, L+1)))
+            MS.untouched(cache) do
+                for L in lmin:lmax
+                    (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], MS.ro(mg.u, L+1)))
+                end
             end
         end
         hist === nothing || push!(hist, [(sqrt(p[2] / max(p[3], eps())), p[1]) for p in ps])

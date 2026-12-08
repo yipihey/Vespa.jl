@@ -57,8 +57,9 @@ end
 Needed tiles of level L: dilate_{H}( tiles(tier cells of L) U coarsen(needed tiles of L+1) ).  B = 16: H a multiple of 16 is exact in tile units.
 """
 function mask_tiles(cellsfn, geo, lsp, lmax, B, H; extra=nothing)
-    m = cld(H, B); D = Dict{Int,Set{NTuple{3,Int}}}()
+    D = Dict{Int,Set{NTuple{3,Int}}}()
     for L in lmax:-1:lsp
+        m = cld(H isa Function ? H(L) : H, B)          # halo (tiles) of level L: M2G_HLOW (levels < M2G_HLOWMAX) or H
         pn = geo[L].n; nt = ntuple(a -> cld(pn[a], B), 3)
         occ = tiles_of(cellsfn(L), B)
         extra === nothing || union!(occ, extra(L, pn, nt))

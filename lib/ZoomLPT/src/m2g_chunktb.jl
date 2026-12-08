@@ -349,7 +349,7 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     tbt("A_total", t00)
     t0 = time()
     free_bufs!(h)
-    M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
+    M2GSP.lt_pause(mg, L); L == 1 || L - 1 < LSTOP[] || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
     tbt("coarse", t0)
     alloc_bufs!(h)
     # ---- B: prolong + post-smoothing visit + ghost consistency

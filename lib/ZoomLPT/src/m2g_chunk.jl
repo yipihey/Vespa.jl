@@ -315,7 +315,7 @@ function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
     end
     tA = time() - t00
     t0 = time()
-    M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
+    M2GSP.lt_pause(mg, L); L == 1 || L - 1 < LSTOP[] || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
     TBT["old_coarse"] = get(TBT, "old_coarse", 0.0) + time() - t0; TBT["old_A"] = get(TBT, "old_A", 0.0) + tA
     t0 = time()
     sc() do

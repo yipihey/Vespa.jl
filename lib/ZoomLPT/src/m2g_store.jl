@@ -16,7 +16,7 @@
 # device buffer in a `pending` list until the copy event completes (a re-acquire in the meantime simply revives the buffer).
 module M2GStore
 
-export drain!, make_room!, Hooks, CPUHooks, Cache, LevelVec, scoped, ro, discard!, prefetch!, zero_levels!, host_fill!, host_get!, flush_all!, stats, elt, reset_stats!, resident_bytes
+export untouched, drain!, make_room!, Hooks, CPUHooks, Cache, LevelVec, scoped, ro, discard!, prefetch!, zero_levels!, host_fill!, host_get!, flush_all!, stats, elt, reset_stats!, resident_bytes
 
 abstract type Hooks end
 # interface: dev_alloc(h,T,dims) dev_free!(h,a) host_alloc(h,T,dims) dev_zero!(h,a) mark(h)->ev h2d!(h,dev,host,after::Vector)->ev d2h!(h,host,dev,after::Vector)->ev
@@ -61,8 +61,18 @@ mutable struct Cache{H<:Hooks}
     stack::Vector{Slot}
     pending::Vector{Slot}
     st::Dict{Symbol,Float64}
+    notouch::Bool         # scan phases (psi statistics, uprev copy): acquires do not refresh the LRU recency (they would flush the V-cycle working set: every level is touched once, in the order the next V-cycle needs LAST)
 end
-Cache(hooks::Hooks, budget::Integer) = Cache(hooks, Int(budget), 0, 0, 0, Slot[], Slot[], Slot[], Dict{Symbol,Float64}())
+Cache(hooks::Hooks, budget::Integer) = Cache(hooks, Int(budget), 0, 0, 0, Slot[], Slot[], Slot[], Dict{Symbol,Float64}(), false)
+"run `f` with LRU recency updates off (see Cache.notouch)"
+function untouched(f, c::Cache)
+    old = c.notouch; c.notouch = true
+    try
+        return f()
+    finally
+        c.notouch = old
+    end
+end
 const STAT_KEYS = (:h2d_bytes, :d2h_bytes, :h2d_n, :d2h_n, :evict_clean, :evict_dirty, :t_block, :t_sync_d2h, :prefetch_n, :prefetch_hit, :revive, :zero_alloc)
 reset_stats!(c::Cache) = (for k in STAT_KEYS; c.st[k] = 0.0; end; c.peak = c.used; c)
 stats(c::Cache) = (d = copy(c.st); d[:peak_cache_bytes] = c.peak; d[:copy_busy_s] = copy_time(c.hooks); d)
@@ -195,7 +205,7 @@ function acquire!(c::Cache, s::Slot; write::Bool=true)
     end
     s.ready === nothing || (wait_compute!(h, s.ready); s.ready = nothing)
     write && (s.hostclean = false)
-    s.tick = (c.tick += 1)
+    c.notouch || (s.tick = (c.tick += 1))
     pin!(c, s)
     bump!(c, :t_block, time() - t0)
     return s.dev
