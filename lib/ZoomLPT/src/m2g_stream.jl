@@ -173,7 +173,7 @@ function twogrid_st!(mg, L::Int, hook=nothing)
         return hook.twogrid!(mg, L)
     end
     sc() do
-        uf = mg.u[L+1]; ff = mg.f[L+1]; uc = mg.u[L]; fc = mg.f[L]
+        uf = mg.u[L+1]; ff = MS.ro(mg.f, L+1); uc = mg.u[L]; fc = mg.f[L]
         per && MG.make_periodic!(mg, uf, gf)
         M2GSP.smooth!(mg, L, mg.npre)
         if tapath
@@ -196,9 +196,10 @@ function twogrid_st!(mg, L::Int, hook=nothing)
             L == 1 && M2GSP.launch(M2GSP.k_set0!, be, 1, uc)
         end
     end
+    tapath || MS.discard!(mg.tLu, L)      # tLu is a within-visit temporary: never written back, never uploaded
     M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, hook); M2GSP.lt_resume(mg, L)
     sc() do
-        uf = mg.u[L+1]; uc = mg.u[L]; usave = mg.usave[L]
+        uf = mg.u[L+1]; uc = MS.ro(mg.u, L); usave = MS.ro(mg.usave, L)
         if tapath
             il, ni = M2GSP.itl_of(be, uf)
             M2GSP.launch(M2GSP.k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
@@ -226,7 +227,7 @@ function psi_level(mg, L, stubs, hook=nothing)
         return hook.psi(mg, L, stubs)
     end
     return sc() do
-        u = mg.u[L+1]; up = mg.uprev[L+1]; f = mg.f[L+1]
+        u = MS.ro(mg.u, L+1); up = MS.ro(mg.uprev, L+1); f = MS.ro(mg.f, L+1)
         uf = hasf ? stubs[L+2] : u
         if u isa TA && M2GSP.LISTS[] && u.sh == 4
             il, ni = M2GSP.itl_of(be, u)
@@ -284,7 +285,7 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
             syncf(mg.backend)
         end
         for L in lmin:lmax
-            (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], mg.u[L+1]))
+            (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], MS.ro(mg.u, L+1)))
         end
         @printf("[fmg] %s solve %d: FMG start %.2f s\n", tag, MG.FORCE_CALLS[], time() - tf0); flush(stdout)
     end
@@ -314,7 +315,7 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
         end
         if !stopnow
             for L in lmin:lmax
-                (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], mg.u[L+1]))
+                (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], MS.ro(mg.u, L+1)))
             end
         end
         hist === nothing || push!(hist, [(sqrt(p[2] / max(p[3], eps())), p[1]) for p in ps])
@@ -326,7 +327,7 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
         if hook !== nothing && hook.active(L)
             hook.restrict_f!(mg, L)
         else
-            sc(() -> M2GSP.restrict!(mg, mg.f[L+1], mg.f[L], mg.geo[L+1]))
+            sc(() -> M2GSP.restrict!(mg, MS.ro(mg.f, L+1), mg.f[L], mg.geo[L+1]))
         end
     end
     return niter, err

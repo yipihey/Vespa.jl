@@ -16,6 +16,7 @@ import CUDA
 const Adapt = CUDA.Adapt
 const M2GIC = parentmodule(@__MODULE__).M2GIC
 const MG = M2GIC.M2GMG
+const ro = MG.M2GStore.ro        # read-only acquire (no write-back when the cache evicts it)
 import .MG: Geo, NB, ld, st!, ld3, st3!, lap_apply, dims
 const PROF = Ref(false)
 const PROFT = Dict{String,Tuple{Float64,Int}}()
@@ -741,7 +742,7 @@ end
     end
 end
 const LISTS = Ref(get(ENV, "M2G_LISTS", "1") == "1")
-interp_cf_sp!(mg, L::Int; cubic::Bool=true) = interp_cf_ta!(mg, L, mg.u[L+1], mg.u[L]; cubic)
+interp_cf_sp!(mg, L::Int; cubic::Bool=true) = interp_cf_ta!(mg, L, mg.u[L+1], ro(mg.u, L); cubic)
 function interp_cf_ta!(mg, L::Int, uf, uc; cubic::Bool=true)
     gf = mg.geo[L+1]
     be = mg.backend; nx, ny, nz = gf.n; ox, oy, oz = gf.off
@@ -799,7 +800,7 @@ function make_mgs(backend, ::Type{T}, lmin, lmax, geos::Dict{Int,Geo}, slev::Dic
 end
 
 function gauss_seidel!(mg, L::Int)
-    g = mg.geo[L+1]; u = mg.u[L+1]; f = mg.f[L+1]
+    g = mg.geo[L+1]; u = mg.u[L+1]; f = ro(mg.f, L+1)
     T = eltype(u)
     h2 = T(exp2(-2.0 * L)); c0 = T(180 / 1470)
     nx, ny, nz = g.n
@@ -890,7 +891,7 @@ function flux_pass!(mg, L, uf, uc)
     end
 end
 function smooth_defect!(mg, L::Int, nsweep::Int)
-    be = mg.backend; u = mg.u[L+1]; f = mg.f[L+1]; g = mg.geo[L+1]
+    be = mg.backend; u = mg.u[L+1]; f = ro(mg.f, L+1); g = mg.geo[L+1]
     d, dl, zp = def_ws!(mg, L)
     zer!(d)
     interp_cf!(mg, L)
@@ -908,7 +909,7 @@ function smooth_defect!(mg, L::Int, nsweep::Int)
     end
     il, nI = itl_of(be, u)
     launch(k_addcorr_t!, be, nI * 4096, u, dl, il)
-    flux_pass!(mg, L, u, mg.u[L])        # ghosts consistent with the new u (the plain path leaves them one sweep stale)
+    flux_pass!(mg, L, u, ro(mg.u, L))        # ghosts consistent with the new u (the plain path leaves them one sweep stale)
 end
 function gs_warp_args!(mg, u::TA, f::TA, h2, c0)
     s = reg_get(u.tab); wl = warp_lists!(mg.backend, s)
