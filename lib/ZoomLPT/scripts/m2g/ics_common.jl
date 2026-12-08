@@ -166,3 +166,30 @@ function gather_xv(meta, d, xvDir; cmode="fine", NB=4)
     end
     return X, V
 end
+
+"""
+    gather_level!(dst, c, A, tt, rr, st, nl, scale, NB)
+
+dst[c+1, e] = scale * Float64(A at the cell of particle e) for e in rr (threaded, type-stable behind a function barrier: the script-level loops were dynamically dispatched, 4-20x slower).
+`A` = TileLevel or a dense padded Float32 array; cell = mod(tt[:, e] - st, nl).
+"""
+function gather_level!(dst::Matrix{Float64}, c::Int, A, tt::Matrix{Int}, rr::UnitRange{Int}, st, nl::Int, scale::Float64, NB::Int)
+    n = length(rr); nch = max(1, min(8 * Threads.nthreads(), n ÷ 4096))
+    Threads.@threads for ch in 1:nch
+        e0 = first(rr) + div((ch - 1) * n, nch); e1 = first(rr) + div(ch * n, nch) - 1
+        @inbounds for e in e0:e1
+            i = mod(tt[1, e] - st[1], nl); j = mod(tt[2, e] - st[2], nl); k = mod(tt[3, e] - st[3], nl)
+            dst[c+1, e] = scale * Float64(lvget(A, i, j, k; NB))
+        end
+    end
+    return nothing
+end
+"C[ix, jy, kz, c+1] = Float32(scale * A(r0 + (ix, jy, kz) - 1)) over the crop window (threaded over kz)"
+function fill_crop!(C::Array{Float32,4}, c::Int, A, r0, n, scale::Float64, NB::Int)
+    Threads.@threads for kz in 1:n[3]
+        @inbounds for jy in 1:n[2], ix in 1:n[1]
+            C[ix, jy, kz, c+1] = Float32(scale * lvget(A, r0[1] + ix - 1, r0[2] + jy - 1, r0[3] + kz - 1; NB))
+        end
+    end
+    return nothing
+end

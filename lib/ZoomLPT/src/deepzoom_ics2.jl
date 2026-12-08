@@ -192,9 +192,9 @@ function _dz2_write(path::AbstractString, fill_block!, nb::Int, cap::Int; meta, 
         dv = val.v_ok ? nothing : mk("V", Float64, (n,), (ch,))
         buf = DZBuf(cap)
         D32 = Matrix{Float32}(undef, 3, cap); P32 = Matrix{Float32}(undef, 3, cap); QI = Matrix{TI}(undef, 3, cap)
-        nt = Threads.nthreads(); off = 0
+        nt = Threads.nthreads(); off = 0; tf = 0.0; tcomp = 0.0; twr = 0.0
         for b in 1:nb
-            m = fill_block!(buf, b, true)
+            t_ = time(); m = fill_block!(buf, b, true); tf += time() - t_; t_ = time()
             m == 0 && continue
             em = zeros(nt); ec = [zeros(256) for _ in 1:nt]; dm = [zeros(256) for _ in 1:nt]; pm = zeros(nt)
             Threads.@threads for t in 1:nt
@@ -215,12 +215,15 @@ function _dz2_write(path::AbstractString, fill_block!, nb::Int, cap::Int; meta, 
             end
             errmax = max(errmax, maximum(em)); pmax = max(pmax, maximum(pm))
             for t in 1:nt; errcells .= max.(errcells, ec[t]); dmax .= max.(dmax, dm[t]); end
+            tcomp += time() - t_; t_ = time()
             r = off+1:off+m
             dd[:, r] = view(D32, :, 1:m); dp[:, r] = view(P32, :, 1:m); dl[r] = view(buf.lev, 1:m)
             val.lat_ok ? (dq[:, r] = view(QI, :, 1:m)) : (dq[:, r] = view(buf.q, :, 1:m))
             dv === nothing || (dv[r] = view(buf.V, 1:m))
+            twr += time() - t_
             off += m
         end
+        get(ENV, "DZ_PROF", "0") == "1" && (println("[dz2 prof] validate ", round(tval, digits=1), " s; pass 2: fill ", round(tf, digits=1), " s, compute/encode ", round(tcomp, digits=1), " s, HDF5 write ", round(twr, digits=1), " s"); flush(stdout))
         off == n || error("write_deep_zoom_ics (v2): pass 2 produced $off particles, pass 1 counted $n")
         # accuracy record: absolute (h^-1 Mpc), per level in its own cell size, and the largest |xrel - qrel| per level
         dxl = [have_lat ? lat.dx[l+1] : cbrt(lat.V[l+1]) for l in levs]
@@ -276,7 +279,8 @@ function write_deep_zoom_ics_streamed(path::AbstractString, src::NestedSources, 
         D0 = lt_D(law, a0); w = lt_weights(law, D0)[1:order]; dwda = lt_dWda(law, D0)[1:order]; pref = a0^3 * lt_E(law, a0)
         cp = [pref * dwda[o] for o in 1:order]; cx = Float64.(w)
     end
-    mloc = _mean_psi_local(src, R_T); m = mloc .+ src.bulk
+    t_m = time(); mloc = _mean_psi_local(src, R_T); m = mloc .+ src.bulk
+    get(ENV, "DZ_PROF", "0") == "1" && println("[dz2 prof] _mean_psi_local ", round(time() - t_m, digits=1), " s")
     xc0_rel = zeros(3); pf = zeros(3)
     if law === nothing
         Dn = 1.0; Dm = 1.0
@@ -286,6 +290,7 @@ function write_deep_zoom_ics_streamed(path::AbstractString, src::NestedSources, 
     end
     N = length(src); cap = min(chunk, max(N, 1)); nb = cld(N, cap)
     qr = src.qrel; psi = src.psi; li = src.li; levs = src.levels
+    cpc = copy(cp); cxc = copy(cx)            # single-assignment copies for the closure below (cp / cx are assigned in both branches above: captured they would be boxed, ~10x slower)
     lv8 = UInt8[UInt8(l) for l in levs]
     levall = UInt8[]                                       # the per-particle level (returned; 1 B/particle)
     pass = Ref(0)
@@ -303,8 +308,8 @@ function write_deep_zoom_ics_streamed(path::AbstractString, src::NestedSources, 
                         pp = 0.0
                         for o in 1:order
                             dpsi = psi[o][c, e] - mloc[c, o]
-                            pp += cp[o] * dpsi
-                            v += cx[o] * dpsi
+                            pp += cpc[o] * dpsi
+                            v += cxc[o] * dpsi
                         end
                         buf.x[c, a] = v; buf.p[c, a] = pp
                     end

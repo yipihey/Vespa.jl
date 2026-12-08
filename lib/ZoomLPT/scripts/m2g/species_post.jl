@@ -20,7 +20,7 @@ cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "fine") || error("M2G_C
 T0 = time(); lg("== species_post ", psidir, " covered=", cmode)
 mt = Dict(split(l)[1] => parse(Int, split(l)[2]) for l in eachline(joinpath(psidir, "meta.txt"))); lamr0 = mt["lamr0"]; lmax = mt["lmax"]
 meta = read_m2g_meta(noisedir); Lbox = meta.L
-ip = dense_ip === nothing ? (waitfile(joinpath(icsdir, "run.toml")); joinpath(icsdir, "ics.h5")) : dense_ip; d = dense_cells(ip); ic = ZL.read_deep_zoom_ics(ip)
+ip = dense_ip === nothing ? (waitfile(joinpath(icsdir, "run.toml")); joinpath(icsdir, "ics.h5")) : dense_ip; d = dense_cells(ip); ic = ZL.read_deep_zoom_ics(ip; lean=dense_ip !== nothing)      # the dense layout's own ics are only a metadata source (ics.h5 of ours is read below)
 a0 = ic.a_start; N = d.N; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h
 R = deserialize(refsp); GEOMONLY = hasproperty(R, :geom_only)      # a geometry cache (spec_geom_cache.jl) stands in for the 25 GB reference species.jls
 qref = Float64.(R.q_ref); org = ic.origin
@@ -61,31 +61,28 @@ for l in lamr0:lmax
 end
 lg(@sprintf("reference crop windows inside our boxes (levels %d..%d) [%.1f s]", lamr0, lmax, time() - T0))
 part = Dict{Symbol,Matrix{Float64}}(); crops = Dict{Symbol,Dict{Int,Any}}()
+const TPROF = Dict{String,Float64}(); tp(k, t0) = (TPROF[k] = get(TPROF, k, 0.0) + time() - t0; nothing)
 for s in (:Gc, :Gb, :dc, :db)
     waitfile(joinpath(psidir, "$(s).done"))
-    P = zeros(3, N); store = s in (:db, :Gb); crops[s] = Dict{Int,Any}()
+    P = Matrix{Float64}(undef, 3, N); store = s in (:db, :Gb); crops[s] = Dict{Int,Any}()
     cr = store ? Dict(l => Array{Float32,4}(undef, cropgeo[l].n..., 3) for l in lamr0:lmax) : nothing
     for c in 0:2
         prev = nothing
         for l in lmax:-1:lamr0
             st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; rr = ranges[l]
             dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
-            A = open_level(joinpath(psidir, @sprintf("%s_%d_L%02d", s, c, l)), pn; NB)            # dense padded .f32 (ic_all.jl) or sparse .tiles (sp_ic_st.jl)
+            t_ = time(); A = open_level(joinpath(psidir, @sprintf("%s_%d_L%02d", s, c, l)), pn; NB); tp("open", t_)            # dense padded .f32 (ic_all.jl) or sparse .tiles (sp_ic_st.jl)
             if cmode == "fine" && prev !== nothing && l <= lmax - 2
                 pv, pst, ppn, pl = prev
-                A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB)
+                t_ = time(); A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB); tp("fine_average", t_)
             end
-            Threads.@threads for e in rr
-                i = mod(d.tt[1, e] - st[1], nl); j = mod(d.tt[2, e] - st[2], nl); k = mod(d.tt[3, e] - st[3], nl)
-                @inbounds P[c+1, e] = Lbox * Float64(lvget(A, i, j, k; NB))
-            end
+            t_ = time()
+            gather_level!(P, c, A, d.tt, rr, st, nl, Lbox, NB)
+            tp("gather", t_)
             if store
-                g = cropgeo[l]; r0 = g.r0; n = g.n; C = cr[l]
-                Threads.@threads for kz in 1:n[3]
-                    for jy in 1:n[2], ix in 1:n[1]
-                        @inbounds C[ix, jy, kz, c+1] = Float32(Lbox * lvget(A, r0[1] + ix - 1, r0[2] + jy - 1, r0[3] + kz - 1; NB))
-                    end
-                end
+                t_ = time(); g = cropgeo[l]; r0 = g.r0; n = g.n; C = cr[l]
+                fill_crop!(C, c, A, r0, n, Lbox, NB)
+                tp("crop", t_)
             end
             prev = (A, st, pn, l)
         end
@@ -97,35 +94,46 @@ for s in (:Gc, :Gb, :dc, :db)
             crops[s][l] = g.sparse ? SPc.to_blockarr(cr[l], g.B, g.keep) : cr[l]
         end
     end
-    lg(@sprintf("  %s done [%.1f s]", s, time() - T0))
+    lg(@sprintf("  %s done [%.1f s]  prof %s", s, time() - T0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(TPROF))], ", "))); empty!(TPROF)
 end
 # (our ics.h5 is needed from here on)
 if dense_ip !== nothing
     waitfile(joinpath(icsdir, "run.toml")); ic = ZL.read_deep_zoom_ics(joinpath(icsdir, "ics.h5")); lg(@sprintf("our ics.h5 read [%.1f s]", time() - T0))
 end
+lg(@sprintf("[prof] after gathers+ics read %.1f s", time() - T0)); # the post-pass arithmetic below is the original one (same expressions, same summation order: sum() of the materialised vector), with the elementwise passes threaded behind function barriers
 Vw = ic.V ./ sum(ic.V)
-mean_abs = Dict{Symbol,Vector{Float64}}(s => [sum(Vw .* part[s][a, :]) for a in 1:3] for s in (:dc, :db, :Gc, :Gb))
+include(joinpath(@__DIR__, "post_kernels.jl"))
+const WTMP = Vector{Float64}(undef, N)
+wmean(P) = [wprod_sum!(WTMP, Vw, P, a) for a in 1:3]          # [sum(Vw .* P[a, :]) for a in 1:3]
+mean_abs = Dict{Symbol,Vector{Float64}}(s => wmean(part[s]) for s in (:dc, :db, :Gc, :Gb))
 for (sm_, sc_, sb_) in ((:dm, :dc, :db), (:Gm, :Gc, :Gb))
-    part[sm_] = (1 - fbar) .* part[sc_] .+ fbar .* part[sb_]; mean_abs[sm_] = (1 - fbar) .* mean_abs[sc_] .+ fbar .* mean_abs[sb_]
+    part[sm_] = lin2!(Matrix{Float64}(undef, 3, N), 1 - fbar, part[sc_], fbar, part[sb_]); mean_abs[sm_] = (1 - fbar) .* mean_abs[sc_] .+ fbar .* mean_abs[sb_]
 end
 for s in (:dc, :db, :Gc, :Gb); lg(@sprintf("  %s: <psi> over the %d particles = (%.6e, %.6e, %.6e)", s, N, mean_abs[s]...)); end
-dpm(s) = part[s] .- reshape([sum(Vw .* part[s][a, :]) for a in 1:3], 3, 1); slope(y, x) = sum(y .* x) / sum(x .* x)
-dx_old = ic.xrel .- ic.q; kx = slope(vec(dx_old), vec(dpm(:dm))); kp = slope(vec(ic.prel), vec(dpm(:Gm)))
+mdm = wmean(part[:dm]); mGm = wmean(part[:Gm]); mdc = mean_abs[:dc]; mGc = mean_abs[:Gc]       # dpm(s) = part[s] - (V-weighted mean of part[s])
+TMP3 = Matrix{Float64}(undef, 3, N)
+kx = (devprod!(TMP3, ic.xrel, ic.q, part[:dm], mdm); sa = sum(vec(TMP3)); devprod!(TMP3, part[:dm], nothing, part[:dm], mdm; yshift=mdm); sa / sum(vec(TMP3)))       # slope(x_old - q, dpm(dm))
+kp = (devprod!(TMP3, ic.prel, nothing, part[:Gm], mGm); sa = sum(vec(TMP3)); devprod!(TMP3, part[:Gm], nothing, part[:Gm], mGm; yshift=mGm); sa / sum(vec(TMP3)))   # slope(p_old, dpm(Gm))
 kx_lin = 1.0; kp_lin = a0 * cf / 100
 lg(@sprintf("calibration: slope(x_old - q, psi[dm]) %.6f ; p_old vs psi[Gm]: K = %.6e, K/(a0 cf/100) = %.6f", kx, kp, kp / kp_lin))
-xrel_new = ic.xrel .+ kx_lin .* (dpm(:dc) .- dpm(:dm)); prel_new = ic.prel .+ kp_lin .* (dpm(:Gc) .- dpm(:Gm))
+xrel_new = corr!(Matrix{Float64}(undef, 3, N), ic.xrel, part[:dc], mdc, part[:dm], mdm, kx_lin)
+prel_new = corr!(Matrix{Float64}(undef, 3, N), ic.prel, part[:Gc], mGc, part[:Gm], mGm, kp_lin)
 vbc = cf .* (mean_abs[:Gb] .- mean_abs[:Gc]); db_shift = mean_abs[:db] .- mean_abs[:dc]; vcm = cf .* (mean_abs[:Gc] .- mean_abs[:Gm])
 lg(@sprintf("v_bc = (%.6f, %.6f, %.6f) km/s, |v_bc| = %.4f ; d_b = (%.6e, %.6e, %.6e) ; v_cm = (%.6f, %.6f, %.6f)", vbc..., norm(vbc), db_shift..., vcm...))
+lg(@sprintf("[prof] means+calibration+xrel_new %.1f s", time() - T0)); function shift_array(A, ref, k)       # k .* (A - ref[a]) per component, Float32 (own locals: bmap calls this from several threads)
+    out = similar(A, Float32)
+    for a in 1:3; out[:, :, :, a] = Float32.(k .* (Float64.(A[:, :, :, a]) .- ref[a])); end
+    return out
+end
 levels = Dict{Int,Any}()
 for l in lamr0:lmax
     g = cropgeo[l]; psib = crops[:db][l]; psiG = crops[:Gb][l]; sp = g.sparse
-    shift(A, ref, k) = sp ? SPc.bmap(b -> (v = similar(b); for a in 1:3; v[:, :, :, a] = Float32.(k .* (Float64.(b[:, :, :, a]) .- ref[a])); end; v), A) :
-                            (v = Array{Float32,4}(undef, size(A)...); for a in 1:3; v[:, :, :, a] = Float32.(k .* (Float64.(A[:, :, :, a]) .- ref[a])); end; v)
+    shift(A, ref, k) = sp ? SPc.bmap(blk -> shift_array(blk, ref, k), A) : shift_array(A, ref, k)
     rb = sp ? SPc.inv_jacobian_delta_blocks(psib, g.dx) : SPc.inv_jacobian_delta(psib, g.dx)
     levels[l] = (; l_amr=l - lamr0, level=l, dx=g.dx, first=g.first, n=g.n, rc=nothing, rb, rm=nothing, sc=nothing, sb=shift(psib, mean_abs[:dc], 1.0), sm=nothing, vc=nothing, vb=shift(psiG, mean_abs[:Gc], cf), vm=nothing)
     lg(@sprintf("  level %d crop %s sparse=%s [%.1f s]", l, string(g.n), sp, time() - T0))
 end
 sp = (; a0, cf, vbc, db_shift, vcm, kx, kp, kx_lin, kp_lin, fb=fbar, levels, xrel_new, prel_new, q_ref=Float64.(ic.q_c), RT=R.RT, lamr0, lmax, npart=N, validation=NamedTuple[],
       provenance="species_post.jl (MUSIC2 GPU port: species_gpu.jl, covered=$cmode)")
-serialize(joinpath(outdir, "species.jls"), sp); lg("wrote ", joinpath(outdir, "species.jls"), @sprintf(" [%.1f s]", time() - T0))
+lg(@sprintf("[prof] levels (rb, shifts) done %.1f s", time() - T0)); serialize(joinpath(outdir, "species.jls"), sp); lg("wrote ", joinpath(outdir, "species.jls"), @sprintf(" [%.1f s]", time() - T0))
 println("===== EXIT 0 =====")

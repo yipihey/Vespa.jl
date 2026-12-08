@@ -284,7 +284,14 @@ function to_blockarr(A::AbstractArray{T,N}, B::Int, keep::AbstractArray{Bool,3})
     return BlockArr{T,N}(sz, B, grid)
 end
 "new BlockArr with `f` applied to every stored block (f: block -> block of the same size / eltype)"
-bmap(f, A::BlockArr{T,N}) where {T,N} = BlockArr{T,N}(A.sz, A.B, Array{Union{Nothing,Array{T,N}},3}([b === nothing ? nothing : f(b) for b in A.grid]))
+function bmap(f, A::BlockArr{T,N}) where {T,N}
+    out = Array{Union{Nothing,Array{T,N}},3}(nothing, size(A.grid)...)
+    todo = findall(b -> b !== nothing, A.grid)
+    Threads.@threads for t in eachindex(todo)                  # threaded over the stored blocks (f is pure)
+        I = todo[t]; out[I] = f(A.grid[I])
+    end
+    return BlockArr{T,N}(A.sz, A.B, out)
+end
 """
     block_mask_from_region(inside, lo, first_cell, n, B, ratio, pad_cells) -> Array{Bool,3}
 
@@ -310,9 +317,10 @@ near the edge of the stored set is NaN, which the padded block set keeps outside
 """
 function inv_jacobian_delta_blocks(psi::BlockArr{T,4}, dx::Real) where {T}
     B = psi.B; h = 3; nb = size(psi.grid); out = Array{Union{Nothing,Array{Float32,3}},3}(nothing, nb...)
-    Threads.@threads for bk in 1:nb[3]
-        for bj in 1:nb[2], bi in 1:nb[1]
-            psi.grid[bi, bj, bk] === nothing && continue
+    todo = findall(b -> b !== nothing, psi.grid)
+    Threads.@threads for t in eachindex(todo)                  # threaded over all stored blocks (was: over block layers bk only)
+        bi, bj, bk = Tuple(todo[t])
+        begin
             buf = Array{Float32,4}(undef, B + 2h, B + 2h, B + 2h, 3)
             for c in 1:3, k in 1:B+2h, j in 1:B+2h, i in 1:B+2h
                 I = (bi - 1) * B + i - h; J = (bj - 1) * B + j - h; K = (bk - 1) * B + k - h
