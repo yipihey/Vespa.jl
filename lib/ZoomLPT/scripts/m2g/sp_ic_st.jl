@@ -144,7 +144,7 @@ global mg = M2GST.make_mgs_paged(be, cache, lmin, lmax, geo, slev; chunked=CHUNK
 M2GST.prepare_defect_ws!(mg, slev; chunked=CHUNK)
 global CHL = nothing; global HOOK = nothing
 if CHUNK
-    global CHL = M2GST.make_chunklevel(be, lmax, slev[lmax], CHT; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B); global HOOK = M2GST.chunk_hook(CHL)
+    global CHL = M2GST.make_chunklevel(be, lmax, slev[lmax], CHT; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=parse(Int, get(ENV, "M2G_TB_TILES", "0")), tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", "11"))); global HOOK = M2GST.chunk_hook(CHL)
     @printf("[chunk] finest L%d: %d chunks (target %d tiles), max %d tiles/chunk, device buffers %.2f GiB, host arrays %.1f GiB\n", lmax, length(CHL.chunks), CHT, CHL.nmax, M2GST.chunk_bytes(CHL) / 2^30, 5 * 8 * 4096 * CHL.ntot / 2^30)
 end
 global stubs = Dict{Int,Any}(L + 1 => M2GST.stub_ta(be, slev[L]) for L in Ls if haskey(slev, L))
@@ -366,6 +366,7 @@ tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in
 tm("hybrid+FD+coarsen v (all comps, excl dump)") do; for c in 0:2; out_comp!("v", c, u1v, fvfin_v, vfact); end; end
 tm("hybrid+FD+coarsen d (all comps, excl dump)") do; for c in 0:2; out_comp!("x", c, u1x, fvfin_x, 1.0); end; end
 @printf("dump time (in the two stages above): %.1f s\n", tdumps[1])
+if CHUNK && CHL !== nothing; println("[tb] ", join([@sprintf("%s %.1f s", k, v) for (k, v) in sort(collect(M2GST.TBT))], ", ")); @printf("[chunk-xfer] up %.1f s %.1f GB, down %.1f s %.1f GB\n", CHL.t_up, CHL.bytes_up / 1e9, CHL.t_down, CHL.bytes_down / 1e9); end
 @printf("GPU stages done; pool used %.2f GiB; wall %.1f s\n", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, time() - T00)
 open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end
 println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\t(gap before %.2f)\n", r.name, r.t, r.gap); end

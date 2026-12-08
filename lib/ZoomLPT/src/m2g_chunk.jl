@@ -31,6 +31,7 @@ mutable struct ChunkLevel
     f::Array{Float64,4}; d::Array{Float32,4}; dl::Array{Float32,4}
     ub::Any; fb::Any; wb::Any          # device chunk buffers (F64, F64, F32 x 2 nmax*4096)
     t_up::Float64; t_down::Float64; bytes_up::Int; bytes_down::Int
+    tb::Any                 # temporal-blocking plan (m2g_chunktb.jl) or nothing
 end
 
 "slab plan: z-cores of kt layers (hybrid cores) grouped until `target` tiles"
@@ -82,13 +83,15 @@ function pinned(::Type{T}, dims...) where {T}
     A = Array{T}(undef, dims...); CUDA.pin(A); A
 end
 
-function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6)
+function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target::Int=0, tb_halo::Int=11)
     chunks = make_chunks(be, s, target; kt)
     nit = length(s.it); ntot = nit + length(s.gt); B = s.B
-    nmax = maximum(ntile(c) for c in chunks)
+    tb = tb_target > 0 ? make_tbplan(be, s, tb_target, tb_halo) : nothing
+    nmax = max(maximum(ntile(c) for c in chunks), tb === nothing ? 0 : maximum(ntile(t.ch) for t in tb.chunks))
     A(T) = pinned(T, B, B, B, ntot)
     ub = KernelAbstractions.zeros(be, Float64, B^3 * nmax); fb = KernelAbstractions.zeros(be, Float64, B^3 * nmax); wb = KernelAbstractions.zeros(be, Float32, 2 * B^3 * nmax)
-    return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), A(Float32), A(Float32), ub, fb, wb, 0.0, 0.0, 0, 0)
+    tb === nothing || (tb.u2 = A(Float64))
+    return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), A(Float32), A(Float32), ub, fb, wb, 0.0, 0.0, 0, 0, tb)
 end
 chunk_bytes(h::ChunkLevel) = 8 * 4096 * h.nmax * 2 + 4 * 2 * 4096 * h.nmax
 
@@ -200,6 +203,7 @@ end
 
 function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
     be = h.be; gf = mg.geo[L+1]; h2 = exp2(-2.0 * L); ox, oy, oz = gf.off; nx, ny, nz = gf.n
+    t00 = time()
     smooth_chunk!(mg, h, L, mg.npre)
     sc() do
         uc = mg.u[L]; fc = mg.f[L]; usave = mg.usave[L]
@@ -216,7 +220,11 @@ function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
             M2GSP.launch_fcfuse_smem!(be, fc, ff, uf, uc, ox, oy, oz, h2)
         end
     end
+    tA = time() - t00
+    t0 = time()
     M2GSP.lt_pause(mg, L); L == 1 || twogrid_st!(mg, L - 1, CHHOOK[]); M2GSP.lt_resume(mg, L)
+    TBT["old_coarse"] = get(TBT, "old_coarse", 0.0) + time() - t0; TBT["old_A"] = get(TBT, "old_A", 0.0) + tA
+    t0 = time()
     sc() do
         uc = mg.u[L]; usave = mg.usave[L]
         for ch in h.chunks
@@ -227,6 +235,7 @@ function twogrid_chunk!(mg, h::ChunkLevel, L::Int)
         end
     end
     smooth_chunk!(mg, h, L, mg.npost)
+    KernelAbstractions.synchronize(be); TBT["old_B"] = get(TBT, "old_B", 0.0) + time() - t0
 end
 
 function psi_chunk(mg, h::ChunkLevel, L::Int)
@@ -275,7 +284,7 @@ end
 const CHHOOK = Ref{Any}(nothing)
 "the hook object consumed by solve_st! / twogrid_st! / psi_level"
 function chunk_hook(h::ChunkLevel)
-    hk = (active=(L -> L == h.L), twogrid! = ((mg, L) -> twogrid_chunk!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
+    hk = (active=(L -> L == h.L), twogrid! = ((mg, L) -> h.tb === nothing ? twogrid_chunk!(mg, h, L) : twogrid_tb!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
           zero! = (() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev! = (L -> tcopy!(h.uprev, h.u)), restrict_f! = ((mg, L) -> restrict_f_chunk!(mg, h, L)))
     CHHOOK[] = hk
     return hk
@@ -410,3 +419,5 @@ function set_dense!(Dt, s::SLev, A)
     end
     return Dt
 end
+
+include(joinpath(@__DIR__, "m2g_chunktb.jl"))
