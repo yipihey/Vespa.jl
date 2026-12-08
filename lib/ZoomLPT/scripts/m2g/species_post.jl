@@ -74,7 +74,7 @@ for s in (:Gc, :Gb, :dc, :db)
             t_ = time(); A = open_level(joinpath(psidir, @sprintf("%s_%d_L%02d", s, c, l)), pn; NB); tp("open", t_)            # dense padded .f32 (ic_all.jl) or sparse .tiles (sp_ic_st.jl)
             if cmode == "fine" && prev !== nothing && l <= lmax - 2
                 pv, pst, ppn, pl = prev
-                t_ = time(); A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB); tp("fine_average", t_)
+                t_ = time(); A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB); tp("fine_average", t_); tp(@sprintf("fa%d", l), t_)
             end
             t_ = time()
             gather_level!(P, c, A, d.tt, rr, st, nl, Lbox, NB)
@@ -94,7 +94,7 @@ for s in (:Gc, :Gb, :dc, :db)
             crops[s][l] = g.sparse ? SPc.to_blockarr(cr[l], g.B, g.keep) : cr[l]
         end
     end
-    lg(@sprintf("  %s done [%.1f s]  prof %s", s, time() - T0, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(TPROF))], ", "))); empty!(TPROF)
+    lg(@sprintf("  %s done [%.1f s] gc %.1f s compile %.1f s  prof %s", s, time() - T0, Base.gc_time_ns() / 1e9, Base.cumulative_compile_time_ns()[1] / 1e9, join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(TPROF))], ", "))); empty!(TPROF)
 end
 # (our ics.h5 is needed from here on)
 if dense_ip !== nothing

@@ -66,8 +66,9 @@ function main(denseDir, dumpDir, xvDir, outDir)
     ip_d = joinpath(denseDir, "ics.h5"); tp_d = joinpath(denseDir, "ics_tiers.h5"); rc = TOML.parsefile(joinpath(denseDir, "run.toml"))
     meta = read_m2g_meta(dumpDir); L = meta.L
     t0 = time(); d = dense_cells(ip_d); lg(@sprintf("[prof] dense_cells %.1f s", time() - t0)); issorted(d.lev) || error("dense particle order is not level-ascending")
-    ic = ZL.read_deep_zoom_ics(ip_d)
+    ic = ZL.read_deep_zoom_ics(ip_d; lean=true); qrel = ZL._dz_collect(ic.q)          # only q (lattice qrel), a_start, R_T, q_c, R_N are used
     lg(@sprintf("[prof] read_deep_zoom_ics %.1f s", time() - t0)); a0 = ic.a_start; R_T = ic.RT; lmax = d.levs[end]; N = d.N
+    lawtask = Threads.@spawn build_law(a0, lmax)          # the growth law (10 s) runs while the coverage / gather loops use the other threads
     lg("layout from ", ip_d, ": ", N, " particles, levels ", d.levs, ", a_start ", a0, ", R_T ", R_T, @sprintf("  [%.1f s]", time() - t0))
     # ---- coverage: every particle cell inside the Poisson interior of its level
     nbad = 0; ranges = Dict{Int,Tuple{UnitRange{Int},UnitRange{Int}}}()
@@ -81,7 +82,7 @@ function main(denseDir, dumpDir, xvDir, outDir)
     end
     lg(@sprintf("[prof] coverage %.1f s", time() - t0)); nbad == 0 || error("$nbad particle cells lie outside the MUSIC Poisson boxes (see COVERAGE above): rerun with a MUSIC config whose boxes cover the tiers")
     # ---- law, momentum conversion
-    t1 = time(); LT = build_law(a0, lmax); D0 = ZL.lt_D(LT, a0); w = ZL.lt_weights(LT, D0); dwda = ZL.lt_dWda(LT, D0); pref = a0^3 * ZL.lt_E(LT, a0)
+    t1 = time(); LT = fetch(lawtask); D0 = ZL.lt_D(LT, a0); w = ZL.lt_weights(LT, D0); dwda = ZL.lt_dWda(LT, D0); pref = a0^3 * ZL.lt_E(LT, a0)
     length(w) == 3 && w[2] == 0.0 && dwda[1] == 0.0 || error("unexpected law structure w=$w dwda=$dwda")
     lg(@sprintf("law: D0 %.8e w %s dW/da %s a^3E %.6e  [%.1f s]", D0, string(w), string(dwda), pref, time() - t1))
     # ---- gather x, v at the particle cells.  Covered cells (all 8 children inside the level-(l+1) box): M2G_COVERED selects what a tier-l particle in such a cell gets
@@ -90,27 +91,27 @@ function main(denseDir, dumpDir, xvDir, outDir)
     #   fine (default) every covered cell = 8-mean of the (recursively treated) children, down from lmax: the mean over the 8^m cells of the finest covering level (mass-consistent, centre of mass of the finest descendants)
     cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "own", "fine") || error("M2G_COVERED=$cmode")
     lg("covered-cell mode: ", cmode)
-    t2 = time(); X = zeros(3, N); V = zeros(3, N)
+    t2 = time(); GC.enable(false); X = zeros(3, N); V = zeros(3, N); TG = zeros(3); lg(@sprintf("[prof] zeros %.1f s", time() - t2))
     prevdir = get(ENV, "M2G_PRE_DIR", joinpath(xvDir, "pre"))
     for c in 0:2, (nm, dst) in (("x", X), ("v", V))
         prev = nothing
         for l in sort(d.levs; rev=true)
             st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l][1]
             base = (cmode == "own" && l == lmax - 1) ? joinpath(prevdir, @sprintf("%s_%d_L%02d", nm, c, l)) : joinpath(xvDir, @sprintf("%s_%d_L%02d", nm, c, l))
-            A = open_level(base, pn; NB)                                     # dense padded .f32 (Mmap) or sparse .tiles (TileLevel)
+            t_ = time(); A = open_level(base, pn; NB); TG[1] += time() - t_                                    # dense padded .f32 (Mmap) or sparse .tiles (TileLevel)
             if cmode == "fine" && prev !== nothing && l <= lmax - 2
                 pv, pst, ppn, pl = prev
-                A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB)
+                t_ = time(); A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB); TG[2] += time() - t_
             end
-            gather_level!(dst, c, A, d.tt, r, st, nl, 1.0, NB)
+            t_ = time(); gather_level!(dst, c, A, d.tt, r, st, nl, 1.0, NB); TG[3] += time() - t_
             prev = (A, st, pn, l)
         end
     end
-    lg(@sprintf("gathered x, v at %d cells [%.1f s]", N, time() - t2))
+    GC.enable(true); lg(@sprintf("gathered x, v at %d cells [%.1f s]  (open %.1f, fine_average %.1f, gather %.1f; gc total %.1f s)", N, time() - t2, TG..., Base.gc_time_ns() / 1e9))
     # ---- NestedSources (all particles are own cells inside R_T): psi_1 = L x / D0, psi_2 = a v L / 100 / (a^3 E dw2), psi_3 = 0; bulk = psi at the particle nearest q_ref (finest level)
     lg(@sprintf("[prof] pre-sources t=%.1f s", time() - t0)); levels = d.levs; nlev = length(levels); dxl = [L / 2.0^l for l in levels]
     li = Vector{UInt8}(undef, N); for (i, l) in enumerate(levels); li[ranges[l][1]] .= UInt8(i); end         # the particles are level-sorted (checked above)
-    qn = nearest_idx(ic.q, ranges[lmax][1])
+    qn = nearest_idx(qrel, ranges[lmax][1])
     s1 = a0 * 0.01 * L; den2 = pref * dwda[2]
     b1 = [L * X[c, qn] / D0 for c in 1:3]; b2 = [s1 * V[c, qn] / den2 for c in 1:3]; bulk = hcat(b1, b2, zeros(3))
     psi1 = Matrix{Float64}(undef, 3, N); psi2 = Matrix{Float64}(undef, 3, N); Vc = Vector{Float64}(undef, N)
@@ -123,7 +124,7 @@ function main(denseDir, dumpDir, xvDir, outDir)
     psi = [psi1, psi2, zeros(3, N)]
     offs = [findfirst(==(l), d.lev) - 1 for l in levels]; sizes = [length(ranges[l][1]) for l in levels]
     src = ZL.NestedSources(L, meta.lmin, collect(Float64.(ic.q_c)), 3, levels, dxl, [meta.lev[l].pn for l in levels], [true_start(meta, l) for l in levels], offs, sizes, li,
-                           ic.q, Vc, psi, bulk, Float64[])
+                           qrel, Vc, psi, bulk, Float64[])
     lg(@sprintf("[prof] NestedSources built t=%.1f s", time() - t0))
     # ---- write ics.h5 (the prepare17 writer) and ics_tiers.h5 (the make_ics block)
     ip = joinpath(outDir, "ics.h5"); t3 = time(); origin = (; level=d.ql, idx2=Tuple(d.idx2), boxlength=L)
