@@ -472,18 +472,26 @@ host buffers of the big per-level keeps (u1 finest, f1, fvfin, f2fin, block-conv
 """
 const SPILL = Ref("")
 const SPILLN = Ref(0)
-function hostbuf(::Type{T}, dims...; name::String="buf") where {T}
-    isempty(SPILL[]) && return pinned(T, dims...)
-    mkpath(SPILL[]); SPILLN[] += 1
-    path = joinpath(SPILL[], @sprintf("%s_%d.bin", name, SPILLN[]))
+# step 4i: `det` = deterministic file name <name>.bin in `dir` (checkpoint files: the file outlives the process, a restart finds it again); `dir` overrides SPILL[]
+function hostbuf(::Type{T}, dims...; name::String="buf", det::Bool=false, dir::String="") where {T}
+    base = isempty(dir) ? SPILL[] : dir
+    isempty(base) && return pinned(T, dims...)
+    mkpath(base); det || (SPILLN[] += 1)
+    path = det ? joinpath(base, @sprintf("%s.bin", name)) : joinpath(base, @sprintf("%s_%d.bin", name, SPILLN[]))
     A = open(io -> Mmap.mmap(io, Array{T,length(dims)}, dims; grow=true, shared=true), path, "w+")
     return A
+end
+"read-only memory map of an existing checkpoint file (size checked); the element count must match the file"
+function hostmap(::Type{T}, dims...; name::String, dir::String) where {T}
+    path = joinpath(dir, name * ".bin")
+    filesize(path) == prod(dims) * sizeof(T) || error("hostmap: $path has size $(filesize(path)), expected $(prod(dims) * sizeof(T))")
+    return open(io -> Mmap.mmap(io, Array{T,length(dims)}, dims; shared=true), path, "r")
 end
 function spill_free!(A)
     isempty(SPILL[]) && return
     try; finalize(A); catch; end
 end
-tf32(S; name::String="f32") = tconv!(hostbuf(Float32, size(S)...; name), S)
+tf32(S; name::String="f32", det::Bool=false, dir::String="") = tconv!(hostbuf(Float32, size(S)...; name, det, dir), S)
 
 "MUSIC cut_patch mean enforcement of the finest level: f += c, c = mean over the D cells of (parent value - f); returns c"
 function _shift_chunk!(mg, h::ChunkLevel, par, goff, n)
@@ -579,5 +587,75 @@ shift_chunk!(mg, h::ChunkLevel, par, goff, n) = withbufs(() -> _shift_chunk!(mg,
 src2_chunk!(h::ChunkLevel, u1h, L::Int) = withbufs(() -> _src2_chunk!(h, u1h, L), h; slabs=false)
 subc_chunk!(h::ChunkLevel, c::Float64) = withbufs(() -> _subc_chunk!(h, c), h; slabs=false)
 out_finest!(h::ChunkLevel, args...) = withbufs(() -> _out_finest!(h, args...), h; wide=true, slabs=false)
+
+# ------------------------------------------------------------------------------------------------------------------------------ step 4i: output stage sized to the device
+# The L30 output stage died allocating the MG chunk buffers (ub F64 + fb + wb 2 x F32 for the halo-2 chunks of the MG, 25.9 GiB) on top of the output hierarchy (outbuf).  The output
+# needs only u (F64), the output block `o` and the source `ffin` (F32 each) = 16 B per tile cell, and only 1 halo tile layer (hybrid Hh = 16 = 1 tile, fd6 reach 3 cells), and the
+# hybrid cores (S cells = kt tile layers) are aligned globally, so any z-slab partition gives the same bytes.  The chunks are re-planned (halo 1) for the free pool memory.
+"hard pool limit of this process in bytes (JULIA_CUDA_HARD_MEMORY_LIMIT: bytes, <n>GiB / <n>MiB, or <n>%), else the device total"
+function pool_limit_bytes()
+    v = get(ENV, "JULIA_CUDA_HARD_MEMORY_LIMIT", "")
+    tot = Int(CUDA.total_memory())
+    isempty(v) && return tot
+    m = match(r"^\s*([0-9.]+)\s*(GiB|MiB|GB|MB|%)?\s*$", v)
+    m === nothing && return tot
+    x = parse(Float64, m.captures[1]); u = m.captures[2]
+    return u === nothing ? round(Int, x) : u == "GiB" ? round(Int, x * 2^30) : u == "MiB" ? round(Int, x * 2^20) : u == "GB" ? round(Int, x * 1e9) : u == "MB" ? round(Int, x * 1e6) : round(Int, x / 100 * tot)
+end
+function out_plan(be, s::SLev, kt::Int, avail::Int; target0::Int=200_000)
+    target = target0
+    while true
+        chunks = make_chunks(be, s, target; kt, halo=1)
+        nm = maximum(ntile(c) for c in chunks)
+        nm * B3 * 16 <= avail && return chunks, nm
+        target <= 1 && error("out_plan: one slab ($nm tiles, $(round(nm * B3 * 16 / 2^30; digits=2)) GiB) does not fit the free pool ($(round(avail / 2^30; digits=2)) GiB)")
+        target = max(1, target * 7 ÷ 10)
+    end
+end
+"free the device list caches of a chunk level (GS warp lists, ghost/face lists, TB lists, parent slabs): the MG is gone, the output re-creates what it needs"
+function release_chunk_caches!(h::ChunkLevel)
+    for ch in h.chunks; empty!(ch.s.ex); ch.s.cl = nothing; end
+    if h.tb !== nothing
+        for t in h.tb.chunks; empty!(t.lists); empty!(t.ch.s.ex); t.ch.s.cl = nothing; end
+    end
+    empty!(h.pcache); empty!(h.s.ex); h.s.cl = nothing
+    return nothing
+end
+"""
+    out_finest_sized!(be, s, hy, c, u1h, ffin_h, outcoarse, L, off, scale, S, Hh, io; avail)
+
+Same arithmetic as `out_finest!` on a standalone slab plan (needs only the finest SLev, no ChunkLevel): u1h (F64) / ffin_h (F32) host tile storage of the full level (interior then ghost tiles).
+`avail` = pool bytes the chunk buffers may use.  Returns the number of chunks.
+"""
+function out_finest_sized!(be, s::SLev, hy, c::Int, u1h, ffin_h, outcoarse, L::Int, off, scale::Float64, S::Int, Hh::Int, io; avail::Int, chunks=nothing)
+    ox, oy, oz = off; nit = length(s.it)
+    kt = S ÷ s.B
+    chunks === nothing && ((chunks, _) = out_plan(be, s, kt, avail))
+    nm = maximum(ntile(ch) for ch in chunks)
+    ub = KernelAbstractions.zeros(be, Float64, nm * B3); wb = KernelAbstractions.zeros(be, Float32, 2 * nm * B3)
+    try
+        for ch in chunks
+            n = ntile(ch) * B3
+            fill!(view(ub, 1:n), 0); fill!(wb, 0)
+            uf = ta_of(be, ch.s, reshape(view(ub, 1:n), 16, 16, 16, ntile(ch)))
+            o = ta_of(be, ch.s, reshape(view(wb, 1:n), 16, 16, 16, ntile(ch)))
+            ffin = ta_of(be, ch.s, reshape(view(wb, nm * B3 + 1:nm * B3 + n), 16, 16, 16, ntile(ch)))
+            copyto!(ub, 1, u1h, (first(ch.ia) - 1) * B3 + 1, length(ch.ia) * B3)
+            ch.ng > 0 && copyto!(ub, ch.nit * B3 + 1, u1h, (nit + first(ch.ga) - 1) * B3 + 1, ch.ng * B3)
+            copyto!(wb, nm * B3 + 1, ffin_h, (first(ch.ia) - 1) * B3 + 1, length(ch.ia) * B3)
+            M2GSP.hybrid_blk!(hy, o, ffin, ch.s, c; S=S, Hh=Hh)
+            M2GSP.scale_all!(be, o, 1.0 / 2.0^L)
+            il, ni = M2GSP.itl_of(be, o)
+            M2GSP.launch(k_fd6_t!, be, ni * 4096, o, uf, il, c, 2.0^L / 60.0, scale)
+            M2GSP.launch(k_restrict_tl!, be, ni * 512, outcoarse, o, il, ox, oy, oz)
+            KernelAbstractions.synchronize(be)
+            write(io, Array(view(o.d, :, :, :, ch.pr)))
+            empty!(ch.s.ex); ch.s.cl = nothing
+        end
+    finally
+        CUDA.unsafe_free!(ub); CUDA.unsafe_free!(wb); CUDA.reclaim()
+    end
+    return length(chunks)
+end
 
 include(joinpath(@__DIR__, "m2g_chunktb.jl"))

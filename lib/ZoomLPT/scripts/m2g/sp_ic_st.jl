@@ -47,7 +47,31 @@ end
 @printf("== sp_ic %s mode %s H %d lsp %d B %d mixed %s vfact %.10f\n", noisedir, mode, H, lsp, B, MIXED, vfact)
 tm("setup: panphasia engine") do; global pm = P.music_meta(noisedir); global pe = P.Engine(be); end
 include(joinpath(@__DIR__, "sp_warm.jl"))
-WARM = get(ENV, "M2G_WARM", "1") == "1"
+# ---- step 4i: checkpoints.  M2G_CKPT=<dir> (or M2G_RESUME_OUT=<dir>, which must exist): the converged first-order potentials (u1 all levels + finest f1; marker u1_<Dt|Tt>.done) and the
+# final potentials/sources of x and v (combined u1 + w u2, finest source; marker c2_<d|v>.done) are written there with deterministic names; a restart skips every stage whose marker is
+# valid (sizes checked).  Needs the chunked path (M2G_CHUNK=1).  Removed at the end unless M2G_KEEP_CKPT=1.  M2G_STOP_AFTER=u1|c2v exits after that checkpoint (kill-and-resume tests).
+CKPT = get(ENV, "M2G_RESUME_OUT", get(ENV, "M2G_CKPT", "")); CKON = !isempty(CKPT)
+CKON && !isempty(get(ENV, "M2G_RESUME_OUT", "")) && !isdir(CKPT) && error("M2G_RESUME_OUT=$CKPT does not exist")
+CKON && get(ENV, "M2G_CHUNK", "0") != "1" && error("M2G_CKPT needs M2G_CHUNK=1")
+CKON && mkpath(CKPT)
+ck_path(n) = joinpath(CKPT, n * ".done")
+function ck_mark(n, files)
+    CKON || return
+    open(ck_path(n), "w") do io; for f in files; println(io, f, " ", filesize(joinpath(CKPT, f))); end; end
+end
+function ck_valid(n)
+    CKON && isfile(ck_path(n)) || return false
+    for l in eachline(ck_path(n)); f, sz = split(l); (isfile(joinpath(CKPT, f)) && filesize(joinpath(CKPT, f)) == parse(Int, sz)) || return false; end
+    return true
+end
+ck_rm(n, files) = (rm(ck_path(n); force=true); foreach(f -> rm(joinpath(CKPT, f); force=true), files))
+ckbuf(T, dims...; name) = CKON ? M2GST.hostbuf(T, dims...; name, det=true, dir=CKPT) : M2GST.hostbuf(T, dims...; name)
+OUT_OLD = get(ENV, "M2G_OUT_OLD", "0") == "1"      # pre-4i output stage (halo-2 MG chunk buffers, all outbuf levels resident)
+NEED = Dict(:Dt => !ck_valid("c2_d"), :Tt => !ck_valid("c2_v"))        # components whose final potentials are not yet checkpointed
+NEED_SOLVE = Dict(s => NEED[s] && !ck_valid("u1_$s") for s in RUN)       # first-order solves still to do
+NEED_CONV = any(values(NEED_SOLVE)); NEED_MG = any(values(NEED)) || OUT_OLD      # OUT_OLD (the pre-4i output stage) needs the MG chunk levels
+CKON && @printf("[ckpt] dir %s: need u1 solves %s, MG state %s, output only %s\n", CKPT, string([s for s in RUN if NEED_SOLVE[s]]), NEED_MG, !NEED_MG)
+WARM = get(ENV, "M2G_WARM", "1") == "1" && NEED_CONV
 tm("setup: spawn JIT warm-up"; sync=false) do; global WARMT = WARM ? Threads.@spawn((tw = time(); try; warm_conv(; be, pm, tabs=[TABS[s] for s in RUN]); catch e; @warn "warm_conv failed" exception = (e, catch_backtrace()); end; tc = time() - tw; try; warm_mg(; be); catch e; @warn "warm_mg failed" exception = (e, catch_backtrace()); end; (tc, time() - tw))) : nothing; end
 noise_raw = (l, np) -> (g = P.level_geom(pm, l); Tuple(g.n) == Tuple(np) || error("geom $l"); P.level_noise(pe, g; Tw=Float64, device_gib=16))
 # one-ahead noise pipeline: while the main task convolves level l, a helper task generates the noise of level l+1 (single producer: the PANPHASIA engine is never used concurrently);
@@ -96,6 +120,8 @@ FREF = get(ENV, "M2G_FREF", "")      # dense f cache (f.jls) used as the referen
 FC = get(ENV, "M2G_FCACHE", "")
 if get(ENV, "M2G_PROBE", "0") == "1"
     println("[probe] conv skipped")
+elseif !NEED_CONV
+    println("[ckpt] noise+conv skipped (all needed first-order potentials are checkpointed)")
 elseif LB > 0
     DFROM = get(ENV, "M2G_DENSE_FROM", "")     # dense f cache standing in for the dense levels (identical data; saves the dense conv in sweeps)
     tm("noise+conv (dense L<LB + finish)") do
@@ -144,10 +170,12 @@ else
     end
 end
 # ---------------------------------------------------------------------------------------------------------------- MG
-tm("warm-up join (JIT of conv + MG kernels, overlapped)") do
+NEED_MG && tm("warm-up join (JIT of conv + MG kernels, overlapped)") do
     if WARMT !== nothing; r = fetch(WARMT); @printf("[warm] conv kernels ready after %.1f s, MG kernels after %.1f s (from spawn)\n", r[1], r[2]); end
     GC.gc(); CUDA.reclaim()
 end
+CHL = nothing; HOOK = nothing
+if NEED_MG
 tm("setup: make_mgs") do
 MIXED && error("sp_ic_st: streaming supports the plain Float64 MG only (M2G_MIXED=0)")
 global CGIB = parse(Float64, get(ENV, "M2G_CACHE_GIB", "24"))
@@ -179,6 +207,7 @@ end
 global stubs = Dict{Int,Any}(L + 1 => M2GST.stub_ta(be, slev[L]) for L in Ls if haskey(slev, L))
 for L in Ls; haskey(slev, L) || (stubs[L+1] = KernelAbstractions.zeros(be, Float32, 1, 1, 1)); end
 global m32 = nothing
+end
 end
 solver = ((m; syncf=nothing, tag="") -> M2GST.solve_st!(m, cache, stubs; hook=HOOK, syncf=be -> spin(), tag))
 function load_f!(A, s)
@@ -222,13 +251,30 @@ struct HL; h::Dict{Int,Any}; end
 getlev(x::HL, L) = (cache === nothing || MS_.make_room!(cache, 8 * length(x.h[L])); a = alloc_lev(L, Float64); copyto!(vec(M2GSP.dat(a)), vec(x.h[L])); a)
 putlev!(x::HL, L, a) = (x.h[L] = Array(M2GSP.dat(a)); nothing)
 function keep_u(tag)
-    u1 = HL(Dict(L => (haskey(CHLS, L) ? M2GST.tconv!(M2GST.hostbuf(Float64, size(CHLS[L].u)...; name="u1_$(tag)_L$L"), CHLS[L].u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
-    f1 = CHUNK ? M2GST.tf32(CHL.f; name="f1_$tag") : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
+    u1 = HL(Dict(L => (haskey(CHLS, L) ? M2GST.tconv!(ckbuf(Float64, size(CHLS[L].u)...; name="u1_$(tag)_L$L"), CHLS[L].u) : copy(MS_.host_get!(mg.u, L + 1))) for L in Ls))
+    f1 = CHUNK ? M2GST.tf32(CHL.f; name="f1_$tag", det=CKON, dir=CKON ? CKPT : "") : MS_.scoped(cache) do; (t = Float32.(M2GSP.dat(mg.f[lmax+1])); h = Array(t); CUDA.unsafe_free!(t); h); end       # the finest f is Float32 data: kept on the host in Float32
+    if CKON       # step 4i checkpoint: u1 (chunk levels are the det-named files above) + the other levels + finest f1
+        Serialization.serialize(joinpath(CKPT, "u1_$(tag)_lo.jls"), Dict(L => u1.h[L] for L in Ls if !haskey(CHLS, L)))
+        ck_mark("u1_$tag", vcat(["u1_$(tag)_L$L.bin" for L in CHSET], ["f1_$tag.bin", "u1_$(tag)_lo.jls"]))
+        @printf("[ckpt] u1 %s written to %s\n", tag, CKPT)
+    end
     return u1, f1
+end
+ckdims(L) = (slev[L].B, slev[L].B, slev[L].B, length(slev[L].it) + length(slev[L].gt))
+function load_u1(tag)
+    lo = Serialization.deserialize(joinpath(CKPT, "u1_$(tag)_lo.jls"))
+    u1 = HL(Dict(L => (L in CHSET ? M2GST.hostmap(Float64, ckdims(L)...; name="u1_$(tag)_L$L", dir=CKPT) : lo[L]) for L in Ls))
+    return u1, M2GST.hostmap(Float32, ckdims(lmax)...; name="f1_$tag", dir=CKPT)
+end
+function load_c2(nm)
+    lo = Serialization.deserialize(joinpath(CKPT, "uc_$(nm)_lo.jls"))
+    return HL(Dict(L => (L in CHSET ? M2GST.hostmap(Float64, ckdims(L)...; name="uc_$(nm)_L$L", dir=CKPT) : lo[L]) for L in Ls)), M2GST.hostmap(Float32, ckdims(lmax)...; name="fvfin_$nm", dir=CKPT)
 end
 keep = Dict{Symbol,Any}()
 M2GSP.PROF[] = get(ENV, "M2G_PROF", "0") == "1"
 for s in RUN
+    NEED[s] || continue
+    if !NEED_SOLVE[s]; keep[s] = load_u1(string(s)); @printf("[ckpt] u1 %s loaded from %s (solve skipped)\n", s, CKPT); continue; end
     tm("f -> device $s") do; load_f!(FH[s], s); end; FH[s] = nothing; GC.gc()
     n1 = tm("MG u1 $s") do; solver(mg; syncf=be -> spin(), tag=string(s)); end
     @printf("  %s: MG cycles %d final dpsi %.3e\n", s, n1[1], n1[2])
@@ -297,7 +343,7 @@ function lpt2!(uin, tag)
     @printf("  u2(%s): MG cycles %d final dpsi %.3e\n", tag, n[1], n[2])
     return n
 end
-u1x, f1x = keep[:Dt]; u1v, f1v = keep[:Tt]
+get(ENV, "M2G_STOP_AFTER", "") == "u1" && (println("===== STOP_AFTER u1 ====="); exit(0))
 fin = geo[lmax]
 if haskey(slev, lmax)
     ts = slev[lmax].it; lo = ntuple(a -> minimum(t[a] for t in ts) * B, 3); hi = ntuple(a -> min(maximum(t[a] for t in ts) * B + B, fin.n[a]), 3)
@@ -324,7 +370,7 @@ function dump_level(path, a, L)
         open(io -> write(io, Array(a)), path, "w")
     end
 end
-function out_comp_chunk!(nm, c, u1c, ffin_h, scale)
+function out_comp_chunk_old!(nm, c, u1c, ffin_h, scale)
     h = sub(mkhy, "out: make_hybrid")
     sub("out: getlev+fd6 (levels)") do
         for L in lmin:lmax-1
@@ -343,6 +389,37 @@ function out_comp_chunk!(nm, c, u1c, ffin_h, scale)
     end
     tdump = @elapsed sub("out: dump (D2H + mmap write)") do; for L in lamr0:lmax-1; dump_level(joinpath(xvd, @sprintf("%s_%d_L%02d.f32", nm, c, L)), outbuf[L], L); end; end
     tdumps[1] += tdump
+end
+const OUTPLAN = Ref{Any}(nothing)
+function out_comp_chunk!(nm, c, u1c, ffin_h, scale)
+    OUT_OLD && return out_comp_chunk_old!(nm, c, u1c, ffin_h, scale)
+    h = sub(mkhy, "out: make_hybrid")
+    function dump_if(L, a); L >= lamr0 && (td = @elapsed sub("out: dump (D2H + mmap write)") do; dump_level(joinpath(xvd, @sprintf("%s_%d_L%02d.f32", nm, c, L)), a, L); end; tdumps[1] += td); end
+    sub("out: getlev+fd6 (levels)") do
+        for L in lmin:lmax-2          # transient output levels: fd6, (mean at lmin), dump, free
+            ob = alloc_lev(L, Float32); ul = getlev(u1c, L); M2GSP.fd6_sp!(be, ob, ul, geo[L], L, c; scale); KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
+            L == lmin && (m = M2GSP.level_mean(ob, geo[lmin]); M2GSP.sub_const!(be, ob, geo[lmin], m))
+            dump_if(L, ob); CUDA.unsafe_free!(M2GSP.dat(ob))
+        end
+        L = lmax - 1; M2GSP.zer!(outbuf[L]); ul = getlev(u1c, L); M2GSP.fd6_sp!(be, outbuf[L], ul, geo[L], L, c; scale); KernelAbstractions.synchronize(be); CUDA.unsafe_free!(M2GSP.dat(ul))
+        L == lmin && (m = M2GSP.level_mean(outbuf[L], geo[lmin]); M2GSP.sub_const!(be, outbuf[L], geo[lmin], m))
+    end
+    CUDA.reclaim()
+    sub("out: finest (sized chunks: hybrid+fd6+restrict+write)") do
+        s = slev[lmax]; ni = length(s.it); g = geo[lmax]; tc = Int32[t[q] for q in 1:3, t in s.it]
+        if OUTPLAN[] === nothing
+            avail = M2GST.pool_limit_bytes() - CUDA.used_memory() - round(Int, parse(Float64, get(ENV, "M2G_OUT_MARGIN_GIB", "3")) * 2^30)
+            avail > 0 || error("output stage: no pool memory left ($(CUDA.used_memory() / 2^30) GiB used of $(M2GST.pool_limit_bytes() / 2^30) GiB)")
+            OUTPLAN[], nm_ = M2GST.out_plan(be, s, HS ÷ B, avail)
+            @printf("[out] finest output: %d slabs (halo 1), max %d tiles = %.2f GiB of %.2f GiB free pool\n", length(OUTPLAN[]), nm_, nm_ * 4096 * 16 / 2^30, avail / 2^30)
+        end
+        open(joinpath(xvd, @sprintf("%s_%d_L%02d.tiles", nm, c, lmax)), "w") do io
+            write(io, Int64[0x4d32475449, s.B, ni, g.n[1], g.n[2], g.n[3], 0, 0]); write(io, tc)
+            M2GST.out_finest_sized!(be, s, h, c, u1c.h[lmax], ffin_h, outbuf[lmax-1], lmax, g.off, scale, HS, HH, io; avail=0, chunks=OUTPLAN[])
+        end
+    end
+    CUDA.reclaim()
+    dump_if(lmax - 1, outbuf[lmax-1])
 end
 function out_comp!(nm, c, u1c, ffin_h, scale)
     CHUNK && return out_comp_chunk!(nm, c, u1c, ffin_h, scale)
@@ -369,29 +446,51 @@ function out_comp!(nm, c, u1c, ffin_h, scale)
     tdumps[1] += tdump
 end
 tdumps = [0.0]
-n2v = lpt2!(u1v, "v")
-function combine_host!(u1, fa, f1, f2, w, nm)      # u1 += w u2 (all levels, host), finest source f1 + w f2 -> Float32 host array
+"u1 += w u2 (all levels, host), finest source f1 + w f2 -> Float32 host array.  With checkpointing the result is written to new det-named files (u1 stays valid), else in place as before; returns (u, fvfin)"
+function combine_host!(u1, f1, f2, w, nm)
     tm("combine $nm") do
+        uc = CKON ? Dict{Int,Any}() : u1.h
         for L in Ls
             a = haskey(CHLS, L) ? CHLS[L].u : MS_.host_get!(mg.u, L + 1); h = u1.h[L]
-            Threads.@threads for i in eachindex(h); @inbounds h[i] += a[i] * w; end
+            o = !CKON ? h : (haskey(CHLS, L) ? ckbuf(Float64, size(h)...; name="uc_$(nm)_L$L") : similar(h))
+            Threads.@threads for i in eachindex(h); @inbounds o[i] = h[i] + a[i] * w; end
+            CKON && (uc[L] = o)
         end
-        fa = CHUNK ? M2GST.hostbuf(Float32, size(f1)...; name="fvfin_$nm") : similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
-        fa
+        fa = CHUNK ? ckbuf(Float32, size(f1)...; name="fvfin_$nm") : similar(f1); Threads.@threads for i in eachindex(f1); @inbounds fa[i] = Float32(Float64(f1[i]) + Float64(f2[i]) * w); end
+        if CKON
+            Serialization.serialize(joinpath(CKPT, "uc_$(nm)_lo.jls"), Dict(L => uc[L] for L in Ls if !haskey(CHLS, L)))
+            ck_mark("c2_$nm", vcat(["uc_$(nm)_L$L.bin" for L in CHSET], ["fvfin_$nm.bin", "uc_$(nm)_lo.jls"]))
+            @printf("[ckpt] final potentials of %s written to %s\n", nm, CKPT)
+            get(ENV, "M2G_KEEP_CKPT", "0") == "1" || (s_ = nm == "v" ? "Tt" : "Dt"; ck_rm("u1_$s_", vcat(["u1_$(s_)_L$L.bin" for L in CHSET], ["f1_$s_.bin", "u1_$(s_)_lo.jls"])))
+        end
+        (CKON ? HL(uc) : u1, fa)
     end
 end
-fvfin_v = combine_host!(u1v, nothing, f1v, f2fin, 6.0 / 7.0, "v")
-n2x = lpt2!(u1x, "x")
-fvfin_x = combine_host!(u1x, nothing, f1x, f2fin, 3.0 / 7.0, "d")
+function component(nm, s, tag, w)
+    if !NEED[s]; r = load_c2(nm); @printf("[ckpt] final potentials of %s loaded from %s (src2, u2 solve, combine skipped)\n", nm, CKPT); return r; end
+    u1, f1 = keep[s]
+    lpt2!(u1, tag)
+    return combine_host!(u1, f1, f2fin, w, nm)
+end
+u1v, fvfin_v = component("v", :Tt, "v", 6.0 / 7.0)
+get(ENV, "M2G_STOP_AFTER", "") == "c2v" && (println("===== STOP_AFTER c2v ====="); exit(0))
+u1x, fvfin_x = component("d", :Dt, "x", 3.0 / 7.0)
 # the MG state is no longer needed: free it before the output stage (u1 hierarchies live on the host)
 tm("free MG state") do
-    M2GST.release!(cache); empty!(M2GSP.DEFSH); global mg = nothing; global m32 = nothing; global cache = nothing; global f2fin = nothing; global f1v = nothing; global f1x = nothing
+    if NEED_MG
+        M2GST.release!(cache); empty!(M2GSP.DEFSH); global mg = nothing; global m32 = nothing; global cache = nothing; global f2fin = nothing
+    else
+        global cache = nothing
+    end
     for sl in values(slev); empty!(sl.ex); sl.cl = nothing; end       # cached device lists (GS warp lists, ghost/face lists)
+    OUT_OLD || foreach(M2GST.release_chunk_caches!, values(CHLS))     # step 4i: the lists of the MG chunks/TB visits (GiBs at L30)
     empty!(M2GSP.DENSE_WL); empty!(M2GSP.DEFWS); empty!(M2GSP.DEFSH)
     GC.gc(); CUDA.reclaim()
 end
 mgb = (backend=be,)
-tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in Ls if !(CHUNK && L == lmax)); end       # one component at a time (4 B/cell)
+# one component at a time (4 B/cell).  Step 4i: only level lmax-1 stays resident (it receives the restricted finest level); the lower levels are computed, dumped and freed one by one
+tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in Ls if !(CHUNK && L == lmax) && (OUT_OLD || !CHUNK || L == lmax - 1)); end
+@printf("[out] pool after outbuf %.2f GiB (limit %.2f GiB)\n", CUDA.used_memory() / 2^30, M2GST.pool_limit_bytes() / 2^30)
 tm("hybrid+FD+coarsen v (all comps, excl dump)") do; for c in 0:2; out_comp!("v", c, u1v, fvfin_v, vfact); end; end
 tm("hybrid+FD+coarsen d (all comps, excl dump)") do; for c in 0:2; out_comp!("x", c, u1x, fvfin_x, 1.0); end; end
 @printf("dump time (in the two stages above): %.1f s\n", tdumps[1])
@@ -405,4 +504,5 @@ println("SUBSTAGES (inside the out/hybrid stages)"); for (k, v) in sort(collect(
 PEAKON[] = false
 @printf("sp_ic total %.1f s; host RSS HWM %.1f GiB (anon peak %.1f GiB, sampled 1 s); GPU pool now %.2f GiB; CUDA.jl pool peak (sampled 50 ms) %.2f GiB\n", time() - T00, rss_hwm(), ANONPK[], (CUDA.total_memory() - CUDA.free_memory()) / 2^30, PEAK[] / 2^30)
 isdir(joinpath(outdir, "spill")) && rm(joinpath(outdir, "spill"); recursive=true)
+CKON && get(ENV, "M2G_KEEP_CKPT", "0") != "1" && rm(CKPT; recursive=true)
 println("===== DONE =====")
