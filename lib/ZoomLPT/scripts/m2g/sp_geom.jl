@@ -56,11 +56,12 @@ end
 
 Needed tiles of level L: dilate_{H}( tiles(tier cells of L) U coarsen(needed tiles of L+1) ).  B = 16: H a multiple of 16 is exact in tile units.
 """
-function mask_tiles(cellsfn, geo, lsp, lmax, B, H)
+function mask_tiles(cellsfn, geo, lsp, lmax, B, H; extra=nothing)
     m = cld(H, B); D = Dict{Int,Set{NTuple{3,Int}}}()
     for L in lmax:-1:lsp
         pn = geo[L].n; nt = ntuple(a -> cld(pn[a], B), 3)
         occ = tiles_of(cellsfn(L), B)
+        extra === nothing || union!(occ, extra(L, pn, nt))
         if L < lmax
             # coarsen the level L+1 tiles: tile (tx,ty,tz) of L+1 covers cells [t*B/2, (t+1)*B/2) of the level-L cell lattice shifted by the box offset (parent cells = off + i/2)
             off = geo[L+1].off

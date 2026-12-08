@@ -22,7 +22,8 @@ mt = Dict(split(l)[1] => parse(Int, split(l)[2]) for l in eachline(joinpath(psid
 meta = read_m2g_meta(noisedir); Lbox = meta.L
 ip = dense_ip === nothing ? (waitfile(joinpath(icsdir, "run.toml")); joinpath(icsdir, "ics.h5")) : dense_ip; d = dense_cells(ip); ic = ZL.read_deep_zoom_ics(ip)
 a0 = ic.a_start; N = d.N; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h
-R = deserialize(refsp); qref = Float64.(R.q_ref); org = ic.origin
+R = deserialize(refsp); GEOMONLY = hasproperty(R, :geom_only)      # a geometry cache (spec_geom_cache.jl) stands in for the 25 GB reference species.jls
+qref = Float64.(R.q_ref); org = ic.origin
 ranges = Dict(l => findfirst(==(l), d.lev):findlast(==(l), d.lev) for l in d.levs)
 bg, lt = load_lin13(); fbar = lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc)
 # crop windows of the reference (first cell index relative to our Poisson box start, by level)
@@ -35,10 +36,10 @@ for l in lamr0:lmax
         t0 = round(Int, x) + Ic; r = mod(t0 - st[a], nl); r >= nl ÷ 2 && (r -= nl); r0[a] = r
         r0[a] = r
     end
-    sparse = Lr.rb isa SPc.BlockArr
+    sparse = GEOMONLY ? Lr.sparse : Lr.rb isa SPc.BlockArr
     # the reference (R7) crop windows can be larger than the minimal MUSIC boxes (L23/L24: 428^3, 452^3 vs the 16-cell-margin boxes): dense crops are CLIPPED to our box interior
     # (the finer crops that hold the tiers are untouched; the sampler falls back to the next coarser level outside a clipped crop); sparse (block) crops must fit.
-    nn = collect(Lr.n); fst = collect(Float64.(Lr.first)); nclip = 0; keep0 = sparse ? BitArray(b !== nothing for b in Lr.rb.grid) : nothing; keep = keep0; Bk = sparse ? Lr.rb.B : 1
+    nn = collect(Lr.n); fst = collect(Float64.(Lr.first)); nclip = 0; keep0 = sparse ? (GEOMONLY ? Lr.keep : BitArray(b !== nothing for b in Lr.rb.grid)) : nothing; keep = keep0; Bk = sparse ? (GEOMONLY ? Lr.B : Lr.rb.B) : 1
     shiftb = [0, 0, 0]
     for a in 1:3
         lo = max(r0[a], 0); hi = min(r0[a] + nn[a], pn[a])
@@ -56,7 +57,7 @@ for l in lamr0:lmax
         lg(@sprintf("  level %d sparse crop clipped: blocks kept %d of %d", l, count(keep), count(keep0)))
     end
     nclip > 0 && lg(@sprintf("  level %d crop clipped to our box: %s (reference %s)", l, string(Tuple(nn)), string(Tuple(Lr.n))))
-    cropgeo[l] = (; r0=Tuple(r0), n=Tuple(nn), first=Tuple(fst), dx, sparse, B=sparse ? Lr.rb.B : 0, keep=keep)
+    cropgeo[l] = (; r0=Tuple(r0), n=Tuple(nn), first=Tuple(fst), dx, sparse, B=sparse ? Bk : 0, keep=keep)
 end
 lg(@sprintf("reference crop windows inside our boxes (levels %d..%d) [%.1f s]", lamr0, lmax, time() - T0))
 part = Dict{Symbol,Matrix{Float64}}(); crops = Dict{Symbol,Dict{Int,Any}}()
@@ -69,32 +70,20 @@ for s in (:Gc, :Gb, :dc, :db)
         for l in lmax:-1:lamr0
             st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; rr = ranges[l]
             dims = (pn[3] + 2NB, pn[2] + 2NB, pn[1] + 2NB)
-            A = open(io -> Mmap.mmap(io, Array{Float32,3}, dims), joinpath(psidir, @sprintf("%s_%d_L%02d.f32", s, c, l)))
+            A = open_level(joinpath(psidir, @sprintf("%s_%d_L%02d", s, c, l)), pn; NB)            # dense padded .f32 (ic_all.jl) or sparse .tiles (sp_ic_st.jl)
             if cmode == "fine" && prev !== nothing && l <= lmax - 2
-                B = Array{Float32,3}(undef, dims); copyto!(B, A); pv, pst, ppn, pl = prev; n1 = 2^pl; hn = n1 ÷ 2
-                Threads.@threads for i in 0:pn[1]-1
-                    ri = mod(2 * mod(st[1] + i, nl) - pst[1], n1); ri >= hn && (ri -= n1); (ri >= 0 && ri + 1 < ppn[1]) || continue
-                    for j in 0:pn[2]-1
-                        rj = mod(2 * mod(st[2] + j, nl) - pst[2], n1); rj >= hn && (rj -= n1); (rj >= 0 && rj + 1 < ppn[2]) || continue
-                        for k in 0:pn[3]-1
-                            rk = mod(2 * mod(st[3] + k, nl) - pst[3], n1); rk >= hn && (rk -= n1); (rk >= 0 && rk + 1 < ppn[3]) || continue
-                            a = 0.0
-                            for dk in 0:1, dj in 0:1, di in 0:1; a += pv[rk+dk+1+NB, rj+dj+1+NB, ri+di+1+NB]; end
-                            @inbounds B[k+1+NB, j+1+NB, i+1+NB] = Float32(a / 8)
-                        end
-                    end
-                end
-                A = B
+                pv, pst, ppn, pl = prev
+                A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB)
             end
             Threads.@threads for e in rr
                 i = mod(d.tt[1, e] - st[1], nl); j = mod(d.tt[2, e] - st[2], nl); k = mod(d.tt[3, e] - st[3], nl)
-                @inbounds P[c+1, e] = Lbox * Float64(A[k+1+NB, j+1+NB, i+1+NB])
+                @inbounds P[c+1, e] = Lbox * Float64(lvget(A, i, j, k; NB))
             end
             if store
                 g = cropgeo[l]; r0 = g.r0; n = g.n; C = cr[l]
                 Threads.@threads for kz in 1:n[3]
                     for jy in 1:n[2], ix in 1:n[1]
-                        @inbounds C[ix, jy, kz, c+1] = Float32(Lbox * A[r0[3]+kz+NB, r0[2]+jy+NB, r0[1]+ix+NB])
+                        @inbounds C[ix, jy, kz, c+1] = Float32(Lbox * lvget(A, r0[1] + ix - 1, r0[2] + jy - 1, r0[3] + kz - 1; NB))
                     end
                 end
             end

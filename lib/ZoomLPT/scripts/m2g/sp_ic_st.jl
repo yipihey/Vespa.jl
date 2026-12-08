@@ -22,14 +22,30 @@ rows = Any[]
 const PEAK = Ref(0); const PEAKON = Ref(true)
 const ANONPK = Ref(0.0)
 anon_gib() = (for l in eachline("/proc/self/status"); startswith(l, "RssAnon") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
-Threads.@spawn (k = 0; while PEAKON[]; PEAK[] = max(PEAK[], CUDA.used_memory()); (k += 1) % 20 == 0 && (ANONPK[] = max(ANONPK[], anon_gib())); sleep(0.05); end)
-spin() = (s = CUDA.stream(); while !CUDA.isdone(s); end)
+# profile sampler (step 5): every 50 ms the CUDA.jl pool, every 1 s anon/RSS, every 200 ms the NVML GPU utilisation; per-stage tables at the end (M2G_PROFILE=1 default)
+const SAMP = Tuple{Float64,Float64,Float64,Float64,Float64}[]     # (t, pool GiB, util, anon GiB, rss GiB)
+rss_gib() = (for l in eachline("/proc/self/status"); startswith(l, "VmRSS") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
+const NSPIN = Ref(0)
+Threads.@spawn (k = 0; nvd = try; CUDA.NVML.Device(0); catch; nothing; end; ut = 0.0; an = 0.0; rs = 0.0;
+    while PEAKON[]
+        PEAK[] = max(PEAK[], CUDA.used_memory()); k += 1
+        k % 4 == 0 && nvd !== nothing && (ut = try; CUDA.NVML.utilization_rates(nvd).compute; catch; ut; end)
+        k % 20 == 0 && (an = anon_gib(); ANONPK[] = max(ANONPK[], an); rs = rss_gib())
+        push!(SAMP, (time(), CUDA.used_memory() / 2^30, ut, an, rs)); sleep(0.05);
+    end)
+spin() = (NSPIN[] += 1; s = CUDA.stream(); while !CUDA.isdone(s); end)
 rss_hwm() = (for l in eachline("/proc/self/status"); startswith(l, "VmHWM") && return parse(Int, split(l)[2]) / 2^20; end; NaN)
 T00 = time(); TLAUNCH = parse(Float64, get(ENV, "M2G_T_LAUNCH", string(T00)))
 LASTEND = Ref(T00); GAPS = Ref(0.0); SUB = Dict{String,Float64}()
+function xfer()
+    u = 0.0; d = 0.0
+    (@isdefined CHLS) && for h in values(CHLS); u += h.bytes_up; d += h.bytes_down; end
+    if (@isdefined cache) && cache !== nothing; u += get(cache.st, :h2d_bytes, 0); d += get(cache.st, :d2h_bytes, 0); end
+    return (u, d)
+end
 function tm(f, name; sync::Bool=true)
-    sync && KernelAbstractions.synchronize(be); ts = time(); gap = ts - LASTEND[]; GAPS[] += gap; r = f(); sync && KernelAbstractions.synchronize(be); te = time(); LASTEND[] = te
-    push!(rows, (; name, t=te - ts, gap, t0=ts - T00)); @printf("[stage] %-30s %8.2f s  (+%.2f s unaccounted before; at t=%.1f; GPU pool used %.2f GiB)\n", name, te - ts, gap, ts - T00, (CUDA.total_memory() - CUDA.free_memory()) / 2^30); flush(stdout); r
+    sync && KernelAbstractions.synchronize(be); ts = time(); gap = ts - LASTEND[]; GAPS[] += gap; x0 = xfer(); n0 = NSPIN[]; r = f(); sync && KernelAbstractions.synchronize(be); te = time(); LASTEND[] = te; x1 = xfer()
+    push!(rows, (; name, t=te - ts, gap, t0=ts - T00, ts, te, up=x1[1] - x0[1], down=x1[2] - x0[2], nspin=NSPIN[] - n0)); @printf("[stage] %-30s %8.2f s  (+%.2f s unaccounted before; at t=%.1f; GPU pool used %.2f GiB)\n", name, te - ts, gap, ts - T00, (CUDA.total_memory() - CUDA.free_memory()) / 2^30); flush(stdout); r
 end
 sub(f, name) = (KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); SUB[name] = get(SUB, name, 0.0) + time() - t0; r)
 @printf("[startup] julia launch -> T00 (using/include/JIT of the modules): %.1f s\n", T00 - TLAUNCH)
@@ -37,8 +53,14 @@ sub(f, name) = (KernelAbstractions.synchronize(be); t0 = time(); r = f(); Kernel
 TFFILE = get(ENV, "M2G_TFFILE", "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/tf_inside_class.txt")
 TABN = parse(Int, get(ENV, "M2G_TABN", string(1 << 20)))
 tf1 = DD.read_tf_table(joinpath(noisedir, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
-RUN = (:Dt, :Tt)
-mktab(s) = s === :Dt ? SP.music_file_kernel(TFFILE, :delta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1)) : SP.music_file_kernel(TFFILE, :theta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1))
+# step 5: M2G_SPECIES=1 = complete ICs: the four CLASS species solves dc, db, Gc, Gb (ONE noise pass, 4 kernels), DM x from w_c dc + w_b db and v from (c/h/vfact)(wc Gc + wb Gb) by linearity
+# (as ic_all.jl M2G_DMTF=class), each with its own 2LPT term; first-order species potentials psi_s dumped to <out>/psi (tile format) for species_post.jl.  Default 0 = MUSIC file kernels Dt, Tt (DM only).
+SPECIES = get(ENV, "M2G_SPECIES", "0") == "1"
+RUN = SPECIES ? (:Gc, :Gb, :dc, :db) : (:Dt, :Tt)
+if SPECIES; include(joinpath(@__DIR__, "..", "p13b", "lin13.jl")); global _bg13, lt = load_lin13(); end
+const ah0 = 1 / 201.0; const hh0 = 0.67742; const cf0 = 299792.458 / hh0; const Om0 = 0.3099; const Ob0 = 0.048891054
+psidir = joinpath(outdir, "psi"); SPECIES && mkpath(psidir)
+mktab(s) = SPECIES ? SP.kernel_table(lt, s, ah0; n=TABN, u1=max(SP.KERNEL_U1, tfu1), ref=tf1) : s === :Dt ? SP.music_file_kernel(TFFILE, :delta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1)) : SP.music_file_kernel(TFFILE, :theta_matter; n=TABN, u0=SP.KERNEL_U0, u1=max(SP.KERNEL_U1, tfu1))
 tm("setup: kernel tables"; sync=false) do; global TABS = Dict(s => mktab(s) for s in RUN); end
 tm("setup: cosmology + vfact"; sync=false) do
 global cosmo = MusicCosmo(Omega_m=0.3099, Omega_L=0.6900999999999999, H0=67.742, Omega_r=omega_r_music(h=0.67742, Tcmb=2.7255, N_ur=2.046, zero_radiation=false))
@@ -67,9 +89,11 @@ end
 ck_rm(n, files) = (rm(ck_path(n); force=true); foreach(f -> rm(joinpath(CKPT, f); force=true), files))
 ckbuf(T, dims...; name) = CKON ? M2GST.hostbuf(T, dims...; name, det=true, dir=CKPT) : M2GST.hostbuf(T, dims...; name)
 OUT_OLD = get(ENV, "M2G_OUT_OLD", "0") == "1"      # pre-4i output stage (halo-2 MG chunk buffers, all outbuf levels resident)
-NEED = Dict(:Dt => !ck_valid("c2_d"), :Tt => !ck_valid("c2_v"))        # components whose final potentials are not yet checkpointed
+NEEDDM = Dict("d" => !ck_valid("c2_d"), "v" => !ck_valid("c2_v"))        # DM components whose final potentials are not yet checkpointed
+NEEDSP = Dict(s => SPECIES && !isfile(joinpath(psidir, "$s.done")) for s in RUN)            # species whose psi dump is not done
+NEED = SPECIES ? Dict(s => (NEEDSP[s] || any(values(NEEDDM))) for s in RUN) : Dict(:Dt => NEEDDM["d"], :Tt => NEEDDM["v"])    # first-order potentials that are needed at all
 NEED_SOLVE = Dict(s => NEED[s] && !ck_valid("u1_$s") for s in RUN)       # first-order solves still to do
-NEED_CONV = any(values(NEED_SOLVE)); NEED_MG = any(values(NEED)) || OUT_OLD      # OUT_OLD (the pre-4i output stage) needs the MG chunk levels
+NEED_CONV = any(values(NEED_SOLVE)); NEED_MG = any(values(NEED_SOLVE)) || (SPECIES ? any(values(NEEDDM)) : any(values(NEED))) || OUT_OLD      # OUT_OLD (the pre-4i output stage) needs the MG chunk levels
 CKON && @printf("[ckpt] dir %s: need u1 solves %s, MG state %s, output only %s\n", CKPT, string([s for s in RUN if NEED_SOLVE[s]]), NEED_MG, !NEED_MG)
 WARM = get(ENV, "M2G_WARM", "1") == "1" && NEED_CONV
 tm("setup: spawn JIT warm-up"; sync=false) do; global WARMT = WARM ? Threads.@spawn((tw = time(); try; warm_conv(; be, pm, tabs=[TABS[s] for s in RUN]); catch e; @warn "warm_conv failed" exception = (e, catch_backtrace()); end; tc = time() - tw; try; warm_mg(; be); catch e; @warn "warm_mg failed" exception = (e, catch_backtrace()); end; (tc, time() - tw))) : nothing; end
@@ -461,7 +485,7 @@ function combine_host!(u1, f1, f2, w, nm)
             Serialization.serialize(joinpath(CKPT, "uc_$(nm)_lo.jls"), Dict(L => uc[L] for L in Ls if !haskey(CHLS, L)))
             ck_mark("c2_$nm", vcat(["uc_$(nm)_L$L.bin" for L in CHSET], ["fvfin_$nm.bin", "uc_$(nm)_lo.jls"]))
             @printf("[ckpt] final potentials of %s written to %s\n", nm, CKPT)
-            get(ENV, "M2G_KEEP_CKPT", "0") == "1" || (s_ = nm == "v" ? "Tt" : "Dt"; ck_rm("u1_$s_", vcat(["u1_$(s_)_L$L.bin" for L in CHSET], ["f1_$s_.bin", "u1_$(s_)_lo.jls"])))
+            get(ENV, "M2G_KEEP_CKPT", "0") == "1" || SPECIES || (s_ = nm == "v" ? "Tt" : "Dt"; ck_rm("u1_$s_", vcat(["u1_$(s_)_L$L.bin" for L in CHSET], ["f1_$s_.bin", "u1_$(s_)_lo.jls"])))
         end
         (CKON ? HL(uc) : u1, fa)
     end
@@ -472,9 +496,48 @@ function component(nm, s, tag, w)
     lpt2!(u1, tag)
     return combine_host!(u1, f1, f2fin, w, nm)
 end
+# species mode: DM first-order potentials by linearity from the species solutions (host arrays; the finest source likewise)
+function comb2!(o, a, b, ca::Float64, cb::Float64)       # type-stable two-term combination, threaded over contiguous chunks (the first version used a Vector{Any} of sources: 45 s at L27)
+    n = length(o); nt = Threads.nthreads(); cs = cld(n, 8nt)
+    Threads.@threads for t in 1:cld(n, cs)
+        r = (t-1)*cs+1:min(t*cs, n); @inbounds @simd for i in r; o[i] = ca * a[i] + cb * b[i]; end
+    end
+    return o
+end
+function comb2f!(o, a, b, ca::Float64, cb::Float64)
+    n = length(o); nt = Threads.nthreads(); cs = cld(n, 8nt)
+    Threads.@threads for t in 1:cld(n, cs)
+        r = (t-1)*cs+1:min(t*cs, n); @inbounds @simd for i in r; o[i] = Float32(ca * Float64(a[i]) + cb * Float64(b[i])); end
+    end
+    return o
+end
+function lincomb(nm, parts)       # parts = [(coef, species), (coef, species)]
+    tm("DM u1 = comb $nm") do
+        (ca, sa), (cb, sb) = parts; ka = keep[sa]; kb = keep[sb]
+        u1 = HL(Dict(L => (L in CHSET ? ckbuf(Float64, size(ka[1].h[L])...; name="cmb_$(nm)_L$L") : similar(ka[1].h[L])) for L in Ls))
+        for L in Ls; comb2!(u1.h[L], ka[1].h[L], kb[1].h[L], ca, cb); end
+        f1 = CHUNK ? ckbuf(Float32, size(ka[2])...; name="cmbf_$nm") : similar(ka[2])
+        comb2f!(f1, ka[2], kb[2], ca, cb)
+        (u1, f1)
+    end
+end
+function component_sp(nm, tag, w, parts)
+    if !NEEDDM[nm]; r = load_c2(nm); @printf("[ckpt] final potentials of %s loaded from %s (src2, u2 solve, combine skipped)\n", nm, CKPT); return r; end
+    u1, f1 = lincomb(nm, parts)
+    lpt2!(u1, tag)
+    return combine_host!(u1, f1, f2fin, w, nm)
+end
+if SPECIES
+    wbx = lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc); wcx = 1 - wbx       # CLASS d_tot weights (cdm + baryons only) of the density transfer; the velocity weights are (Om - Ob)/Om, Ob/Om (MUSIC theta_matter)
+    al_ = cf0 / vfact * (Om0 - Ob0) / Om0; be_ = cf0 / vfact * Ob0 / Om0
+    u1v, fvfin_v = component_sp("v", "v", 6.0 / 7.0, [(al_, :Gc), (be_, :Gb)])
+    get(ENV, "M2G_STOP_AFTER", "") == "c2v" && (println("===== STOP_AFTER c2v ====="); exit(0))
+    u1x, fvfin_x = component_sp("d", "x", 3.0 / 7.0, [(wcx, :dc), (wbx, :db)])
+else
 u1v, fvfin_v = component("v", :Tt, "v", 6.0 / 7.0)
 get(ENV, "M2G_STOP_AFTER", "") == "c2v" && (println("===== STOP_AFTER c2v ====="); exit(0))
 u1x, fvfin_x = component("d", :Dt, "x", 3.0 / 7.0)
+end
 # the MG state is no longer needed: free it before the output stage (u1 hierarchies live on the host)
 tm("free MG state") do
     if NEED_MG
@@ -493,12 +556,32 @@ tm("setup: outbuf") do; global outbuf = Dict(L => alloc_lev(L, Float32) for L in
 @printf("[out] pool after outbuf %.2f GiB (limit %.2f GiB)\n", CUDA.used_memory() / 2^30, M2GST.pool_limit_bytes() / 2^30)
 tm("hybrid+FD+coarsen v (all comps, excl dump)") do; for c in 0:2; out_comp!("v", c, u1v, fvfin_v, vfact); end; end
 tm("hybrid+FD+coarsen d (all comps, excl dump)") do; for c in 0:2; out_comp!("x", c, u1x, fvfin_x, 1.0); end; end
+if SPECIES
+    open(joinpath(psidir, "meta.txt"), "w") do io; println(io, "lamr0 $lamr0\nlmax $lmax\nlmin $lmin"); end
+    global xvd = psidir
+    tm("hybrid+FD+coarsen species psi (4 x 3 comps, incl dump)") do
+        for s in RUN
+            NEEDSP[s] || continue
+            u1s, f1s = keep[s]
+            for c in 0:2; out_comp!(string(s), c, u1s, f1s, 1.0); end
+            open(joinpath(psidir, "$s.done"), "w") do io; println(io, "ok"); end
+        end
+    end
+    global xvd = xvdir
+end
 @printf("dump time (in the two stages above): %.1f s\n", tdumps[1])
 for (L_, h_) in sort(collect(CHLS); by=first); @printf("[chunk-xfer] L%d up %.1f s %.1f GB, down %.1f s %.1f GB\n", L_, h_.t_up, h_.bytes_up / 1e9, h_.t_down, h_.bytes_down / 1e9); end
 if CHUNK && CHL !== nothing; println("[tb] ", join([@sprintf("%s %.1f s", k, v) for (k, v) in sort(collect(M2GST.TBT))], ", ")); @printf("[chunk-xfer] up %.1f s %.1f GB, down %.1f s %.1f GB\n", CHL.t_up, CHL.bytes_up / 1e9, CHL.t_down, CHL.bytes_down / 1e9); end
 @printf("GPU stages done; pool used %.2f GiB; wall %.1f s\n", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, time() - T00)
 open(joinpath(xvdir, "DONE"), "w") do io; println(io, "x v dumped"); end
 println("STAGES_TSV"); for r in rows; @printf("%s\t%.3f\t(gap before %.2f)\n", r.name, r.t, r.gap); end
+println("PROFILE_TABLE  stage | wall s | GPU util % (NVML mean) | chunk+cache H2D GB | D2H GB | spin syncs | peak CUDA pool GiB | peak anon GiB | RSS at end GiB")
+for r in rows
+    ss = filter(x -> r.ts <= x[1] <= r.te, SAMP); isempty(ss) && continue
+    @printf("PROF %-52s %8.1f %6.1f %8.1f %8.1f %6d %6.2f %7.1f %7.1f\n", r.name, r.t, sum(x[3] for x in ss) / length(ss) * 100, r.up / 1e9, r.down / 1e9, r.nspin, maximum(x[2] for x in ss), maximum(x[4] for x in ss), ss[end][5])
+end
+tt_ = time() - T00; ssall = filter(x -> x[1] >= T00, SAMP)
+@printf("PROF TOTAL wall %.1f s  GPU util mean %.1f %%  peak pool %.2f GiB  peak anon %.1f GiB\n", tt_, 100 * sum(x[3] for x in ssall) / max(length(ssall), 1), maximum(x[2] for x in ssall), maximum(x[4] for x in ssall))
 @printf("sum of stages %.1f s, sum of inter-stage gaps %.1f s, tail after last stage %.1f s\n", sum(r.t for r in rows), GAPS[], time() - LASTEND[])
 println("SUBSTAGES (inside the out/hybrid stages)"); for (k, v) in sort(collect(SUB)); @printf("%-34s %8.2f s\n", k, v); end
 PEAKON[] = false
