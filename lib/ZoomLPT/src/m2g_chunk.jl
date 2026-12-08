@@ -101,12 +101,14 @@ function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target:
     nmtb = tb === nothing ? 0 : maximum(ntile(t.ch) for t in tb.chunks)
     nall = max(nmax, nmtb)
     A(T) = pinned(T, B, B, B, ntot)
+    # step 5 host memory: uprev (psi-rule copy, touched once per cycle) and the TB double buffer u2 are memory-mapped scratch files (page cache, not anonymous) when M2G_SPILL is on and M2G_SPILL_UPREV=1 (default)
+    Asp(T, nm) = (!isempty(SPILL[]) && get(ENV, "M2G_SPILL_UPREV", "1") == "1") ? hostbuf(T, B, B, B, ntot; name="$(nm)_L$L") : A(T)
     ft = f32 ? Float32 : Float64; lazy = LAZYBUF[] && tb !== nothing
     # ub: F64 per cell of the largest chunk; fb: f (ft), later dl (F32) of a temporal-blocking visit (f is consumed by the defect); wb: d and dl (F32) of the halo-2 chunks, or d alone for a TB chunk
     nub = B^3 * nall; nfb = B^3 * nall; nwb = max(2 * nmax, nmtb) * B^3; nwbn = max(nmtb, 1) * B^3      # wb: wide (2 x halo-2 chunk: psi, hybrid output) or narrow (d of a TB visit)
     ub = lazy ? nothing : KernelAbstractions.zeros(be, Float64, nub); fb = lazy ? nothing : KernelAbstractions.zeros(be, ft, nfb); wb = lazy ? nothing : KernelAbstractions.zeros(be, Float32, nwb)
     tb === nothing || (tb.u2 = A(Float64); if OVERLAP[] && !lazy; tb.ub2 = KernelAbstractions.zeros(be, Float64, nub); tb.fb2 = KernelAbstractions.zeros(be, ft, nfb); end)
-    h = ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(ft), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb,
+    h = ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), Asp(Float64, "uprev"), A(ft), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb,
                    par, nothing, off, Int[t[3] for t in s.it], Int[t[3] for t in s.gt], nothing, nothing, nothing, 0, Dict{UInt,Any}(), ft, (nub, nfb, nwb, 0, nwbn), lazy)
     if par !== nothing
         tb === nothing && error("multi-level chunking needs the temporal-blocking path (M2G_TB_TILES > 0)")

@@ -338,6 +338,7 @@ for s in RUN
         error("debug exit")
     end
     keep[s] = keep_u(s)
+    get(ENV, "M2G_STOP_AFTER", "") == "u1first" && (println("[tb] ", join([@sprintf("%s %.1f s", k, v) for (k, v) in sort(collect(M2GST.TBT))], ", ")); for (L_, h_) in sort(collect(CHLS); by=first); @printf("[chunk-xfer] L%d up %.1f s %.1f GB, down %.1f s %.1f GB\n", L_, h_.t_up, h_.bytes_up / 1e9, h_.t_down, h_.bytes_down / 1e9); end; @printf("[cache] %s\n", join(["$k=$(round(v, digits=2))" for (k, v) in sort(collect(MS_.stats(cache)))], " ")); println("===== STOP u1first ====="); exit(0))
     if M2GSP.PROF[]
         println("[prof] kernel time by name for the solve of $s (sync after every launch):")
         for (k, v) in sort(collect(M2GSP.PROFT); by=x -> -x[2][1]); @printf("[prof]   %-16s %8.2f s %8d launches %8.1f us/launch\n", k, v[1], v[2], 1e6 * v[1] / v[2]); end
