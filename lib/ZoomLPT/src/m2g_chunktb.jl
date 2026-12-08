@@ -135,7 +135,9 @@ One smoothing visit on the loaded chunk: ghost fill from `uc` (read-only parent)
 function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; prolong=nothing)
     be = h.be; ch = t.ch; h2 = exp2(-2.0 * L); c0 = Float32(180 / 1470); T32 = Float32; H = h.tb.H
     n = ntile(ch) * B3
-    uf = ub_ta(h, ch); ff = fb_ta(h, ch); d = d_ta(h, ch); dl = dl_ta(h, ch)
+    uf = ub_ta(h, ch); ff = fb_ta(h, ch); d = d_ta(h, ch)
+    dlbuf = reinterpret(Float32, view(h.fb, 1:cld(n, 2)))        # dl shares the f buffer (f is consumed by the defect)
+    dl = ta_of(h.be, ch.s, reshape(view(dlbuf, 1:n), 16, 16, 16, ntile(ch)))
     if prolong !== nothing
         ucp, usv, ox, oy, oz, nx2, ny2, nz2 = prolong
         LA = tb_lists!(be, t, H)
@@ -149,7 +151,7 @@ function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; 
         if sw > 1
             M2GSP.flux_pass!(mg, L, dl, zp)
         else
-            zero_range!(h.wb, n; off=h.nmax * B3)
+            fill!(view(dlbuf, 1:n), 0f0)
         end
         for tc in 1:2
             r = (tc == 1 ? 3 : 2) + 3 * (nsweep - sw)

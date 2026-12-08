@@ -87,13 +87,19 @@ function make_chunklevel(be, L::Int, s::SLev, target::Int; kt::Int=6, tb_target:
     chunks = make_chunks(be, s, target; kt)
     nit = length(s.it); ntot = nit + length(s.gt); B = s.B
     tb = tb_target > 0 ? make_tbplan(be, s, tb_target, tb_halo) : nothing
-    nmax = max(maximum(ntile(c) for c in chunks), tb === nothing ? 0 : maximum(ntile(t.ch) for t in tb.chunks))
+    nmax = maximum(ntile(c) for c in chunks)                       # the halo-2 chunks (all but the smoothing visits)
+    nmtb = tb === nothing ? 0 : maximum(ntile(t.ch) for t in tb.chunks)
+    nall = max(nmax, nmtb)
     A(T) = pinned(T, B, B, B, ntot)
-    ub = KernelAbstractions.zeros(be, Float64, B^3 * nmax); fb = KernelAbstractions.zeros(be, Float64, B^3 * nmax); wb = KernelAbstractions.zeros(be, Float32, 2 * B^3 * nmax)
-    tb === nothing || (tb.u2 = A(Float64); if OVERLAP[]; tb.ub2 = KernelAbstractions.zeros(be, Float64, B^3 * nmax); tb.fb2 = KernelAbstractions.zeros(be, Float64, B^3 * nmax); end)
+    # ub, fb: F64 per cell of the largest chunk; wb: d and dl (F32) of the halo-2 chunks, or d alone for a temporal-blocking chunk (its dl lives in fb after the defect: f is not needed any more)
+    ub = KernelAbstractions.zeros(be, Float64, B^3 * nall); fb = KernelAbstractions.zeros(be, Float64, B^3 * nall); wb = KernelAbstractions.zeros(be, Float32, max(2 * nmax, nmtb) * B^3)
+    tb === nothing || (tb.u2 = A(Float64); if OVERLAP[]; tb.ub2 = KernelAbstractions.zeros(be, Float64, B^3 * nall); tb.fb2 = KernelAbstractions.zeros(be, Float64, B^3 * nall); end)
     return ChunkLevel(be, L, s, chunks, nit, ntot, nmax, A(Float64), A(Float64), A(Float64), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), tb === nothing ? A(Float32) : pinned(Float32, B, B, B, 1), ub, fb, wb, 0.0, 0.0, 0, 0, tb)
 end
-chunk_bytes(h::ChunkLevel) = 8 * 4096 * h.nmax * 2 + 4 * 2 * 4096 * h.nmax + (h.tb !== nothing && h.tb.ub2 !== nothing ? 16 * 4096 * h.nmax : 0)
+function chunk_bytes(h::ChunkLevel)
+    nall = max(h.nmax, h.tb === nothing ? 0 : maximum(ntile(t.ch) for t in h.tb.chunks))
+    return 16 * 4096 * nall + 4 * max(2 * h.nmax, nall) * 4096 + (h.tb !== nothing && h.tb.ub2 !== nothing ? 16 * 4096 * nall : 0)
+end
 
 # --- device views of a chunk
 const B3 = 4096
