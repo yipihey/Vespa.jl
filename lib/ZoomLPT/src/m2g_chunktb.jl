@@ -66,9 +66,14 @@ function make_tbplan(be, s::SLev, target::Int, H::Int)
     return TBPlan(out, H, nothing, nothing, nothing)
 end
 
-"tile lists of the interior tiles with tz in [z0-r, z1+r]: il (4 x n: tx,ty,tz,slot), full / wl[1..2] (10 x n warp-list rows, colour = parity of tx+ty+tz)"
-function tb_lists!(be, t::TBChunk, r::Int)
-    haskey(t.lists, r) && return t.lists[r]
+"""
+tile lists of the interior tiles with tz in [z0-r, z1+r]: il (4 x n: tx,ty,tz,slot); with `full` also the defect list (10 x n warp-list rows, colour 1 tiles then colour 2) and, on the
+tile-wavefront path (CELLRB off), the two colour warp lists w1 / w2.  Step 4h: the 10-row lists are only built where used (the cell-level path needs one per chunk and radius 0 / rd):
+a chunk of the L30 level has ~3e5 tiles, so all lists of all radii of all chunks would be several GB on the device.
+"""
+function tb_lists!(be, t::TBChunk, r::Int; full::Bool=false)
+    key = full ? -r - 1 : r
+    haskey(t.lists, key) && return t.lists[key]
     ch = t.ch; s = ch.s
     a = searchsortedfirst(t.itz, t.z0 - r); b = searchsortedlast(t.itz, t.z1 + r)
     sl_of(q) = (x = q[1] - s.lo[1] + 1; y = q[2] - s.lo[2] + 1; z = q[3] - s.lo[3] + 1; (x < 1 || x > s.nt[1] || y < 1 || y > s.nt[2] || z < 1 || z > s.nt[3]) ? 0 : Int(s.tab[z, y, x]))
@@ -78,6 +83,11 @@ function tb_lists!(be, t::TBChunk, r::Int)
     for sl in a:b
         tt = s.it[sl]; il[:, sl-a+1] .= (tt[1], tt[2], tt[3], sl)
         push!(cols[((tt[1] + tt[2] + tt[3]) & 1) + 1], sl)
+    end
+    up(h) = (d = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(d, h); d)
+    if !(full || !CELLRB[])
+        res = (il=up(il), n=n, w1=nothing, n1=length(cols[1]), w2=nothing, n2=length(cols[2]), full=nothing, nf=n)
+        t.lists[key] = res; return res
     end
     mkw(v) = begin
         h = zeros(Int32, 10, max(length(v), 1))
@@ -90,10 +100,9 @@ function tb_lists!(be, t::TBChunk, r::Int)
         end
         h
     end
-    up(h) = (d = KernelAbstractions.allocate(be, Int32, size(h)...); copyto!(d, h); d)
     h1 = mkw(cols[1]); h2 = mkw(cols[2])
-    res = (il=up(il), n=n, w1=up(h1), n1=length(cols[1]), w2=up(h2), n2=length(cols[2]), full=up(hcat(h1[:, 1:length(cols[1])], h2[:, 1:length(cols[2])])), nf=n)
-    t.lists[r] = res
+    res = (il=up(il), n=n, w1=CELLRB[] ? nothing : up(h1), n1=length(cols[1]), w2=CELLRB[] ? nothing : up(h2), n2=length(cols[2]), full=up(hcat(h1[:, 1:length(cols[1])], h2[:, 1:length(cols[2])])), nf=n)
+    t.lists[key] = res
     return res
 end
 
@@ -175,7 +184,7 @@ function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; 
     M2GSP.interp_cf_ta!(mg, L, uf, uc)
     zero_range!(h.wb, n)
     cp = CELLRB[] ? cellrb_plan(nsweep) : nothing
-    Ld = tb_lists!(be, t, cp === nothing ? 3 * nsweep : cp.rd)
+    Ld = tb_lists!(be, t, cp === nothing ? 3 * nsweep : cp.rd; full=true)
     launch_defect!(be, d, uf, ff, Ld.full, Ld.nf, h2)
     for sw in 1:nsweep
         if sw > 1
@@ -320,7 +329,7 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
         tb_up_range!(h, t, 2)
         M2GSP.interp_cf_ta!(mg, L, uf, uc)
         up_range_f!(h, t, 0); ff = fb_ta(h, ch)
-        L0 = tb_lists!(be, t, 0)
+        L0 = tb_lists!(be, t, 0; full=true)
         launch_fcfuse!(be, fc, ff, uf, uc, L0.full, L0.nf, ox, oy, oz, h2)
     end
     if hp

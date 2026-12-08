@@ -94,7 +94,9 @@ CHT = parse(Int, get(ENV, "M2G_CHUNK_TILES", "30000"))
 LB = parse(Int, get(ENV, "M2G_LB", "0")); CS = parse(Int, get(ENV, "M2G_CONV_S", "96")); CH = parse(Int, get(ENV, "M2G_CONV_H", "32"))
 FREF = get(ENV, "M2G_FREF", "")      # dense f cache (f.jls) used as the reference of the f gate
 FC = get(ENV, "M2G_FCACHE", "")
-if LB > 0
+if get(ENV, "M2G_PROBE", "0") == "1"
+    println("[probe] conv skipped")
+elseif LB > 0
     DFROM = get(ENV, "M2G_DENSE_FROM", "")     # dense f cache standing in for the dense levels (identical data; saves the dense conv in sweeps)
     tm("noise+conv (dense L<LB + finish)") do
       if !isempty(DFROM)
@@ -156,6 +158,16 @@ if CHUNK
     global CHL = CHLS[lmax]; global HOOK = M2GST.chunk_hook([CHLS[L] for L in CHSET])
 end
 M2GST.prepare_defect_ws!(mg, slev; chunked=CHSET, extra_nz=maximum((h_.pnmax * B^3 for h_ in values(CHLS) if h_.par !== nothing); init=0))
+if get(ENV, "M2G_PROBE", "0") == "1"
+    for L in sort(CHSET; rev=true)
+        h_ = CHLS[L]; M2GST.alloc_bufs!(h_; wide=true); KernelAbstractions.synchronize(be)
+        @printf("[probe] L%d wide buffers allocated: GPU used %.2f GiB, CUDA.jl pool %.2f GiB (%s)\n", L, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, CUDA.used_memory() / 2^30, h_.lazy ? "lazy" : "eager")
+        M2GST.free_bufs!(h_); M2GST.alloc_bufs!(h_); KernelAbstractions.synchronize(be)
+        @printf("[probe] L%d TB buffers allocated: GPU used %.2f GiB, CUDA.jl pool %.2f GiB\n", L, (CUDA.total_memory() - CUDA.free_memory()) / 2^30, CUDA.used_memory() / 2^30)
+        M2GST.free_bufs!(h_)
+    end
+    println("===== PROBE DONE ====="); exit(0)
+end
 global stubs = Dict{Int,Any}(L + 1 => M2GST.stub_ta(be, slev[L]) for L in Ls if haskey(slev, L))
 for L in Ls; haskey(slev, L) || (stubs[L+1] = KernelAbstractions.zeros(be, Float32, 1, 1, 1)); end
 global m32 = nothing
