@@ -64,6 +64,20 @@ end
     @inbounds d[t] += eltype(d)(c)
 end
 
+# ------------------------------------------------------------------------------------------------ step 4g: PANPHASIA cell-field reuse across overlapping patches
+# The nine cell-property fields of a cell depend on its absolute PANPHASIA coordinate only (the Legendre/Nyquist/spectral combination that is geometry dependent comes after), and
+# the block-conv patches (S + 2 Hc = 192 cells) overlap 3.4x.  The fields are evaluated once per CUBE of Hc = 32 cells (patch origins are all = p_abs mod 32) and copied into the x-slabs of
+# every patch that needs them through the `cells=` hook of Panphasia.level_noise (same bits: the cell evaluation is a pure function of the coordinate).  A cube lives from its first to its last
+# use (cores are visited in sorted order), so only the shared edge planes stay resident.  Patches that wrap the periodic box fall back to the plain evaluation.
+const CELLCACHE = Ref(get(ENV, "M2G_CELLCACHE", "0") == "1")
+const CUBE = 32
+@kernel function k_cube_put!(F, C, oz::Int, oy::Int, ox::Int)
+    i, j, k = @index(Global, NTuple)
+    for f in 1:9
+        @inbounds F[f][oz+i, oy+j, ox+k] = C[f][i, j, k]
+    end
+end
+
 # ------------------------------------------------------------------------------------------------ the block loop
 """
     blk_conv(; backend, noisedir_meta=pm, meta, tabs, slev, lb, lmax, S, Hc, parent, noise_T, verbose) -> (out, stats)
@@ -94,13 +108,47 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
         lx = ntuple(d -> n / 2.0^L * L0, 3); kfac = 2π / lx[1]; Nf = Float64(n)^3
         fftnorm = (2π)^1.5 / sqrt(lx[1] * lx[2] * lx[3]) / sqrt(Nf)
         t_lvl = time(); tn = 0.0; tc = 0.0
-        for (cid, slots) in sort!(collect(cores); by=first)
+        plist = sort!(collect(cores); by=first)
+        ncub = n ÷ CUBE; usecache = CELLCACHE[] && Hc % CUBE == 0 && S % CUBE == 0 && n % CUBE == 0
+        cubelast = Dict{NTuple{3,Int64},Int}(); cubes = Dict{NTuple{3,Int64},Any}(); ncev = 0; nchit = 0; nclive = 0; ncmax = 0; tcells = 0.0
+        a0of(cid) = ntuple(a -> mod(Int64(lv.p_abs[a]) + cid[a] * S - Hc, nl), 3)
+        ckeys(a0) = [ntuple(a -> mod(a0[a] + CUBE * (a == 1 ? ix : a == 2 ? iy : iz), nl), 3) for iz in 0:ncub-1, iy in 0:ncub-1, ix in 0:ncub-1]
+        if usecache
+            for (pi_, (cid, _)) in enumerate(plist), key in ckeys(a0of(cid)); cubelast[key] = pi_; end
+        end
+        for (pi_, (cid, slots)) in enumerate(plist)
             c0 = ntuple(a -> cid[a] * S, 3)                              # core corner in Poisson-box cells (x, y, z)
-            a0 = ntuple(a -> mod(Int64(lv.p_abs[a]) + c0[a] - Hc, nl), 3)  # absolute lattice start of the patch
+            a0 = a0of(cid)                                               # absolute lattice start of the patch
             iseven(a0[1]) && iseven(a0[2]) && iseven(a0[3]) || error("blk_conv: odd patch origin")
             t0 = time()
             g = P.level_geom(desc, L; levelmin=pm.levelmin, levelmin_final=pm.levelmin_final, ileft=a0, n=jn, margin=0, shift=pm.shift)
-            h = P.level_noise(pe, g; Tw=noise_T, device_gib=20, device_out=true)
+            cellsf = nothing; pkeys = nothing
+            if usecache && !P.wraps(g)
+                pkeys = ckeys(a0)
+                cellsf = function (F, x0, sx)
+                    (x0 % CUBE == 0 && sx % CUBE == 0) || error("cell cache: slab not cube aligned")
+                    tcc = time()
+                    for iz in 0:ncub-1, iy in 0:ncub-1, ix in x0÷CUBE:(x0+sx)÷CUBE-1
+                        key = pkeys[iz+1, iy+1, ix+1]
+                        Cq = get(cubes, key, nothing)
+                        if Cq === nothing
+                            gc = P.level_geom(desc, L; levelmin=pm.levelmin, levelmin_final=pm.levelmin_final, ileft=key, n=(CUBE, CUBE, CUBE), margin=0, shift=pm.shift)
+                            Cq = ntuple(_ -> KA.allocate(backend, Float64, CUBE, CUBE, CUBE), 9)
+                            P.cell_fields!(Cq, pe, gc, 0, CUBE); cubes[key] = Cq; ncev += 1; nclive += 1; ncmax = max(ncmax, nclive)
+                        else
+                            nchit += 1
+                        end
+                        DD._launch!(k_cube_put!, backend, (CUBE, CUBE, CUBE), Tuple(F), Cq, iz * CUBE, iy * CUBE, (ix - x0 ÷ CUBE) * CUBE)
+                    end
+                    tcells += time() - tcc
+                end
+            end
+            h = P.level_noise(pe, g; Tw=noise_T, device_gib=20, device_out=true, cells=cellsf)
+            if pkeys !== nothing         # free the cubes whose last user is this patch
+                for key in pkeys
+                    if cubelast[key] == pi_ && haskey(cubes, key); foreach(KA.unsafe_free!, pop!(cubes, key)); nclive -= 1; end
+                end
+            end
             x .= h; DD._free!(h)
             mul!(X, pf, x); KA.synchronize(backend); tn += time() - t0; t0 = time()
             # crop list of this patch (core tile slots)
@@ -140,6 +188,7 @@ function blk_conv(; backend, pm, meta, tabs, slev::Dict{Int,SLev}, lb::Int, lmax
             DD._free!(dl)
         end
         verbose && @printf("[blkconv] L%d: %d tiles in %d cores, patch %d^3: noise %.2f s, conv+splice %.2f s (wall %.2f s)\n", L, length(s.it), length(cores), n, tn, tc, time() - t_lvl)
+        usecache && verbose && @printf("[blkconv]   cell cache L%d: %d cubes evaluated, %d reused (%.2fx), live peak %d cubes (%.2f GiB)\n", L, ncev, nchit, (ncev + nchit) / max(ncev, 1), ncmax, ncmax * 9 * CUBE^3 * 8 / 2^30)
         stats["noise"] = get(stats, "noise", 0.0) + tn; stats["conv"] = get(stats, "conv", 0.0) + tc
     end
     stats["patches"] = tot_patch

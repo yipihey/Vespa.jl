@@ -246,6 +246,23 @@ end
 
 `M2GSP.solve_sp!` for a PagedVec hierarchy (plain Float64 MG, psi stopping rule, same cycle count / tolerances).  `hook` (m2g_chunk.jl) supplies the chunked finest level.
 """
+const FMG = Ref(get(ENV, "M2G_FMG", "0") == "1")
+"FMG initial guess of level L: u_L += (u_{L-1} - usave) on the processed tiles (usave = 0: injection of the parent solution)"
+function fmg_init!(mg, L::Int, hook)
+    be = mg.backend; gf = mg.geo[L+1]; ox, oy, oz = gf.off; nx, ny, nz = gf.n
+    if hook !== nothing && hook.active(L); hook.fmg!(mg, L); return; end
+    sc() do
+        uf = mg.u[L+1]; uc = mg.u[L]; usave = mg.usave[L]
+        if uf isa TA && M2GSP.LISTS[] && mg.u.sl[L+1].B == 16
+            il, ni = M2GSP.itl_of(be, uf)
+            M2GSP.launch(M2GSP.k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+        else
+            M2GSP.launch(M2GSP.k_prolong_add!, be, (nz, ny, nx), uf, uc, usave, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+            L <= mg.lmin && MG.make_periodic!(mg, uf, gf)
+        end
+    end
+end
+
 function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> KernelAbstractions.synchronize(be), tag="")
     SC[] = cache
     MG.FORCE_CALLS[] += 1
@@ -255,6 +272,19 @@ function solve_st!(mg, cache, stubs; hook=nothing, hist=nothing, syncf=be -> Ker
     ptol = parse(Float64, get(ENV, "M2G_PSI_TOL", "1e-6"))
     niter = 0; err = 0.0; res_prev = Inf; maxd_prev = 0.0; nbad = 0
     lmin = mg.lmin; lmax = mg.lmax
+    if FMG[]     # step 4g: full-multigrid start (coarse to fine: u_L = injection of the coarse solution, one V-cycle topped at L), then the usual V-cycles from lmax
+        tf0 = time()
+        MS.zero_levels!(mg.usave)
+        for Lt in lmin:lmax
+            Lt > lmin && fmg_init!(mg, Lt, hook)
+            twogrid_st!(mg, Lt, hook)
+            syncf(mg.backend)
+        end
+        for L in lmin:lmax
+            (hook !== nothing && hook.active(L)) ? hook.cpy_prev!(L) : sc(() -> M2GSP.cpy!(mg.uprev[L+1], mg.u[L+1]))
+        end
+        @printf("[fmg] %s solve %d: FMG start %.2f s\n", tag, MG.FORCE_CALLS[], time() - tf0); flush(stdout)
+    end
     while true
         tc = time()
         twogrid_st!(mg, lmax, hook)

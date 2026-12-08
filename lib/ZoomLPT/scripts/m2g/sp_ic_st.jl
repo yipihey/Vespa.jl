@@ -146,7 +146,7 @@ global mg = M2GST.make_mgs_paged(be, cache, lmin, lmax, geo, slev; chunked=CHUNK
 M2GST.prepare_defect_ws!(mg, slev; chunked=CHUNK)
 global CHL = nothing; global HOOK = nothing
 if CHUNK
-    global CHL = M2GST.make_chunklevel(be, lmax, slev[lmax], CHT; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=parse(Int, get(ENV, "M2G_TB_TILES", "0")), tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", "11"))); global HOOK = M2GST.chunk_hook(CHL)
+    global CHL = M2GST.make_chunklevel(be, lmax, slev[lmax], CHT; kt=parse(Int, get(ENV, "M2G_HYB_S", "96")) ÷ B, tb_target=parse(Int, get(ENV, "M2G_TB_TILES", "0")), tb_halo=parse(Int, get(ENV, "M2G_TB_HALO", M2GST.CELLRB[] ? string(M2GST.cellrb_plan(3).H) : "11"))); global HOOK = M2GST.chunk_hook(CHL)
     @printf("[chunk] finest L%d: %d chunks (target %d tiles), max %d tiles/chunk, device buffers %.2f GiB, host arrays %.1f GiB\n", lmax, length(CHL.chunks), CHT, CHL.nmax, M2GST.chunk_bytes(CHL) / 2^30, 5 * 8 * 4096 * CHL.ntot / 2^30)
 end
 global stubs = Dict{Int,Any}(L + 1 => M2GST.stub_ta(be, slev[L]) for L in Ls if haskey(slev, L))

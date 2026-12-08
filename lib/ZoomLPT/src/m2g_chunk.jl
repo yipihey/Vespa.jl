@@ -287,11 +287,24 @@ end
     end
 end
 
+"FMG initial guess of the chunked finest level: u = injection of the parent solution on the processed tiles"
+function fmg_chunk!(mg, h::ChunkLevel, L::Int)
+    be = h.be; gf = mg.geo[L+1]; ox, oy, oz = gf.off; nx, ny, nz = gf.n
+    sc() do
+        uc = mg.u[L]; usave = mg.usave[L]
+        for ch in h.chunks
+            n = ntile(ch) * B3; zero_range!(h.ub, n); uf = ub_ta(h, ch)
+            il, ni = M2GSP.itl_of(be, uf)
+            M2GSP.launch(M2GSP.k_prolong_t!, be, ni * 4096, uf, uc, usave, il, ox, oy, oz, 2 * (nx ÷ 2), 2 * (ny ÷ 2), 2 * (nz ÷ 2))
+            down_proc!(h, h.u, h.ub, ch)
+        end
+    end
+end
 const CHHOOK = Ref{Any}(nothing)
 "the hook object consumed by solve_st! / twogrid_st! / psi_level"
 function chunk_hook(h::ChunkLevel)
     hk = (active=(L -> L == h.L), twogrid! = ((mg, L) -> h.tb === nothing ? twogrid_chunk!(mg, h, L) : twogrid_tb!(mg, h, L)), psi=((mg, L, stubs) -> psi_chunk(mg, h, L)),
-          zero! = (() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev! = (L -> tcopy!(h.uprev, h.u)), restrict_f! = ((mg, L) -> restrict_f_chunk!(mg, h, L)))
+          zero! = (() -> (tfill!(h.u, 0.0); tfill!(h.uprev, 0.0))), cpy_prev! = (L -> tcopy!(h.uprev, h.u)), restrict_f! = ((mg, L) -> restrict_f_chunk!(mg, h, L)), fmg! = ((mg, L) -> fmg_chunk!(mg, h, L)))
     CHHOOK[] = hk
     return hk
 end

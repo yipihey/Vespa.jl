@@ -48,7 +48,11 @@ function make_tbplan(be, s::SLev, target::Int, H::Int)
         sc_ = SLev(s.B, s.n, it_c, gt_c, lo, nt, tab, nothing, nothing, Dict{Symbol,Any}(), 1:length(it_c))      # compute on ALL held interior tiles
         ch = Chunk(sc_, ia, ga, pr, p1:p2, length(it_c), length(gt_c))
         cgz = Int[t[3] for t in gt_c]
-        gd1 = searchsortedfirst(cgz, pz0 - 1); gd2 = searchsortedlast(cgz, pz1 + 1)
+        if CELLRB[]      # layer-owned ghost write-back (first / last chunk open-ended)
+            gd1 = pz0 <= zmin ? 1 : searchsortedfirst(cgz, pz0); gd2 = pz1 >= zmax ? length(cgz) : searchsortedlast(cgz, pz1)
+        else
+            gd1 = searchsortedfirst(cgz, pz0 - 1); gd2 = searchsortedlast(cgz, pz1 + 1)
+        end
         push!(out, TBChunk(ch, pz0, pz1, Int[t[3] for t in it_c], cgz, gd1:gd2, Dict{Int,Any}()))
     end
     a = zmin; acc = 0
@@ -128,6 +132,31 @@ function launch_fcfuse!(be, fc, ff, uf, uc, a, ni, ox, oy, oz, h2)
     kk(fc, ff.d, uf.d, uc, a, ni, ox, oy, oz, h2, Int(uf.nx), Int(uf.ny), Int(uf.nz); threads=256, blocks=ni, shmem=bytes)
 end
 
+# ------------------------------------------------------------------------------------------------------------------------------ step 4g: cell-level multicolour GS
+# The 19-point operator couples a cell to its axis neighbours at +-1, +-2, +-3, so the colour c = (i+j+k) mod 4 makes every colour pass race-free AND free of same-colour reads
+# (offsets +-1,+-2,+-3 are never 0 mod 4): each pass reads only the other three colours (reach 3 cells) and no in-tile wavefront is needed.  Same update formula
+# dl <- dl + c0 (lap(dl) + d) with the frozen defect d, same pre/post sweep count, flux pass of dl between sweeps; only the cell visiting order differs from MUSIC's tile-wavefront GS.
+# Dependency depth in CELLS (a colour pass: 3, the ghost flux pass: F, defect: 3, ghost fill of u: F) => halo of 4 tile layers instead of 11; the final ghost write-back is owned
+# per z-layer ([z0, z1], first/last chunk open-ended), which needs the D layer z0-1 / z1+1 valid only (mfin cells).
+const CELLRB = Ref(get(ENV, "M2G_CELLRB", "0") == "1")
+const CELLF = parse(Int, get(ENV, "M2G_CELLRB_F", "8"))
+"layer radii per colour pass p = 1..4ns (cells m_p -> tile layers), defect radius, halo H"
+function cellrb_plan(ns::Int; F::Int=CELLF, mfin::Int=5)
+    P = 4ns; m = zeros(Int, P); m[P] = mfin
+    for p in P:-1:2; m[p-1] = m[p] + (((p - 1) % 4 == 0) ? F : 3); end
+    return (r=[cld(x, 16) for x in m], rd=cld(m[1], 16), H=cld(m[1] + 3 + F, 16), rf=cld(mfin, 16))
+end
+@kernel function k_gs_cell!(dl, d, il, color, c0)
+    g = @index(Global)
+    t = ((g - 1) >> 10) + 1; r = (g - 1) & 1023
+    kq = r & 3; q = r >> 2; il_ = q >> 4; jl_ = q & 15
+    kl = ((color - il_ - jl_) & 3) + 4 * kq
+    i0 = Int(il[1, t]) * 16 + il_; j0 = Int(il[2, t]) * 16 + jl_; k0 = Int(il[3, t]) * 16 + kl
+    if i0 < Int(dl.nx) && j0 < Int(dl.ny) && k0 < Int(dl.nz)
+        M2GSP.st!(dl, i0, j0, k0, M2GSP.ld(dl, i0, j0, k0) + c0 * (M2GSP.lap_apply(Float32, dl, i0, j0, k0) + M2GSP.ld(d, i0, j0, k0)))
+    end
+end
+
 """
 One smoothing visit on the loaded chunk: ghost fill from `uc` (read-only parent), defect, `nsweep` sweeps, u += dl on r <= 2.  Returns (uf TA).  The chunk's ub/fb are loaded.
 `prolong` = (uc, usave, ox, oy, oz, nx2, ny2, nz2) applies the prolongation correction to all held tiles first.
@@ -145,13 +174,21 @@ function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; 
     end
     M2GSP.interp_cf_ta!(mg, L, uf, uc)
     zero_range!(h.wb, n)
-    Ld = tb_lists!(be, t, 3 * nsweep)
+    cp = CELLRB[] ? cellrb_plan(nsweep) : nothing
+    Ld = tb_lists!(be, t, cp === nothing ? 3 * nsweep : cp.rd)
     launch_defect!(be, d, uf, ff, Ld.full, Ld.nf, h2)
     for sw in 1:nsweep
         if sw > 1
             M2GSP.flux_pass!(mg, L, dl, zp)
         else
             fill!(view(dlbuf, 1:n), 0f0)
+        end
+        if cp !== nothing
+            for color in 0:3
+                Lr = tb_lists!(be, t, cp.r[4*(sw-1)+color+1])
+                Lr.n > 0 && M2GSP.launch(k_gs_cell!, be, Lr.n * 1024, dl, d, Lr.il, color, c0)
+            end
+            continue
         end
         for tc in 1:2
             r = (tc == 1 ? 3 : 2) + 3 * (nsweep - sw)
@@ -160,7 +197,7 @@ function tb_smooth!(mg, h::ChunkLevel, t::TBChunk, L::Int, nsweep::Int, uc, zp; 
             nl > 0 && M2GSP.launch_smem!(be, dl.d, d.d, a, nl, T32(1), c0, Int(dl.nx), Int(dl.ny), Int(dl.nz), Val(false))
         end
     end
-    L2 = tb_lists!(be, t, 2)
+    L2 = tb_lists!(be, t, cp === nothing ? 2 : cp.rf)
     L2.n > 0 && M2GSP.launch(M2GSP.k_addcorr_t!, be, L2.n * 4096, uf, dl, L2.il)
     return uf, ff
 end
@@ -233,7 +270,7 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
         zp = M2GSP.ta_shared(ucro, M2GSP.DEFSH[(objectid(mg), :zp)])
         tb_loop!(h, tb.chunks, function (t)
                 uf, ff = tb_smooth!(mg, h, t, L, mg.npre, ucro, zp)
-                L2 = tb_lists!(be, t, 2)
+                L2 = tb_lists!(be, t, CELLRB[] ? 0 : 2)
                 L2.n > 0 && M2GSP.launch(M2GSP.k_restrict_t!, be, L2.n * 512, usave, usave, uf, L2.il, ox, oy, oz)
             end, (t, ub) -> down_u!(h, t.ch, ub))
     end
@@ -243,7 +280,7 @@ function twogrid_tb!(mg, h::ChunkLevel, L::Int)
     sc() do
         uc = mg.u[L]; usave = mg.usave[L]
         for t in tb.chunks
-            L2 = tb_lists!(be, t, 2)
+            L2 = tb_lists!(be, t, CELLRB[] ? 0 : 2)
             L2.n > 0 && M2GSP.launch(k_applyrestrict!, be, L2.n * 512, uc, usave, ub_ta(h, t.ch), L2.il, ox, oy, oz)
         end
         KernelAbstractions.synchronize(be)
