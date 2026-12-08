@@ -215,6 +215,21 @@ function _st_capture_coarse!(ss::StreamLevel, hier::AMRHierarchy, ch::StChunk, c
     return nothing
 end
 
+# RK2 variant (gaszoom-stream G1): the stage-input buffer `buf` (:R | :O) of the parent chunk, weight `w`
+function _st_capture_coarse_rk2!(ss::StreamLevel, hier::AMRHierarchy, ch::StChunk, cl, buf::Symbol, w::Float32, γ::Float32)
+    c = _st_child_cf!(ss, hier); p = c.cap[ch.c]
+    p.n == 0 && return nothing
+    clev = hier.levels[ss.l + 2]; be = cl.be; W = Int32(c.W); NS = clev.nsp
+    greg = _tabf(clev, :cfreg)
+    fc = buf === :R ? gasfields(cl) : gasfields_o(cl)
+    sc = buf === :R ? ntuple(q -> cl.sp[q], NS) : ntuple(q -> cl.spo[q], NS)
+    _sx_regcopy_k!(be)(c.reg, greg, p.idx, W, true; ndrange = p.n * Int(W))
+    _capture_coarse_k!(be)(c.reg, p.ent, fc..., sc, cl.Dsc, cl.Ssc, cl.Esc, cl.Gsc, w, γ, Int32(cl.nd), Int32(cl.stride),
+                           _gm_dummy(be), Val(false), Val(NS); ndrange = p.n)
+    _sx_regcopy_k!(be)(greg, c.reg, p.idx, W, false; ndrange = p.n * Int(W))
+    return nothing
+end
+
 # ── stage D': the children's restriction + reflux into a streamed parent ─────────────────────────────────────────────
 # The restriction goes through a RESIDENT buffer of 1/8 of the children's actives (per child block (B/2)³ coarse cells
 # × (6 + nsp) fields, f32): (a) the children (resident, or streamed: one pass over their chunks) write the 2³ means

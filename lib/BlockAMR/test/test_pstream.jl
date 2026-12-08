@@ -234,3 +234,59 @@ for BE in BACKENDS
     end
 end
 end
+
+# gaszoom-stream G5: the GasZoom particle kick / drift / max-|v| helpers on streamed particles ≡ resident (deferred ops, same kernels)
+for BE in BACKENDS
+@testset "GasZoom particle helpers: kick, drift, vmax, restart state of streamed particles ≡ resident [$BE]" begin
+    function run1(streamed)
+        BA.set_overlap!(:s1)
+        hz = _pst_setup(BE; n = 4000)
+        streamed && enable_particle_stream!(hz; tile = 900, K = 2)
+        a = 0.02
+        BA.hybrid_compute_accel!(hz, a)
+        BA._gz_pkick!(hz, 0.003)
+        BA._gz_pdrift!(hz, 0.002 * hz.hier.box)
+        v1 = BA._gz_vmax(hz)
+        BA.hybrid_compute_accel!(hz, a * 1.01)
+        BA._gz_pkick!(hz, 0.003)
+        return (; x = BA.hybrid_positions(hz), p = BA.hybrid_momenta(hz), v1, v2 = BA._gz_vmax(hz), px = Float32.(BA._hz_host(hz, :px)))
+    end
+    r0 = run1(false); rs = run1(true)
+    d(a, b) = maximum(abs, a .- b)
+    scale = max(maximum(abs, r0.p), 1e-30)
+    if _deterministic(BE)
+        @test rs.x == r0.x && rs.p == r0.p && rs.v1 == r0.v1 && rs.v2 == r0.v2
+    else
+        r1 = run1(false)
+        spread = max(d(r0.p, r1.p) / scale, 1e-5)
+        @test d(r0.p, rs.p) / scale <= 10 * spread && d(r0.x, rs.x) <= 1e-5 && abs(rs.v2 - r0.v2) / r0.v2 <= 10 * spread
+    end
+end
+end
+
+for BE in BACKENDS
+@testset "hz_gather_host (O(n_idx) streamed gather) ≡ full original-order copy [$BE]" begin
+    BA.set_overlap!(:s1)
+    hz = _pst_setup(BE; n = 4000)
+    enable_particle_stream!(hz; tile = 900, K = 2)
+    BA.hybrid_compute_accel!(hz, 0.02); BA._gz_pdrift!(hz, 0.002 * hz.hier.box)          # a pending drift: the gather must flush it
+    idx = collect(1:7:4000)
+    for k in (:px, :vy, :cx)
+        @test BA.hz_gather_host(hz, k, idx) == BA._hz_host(hz, k)[idx]
+    end
+end
+end
+
+for BE in BACKENDS
+@testset "regrid-trigger violation count with streamed particles ≡ resident [$BE]" begin
+    BA.set_overlap!(:s1)
+    function nv(streamed)
+        hz = _pst_setup(BE; n = 4000)
+        hz.policy = BlockRefinementPolicy(; dthresh = 1.5, nbuf = 2, every = 2, lmax = 2, dm_criterion = true)
+        streamed && enable_particle_stream!(hz; tile = 900, K = 2)
+        BA._criterion_violations((; hz, hier = hz.hier), 0.0, 0.02)
+    end
+    r = nv(false); s = nv(true)
+    @test r isa Integer && s isa Integer && s == r
+end
+end

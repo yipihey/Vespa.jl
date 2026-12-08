@@ -344,10 +344,23 @@ function gas_reset_field!(hier::AMRHierarchy, rfrac::Real, Dt, S1t, S2t, S3t)
             maximum(P) < typemax(Int32) || error("gas_reset_field!: level $(l - 1) (period $(maximum(P))) has blocks beyond rfrac = $rfrac but its cell indices overflow the Int32 kernel")
         end
         # LEVEL-l cell index of each block origin (`:gi0` is origin >> l, the level-0 cell, not the cell index of level l)
+        usehd = lev.nsp >= 3 && bc.nsp >= 3
+        if _isstreamed(lev)                                     # gaszoom-stream G4: chunk pass over R + species, face buffers re-exported
+            ss = _stream(lev); gk = vcat(collect(_ST_GAS), _st_spkeys(ss))
+            _st_pass!(ss, gk, gk; tag = :st_resetfield) do ch, cl
+                org = zeros(Int32, 3 * cl.cap); for sl in cl.live, d in 1:3; org[3 * (Int(sl) - 1) + d] = Int32(cl.meta[sl].origin[d]); end
+                orgd = to_device(cl.be, org, Int32); fc = gasfields(cl); Nc = cl.P
+                _gasreset_field_k!(cl.be)(fc[1], fc[2], fc[3], fc[4], fc[5], fc[6], cl.sp[1], cl.sp[2], usehd ? cl.sp[3] : cl.sp[1], Dt, S1t, S2t, S3t, cl.live_d, orgd,
+                                          cl.Dsc, cl.Ssc, cl.Esc, cl.Gsc, bc.v, bc.sp, Int32(Nc[1]), Int32(Nc[2]), Int32(Nc[3]), Int32(N0), Int32(l - 1), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride),
+                                          Float32(rfrac^2), usehd; ndrange = ch.n * cl.nd^3)
+                _st_export_gas!(ss, ch, cl, gk, 1)
+            end
+            ss.smax_ok = false
+            continue
+        end
         org = zeros(Int32, 3 * lev.cap); for sl in lev.live, d in 1:3; org[3 * (Int(sl) - 1) + d] = Int32(lev.meta[sl].origin[d]); end
         orgd = to_device(lev.be, org, Int32)
         f = gasfields(lev); N = lev.P; n = length(lev.live) * lev.nd^3
-        usehd = lev.nsp >= 3 && bc.nsp >= 3
         _gasreset_field_k!(lev.be)(f[1], f[2], f[3], f[4], f[5], f[6], lev.sp[1], lev.sp[2], usehd ? lev.sp[3] : lev.sp[1], Dt, S1t, S2t, S3t, lev.live_d, orgd,
                                    lev.Dsc, lev.Ssc, lev.Esc, lev.Gsc, bc.v, bc.sp, Int32(N[1]), Int32(N[2]), Int32(N[3]), Int32(N0), Int32(l - 1), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride),
                                    Float32(rfrac^2), usehd; ndrange = n)
@@ -674,9 +687,48 @@ function gas_uniform_kick!(hier::AMRHierarchy, g)
     (g[1] == 0 && g[2] == 0 && g[3] == 0) && return nothing
     for lev in hier.levels
         isempty(lev.live) && continue
+        if _isstreamed(lev)                                     # gaszoom-stream G4: one chunk pass, the kicked R re-exported to the face buffers
+            ss = _stream(lev)
+            _st_pass!(ss, Symbol[:D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_ukick) do ch, cl
+                _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
+                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                _st_export_gas!(ss, ch, cl, _ST_KICK, 1)
+            end
+            ss.smax_ok = false
+            continue
+        end
         n = length(lev.live) * lev.B^3
         _uniform_kick_k!(lev.be)(lev.S1, lev.S2, lev.S3, lev.Tau, lev.D, lev.live_d, lev.Dsc, lev.Ssc, lev.Esc,
                                  Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
+    end
+    return nothing
+end
+
+"""
+    gas_kick_fused!(hier, kfac, g)
+
+`gas_gravity_kick!(hier, kfac)` followed by `gas_uniform_kick!(hier, g)`, level by level: on a STREAMED level both kicks run in ONE chunk pass (the same kernels in the same
+order on the chunk, so the result is bit-identical; one pass over the level instead of two) — gaszoom-stream speed lever.
+"""
+function gas_kick_fused!(hier::AMRHierarchy, kfac::Real, g)
+    zero_g = g[1] == 0 && g[2] == 0 && g[3] == 0
+    for l in 0:length(hier.levels)-1
+        lev = hier.levels[l + 1]
+        if !zero_g && _isstreamed(lev) && !isempty(lev.live) && !_stream(lev).gravity_only
+            ss = _stream(lev); proxy = _st_proxy!(ss, hier)
+            _st_pass!(ss, Symbol[:phi, :D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_kickfuse) do ch, cl
+                proxy.levels[l + 1] = cl
+                grav_kick_level_pool!(proxy, l, kfac)
+                _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
+                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                _st_export_gas!(ss, ch, cl, _ST_KICK, 1)
+            end
+            proxy.levels[l + 1] = lev; ss.smax_ok = false
+        else
+            grav_kick_level_pool!(hier, l, kfac)
+            zero_g || isempty(lev.live) || _uniform_kick_k!(lev.be)(lev.S1, lev.S2, lev.S3, lev.Tau, lev.D, lev.live_d, lev.Dsc, lev.Ssc, lev.Esc,
+                    Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = length(lev.live) * lev.B^3)
+        end
     end
     return nothing
 end
@@ -827,6 +879,20 @@ end
 Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_idx`) particles: the envelope of the uncontaminated fine region.  Device reductions, no particle host copy.
 """
 function tier0_envelope(hz; q::Real = 0.99)
+    if haskey(_PSTREAM, hz)            # gaszoom-stream G5: streamed particles — host copies of the tier-0 subset (original order), same arithmetic on the host
+        ix = hz.fine_idx === nothing ? nothing : Array(hz.fine_idx)
+        selh(a) = ix === nothing ? a : a[ix]
+        comp = haskey(_PSTREAM[hz].main.host, :cx)
+        xs = ntuple(d -> selh(_hz_host(hz, (:px, :py, :pz)[d])), 3)
+        cs = comp ? ntuple(d -> selh(_hz_host(hz, (:cx, :cy, :cz)[d])), 3) : nothing
+        n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
+        ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)
+        rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
+        mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
+        r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
+        sort!(r2); r = sqrt(Float64(r2[clamp(ceil(Int, q * n), 1, n)]))
+        return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+    end
     # ic-l29: chunked (the former whole-array gathers + sort! allocated ~10 GiB transient at 1.6e8 fine particles and OOM'd the 44 GiB card); the q-quantile of r² is found by bisection on counts
     P = hz.parts; ix = hz.fine_idx
     comp = hasproperty(P, :cx)
@@ -899,8 +965,8 @@ function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
     # ADR-0009 S10: with per-level steps the root is limited by level 0's OWN CFL (the finer levels take more substeps), not by the global max signal
     λ = LEVELSTEP[] === nothing ? compute_lambda!(hier) : levelstep_root_λ(hier)
     dτ_cfl = Float64(λ) * dx0
-    if gs.hz !== nothing && !isempty(gs.hz.parts.vx)
-        vp = max(maximum(abs, gs.hz.parts.vx), maximum(abs, gs.hz.parts.vy), maximum(abs, gs.hz.parts.vz))
+    if gs.hz !== nothing && (haskey(_PSTREAM, gs.hz) || !isempty(gs.hz.parts.vx))
+        vp = _gz_vmax(gs.hz)
         dτ_cfl = min(dτ_cfl, cfl_part * dx0 / max(Float64(vp), 1e-30))
     end
     a_exp = a * exp(gs.dlnamax)
@@ -916,6 +982,34 @@ function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
         an += (dτ_cfl - d) * gas_dadtau(gc, 0.5 * (a + an))
     end
     return an, gc.drift(a, an)
+end
+
+# particle kick / drift of the CDM: resident arrays directly, streamed particles as deferred ops (applied tile by tile in the next pass; the same kernels,
+# the same factors as `particles_kick!` / `particles_drift!` — gaszoom-stream G5)
+function _gz_pkick!(hz, kf)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing ? particles_kick!(hz.hier, hz.parts, hz.ax, hz.ay, hz.az, kf) : push!(ps.pend, (:kick, Float32(kf)))
+    return nothing
+end
+function _gz_pdrift!(hz, dτ)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing ? particles_drift!(hz.hier, hz.parts, dτ) : push!(ps.pend, (:drift, Float32(dτ / hz.hier.box)))
+    return nothing
+end
+"Max |v| of the particles of `hz` (code units; streamed: one pass over the tiles)."
+function _gz_vmax(hz)
+    ps = get(_PSTREAM, hz, nothing)
+    if ps === nothing
+        isempty(hz.parts.vx) && return 0.0f0
+        return max(maximum(abs, hz.parts.vx), maximum(abs, hz.parts.vy), maximum(abs, hz.parts.vz))
+    end
+    _ps_flush!(ps)
+    nt = cld(ps.main.n, ps.tile); vm = device_zeros(ps.be, Float32, (3 * nt,))
+    _ps_pass!(ps, ps.main, [:vx, :vy, :vz], Symbol[]; tag = :ps_vmax) do t, r, k
+        for (j, q) in enumerate((:vx, :vy, :vz)); _devreduce!(view(vm, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
+    end
+    _ps_sync!(ps)
+    return maximum(Array(vm))
 end
 
 """
@@ -956,18 +1050,17 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     if hz !== nothing
         hz.acc_valid || hybrid_compute_accel!(hz, a)
         _tg = _tic(hier.be)
-        gas_gravity_kick!(hier, kf1)
         dyn = get(_DYNFRAME, hz, nothing)
         if dyn === nothing
             _, _, _, gf1, _ = _frame(hz.spec, a)
-            gas_uniform_kick!(hier, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf1, ntuple(i -> kf1 * gf1[i] / hz.L, 3))
         else                                              # dynamic / baryon frame: the frame is a particle kicked by the external (l = 1) force; gas and DM feel -g
-            gas_uniform_kick!(hier, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf1, ntuple(i -> -kf1 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
-        particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf1)
+        _gz_pkick!(hz, kf1)
         dyn === nothing || _dyn_kick_drift!(dyn, kf1, hz.spec.drift_factor(a, a_next))
-        particles_drift!(hier, hz.parts, gc.drift(a, a_next))
+        _gz_pdrift!(hz, gc.drift(a, a_next))
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
     end
     _gm_units!(gs, am)
@@ -977,15 +1070,14 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         _tg = _tic(hier.be)
         hybrid_compute_accel!(hz, a_next)
         _toc(hier.be, :gz_accel2, 0, _tg); _tg = _tic(hier.be)
-        gas_gravity_kick!(hier, kf2)
         if dyn === nothing
             _, _, _, gf2, _ = _frame(hz.spec, a_next)
-            gas_uniform_kick!(hier, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf2, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
         else
-            gas_uniform_kick!(hier, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
+            gas_kick_fused!(hier, kf2, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
-        particles_kick!(hier, hz.parts, hz.ax, hz.ay, hz.az, kf2)
+        _gz_pkick!(hz, kf2)
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
         dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)
         hz.a = a_next
@@ -1095,9 +1187,11 @@ end
 
 function gas_restart_state(gs::GasZoom)
     hz = gs.hz; hz === nothing && error("gas_restart_state: no HybridZoom")
-    (haskey(_PSORT, hz) || haskey(_PSTREAM, hz)) && error("gas_restart_state: sorted/streamed particles are not supported")
+    haskey(_PSORT, hz) && error("gas_restart_state: sorted particles are not supported")
     P = hz.parts; o = gs.outside
-    return (; parts = NamedTuple{keys(P)}(map(a -> Array(a), values(P))), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
+    # streamed particles (gaszoom-stream G5): the pinned host store in the ORIGINAL order (pending ops applied first)
+    pparts = haskey(_PSTREAM, hz) ? NamedTuple{keys(P)}(map(k -> Array(_hz_host(hz, k)), keys(P))) : NamedTuple{keys(P)}(map(a -> Array(a), values(P)))
+    return (; parts = pparts, hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
             outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD),
             dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab), gx = copy(d.gx))))
 end
@@ -1110,19 +1204,25 @@ re-derives the frame W, xc, p_f, D from `a`).
 function restore_gas_restart_state!(gs::GasZoom, st)
     hz = gs.hz; P = hz.parts
     # ic-l29: a checkpoint of the compensated store (px + cx) restarts under an uncompensated one (cx folded into px, rounded to Float32) and vice versa (cx = 0)
+    # gaszoom-stream: streamed particles are written into the pinned host store (original order) instead of the device arrays
     cmp_ = (:cx, :cy, :cz); sk = keys(st.parts)
     if keys(P) != sk
         Set(k for k in keys(P) if !(k in cmp_)) == Set(k for k in sk if !(k in cmp_)) || error("restore_gas_restart_state!: particle fields differ ($(keys(P)) vs $sk)")
     end
+    ps_ = get(_PSTREAM, hz, nothing)
+    if ps_ !== nothing; _ps_flush!(ps_); _ps_sync!(ps_); _psg_unsort!(ps_); end              # host store back in the original order, then overwritten
+    dst(k) = ps_ === nothing ? getfield(P, k) : ps_.main.host[k]
     for k in keys(P)
         if k in sk
-            copyto!(getfield(P, k), st.parts[k])
+            copyto!(dst(k), st.parts[k])
         else                                            # cx, cy, cz absent from the checkpoint
-            fill!(getfield(P, k), zero(eltype(getfield(P, k))))
+            fill!(dst(k), zero(eltype(dst(k))))
         end
     end
     if !hasproperty(P, :cx) && :cx in sk
-        for (a, c) in ((:px, :cx), (:py, :cy), (:pz, :cz)); getfield(P, a) .+= to_device(hz.hier.be, Float32.(st.parts[c]), Float32); end
+        for (a, c) in ((:px, :cx), (:py, :cy), (:pz, :cz))
+            ps_ === nothing ? (getfield(P, a) .+= to_device(hz.hier.be, Float32.(st.parts[c]), Float32)) : (ps_.main.host[a] .+= Float32.(st.parts[c]))
+        end
     end
     hz.nstep = st.hz_nstep; gs.nstep = st.gs_nstep; gs.a = st.gs_a
     o = gs.outside; o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD = st.outside
@@ -1207,17 +1307,18 @@ function _octant_pattern(lev)
     end
 end
 
-"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; `nothing` if the hierarchy has streamed levels / a particle stream (caller regrids)"
+"number of flagged leaf cells (margin-tightened criteria) over the refinable levels; streamed particles and streamed grid levels are handled (gaszoom-stream G3/G5)"
 function _criterion_violations(gs, margin::Real, a::Real; report = nothing)
     hz = gs.hz; hier = gs.hier; pol0 = hz.policy
-    get(_PSTREAM, hz, nothing) === nothing || return nothing
-    any(l -> _isstreamed(l), hier.levels) && return nothing
     pol = margin == 0 ? pol0 : _scaled_policy(pol0, margin)
     tref = get(_TIERREF, hz, nothing)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
     jc = pol0.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
     jc > 0 && (kw = merge(kw, (jeans_coef = Float64(jc), jeans_efix = 0.0)))
-    if hz.fine_idx === nothing
+    ps_ = get(_PSTREAM, hz, nothing)
+    if ps_ !== nothing                         # gaszoom-stream: streamed particles — the same driving selection as `_do_regrid!` (a class of the pinned store), flags deposited tile by tile
+        kw = merge(kw, (parts = PSel(ps_, ps_.main, _PS_X, ps_.fine ? :mfine : :mass), mass_code = 0.0))
+    elseif hz.fine_idx === nothing
         kw = merge(kw, (parts = hz.parts, mass_code = hz.mass))
     else
         ix = hz.fine_idx; pt = hz.parts
@@ -1232,6 +1333,13 @@ function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::
     nv = 0
     for l in 0:ltop
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
+        if _isstreamed(lev)                                  # gaszoom-stream G3: chunk-wise count, nothing is gathered
+            cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
+            nvl = _stream_criterion!(hier, l, pol; kw..., violations = (cm, om, _octant_pattern(lev)))
+            nv += nvl
+            nothing
+            continue
+        end
         F, cnt = _criterion_flags(hier, l, pol; kw...)
         sum(cnt) == 0 && continue
         cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
@@ -1247,7 +1355,7 @@ function _level_rhomax(hier)
     r = zeros(length(hier.levels))
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
-        mx = Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); ds = Array(lev.Dsc)
+        mx = _isstreamed(lev) ? vec(maximum(reshape(hostpool(hier, lev, :D), lev.stride, :); dims = 1)) : Array(vec(maximum(reshape(lev.D, lev.stride, :); dims = 1))); ds = Array(lev.Dsc)
         r[l + 1] = maximum(Float64(mx[Int(s)]) * Float64(ds[Int(s)]) for s in lev.live)
     end
     return r

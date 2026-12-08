@@ -6,9 +6,9 @@ const BA = BlockAMR
 using Random
 
 # 3-level W-cycle hierarchy, B = 8: L0 nbase³, L1 a centred cube of side s1 (L1 cells), L2 a centred cube of side s2
-function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, defer = false)
+function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, defer = false, scheme = :ctu)
     hier = AMRHierarchy(; nbase = (nb, nb, nb), B, ng = 2, backend = BE, T, nsp, gamma = 5 / 3, cfl = 0.3, Lcap = 2,
-                        scheme = :ctu)
+                        scheme)
     init_base_level!(hier)
     for (l, side) in ((1, s1), (2, s2))
         plev = hier.levels[l]; Pp = Int(plev.P[1]); half = side ÷ 4
@@ -56,9 +56,10 @@ const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm =
                 nu2 = 2, nub = 20, mgeps = 1e-6)
 
 function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
-                 debug = false, levels = [2], kw...)
+                 debug = false, levels = [2], nfix = nothing, pf = false, slim = false, kw...)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
+    BA.slim_pools!(slim)
     try
         hier = _st_hier(BE; nsp, kw...)
         rng = Xoshiro(7); NP = 4000
@@ -70,6 +71,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         if mode === :stream
             for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K, nresident = nres); end
         end
+        nfix === nothing || BA.set_levelstep!(hier; nfix, parent_first = pf)
         sg = grav ? (parts ? _ST_SG : merge(_ST_SG, (use_dm = false,))) : nothing
         for _ in 1:nroot
             if grav && parts
@@ -100,7 +102,7 @@ function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing,
         out[:nstep] = copy(hier.nstep)
         return out, hier
     finally
-        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+        BA.set_memory_mode!(:device); BA.stream_debug!(false); BA.clear_levelstep!(); BA.slim_pools!(false)
     end
 end
 _st_maxdiff(a, b) = maximum(k -> k === :nstep ? 0.0 : Float64(maximum(abs, Float64.(a[k]) .- Float64.(b[k]); init = 0.0)), keys(a))
@@ -325,4 +327,410 @@ end
             BA.STREAM_CAL[] = old
         end
     end
+end
+
+# gaszoom-stream G1: the RK2 scheme on streamed levels (two chunk passes per substep) ≡ device mode bit for bit
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream RK2: hydro W-cycle (no gravity) ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; grav = false, scheme = :rk2)
+        str, _ = _st_run(BE, :stream; grav = false, scheme = :rk2)
+        @test ref[:nstep] == str[:nstep] == [2, 4, 8]
+        @test all(k -> ref[k] == str[k], keys(ref))
+        str2, _ = _st_run(BE, :stream; grav = false, scheme = :rk2, chunk = 5, K = 3, nres = 0, debug = true)
+        @test all(k -> ref[k] == str2[k], keys(ref))
+        for levels in ([1], [1, 2])
+            strp, _ = _st_run(BE, :stream; grav = false, scheme = :rk2, levels)
+            @test all(k -> ref[k] == strp[k], keys(ref))
+        end
+    end
+    @testset "stream RK2: gas + self-gravity + species/chem, leaf and parent ≡ device [$BE]" begin
+        ref, _ = _st_run(BE, :device; parts = false, scheme = :rk2)
+        str, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, chunk = 5, K = 3, nres = 0)
+        @test all(k -> ref[k] == str[k], keys(ref))
+        strp, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, chunk = 4, K = 2, nres = 0, levels = [1, 2])
+        @test all(k -> ref[k] == strp[k], keys(ref))
+        ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+        withenv("BAM_TCMB_FLOOR" => "0") do
+            refc, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2)
+            strc, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, levels = [1, 2], chunk = 4, nres = 0)
+            @test all(k -> refc[k] == strc[k], keys(refc))
+        end
+    end
+end
+
+# gaszoom-stream G2: ADR-0009 S10 per-level steps (fine-first) on streamed levels ≡ device, both schemes
+for BE in BACKENDS
+    BE === :metal && continue
+    for scheme in (:ctu, :rk2)
+        @testset "stream per-level steps (n = 3, 2) $scheme ≡ device [$BE]" begin
+            ref, _ = _st_run(BE, :device; grav = false, scheme, nfix = [2, 3, 2, 2])
+            @test ref[:nstep] == [2, 6, 12]
+            for levels in ([2], [1], [1, 2])
+                str, _ = _st_run(BE, :stream; grav = false, scheme, nfix = [2, 3, 2, 2], levels)
+                @test ref[:nstep] == str[:nstep]
+                @test all(k -> ref[k] == str[k], keys(ref))
+            end
+            refg, _ = _st_run(BE, :device; parts = false, scheme, nfix = [2, 3, 2, 2])
+            strg, _ = _st_run(BE, :stream; parts = false, scheme, nfix = [2, 3, 2, 2], levels = [1, 2], chunk = 4, nres = 0)
+            @test all(k -> refg[k] == strg[k], keys(refg))
+        end
+    end
+    @testset "stream: parent-first level steps (θ ghosts, φ ring, host stash) ≡ device [$BE]" begin
+        for scheme in (:rk2, :ctu)
+            ref, _ = _st_run(BE, :device; grav = false, scheme, nfix = [2, 3, 2, 2], pf = true)
+            for levels in ([2], [1], [1, 2])
+                str, _ = _st_run(BE, :stream; grav = false, scheme, nfix = [2, 3, 2, 2], pf = true, levels)
+                @test all(k -> ref[k] == str[k], keys(ref))
+            end
+        end
+        refg, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+        for (levels, chunk, nres) in (([2], 3, 1), ([1], 3, 0), ([1, 2], 4, 0))
+            strg, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels, chunk, nres)
+            @test all(k -> refg[k] == strg[k], keys(refg))
+        end
+        ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+        withenv("BAM_TCMB_FLOOR" => "0") do
+            refc, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+            strc, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels = [1, 2], chunk = 4, nres = 0)
+            @test all(k -> refc[k] == strc[k], keys(refc))
+        end
+    end
+end
+
+# gaszoom-stream G3: the regrid trigger's violation count on streamed levels (chunk-wise) ≡ the resident count; RK2 re-stream after regrid
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: regrid-trigger violation count (streamed levels) ≡ device [$BE]" begin
+        function nviol(mode, levels, dth)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                pol = BlockRefinementPolicy(; dthresh = dth, nbuf = 2, every = 1, lmax = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ)
+                return BA._flag_violations(hier, pol, pol, (;))
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        # Jeans criterion confined to a region (set_jeans_region!): the chunk flags must honour the per-block enable (GasZoom GAS_JCONF)
+        function nviolJ(mode, levels, region)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                region === nothing || BA.set_jeans_region!(hier; center = (0.46, 0.5, 0.5), radius = region)
+                pol = BlockRefinementPolicy(; dthresh = 1e30, nbuf = 2, every = 1, lmax = 2, jeans_ncells = 400.0, jeans_rho_floor = 1.0)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                BA.clear_jeans_region!(hier); region === nothing || BA.set_jeans_region!(hier; center = (0.46, 0.5, 0.5), radius = region)
+                return BA._flag_violations(hier, pol, pol, (jeans_coef = 1.0e4, jeans_efix = 0.0))
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        for region in (nothing, 0.15)
+            rj = nviolJ(:device, Int[], region)
+            region === nothing && @test rj > 0
+            for levels in ([1], [1, 2])
+                @test nviolJ(:stream, levels, region) == rj
+            end
+        end
+        for dth in (1.02, 1.3)
+            ref = nviol(:device, Int[], dth)
+            dth == 1.02 && @test ref > 0
+            for levels in ([1], [1, 2], [2])
+                @test nviol(:stream, levels, dth) == ref
+            end
+        end
+    end
+end
+
+# gaszoom-stream G4: checkpoint + leaf-selection diagnostics read the host stores of streamed levels
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: checkpoint_state + leaf_cell_densest/leaf_cells_in_box on streamed levels ≡ device [$BE]" begin
+        function snap(mode, levels, scheme)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme, nsp = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 4, K = 2); end
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                ck = BA.checkpoint_state(hier)
+                dens = [BA.leaf_cell_densest(hier, l, 32 * 2^l, (0.5, 0.5, 0.5), 0.05, true) for l in 0:2]
+                box = [BA.leaf_cells_in_box(hier, l, (0.5, 0.5, 0.5), 0.2, 32 * 2^l) for l in 0:2]
+                return ck, dens, box
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        for scheme in (:ctu, :rk2)
+            ref = snap(:device, Int[], scheme)
+            for levels in ([2], [1, 2])
+                str = snap(:stream, levels, scheme)
+                for l in 1:3, f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi)
+                    @test getfield(ref[1].levels[l], f) == getfield(str[1].levels[l], f)
+                end
+                @test ref[1].levels[3].sp == str[1].levels[3].sp
+                @test ref[2] == str[2]
+                @test ref[3] == str[3]
+            end
+        end
+    end
+end
+
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: hostpool / devpool accessors, gas_uniform_kick! on streamed levels ≡ device [$BE]" begin
+        function go(mode, levels)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2, nsp = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 4, K = 2); end
+                BA.gas_uniform_kick!(hier, (0.01, -0.02, 0.005))
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                BA.gas_uniform_kick!(hier, (0.01, 0.0, 0.0))
+                out = Dict{Any,Any}()
+                for l in 0:2, k in (:D, :S1, :Tau, :sp1, :phi)
+                    lev = hier.levels[l + 1]
+                    h = BA.hostpool(hier, lev, k); d = Array(BA.devpool(hier, lev, k))
+                    @test h == d
+                    out[(l, k)] = [h[(Int(s) - 1) * lev.stride + ((kk + 2) * lev.nd + (j + 2)) * lev.nd + i + 3] for s in lev.live for kk in 0:7 for j in 0:7 for i in 0:7]
+                end
+                return out
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = go(:device, Int[])
+        for levels in ([2], [1, 2])
+            str = go(:stream, levels)
+            @test all(k -> ref[k] == str[k], keys(ref))
+        end
+    end
+end
+
+# gaszoom-stream: production class (RK2, parent-first, BAM_SLIM shared O twins): streamed levels leave the shared set alone
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: slim pools + parent-first RK2 ≡ device (private pools) [$BE]" begin
+        ref, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+        refs, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, slim = true)
+        @test all(k -> ref[k] == refs[k], keys(ref))
+        for levels in ([2], [1, 2])
+            str, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, slim = true, levels, chunk = 4, nres = 0)
+            @test all(k -> ref[k] == str[k], keys(ref))
+        end
+    end
+end
+
+# gaszoom-stream: the diag_fast.jl access pattern (column gather from a reshaped pool) fails on the empty device pool of a streamed level and works through devpool
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: reshape(devpool)[:, slots] ≡ resident; raw pool of a streamed level is empty [$BE]" begin
+        function col(mode)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                mode === :stream && BA.stream_level!(hier, 2; chunk_blocks = 4, K = 2)
+                lev = hier.levels[3]
+                idx = BA.to_device(hier.be, Int32[3, 5, 9], Int32)
+                mode === :stream && @test_throws BoundsError reshape(lev.D, lev.stride, :)[:, Array(idx)]
+                return Array(reshape(BA.devpool(hier, lev, :D), lev.stride, :)[:, idx])
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        @test col(:device) == col(:stream)
+    end
+end
+
+# gaszoom-stream: the coverage mask of a level whose CHILD is streamed follows regrids (was stale: wrong leaf-only chemistry / diagnostics / trigger)
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: _cov_mask! of a level with a streamed child follows regrids ≡ device [$BE]" begin
+        function covs(mode, levels)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                out = Int[]
+                for r in 1:3
+                    λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                    r < 3 && regrid!(hier, pol)
+                    for l in 0:length(hier.levels)-1
+                        lev = hier.levels[l + 1]; isempty(lev.live) && continue
+                        cm = Array(BA._cov_mask!(hier, l))
+                        push!(out, sum(count(i -> cm[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1] != 0x00, 0:lev.B-1) for s in lev.live for k in 0:lev.B-1 for j in 0:lev.B-1))
+                    end
+                end
+                return out
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = covs(:device, Int[])
+        @test length(unique(ref)) > 3
+        for levels in ([1], [2], [1, 2])
+            @test covs(:stream, levels) == ref
+        end
+    end
+end
+
+# gaszoom-stream: leaf selection on streamed levels after regrids (block geometry tables of a streamed level go stale on their own)
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: leaf_cells_in_box / leaf_cell_densest after regrids ≡ device [$BE]" begin
+        function sel(mode, levels)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                out = Int[]
+                for r in 1:3
+                    λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                    r < 3 && regrid!(hier, pol)
+                    for l in 0:2
+                        push!(out, length(BA.leaf_cells_in_box(hier, l, (0.5, 0.5, 0.5), 0.2, 32 * 2^l).idx))
+                        d = BA.leaf_cell_densest(hier, l, 32 * 2^l, (0.5, 0.5, 0.5), 0.05, true); push!(out, d === nothing ? -1 : d.slot)
+                    end
+                end
+                out
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = sel(:device, Int[])
+        @test any(>(0), ref)
+        for levels in ([1], [2], [1, 2]); @test sel(:stream, levels) == ref; end
+    end
+end
+
+# gaszoom-stream: restore_checkpoint!(; stream) creates the streamed levels pool-less and fills their host stores chunk-wise
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: restore_checkpoint! into pool-less streamed levels ≡ resident restore [$BE]" begin
+        function mk()
+            h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = BE, T = Float32, nsp = 2, gamma = 5 / 3, cfl = 0.3, Lcap = 2, scheme = :rk2)
+            init_base_level!(h); h
+        end
+        src = _st_hier(BE; scheme = :rk2, nsp = 2)
+        λ0 = compute_lambda!(src); advance_level_w!(src, 0, λ0; selfgrav = merge(_ST_SG, (use_dm = false,)))
+        ck = BA.checkpoint_state(src)
+        function cont(stream)
+            BA.set_memory_mode!(stream === nothing ? :device : :stream)
+            try
+                h = mk(); BA.restore_checkpoint!(h, ck; stream)
+                if stream isa AbstractDict
+                    for l in keys(stream); @test BA.is_streamed(h, l); @test length(h.levels[l + 1].D) == 0; end
+                end
+                c1 = BA.checkpoint_state(h)
+                for _ in 1:2; λ = compute_lambda!(h); advance_level_w!(h, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,))); end
+                return c1, BA.checkpoint_state(h)
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        r1, r2 = cont(nothing)
+        # planner form: a function of the checkpoint's level census (blocks, substeps per root step)
+        let seen = Ref{Any}(nothing)
+            s3, _ = cont((b, n) -> (seen[] = (b, n); Dict(2 => (chunk_blocks = 5,))))
+            @test seen[][1] == [length(l.origins) for l in ck.levels] && length(seen[][2]) == 3 && seen[][2][1] == 1.0
+            @test getfield(s3.levels[3], :D) == getfield(r1.levels[3], :D)
+        end
+        # BAM_SLIM: the O twins are shared by the resident levels; the pool-less levels leave the shared set
+        empty!(BA._SHARED_O)                      # the shared O set is sized by the first slim level of the process (nsp)
+        BA.slim_pools!(true)
+        try
+            BA.set_memory_mode!(:stream)
+            h = mk(); BA.restore_checkpoint!(h, ck; stream = Dict(2 => (chunk_blocks = 5,)))
+            @test BA.is_streamed(h, 2) && !BA._slim_is(h.levels[3]) && length(h.levels[2].Do) > 0
+            @test BA.checkpoint_state(h).levels[3].D == ck.levels[3].D
+        finally
+            BA.set_memory_mode!(:device); BA.slim_pools!(false)
+        end
+        for st in (Dict(2 => (chunk_blocks = 5,)), Dict(1 => (chunk_blocks = 4,), 2 => (chunk_blocks = 6, K = 2)))
+            s1, s2 = cont(st)
+            for l in 1:3, f in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi)
+                @test getfield(s1.levels[l], f) == getfield(ck.levels[l], f)
+                @test getfield(s2.levels[l], f) == getfield(r2.levels[l], f)
+            end
+            @test s1.levels[3].sp == ck.levels[3].sp && s2.levels[3].sp == r2.levels[3].sp
+        end
+    end
+end
+
+# gaszoom-stream: one slot-set pool + engine shared by every streamed level (BAM_STREAM_SHARE) ≡ device
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: shared slot-set pool, parent-first RK2 + gravity + chem, regrid ≡ device [$BE]" begin
+        BA._ST_SHARE[] = true; empty!(BA._SLOTPOOLS); empty!(BA._WINPOOLS)
+        try
+            refg, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+            for (levels, chunk, K) in (([2], 3, 2), ([1, 2], 4, 2), ([1, 2], 6, 3))
+                strg, _ = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels, chunk, K, nres = 0)
+                @test all(k -> refg[k] == strg[k], keys(refg))
+            end
+            @test length(BA._SLOTPOOLS) == 1                          # one pool for both levels (RK2)
+            @test length(BA._WINPOOLS) == 1 && length(BA._WINPOOLS[first(keys(BA._WINPOOLS))].sets) >= 2   # the parent-window buffers are shared too
+            refc, _ = _st_run(BE, :device; grav = false, scheme = :ctu)
+            strc, _ = _st_run(BE, :stream; grav = false, scheme = :ctu, levels = [1, 2], chunk = 5, K = 2, nres = 0)
+            @test all(k -> refc[k] == strc[k], keys(refc))
+            ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+            withenv("BAM_TCMB_FLOOR" => "0") do
+                refx, _ = _st_run(BE, :device; nsp = 2, chem = ch, parts = false, scheme = :rk2)
+                strx, _ = _st_run(BE, :stream; nsp = 2, chem = ch, parts = false, scheme = :rk2, levels = [1, 2], chunk = 4, nres = 0)
+                @test all(k -> refx[k] == strx[k], keys(refx))
+            end
+        finally
+            BA._ST_SHARE[] = false; empty!(BA._SLOTPOOLS)
+        end
+    end
+end
+
+# gaszoom-stream: fused gravity + uniform gas kick (one chunk pass per streamed level) ≡ the two separate kicks, bit for bit
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: gas_kick_fused! ≡ gas_gravity_kick! + gas_uniform_kick! [$BE]" begin
+        function go(mode, levels, fused)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2, nsp = 2)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 4, K = 2); end
+                λ = compute_lambda!(hier); advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+                g = (0.01, -0.02, 0.005)
+                if fused; BA.gas_kick_fused!(hier, 1.0e-3, g); else BA.gas_gravity_kick!(hier, 1.0e-3); BA.gas_uniform_kick!(hier, g); end
+                act(lev, a) = Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1] for s in lev.live for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1]
+                [act(hier.levels[l + 1], BA.hostpool(hier, hier.levels[l + 1], k)) for l in 0:2 for k in (:D, :S1, :S2, :S3, :Tau)]
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        ref = go(:device, Int[], false)
+        @test go(:device, Int[], true) == ref
+        for levels in ([2], [1, 2])
+            @test go(:stream, levels, true) == ref
+            @test go(:stream, levels, false) == ref
+        end
+    end
+end
+
+# gaszoom-stream: the multi-level residency plan streams the big rarely-stepped levels and keeps the hot fine levels resident
+@testset "stream_plan_levels: coarse/static levels to the host, hot fine levels resident" begin
+    # L28g-like (levels 0..18): 4096 846 1319 2415 6020 19797 456 449 437 473 393 389 343 349 294 252 252 252 66 blocks; substeps per root step 1 (L<=9), then x2 per level
+    bl = [4096, 846, 1319, 2415, 6020, 19797, 456, 449, 437, 473, 393, 389, 343, 349, 294, 252, 252, 252, 66]
+    ns = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    GiB = 2.0^30
+    p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 40GiB, fixed = 2GiB)
+    @test p.fits && isempty(p.levels)                               # fits: no streaming
+    p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB)
+    @test p.fits && p.levels == [4, 5]                              # the static grid goes to the host, every hot level stays on the device
+    pa = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB, chunk_blocks = :auto)
+    pb = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 5GiB, fixed = 2GiB, chunk_blocks = :auto)
+    @test pa.fits && pa.chunk_blocks >= pb.chunk_blocks && 5 in pa.levels && !(18 in pa.levels)       # a bigger budget buys bigger chunks; the hot levels stay resident
+    big = vcat(bl[1:6], [100_000, 200_000, 300_000, 400_000, 300_000, 200_000, 150_000, 100_000, 80_000, 60_000, 40_000, 30_000, 20_000])
+    nsb = vcat(ns[1:6], [1, 1, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
+    q = BA.stream_plan_levels(big, nsb; B = 8, ng = 3, nsp = 3, budget = 30GiB, fixed = 8GiB, chunk_blocks = 4096)
+    @test length(q.levels) > 10 && 18 in q.levels                    # J1024-like: even the hottest levels exceed the card; the device-resident face buffers then dominate (fits = false)
 end

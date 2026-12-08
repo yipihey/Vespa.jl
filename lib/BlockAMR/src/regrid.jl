@@ -768,8 +768,9 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     for l in sort!(collect(keys(stold)))
         delete!(hier.levels[l + 1].tabs, :st_regrid)
         (changed[l + 1] || (l >= 1 && changed[l])) || continue
-        _st_restream!(hier, l, stold[l][1], stold[l][2])
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1])
     end
+    isempty(stold) || device_reclaim!(hier.be)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
     for (lc, orgs) in resnews; _st_resident_news!(hier, lc, orgs); end
     tPH = @elapsed for l in 0:length(hier.levels)-1
         defer && break

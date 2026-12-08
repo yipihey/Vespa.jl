@@ -222,3 +222,43 @@ function calibrate_stream_hz!(hz, timers::AbstractDict; wall::Real)
     STREAM_CAL_HZ[] = merge(STREAM_CAL_HZ[], (; t0 = max(0.0, c.t0 + wall - pr.T)))
     return STREAM_CAL_HZ[]
 end
+
+# ── multi-level residency plan (gaszoom-stream): WHICH levels go to the host ───────────────────────────────────────────────────────────────
+"""
+    stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K = 3, chunk_blocks = 2048, slim = true, overhead = 0.15)
+
+Choose the levels to stream (level >= 1) so that the resident set fits `budget` bytes.  `blocks[l+1]` = live blocks of level l, `nsub[l+1]` = substeps of level l
+per root step (touches; 2^l for the strict W-cycle, measured ratios of `hier.nstep` or the per-level step rule otherwise), `fixed` = device bytes outside the level pools
+(top grid + HybridZoom, particles, MG work vectors, scratch).  A level costs `bytes[l] = blocks x stride x (6 + 6 O (unless slim) + nsp x 8 + 12) x 4 B`-ish on the device;
+streaming it leaves `overhead x bytes[l]` (face buffers, chunk tables) plus the shared slot pool `K x chunk_blocks x per-block bytes`.  The levels with the LOWEST
+touches per byte are streamed first: the large, rarely stepped coarse/static levels go to the host, the many-times-stepped hot fine levels stay resident as long as they fit.
+Returns `(levels, resident_bytes, host_bytes, fits)`.
+"""
+function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVector{<:Real}; B::Int, ng::Int, nsp::Int, budget::Real, fixed::Real,
+                            K::Int = 3, chunk_blocks::Union{Int,Symbol} = 2048, slim::Bool = true, overhead::Real = 0.15)
+    if chunk_blocks === :auto          # the LARGEST chunk (fewest passes, best copy/compute overlap: 4096 was 1.7x faster than 1024 at C5) whose plan still fits 90 % of the budget
+        best = nothing
+        for cb in (16384, 8192, 4096, 2048, 1024, 512)
+            p = stream_plan_levels(blocks, nsub; B, ng, nsp, budget = 0.9 * budget, fixed, K, chunk_blocks = cb, slim, overhead)
+            p.fits && (best = (; p..., chunk_blocks = cb); break)
+        end
+        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K, chunk_blocks = 512, slim, overhead)..., chunk_blocks = 512))
+        return best
+    end
+    nd = B + 2ng; stride = ((nd^3 + 63) ÷ 64) * 64
+    perblk = stride * 4.0 * (6 + (slim ? 0 : 6) + nsp * 2 + 3) + 16.0 * stride / 4          # gas R (+O), species (u16 R + f32 residual ~ 2 words), phi, rhs, dm, scales/tables
+    bytes = [b * perblk for b in blocks]
+    total = fixed + sum(bytes) + (slim ? 6 * stride * 4.0 * maximum(blocks; init = 0) : 0.0)       # the shared slim O set is sized by the largest level
+    total <= budget && return (; levels = Int[], chunk_blocks, resident_bytes = total, host_bytes = 0.0, fits = true)
+    cand = [l for l in 1:length(blocks)-1 if blocks[l+1] > 0]
+    sort!(cand; by = l -> nsub[l+1] / max(bytes[l+1], 1.0))
+    chosen = Int[]; res = total
+    pool = K * chunk_blocks * perblk * (1.3 + 0.35)        # slot sets + parent-window buffers (measured: 1.65 GiB for K 2, 2048 blocks)
+    for l in cand
+        res <= budget && break
+        isempty(chosen) && (res += pool)                       # the shared slot pool appears with the first streamed level
+        res -= bytes[l+1] * (1 - overhead); push!(chosen, l)
+    end
+    sort!(chosen)
+    return (; levels = chosen, chunk_blocks, resident_bytes = res, host_bytes = sum(bytes[l+1] for l in chosen; init = 0.0) * 0.4, fits = res <= budget)
+end

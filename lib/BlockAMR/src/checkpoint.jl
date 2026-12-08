@@ -30,9 +30,9 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
         gf = ntuple(_ -> Array{T}(undef, B^3, nl), 6)
         fsp = [Array{UInt16}(undef, B^3, nl) for _ in 1:lev.nsp]
         fphi = Array{Float32}(undef, B^3, nl)
-        hostf = map(Array, gasfields(lev))
-        hsp = map(Array, lev.sp)
-        hphi = Array(lev.phi)
+        hostf = ntuple(i -> hostpool(hier, lev, _ST_GAS[i]), 6)           # streamed levels: the pinned host stores (gaszoom-stream G4)
+        hsp = [hostpool(hier, lev, _spk(q)) for q in 1:lev.nsp]
+        hphi = hostpool(hier, lev, :phi)
         live = lev.live
         # per-block gather into compacted [B³,nl] columns — disjoint output columns
         # per block ⇒ parallel over blocks (bounded by -t auto; serial otherwise).
@@ -114,21 +114,34 @@ end
 Restore a checkpoint INTO an existing hierarchy that holds only its base level (fresh `init_base_level!`, no refined blocks): the topology, fields, species, φ and scales of the saved state
 replace level 0's contents and the refined levels are re-added.  Lets a driver build all its other state (particles, tables, gravity, policy) normally and then resume.  Returns the `extra` NamedTuple.
 """
-function restore_checkpoint!(hier::AMRHierarchy, src)
+function restore_checkpoint!(hier::AMRHierarchy, src; stream = nothing)
     ck = src isa AbstractString ? Serialization.deserialize(src) : src
     (hier.nbase == ck.nbase && hier.B == ck.B && hier.ng == ck.ng && eltype(hier.levels[1].D) == ck.T && hier.levels[1].nsp == ck.nsp) || error("restore_checkpoint!: hierarchy geometry/type differs from the checkpoint")
     length(hier.levels) == 1 || error("restore_checkpoint!: hierarchy already has refined levels")
-    _restore_levels!(hier, ck, false)
+    _restore_levels!(hier, ck, false; stream)
     return ck.extra
 end
 
-function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool)
+"""
+`stream`: `nothing`, or a Dict/NamedTuple-like `level => (chunk_blocks, K, nresident)` (memory mode `:stream` required): those levels are created POOL-LESS
+(`defer_level!`), their topology and tables are built on the host, then `stream_level!` + a chunk-wise fill from the checkpoint arrays (`stream_map!`) put their data
+straight into pinned host memory — the device never holds them (gaszoom-stream: the restart peak stays within the device budget).  Ascending order, parents first.
+"""
+function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
+    if stream isa Function                 # gaszoom-stream: a planner `(blocks, substeps per root step) -> Dict(level => spec)` evaluated on the checkpoint's own level census
+        blocks = [length(ckl.origins) for ckl in ck.levels]
+        nsub = [Float64(ck.nstep[l]) / max(Float64(ck.nstep[1]), 1.0) for l in 1:length(ck.levels)]
+        stream = stream(blocks, nsub)
+    end
+    sl = stream === nothing ? Int[] : sort!(filter(l -> 1 <= l < length(ck.levels) && !isempty(ck.levels[l + 1].origins), collect(Int, keys(stream))))
+    isempty(sl) || memory_mode() === :stream || error("restore_checkpoint!(; stream): memory mode :stream required")
     _t() = time()
     slotmaps = Vector{Vector{Int32}}()
     push!(slotmaps, Int32[hier.levels[1].byorigin[org] for org in ck.levels[1].origins])
     tg = _t()
     for l in 1:length(ck.levels)-1
         ensure_level!(hier, l)                 # checkpoints may carry EMPTY levels
+        l in sl && defer_level!(hier, l)       # pool-less: metadata only until `stream_level!`
         ckl = ck.levels[l + 1]
         reserve!(hier.levels[l + 1], length(ckl.origins) + 8)  # one alloc, no grow cascade
         sm = Int32[]
@@ -143,6 +156,16 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool)
     end
     for l in 0:length(ck.levels)-1
         lev = hier.levels[l + 1]; ckl = ck.levels[l + 1]
+        if l in sl                               # scales only (device, per slot); the data is filled chunk-wise after `stream_level!`
+            hDsc = ones(Float32, lev.cap); hSsc = ones(Float32, lev.cap); hEsc = ones(Float32, lev.cap); hGsc = ones(Float32, lev.cap)
+            ckGsc = hasproperty(ckl, :Gsc) ? ckl.Gsc : ckl.Esc
+            for (i, s) in enumerate(slotmaps[l + 1])
+                hDsc[s] = ckl.Dsc[i]; hSsc[s] = ckl.Ssc[i]; hEsc[s] = ckl.Esc[i]; hGsc[s] = ckGsc[i]
+                lev.meta[s].flags &= ~FLAG_NEW
+            end
+            copyto!(lev.Dsc, hDsc); copyto!(lev.Ssc, hSsc); copyto!(lev.Esc, hEsc); copyto!(lev.Gsc, hGsc)
+            continue
+        end
         T = eltype(lev.D); B = lev.B; ng = lev.ng; nd = lev.nd
         n = lev.cap * lev.stride
         hosts = ntuple(_ -> zeros(T, n), 6)
@@ -196,6 +219,43 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool)
         build_level_tables!(hier, l)
         (l >= 1 && !grav_only) && build_cf_register!(hier, l)
         dbg && (@printf("load: built tables L%d in %.1fs\n", l, _t()-tb); flush(stdout); tb = _t())
+    end
+    for l in sl                                  # parents first: a streamed child's windows read the filled parent
+        sp_ = stream[l]
+        stream_level!(hier, l; chunk_blocks = sp_.chunk_blocks, K = get(sp_, :K, 3), nresident = get(sp_, :nresident, 0))
+        _restore_stream_fill!(hier, l, ck.levels[l + 1])
+        dbg && (@printf("load: streamed L%d (%d blocks) in %.1fs\n", l, length(hier.levels[l + 1].live), _t()-tb); flush(stdout); tb = _t())
+    end
+    isempty(sl) || device_reclaim!(hier.be)            # the restore's host->device temporaries sit in the allocator cache: give them back before the first step
+    return nothing
+end
+
+# chunk-wise fill of a (just) streamed level from the checkpoint arrays, by block origin (the level was Morton-compacted by `stream_level!`)
+function _restore_stream_fill!(hier::AMRHierarchy, l::Int, ckl)
+    lev = hier.levels[l + 1]; ss = _stream(lev)
+    T = eltype(ss.host[:D])
+    B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nsp = lev.nsp
+    byo = Dict{Origin,Int}(o => i for (i, o) in enumerate(ckl.origins))
+    ckf = (ckl.D, ckl.S1, ckl.S2, ckl.S3, ckl.Tau, ckl.Ge)
+    keys_ = vcat(collect(_ST_GAS), [_spk(q) for q in 1:nsp], [:phi])
+    stream_map!(hier, l, Symbol[], keys_) do cl, s0
+        n = cl.cap
+        hg = ntuple(_ -> zeros(T, n * st), 6)
+        hs = [zeros(UInt16, n * st) for _ in 1:nsp]
+        hp = zeros(Float32, n * st)
+        for b in 1:n
+            i = byo[lev.meta[s0 + b - 1].origin]
+            base = (b - 1) * st; q = 0
+            for k in 1:B, j in 1:B, ii in 1:B
+                idx = base + ((ng + k - 1) * nd + (ng + j - 1)) * nd + (ng + ii - 1) + 1; q += 1
+                for f in 1:6; @inbounds hg[f][idx] = ckf[f][q, i]; end
+                for t in 1:nsp; @inbounds hs[t][idx] = ckl.sp[t][q, i]; end
+                @inbounds hp[idx] = ckl.phi[q, i]
+            end
+        end
+        for (dev, h) in zip(gasfields(cl), hg); copyto!(dev, 1, h, 1, n * st); end
+        for (t, h) in enumerate(hs); copyto!(cl.sp[t], 1, h, 1, n * st); end
+        copyto!(cl.phi, 1, hp, 1, n * st)
     end
     return nothing
 end

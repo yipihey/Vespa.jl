@@ -767,11 +767,18 @@ function defer_level!(hier::AMRHierarchy, l::Int)
     (isempty(lev.live) && !haskey(lev.tabs, :stream)) || return false
     haskey(lev.tabs, :deferred) && isempty(lev.phi) && return true
     go = isempty(lev.Do)
-    z(a) = (b = similar(a, 0); finalize(a); b)
-    for f in (:D, :S1, :S2, :S3, :Tau, :Ge, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo, :phi, :rhs, :dm)
-        setfield!(lev, f, z(getfield(lev, f)))
+    slim = _slim_is(lev)                       # BAM_SLIM: the O twins are the backend-wide shared set — leave it (never finalize), drop this level from it
+    if slim
+        so = get(_SHARED_O, lev.be, nothing)
+        so === nothing || filter!(w -> w.value !== lev, so.levs)
+        delete!(lev.tabs, :slimO)
     end
-    lev.sp = [z(a) for a in lev.sp]; lev.spo = [z(a) for a in lev.spo]; lev.spr = [z(a) for a in lev.spr]
+    z(a) = (b = similar(a, 0); finalize(a); b)
+    zs(a) = similar(a, 0)
+    for f in (:D, :S1, :S2, :S3, :Tau, :Ge, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo, :phi, :rhs, :dm)
+        setfield!(lev, f, (slim && f in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo) ? zs : z)(getfield(lev, f)))
+    end
+    lev.sp = [z(a) for a in lev.sp]; lev.spo = [(slim ? zs : z)(a) for a in lev.spo]; lev.spr = [z(a) for a in lev.spr]
     lev.tabs[:deferred] = go
     return true
 end

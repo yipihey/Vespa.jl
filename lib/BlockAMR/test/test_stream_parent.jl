@@ -90,11 +90,11 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
-        hier = _st_hier(BE)
+        hier = _st_hier(BE; scheme)
         pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
         if mode === :stream
             for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K); end
@@ -132,6 +132,17 @@ for BE in BACKENDS
             @test str[:live] == ref[:live]
             ok = all(k -> k === :live || ref[k] == str[k], keys(ref))
             ok || @info "regrid streamed" levels [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+            @test ok
+        end
+    end
+    @testset "S7 regrid with streamed levels: RK2 (gaszoom-stream G1/G3) ≡ device [$BE]" begin
+        ref = _sp_regrid_run(BE, :device; scheme = :rk2)
+        @test length(unique(ref[:live])) > 1
+        for levels in ([2], [1], [1, 2])
+            str = _sp_regrid_run(BE, :stream; levels, scheme = :rk2)
+            @test str[:live] == ref[:live]
+            ok = all(k -> k === :live || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
+            ok || @info "regrid streamed rk2" levels [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
             @test ok
         end
     end

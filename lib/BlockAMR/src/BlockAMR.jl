@@ -66,7 +66,7 @@ export set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, ti
 export set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
-export grav_kick_level!, sync_block_geometry!
+export grav_kick_level!, sync_block_geometry!, block_geometry
 export enable_timers!, reset_timers!, timer_report
 export enable_instrumentation!, reset_instrumentation!, instrumentation, instrumentation_delta, instrumentation_report, profile_device
 export chem_level!
@@ -225,7 +225,7 @@ include("particle_stream_grid.jl") # ADR-0009 S8: streamed particles + streamed 
 include("memaudit.jl")         # opt-in device-memory inventory of a live object graph
 
 # (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)
-__init__() = (_overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1"; SLIM_POOLS[] = get(ENV, "BAM_SLIM", "0") == "1"; DEEP_GAS_TERM[] = get(ENV, "BAM_DEEP_GAS_TERM", "0") == "1"; SLIM_PARTS[] = parse(Int, get(ENV, "BAM_SLIM_PARTS", "31"));
+__init__() = (_ST_SHARE[] = get(ENV, "BAM_STREAM_SHARE", "0") == "1"; _overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1"; SLIM_POOLS[] = get(ENV, "BAM_SLIM", "0") == "1"; DEEP_GAS_TERM[] = get(ENV, "BAM_DEEP_GAS_TERM", "0") == "1"; SLIM_PARTS[] = parse(Int, get(ENV, "BAM_SLIM_PARTS", "31"));
               TOPDEP64_CHUNK[] = parse(Int, get(ENV, "BAM_TOPDEP64_CHUNK", string(1 << 20))); nothing)
 
 end # module BlockAMR
