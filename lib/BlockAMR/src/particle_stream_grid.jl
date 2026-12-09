@@ -284,6 +284,12 @@ function _psg_regroup!(ps::PStream, g)
     return nothing
 end
 _psg_slots(ps::PStream, idx) = (g = _psg(ps); (g === nothing || g.inv === nothing) ? idx : Int.(g.inv[idx]))
+"`_psg_slots`, threaded (same slots)."
+function _psg_slots_t(ps::PStream, idx)
+    g = _psg(ps); (g === nothing || g.inv === nothing) && return idx
+    inv = g.inv; out = Vector{Int}(undef, length(idx)); Threads.@threads :static for a in eachindex(idx); @inbounds out[a] = Int(inv[idx[a]]); end
+    return out
+end
 
 "Host copy of class `k` of the main store in the ORIGINAL particle order."
 function _ps_host_orig(ps::PStream, k::Symbol)

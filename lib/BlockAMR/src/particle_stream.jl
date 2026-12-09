@@ -611,7 +611,7 @@ function hz_gather_host(hz, k::Symbol, idx::AbstractVector{<:Integer})
     ps = get(_PSTREAM, hz, nothing)
     ps === nothing && return Array(getproperty(hz.parts, k)[to_device(hz.hier.be, Int32.(idx), Int32)])
     _ps_flush!(ps; positions = true); _ps_sync!(ps)
-    h = ps.main.host[k]; sl = _psg_slots(ps, idx)
+    h = ps.main.host[k]; sl = _psg_slots_t(ps, idx)      # threaded slot lookup (same slots)
     out = similar(h, length(idx)); Threads.@threads :static for a in eachindex(sl); @inbounds out[a] = h[sl[a]]; end
     return out
 end

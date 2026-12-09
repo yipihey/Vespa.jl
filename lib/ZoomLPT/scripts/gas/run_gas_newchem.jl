@@ -317,8 +317,8 @@ end
 function core_state_ps(hz)
     P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
     cx, cy, cz = median(px), median(py), median(pz)
-    r = sort!(sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L)
-    r10 = r[max(2, length(r) ÷ 10)]; return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
+    r = sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L
+    r10 = partialsort!(r, max(2, length(r) ÷ 10)); return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))      # == sort!(r)[k], O(n)
 end
 function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts

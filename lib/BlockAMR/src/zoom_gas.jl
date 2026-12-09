@@ -880,17 +880,21 @@ Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_id
 """
 function tier0_envelope(hz; q::Real = 0.99)
     if haskey(_PSTREAM, hz)            # gaszoom-stream G5: streamed particles — host copies of the tier-0 subset (original order), same arithmetic on the host
-        ix = hz.fine_idx === nothing ? nothing : Array(hz.fine_idx)
-        selh(a) = ix === nothing ? a : a[ix]
+        # O(n_fine) threaded gathers through the store's inverse permutation (hz_gather_host: same values, same order as the full original-order copy + index, which cost
+        # ~6 x 1.4e9-element host copies per call at L29); positions only need the pending MOVES applied, which hz_gather_host does
+        ix = hz.fine_idx === nothing ? (1:hz_nparticles(hz)) : Array(hz.fine_idx)
         comp = haskey(_PSTREAM[hz].main.host, :cx)
-        xs = ntuple(d -> selh(_hz_host(hz, (:px, :py, :pz)[d])), 3)
-        cs = comp ? ntuple(d -> selh(_hz_host(hz, (:cx, :cy, :cz)[d])), 3) : nothing
+        ps = _PSTREAM[hz]; _ps_flush!(ps; positions = true); _ps_sync!(ps)
+        sl = _psg_slots_t(ps, ix)                                           # slots computed once for the six classes
+        gth(k) = (h = ps.main.host[k]; o = similar(h, length(sl)); _ps_tgather!(o, h, sl); o)
+        xs = ntuple(d -> gth((:px, :py, :pz)[d]), 3)
+        cs = comp ? ntuple(d -> gth((:cx, :cy, :cz)[d]), 3) : nothing
         n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
         ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)
         rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
         mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
         r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
-        sort!(r2); r = sqrt(Float64(r2[clamp(ceil(Int, q * n), 1, n)]))
+        r = sqrt(Float64(partialsort!(r2, clamp(ceil(Int, q * n), 1, n))))      # the kq-th order statistic: == sort!(r2)[kq], O(n) instead of a full sort
         return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
     end
     # ic-l29: chunked (the former whole-array gathers + sort! allocated ~10 GiB transient at 1.6e8 fine particles and OOM'd the 44 GiB card); the q-quantile of r² is found by bisection on counts
