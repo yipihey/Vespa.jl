@@ -449,6 +449,9 @@ end
 
 # the lattice hole's particle part: the deposit of the fixed Lagrangian positions (main mass + softened sub-points),
 # exactly `_lattice_hole!`'s `tmp` (its own bad counter: an error, as the reference's at the first evaluation)
+const _PS_FK2 = IdDict{Any,Any}()          # PStream -> the Float32 K2 kick factor the next pass B should apply (set by gaszoom_step!)
+const _PS_K2DONE = IdDict{Any,Any}()       # PStream -> true when the last pass B applied it
+_fuse_k2() = get(ENV, "BAM_FUSE_K2", "1") == "1"      # read at run time (a const Ref would be baked at precompile)
 const _PS_QBUF = IdDict{Any,Any}()        # PStream -> the persistent lattice-hole deposit buffers (qdep, per-group rg)
 const _PS_QSHIFT = IdDict{Any,Any}()      # PStream -> the lattice shift (c_b - 1/2 in box units) the cached qdep was built for
 function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
@@ -994,6 +997,18 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     gprev = dyn === nothing ? (0.0f0, 0.0f0, 0.0f0) : (Float32(dyn.g[1] / L), Float32(dyn.g[2] / L), Float32(dyn.g[3] / L))
     le_ = _pb_le(hier)
+    # fused K2 (gaszoom_step!): the second half-kick of the step and max|v| ride on this gather pass (the deferred op list would apply the same kernels to the same values in the NEXT pass A / a flush + a vmax pass)
+    fk2 = get(_PS_FK2, ps, nothing); fk2 === nothing || delete!(_PS_FK2, ps)
+    fuse = fk2 !== nothing && _fuse_k2() && pbB === nothing && sums === :none && !want_tau && planB === nothing
+    subg = nothing; vmx = nothing
+    if fuse
+        loadsB = unique(vcat(collect(Symbol, loadsB), collect(_PS_V))); storesB = unique(vcat(collect(Symbol, storesB), collect(_PS_V)))
+        if dyn !== nothing                                # source = :l1: the frame force does not depend on the particle sums -> applied in-tile (was the deferred :sub op)
+            g_ = _dyn_external_accel!(hz, dyn, D); dyn.g .= g_
+            subg = (Float32(g_[1] / L), Float32(g_[2] / L), Float32(g_[3] / L))
+        end
+        vmx = device_zeros(be, Float32, (3 * ntile,))
+    end
     _ps_pass!(ps, ps.main, loadsB, storesB; tag = :ps_passB, plan = planB) do t, r, k
         n = length(r)
         pbB === nothing || pbB.dfacc[k] == 0.0 || _pb_predict!(ps, t, n, pbB.dfacc[k])
@@ -1023,6 +1038,11 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         if gdp !== nothing
             t[:ax] .+= gdp[1]; t[:ay] .+= gdp[2]; t[:az] .+= gdp[3]
         end
+        if fuse
+            subg === nothing || (t[:ax] .-= subg[1]; t[:ay] .-= subg[2]; t[:az] .-= subg[3])
+            _pkick_k!(be)(t[:vx], t[:vy], t[:vz], t[:ax], t[:ay], t[:az], fk2; ndrange = n)
+            for (j, q) in enumerate(_PS_V); _devreduce!(view(vmx, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
+        end
         if want_tau                                                  # ADR-0009 S9: the rebin criterion rides on this pass (period boundary: every tile is gathered)
             plev = device_zeros(be, UInt8, (n,))
             particle_levels!(hier, tp, plev; lmax_dm)
@@ -1041,6 +1061,9 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
                 _devreduce!(view(ps.gpart, j:j), Float64, Base.add_sum, t[key] .* t[:mass])
             end
         end
+    end
+    if fuse
+        _PS_VMAX[ps] = (nstep = hz.nstep, a = Float64(a), vm = vmx); _PS_K2DONE[ps] = true
     end
     _toc(be, :hz_gather, 0, _t); _t = _tic(be)
     pbB !== nothing && (pbB.tilesum += count(pbB.gat) / max(length(pbB.gat), 1))
@@ -1062,7 +1085,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         else
             push!(ps.pend, (:sub, (Float32(G[1] / ps.wsum), Float32(G[2] / ps.wsum), Float32(G[3] / ps.wsum))))
         end
-    elseif dyn !== nothing                                # source = :l1: no particle sum
+    elseif dyn !== nothing && !fuse                       # source = :l1: no particle sum
         g = _dyn_external_accel!(hz, dyn, D)
         dyn.g .= g
         push!(ps.pend, (:sub, (Float32(g[1] / L), Float32(g[2] / L), Float32(g[3] / L))))

@@ -1005,16 +1005,32 @@ function _gz_pdrift!(hz, dτ)
     return nothing
 end
 "Max |v| of the particles of `hz` (code units; streamed: one pass over the tiles)."
+const _PS_VMAX = IdDict{Any,Any}()          # PStream -> (nstep, a, vm): max|v| per tile left by the fused pass B
 function _gz_vmax(hz)
     ps = get(_PSTREAM, hz, nothing)
     if ps === nothing
         isempty(hz.parts.vx) && return 0.0f0
         return max(maximum(abs, hz.parts.vx), maximum(abs, hz.parts.vy), maximum(abs, hz.parts.vz))
     end
-    _ps_flush!(ps)
+    fv = get(_PS_VMAX, ps, nothing)               # fused pass B (K2 + max|v| in the gather pass): valid while nothing touched the velocities since
+    if fv !== nothing
+        delete!(_PS_VMAX, ps)
+        (isempty(ps.pend) && fv.nstep == hz.nstep && fv.a == hz.a) && return maximum(Array(fv.vm))
+    end
     nt = cld(ps.main.n, ps.tile); vm = device_zeros(ps.be, Float32, (3 * nt,))
-    _ps_pass!(ps, ps.main, [:vx, :vy, :vz], Symbol[]; tag = :ps_vmax) do t, r, k
-        for (j, q) in enumerate((:vx, :vy, :vz)); _devreduce!(view(vm, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
+    if !isempty(ps.pend) && !(ps.pb !== nothing && ps.pb.active)      # ONE pass: apply the deferred ops (what `_ps_flush!` does) and reduce max|v| (was: a flush pass + a vmax pass)
+        L, S = _ps_pend_classes(ps); mv = _ps_moves(ps)
+        _ps_pass!(ps, ps.main, unique(vcat(L, collect(_PS_V))), S; tag = :ps_vmax) do t, r, k
+            _ps_apply_pending!(ps, t, length(r))
+            for (j, q) in enumerate((:vx, :vy, :vz)); _devreduce!(view(vm, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
+        end
+        empty!(ps.pend)
+        g = _psg(ps); (mv && g !== nothing) && (g.ovf_ok = false)
+    else
+        _ps_flush!(ps)
+        _ps_pass!(ps, ps.main, [:vx, :vy, :vz], Symbol[]; tag = :ps_vmax) do t, r, k
+            for (j, q) in enumerate((:vx, :vy, :vz)); _devreduce!(view(vm, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
+        end
     end
     _ps_sync!(ps)
     return maximum(Array(vm))
@@ -1076,7 +1092,10 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(something(gs.chem, (;)), :itcap, 5000), dtfrac = get(something(gs.chem, (;)), :dtfrac, 0.1))
     if hz !== nothing
         _tg = _tic(hier.be)
+        ps_ = get(_PSTREAM, hz, nothing)
+        ps_ === nothing || (_PS_K2DONE[ps_] = false; _PS_FK2[ps_] = Float32(kf2))      # streamed particles: K2 (+ max|v|) fused into pass B
         hybrid_compute_accel!(hz, a_next)
+        ps_ === nothing || delete!(_PS_FK2, ps_)
         _toc(hier.be, :gz_accel2, 0, _tg); _tg = _tic(hier.be)
         if dyn === nothing
             _, _, _, gf2, _ = _frame(hz.spec, a_next)
@@ -1085,7 +1104,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
             gas_kick_fused!(hier, kf2, ntuple(i -> -kf2 * dyn.g[i] / hz.L, 3))
         end
         _toc(hier.be, :gz_gaskick, 0, _tg); _tg = _tic(hier.be)
-        _gz_pkick!(hz, kf2)
+        (ps_ !== nothing && get(_PS_K2DONE, ps_, false)) ? (_PS_K2DONE[ps_] = false) : _gz_pkick!(hz, kf2)
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
         dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)
         hz.a = a_next
