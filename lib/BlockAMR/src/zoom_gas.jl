@@ -1355,9 +1355,58 @@ function _criterion_violations(gs, margin::Real, a::Real; report = nothing)
 end
 
 "flagged LEAF cells (criterion flags of `pol`, refinable child block, not covered by a finer level) on the levels `regrid!` refines from; the core of `_criterion_violations`, usable on a bare hierarchy"
+_fuse_trigger() = get(ENV, "BAM_FUSE_TRIGGER", "1") == "1"      # read at run time (a const Ref would be baked at precompile)
+const _TRIG_STATIC = IdDict{Any,Any}()       # hier -> Dict(key => (topo, dm copy)): the deposits of the FROZEN static selections (sub stores), a function of the mesh alone
+_trig_topo(lev) = (lev.cap, length(lev.live), hash(Origin[lev.meta[s].origin for s in lev.live]), hash(Array(lev.live)))
+"""
+Trigger deposits of streamed particles.  The criterion of every level used to deposit its own selection (one pass over the particle store per level: 6 passes = 96 B/particle of PCIe per check at lstat 5).
+Here (i) the adaptive levels (live positions of the main store) are deposited in ONE pass (same kernels per level, tile by tile) and (ii) the static levels (frozen sub stores: positions and masses
+never change) reuse the dm array of their last deposit while the level's mesh is unchanged.  Returns the levels whose `lev.dm` is filled (`predone`).
+"""
+function _ps_trigger_deposits!(hier::AMRHierarchy, pol::BlockRefinementPolicy, kw, ltop::Int)
+    done = Set{Int}()
+    parts = get(kw, :parts, nothing)
+    (_fuse_trigger() && parts isa PSel && get(kw, :conf_parts, nothing) === nothing) || return done
+    ps = parts.ps; (ps.pb !== nothing && ps.pb.active) && return done
+    sp_f = get(kw, :static_parts, nothing); cache = get!(() -> Dict{Any,Any}(), _TRIG_STATIC, hier)
+    adapt = Int[]
+    for l in 0:ltop
+        lev = hier.levels[l + 1]; isempty(lev.live) && continue; _isstreamed(lev) && continue
+        ismr = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
+        sp = sp_f isa Function ? sp_f(l) : sp_f
+        dparts = (ismr && sp !== nothing) ? sp : parts
+        (pol.dm_criterion && dparts isa PSel && l <= particle_lmax(hier)) || continue
+        if dparts.st === ps.main
+            dparts === parts || (dparts.pos == parts.pos && dparts.mass == parts.mass) || continue
+            push!(adapt, l)
+        else
+            key = (l, objectid(dparts.st), dparts.pos, dparts.mass); topo = _trig_topo(lev); n = lev.cap * lev.stride; e = get(cache, key, nothing)
+            if e !== nothing && e.topo == topo
+                length(lev.dm) < n && (lev.dm = device_zeros(lev.be, Float32, (n,)))
+                copyto!(view(lev.dm, 1:n), e.dm)
+            else
+                _ps_deposit_level!(hier, l, dparts)
+                cache[key] = (; topo, dm = copy(view(lev.dm, 1:n)))
+            end
+            push!(done, l)
+        end
+    end
+    if !isempty(adapt)
+        p1, p2, p3 = parts.pos
+        for l in adapt; _dm_prepare!(hier, l); end
+        (parts.st === ps.main && p1 === :px) && _ps_flush!(ps; positions = true)
+        _ps_pass!(ps, parts.st, [p1, p2, p3, parts.mass], Symbol[]; tag = :ps_deposit) do t, r, k
+            for l in adapt; _dm_deposit_views!(hier, l, t[p1], t[p2], t[p3], t[parts.mass]); end
+        end
+        for l in adapt; _dm_fold!(hier, l); end
+        union!(done, adapt)
+    end
+    return done
+end
 function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::BlockRefinementPolicy, kw; report = nothing)
     ltop = min(min(pol.lmax, hier.Lcap) - 1, length(hier.levels) - 1)
     nv = 0
+    predone = _ps_trigger_deposits!(hier, pol, kw, ltop)
     for l in 0:ltop
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
         if _isstreamed(lev)                                  # gaszoom-stream G3: chunk-wise count, nothing is gathered
@@ -1367,7 +1416,7 @@ function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::
             nothing
             continue
         end
-        F, cnt = _criterion_flags(hier, l, pol; kw...)
+        F, cnt = _criterion_flags(hier, l, pol; kw..., predone = l in predone)
         sum(cnt) == 0 && continue
         cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
         Fm = reshape(F, lev.stride, :); Cm = reshape(cm, lev.stride, :)
