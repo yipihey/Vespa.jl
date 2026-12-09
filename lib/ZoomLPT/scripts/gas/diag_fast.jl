@@ -8,6 +8,7 @@ const _selt = zeros(4); const _dct = zeros(4)
 # chunked over the candidate slots (same visiting order, identical result): the full gather + Float64 product + findall/cumsum temporaries are ~8 B x stride x nslots each
 # (2-3 GiB at 35 k candidate blocks) and OOMed J64 runs on the 44 GiB limit.
 function sel_cells(hier, l, slots, cmd, Dsc, thr, fields; chunk::Int = 4096)
+    fields = map(f -> f isa Symbol ? BA.hostpool(hier, hier.levels[l+1], f) : f, fields)      # streamed level: host stores (one copy per call), gathered on the host
     length(slots) <= chunk && return _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     parts = [_sel_cells(hier, l, view(slots, c0:min(c0 + chunk - 1, length(slots))), cmd, Dsc, thr, fields) for c0 in 1:chunk:length(slots)]
     return (; slot = reduce(vcat, [p.slot for p in parts]), i = reduce(vcat, [p.i for p in parts]), j = reduce(vcat, [p.j for p in parts]),
@@ -18,7 +19,7 @@ function _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     csd = BA.to_device(be, Int32.(slots), Int32)
     pat = interior_pat(lev)
     dsc = BA.to_device(be, Float64.(Dsc[slots]), Float64)
-    Dm = reshape(lev.D, stride, :)[:, csd]; cmm = reshape(cmd, stride, :)[:, csd]
+    Dm = fields[1] isa Array ? BA.to_device(be, reshape(fields[1], stride, :)[:, Int.(slots)], eltype(fields[1])) : reshape(fields[1], stride, :)[:, csd]; cmm = reshape(cmd, stride, :)[:, csd]
     sel = pat .& (cmm .== 0x00) .& ((Float64.(Dm) .* reshape(dsc, 1, :)) .> thr)
     ix = Array(findall(vec(sel))); n = length(ix); _selt[1] += time() - _t0; _t0 = time()
     slot = Vector{Int}(undef, n); ci = Vector{Int}(undef, n); cj = similar(ci); ck = similar(ci); orig = Vector{Int}(undef, n)
@@ -26,7 +27,7 @@ function _sel_cells(hier, l, slots, cmd, Dsc, thr, fields)
     _selt[3] += time() - _t0; _t0 = time()
     od = BA.to_device(be, Int32.(orig), Int32)     # linear cell indices < 2^31 (cap*stride)
     _selt[4] += time() - _t0; _t0 = time()
-    vals = map(f -> Array(vec(f)[od]), fields); _selt[2] += time() - _t0
+    vals = map(f -> (BA.is_device_array(f) ? Array(vec(f)[od]) : vec(f)[Array(od)]), fields); _selt[2] += time() - _t0
     return (; slot, i = ci, j = cj, k = ck, vals)
 end
 function _sel_decode!(slot, ci, cj, ck, orig, ix, slots, stride, ng, nd)
@@ -88,8 +89,8 @@ function dense_cells(hier, gc, a)      # == dense_cells_ref
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         _t0 = time(); Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); _dct[1] += time() - _t0; isempty(slots) && continue
-        _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (lev.D, lev.Ge, lev.sp[1])); _dct[2] += time() - _t0; _t0 = time()
-        Gsc = Array(lev.Gsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); vol = BA.level_dx(hier, l)^3
+        _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1))); _dct[2] += time() - _t0; _t0 = time()
+        Gsc = Array(lev.Gsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); vol = BA.level_dx(hier, l)^3
         pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, false); _dct[3] += time() - _t0; _t0 = time()
         _append_dense!(nHv, Tv, mv, pr, JCONF > 0, nHm, fb, vol, Mu)
         _dct[4] += time() - _t0
@@ -122,11 +123,11 @@ function gas_diag(hier, gc, a)      # == gas_diag_ref
         cmd = BA._cov_mask!(hier, l); Dsc = Array(lev.Dsc)
         nleaf, mass = leaf_sums(lev, cmd, Dsc, vol)
         slots = dense_slots(lev, Dsc)
-        gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l)
+        gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
         ljmin = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         if !isempty(slots)
             Gsc = Array(lev.Gsc)
-            sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (lev.D, lev.Ge, lev.sp[1], lev.sp[2], NSP >= 3 ? lev.sp[3] : lev.sp[2]))
+            sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1), BA.poolref(hier, lev, :sp2), NSP >= 3 ? BA.poolref(hier, lev, :sp3) : BA.poolref(hier, lev, :sp2)))
             pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, true)
             cmo = Float64[cmax_out[1], cmax_out[2], cmax_out[3], cmax_out[4], cmax_out[5]]; cmm = Float64[cm_out[1], cm_out[2]]
             ljmin, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N)
@@ -141,7 +142,7 @@ end
 
 "live slots (live order) of level l whose bounding box intersects the sphere (c, rmax) [box units, non-periodic as in the reference]"
 function sphere_slots(lev, l, c, rmax)
-    gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr)); hl = 2.0^(-l); out = Int32[]; w = lev.B * hl / N; sl = 1e-6 * hl / N
+    gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); out = Int32[]; w = lev.B * hl / N; sl = 1e-6 * hl / N
     for s in lev.live
         b0 = 3 * (Int(s) - 1); d2 = 0.0
         for d in 1:3
@@ -176,7 +177,7 @@ function _sph_levels(hier, c, rmax, thr2)       # sums over all levels: (mg, cen
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         slots = sphere_slots(lev, l, c, rmax); isempty(slots) && continue
         csd = BA.to_device(be, Int32.(slots), Int32)
-        cm = gat_slots(lev, BA._cov_mask!(hier, l), csd); D = gat_slots(lev, lev.D, csd); Dsc = Array(lev.Dsc); gi0 = Array(BA._tabi(lev, :gi0)); gfr = Array(BA._tabf(lev, :gfr))
+        cm = gat_slots(lev, BA._cov_mask!(hier, l), csd); D = gat_slots(lev, BA.devpool(hier, lev, :D), csd); Dsc = Array(lev.Dsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
         wsum = _sph_k!(mg, cen, thr2, cm, D, Dsc, slots, gi0, gfr, 2.0^(-l), lev.B, lev.ng, lev.nd, BA.level_dx(hier, l)^3, c[1], c[2], c[3], rmax^2, N, fb, wsum)
     end
     return mg, cen, wsum
@@ -184,15 +185,25 @@ end
 const _COREV = Ref{Any}(nothing)      # ic.V[coreidx] (host, built once)
 function core_conc(hier, hz, st; fac = 1.0)      # == core_conc_ref (device preselection of the sphere, exact host predicate on the subset: same elements, same order, same sum)
     rs = fac * st.r10 / L; c = st.c; P = hz.parts; _COREV[] === nothing && (_COREV[] = ic.V[coreidx])
+    if PSOPT !== nothing      # gaszoom-stream: streamed particles (host store, O(core) gather)
+        px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
+        Mdm = sum(_COREV[][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
+    else
     xs, ys, zs, idx = core_subset(P.px[coredev], P.py[coredev], P.pz[coredev], c, rs)
     Mdm = sum(_COREV[][idx][(xs .- c[1]) .^ 2 .+ (ys .- c[2]) .^ 2 .+ (zs .- c[3]) .^ 2 .< rs^2]) / L^3
+    end
     mg, _, _ = _sph_levels(hier, c, rs, [rs^2]); Mgf = mg[1]      # accumulates m / fb (differs from the reference (sum m)/fb by round-off only)
     return (; Mg_over_fb = Mgf, Mdm_over_fc = Mdm, conc = Mgf / Mdm)
 end
 function gas_profile(hier, hz, st, facs)      # == gas_profile_ref
     P = hz.parts; c = st.c; rmax = maximum(facs) * st.r10 / L; _COREV[] === nothing && (_COREV[] = ic.V[coreidx])
+    if PSOPT !== nothing      # gaszoom-stream: streamed particles (host store, O(core) gather)
+        px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
+        r2p = (px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2; Vc = _COREV[]
+    else
     xs, ys, zs, idx = core_subset(P.px[coredev], P.py[coredev], P.pz[coredev], c, rmax)
     r2p = (xs .- c[1]) .^ 2 .+ (ys .- c[2]) .^ 2 .+ (zs .- c[3]) .^ 2; Vc = _COREV[][idx]
+    end
     mdm = [sum(Vc[r2p .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]
     mg, cen, wsum = _sph_levels(hier, c, rmax, [(f * st.r10 / L)^2 for f in facs])
     return (; facs, gas = mg, dm = mdm, off = wsum > 0 ? norm(cen ./ wsum) * L / st.r10 : NaN, offR = wsum > 0 ? norm(cen ./ wsum) * L / RL : NaN, offvec = wsum > 0 ? (cen ./ wsum) .* L ./ RL : zeros(3))

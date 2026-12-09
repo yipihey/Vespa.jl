@@ -351,7 +351,7 @@ spherical tiers keep the radial rule |(p - 1/2) L| <= r_out[jm+1] - marg.  `x_c0
 function make_rim_trim(m::TierMask, x_c0, L::Real, r_out; Lbox::Real=16384.0)
     dm = Lbox / 2.0^m.lvl; K = ntiers(m); cache = Dict{Tuple{Int,Int},TierRegion}()      # dm: the mask cell in the COSMOLOGICAL box (positions x_c0 are absolute); L: the simulation box of the box-unit positions
     return function (jm::Int, marg::Float64, x, y, z)
-        n = length(x); keep = trues(n)
+        n = length(x); keep = fill(true, n)      # Vector{Bool}: the threaded writes below raced on the packed chunks of a BitVector
         if jm < K
             nn = ceil(Int, marg / dm); R = get!(() -> erode_region(m.regions[jm+1], nn), cache, (jm, nn))
             any(R.inside) || return falses(n)                      # the margin exceeds the half-width of the region: every particle of the tier is within the margin of its boundary
@@ -363,6 +363,6 @@ function make_rim_trim(m::TierMask, x_c0, L::Real, r_out; Lbox::Real=16384.0)
             cut = r_out[jm+1] - marg
             Threads.@threads for e in 1:n; keep[e] = sqrt((x[e] - 0.5)^2 + (y[e] - 0.5)^2 + (z[e] - 0.5)^2) * L <= cut; end
         end
-        return keep
+        return BitVector(keep)
     end
 end

@@ -46,6 +46,7 @@ hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = GBE, T
 init_base_level!(hier); build_level_tables!(hier, 0)
 # gaszoom-stream G5: GAS_PSTREAM=tile,K keeps the CDM particles in pinned host memory (tiles streamed through the device; ADR-0009 S7); BAM_PLEAN=0 is required with streamed grid levels (G6)
 PSOPT = (s_ = get(ENV, "GAS_PSTREAM", ""); isempty(s_) ? nothing : (v_ = parse.(Int, split(s_, ",")); (; tile = v_[1], K = length(v_) > 1 ? v_[2] : 3)))
+say("particle store: LEAN=$(BA.LEAN[]) (BAM_PLEAN=$(get(ENV, "BAM_PLEAN", "unset"))), GAS_PSTREAM=$(PSOPT)")
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
 pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(ENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(ENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(ENV, "GAS_MASSEXP", "0")),
@@ -244,8 +245,11 @@ BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"       
 const _TIER0_D = Dict{Symbol,Any}()
 function measure_vbc(; fast = false)      # fast = true (periodic LOG line only): Float64 device reductions of the tier-0 means (last-digit round-off vs the host pairwise sums; the start-up call that sets the frame stays exact)
     if PSOPT !== nothing      # gaszoom-stream: streamed particles live on the host
-    P = hz.parts; ux = Float64.(hostpart(hz, :px)[tier0]) .+ (hasproperty(P, :cx) ? Float64.(hostpart(hz, :cx)[tier0]) : 0.0); uy = Float64.(hostpart(hz, :py)[tier0]) .+ (hasproperty(P, :cy) ? Float64.(hostpart(hz, :cy)[tier0]) : 0.0); uz = Float64.(hostpart(hz, :pz)[tier0]) .+ (hasproperty(P, :cz) ? Float64.(hostpart(hz, :cz)[tier0]) : 0.0)
-    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(Float64.(hostpart(hz, (:vx, :vy, :vz)[d])[tier0])), 3)
+    # O(n_tier0) gather through the store's inverse permutation (same values, same order as hostpart(hz, k)[tier0], which copied all N particles per field and call)
+    haskey(BA._PSTREAM, hz) && BA._ps_ready!(hz)      # apply ALL pending ops (kicks too), as hostpart did; hz_gather_host itself flushes positions only
+    P = hz.parts; gt(k) = Float64.(BA.hz_gather_host(hz, k, tier0))
+    ux = gt(:px) .+ (hasproperty(P, :cx) ? gt(:cx) : 0.0); uy = gt(:py) .+ (hasproperty(P, :cy) ? gt(:cy) : 0.0); uz = gt(:pz) .+ (hasproperty(P, :cz) ? gt(:cz) : 0.0)
+    c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(gt((:vx, :vy, :vz)[d])), 3)
     else
     P = hz.parts; t0d = get!(() -> BA.to_device(be, Int32.(tier0), Int32), _TIER0_D, :t0)      # gather the tier-0 particles on the device (the old code copied all 2e8 particles of each array to the host); same values, same order
     g(a) = Float64.(Array(a[t0d]))
@@ -531,6 +535,7 @@ function hf_step!(an)       # called before every root step a -> an
     step % 10 == 0 && say(@sprintf("   HF step %d z=%.4f: DM core (n=%d, R<%.1f ckpc/h) v_frame = %.3f km/s (%.3f %.3f %.3f) ; dv this step %.4f km/s ; cumulative boost %.3f km/s ; on=%s", step, 1 / a - 1, cv.n, 1000 * L * HF_R, norm(kv), kv..., norm(kd), norm(kc), hf_on[]))
     nothing
 end
+NSYSW = (s_ = get(ENV, "GAS_NSYS", ""); isempty(s_) ? nothing : Tuple(parse.(Int, split(s_, ":"))))
 TIMERS = get(ENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
 RS = nothing
 # gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
@@ -791,6 +796,10 @@ try
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         ts = time(); BA.gaszoom_step!(gs, an); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
+        if NSYSW !== nothing      # GAS_NSYS=a:b: cudaProfilerApi capture window (run under `nsys profile --capture-range=cudaProfilerApi`); diagnostics only
+            step == NSYSW[1] - 1 && CUDA.Profile.start()
+            step == NSYSW[2] && CUDA.Profile.stop()
+        end
         (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")
         if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
         step % 4 == 0 && (tm0 = time(); global st = core_state(hz); tgt_c[] = st.c; tdiag[4] += time() - tm0)

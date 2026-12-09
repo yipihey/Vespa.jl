@@ -200,6 +200,11 @@ function _ps_pend_classes(ps::PStream)
     end
     return unique(L), unique(S)
 end
+"Float64 copy of `v[ids]` (threaded, typed: the comprehension inside the static-selection closure ran dynamically dispatched, minutes at 1e8 ids)."
+function _ps_f64at(v::AbstractVector, ids::AbstractVector{<:Integer})
+    out = Vector{Float64}(undef, length(ids)); Threads.@threads :static for a in eachindex(ids); @inbounds out[a] = Float64(v[ids[a]]); end
+    return out
+end
 _ps_moves(ps::PStream) = any(op -> op[1] === :drift || op[1] === :shift, ps.pend)
 
 # the reference kernels, on the tile's views, in the reference's order
@@ -540,7 +545,7 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
         isempty(ids) && (ids = _ps_tfind(i -> rt[i] == 0, length(rt)))
         if rim !== nothing
             jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
-            kp = rim(Int(jm), Float64(marg), Float64[pxh[i] for i in ids], Float64[pyh[i] for i in ids], Float64[pzh[i] for i in ids])
+            kp = rim(Int(jm), Float64(marg), _ps_f64at(pxh, ids), _ps_f64at(pyh, ids), _ps_f64at(pzh, ids))
             kept = findall(a -> kp[a] || rt[ids[a]] != jm, eachindex(ids))
             isempty(kept) || (ids = ids[kept])
         elseif r_out !== nothing
