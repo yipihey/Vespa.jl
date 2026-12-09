@@ -884,17 +884,21 @@ function tier0_envelope(hz; q::Real = 0.99)
         # ~6 x 1.4e9-element host copies per call at L29); positions only need the pending MOVES applied, which hz_gather_host does
         ix = hz.fine_idx === nothing ? (1:hz_nparticles(hz)) : Array(hz.fine_idx)
         comp = haskey(_PSTREAM[hz].main.host, :cx)
-        ps = _PSTREAM[hz]; _ps_flush!(ps; positions = true); _ps_sync!(ps)
+        prof = get(ENV, "GAS_HOSTPROF", "0") == "1"; t0 = time()
+        ps = _PSTREAM[hz]; _ps_flush!(ps; positions = true); _ps_sync!(ps); tf = time() - t0
         sl = _psg_slots_t(ps, ix)                                           # slots computed once for the six classes
         gth(k) = (h = ps.main.host[k]; o = similar(h, length(sl)); _ps_tgather!(o, h, sl); o)
         xs = ntuple(d -> gth((:px, :py, :pz)[d]), 3)
         cs = comp ? ntuple(d -> gth((:cx, :cy, :cz)[d]), 3) : nothing
+        tgat = time() - t0 - tf
         n = length(xs[1]); n > 0 || error("tier0_envelope: no fine particles")
         ref = ntuple(d -> Float32(sum(identity, view(xs[d], 1:min(n, 1000))) / min(n, 1000)), 3)
-        rel = ntuple(d -> comp ? (xs[d] .- ref[d]) .+ cs[d] : xs[d] .- ref[d], 3)
+        # the same elementwise Float32 expressions as before, threaded; the mean keeps the single-threaded pairwise sum (its rounding order), the quantile is the exact order statistic (radix select)
+        rel = ntuple(d -> _ps_trel(xs[d], comp ? cs[d] : nothing, ref[d]), 3)
         mrel = ntuple(d -> Float64(sum(x -> Float64(x), rel[d])) / n, 3)
-        r2 = (rel[1] .- Float32(mrel[1])) .^ 2 .+ (rel[2] .- Float32(mrel[2])) .^ 2 .+ (rel[3] .- Float32(mrel[3])) .^ 2
-        r = sqrt(Float64(partialsort!(r2, clamp(ceil(Int, q * n), 1, n))))      # the kq-th order statistic: == sort!(r2)[kq], O(n) instead of a full sort
+        r2 = _ps_tr2(rel[1], rel[2], rel[3], Float32(mrel[1]), Float32(mrel[2]), Float32(mrel[3]))
+        r = sqrt(Float64(kth_smallest_host(r2, clamp(ceil(Int, q * n), 1, n))))      # the kq-th order statistic: == sort!(r2)[kq] == partialsort!(r2, kq)
+        prof && println(stderr, "   HOSTPROF tier0_envelope: n=$n flush $(round(tf, digits = 2)) s, gather $(round(tgat, digits = 2)) s, rel+sums+r2+select $(round(time() - t0 - tf - tgat, digits = 2)) s")
         return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
     end
     # ic-l29: chunked (the former whole-array gathers + sort! allocated ~10 GiB transient at 1.6e8 fine particles and OOM'd the 44 GiB card); the q-quantile of r² is found by bisection on counts
