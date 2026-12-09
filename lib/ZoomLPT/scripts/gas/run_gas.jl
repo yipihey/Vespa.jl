@@ -243,13 +243,27 @@ end
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 BARYONMODE = get(ENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
 const _TIER0_D = Dict{Symbol,Any}()
+function _tsum64(a::AbstractVector, b)      # threaded Float64 sum of a (+ b)
+    n = length(a); nt = Threads.nthreads(); ch = cld(max(n, 1), nt); part = zeros(Float64, nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); s_ = 0.0
+        if b === nothing; @inbounds for i in lo:hi; s_ += Float64(a[i]); end
+        else; @inbounds for i in lo:hi; s_ += Float64(a[i]) + Float64(b[i]); end; end
+        part[t] = s_
+    end
+    return sum(part)
+end
 function measure_vbc(; fast = false)      # fast = true (periodic LOG line only): Float64 device reductions of the tier-0 means (last-digit round-off vs the host pairwise sums; the start-up call that sets the frame stays exact)
     if PSOPT !== nothing      # gaszoom-stream: streamed particles live on the host
     # O(n_tier0) gather through the store's inverse permutation (same values, same order as hostpart(hz, k)[tier0], which copied all N particles per field and call)
-    haskey(BA._PSTREAM, hz) && BA._ps_ready!(hz)      # apply ALL pending ops (kicks too), as hostpart did; hz_gather_host itself flushes positions only
-    P = hz.parts; gt(k) = Float64.(BA.hz_gather_host(hz, k, tier0))
+    P = hz.parts; gt(k) = Float64.(BA.hz_gather_host_cur(hz, (k,), tier0)[1])      # the pending deferred ops are applied to the gathered subset (no full-store flush)
+    if fast      # log line only: threaded Float64 partial sums over the Float32 gathers (last-digit round-off vs the pairwise means), no Float64 copies of the 1e9 tier-0 particles
+        nt0 = length(tier0); g32(k) = BA.hz_gather_host_cur(hz, (k,), tier0)[1]
+        c = ntuple(d -> (a_ = g32((:px, :py, :pz)[d]); b_ = hasproperty(P, :cx) ? g32((:cx, :cy, :cz)[d]) : nothing; _tsum64(a_, b_) / nt0), 3); vdm = ntuple(d -> _tsum64(g32((:vx, :vy, :vz)[d]), nothing) / nt0, 3)
+    else
     ux = gt(:px) .+ (hasproperty(P, :cx) ? gt(:cx) : 0.0); uy = gt(:py) .+ (hasproperty(P, :cy) ? gt(:cy) : 0.0); uz = gt(:pz) .+ (hasproperty(P, :cz) ? gt(:cz) : 0.0)
     c = (mean(ux), mean(uy), mean(uz)); vdm = ntuple(d -> mean(gt((:vx, :vy, :vz)[d])), 3)
+    end
     else
     P = hz.parts; t0d = get!(() -> BA.to_device(be, Int32.(tier0), Int32), _TIER0_D, :t0)      # gather the tier-0 particles on the device (the old code copied all 2e8 particles of each array to the host); same values, same order
     g(a) = Float64.(Array(a[t0d]))
@@ -305,7 +319,13 @@ pool(hier, lev, k::Symbol) = (r = BA.poolref(hier, lev, k); r isa Symbol ? BA.ho
 # particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
 hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
 hz_ps_host_() = haskey(BA._PSTREAM, hz) ? BA._PSTREAM[hz].main.host : Dict{Symbol,Any}()
-core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(BA.hz_gather_host_cur(hz, (k,), coreidx)[1]) : Float64.(Array(getproperty(hz.parts, k)[coredev]))      # streamed: the pending deferred ops are applied to the gathered subset (no full-store flush pass)
+const _CPC = Dict{Symbol,Any}(); const _CPS = Ref{Any}(nothing)      # streamed: the Float64 core coordinates are shared by core_conc / gas_profile within one diagnostic step
+function core_part(hz, k::Symbol)
+    haskey(BA._PSTREAM, hz) || return Float64.(Array(getproperty(hz.parts, k)[coredev]))
+    stamp = (step isa Integer ? step : 0, hz.nstep, hz.a); _CPS[] == stamp || (empty!(_CPC); _CPS[] = stamp)
+    return get!(() -> Float64.(BA.hz_gather_host_cur(hz, (k,), coreidx)[1]), _CPC, k)
+end
+core_part_old(hz, k::Symbol) = Float64.(BA.hz_gather_host_cur(hz, (k,), coreidx)[1])      # streamed: the pending deferred ops are applied to the gathered subset (no full-store flush pass)
 function core_state(hz)
     PSOPT === nothing || return core_state_ps(hz)
     P = hz.parts; r = core_state_dev(P.px[coredev], P.py[coredev], P.pz[coredev], L, RCORE)
@@ -545,9 +565,16 @@ function dm_core_vel_host(px, py, pz, vel_of, c0, rad0, HF_R)
     sel0 = _hf_sel(px, py, pz, Float64(c0[1]), Float64(c0[2]), Float64(c0[3]), (suf[1] * 1.01 + 1e-6)^2; maxfrac = 0.7)      # every mask of the loop lies inside ball(c0, sum of all radii)
     sel0 === nothing || (sidx = sel0; sx = _tgat(px, sel0); sy = _tgat(py, sel0); sz = _tgat(pz, sel0))
     for k in 1:40
-        rad = max(HF_R, rad * 0.75); m = ((sx .- c[1]) .^ 2 .+ (sy .- c[2]) .^ 2 .+ (sz .- c[3]) .^ 2) .< rad^2
-        count(m) < 50 && return nothing
-        c = [mean(sx[m]), mean(sy[m]), mean(sz[m])]; rad <= HF_R && break
+        rad = max(HF_R, rad * 0.75)
+        if eltype(c) === Float64      # first iteration (c0 in Float64): the identical predicate (Float32 coordinate promoted to Float64), evaluated by the threaded selection
+            sl1 = _hf_sel(sx, sy, sz, c[1], c[2], c[3], rad^2; maxfrac = 2.0); length(sl1) < 50 && return nothing
+            c = [mean(_tgat(sx, sl1)), mean(_tgat(sy, sl1)), mean(_tgat(sz, sl1))]
+        else
+            m = ((sx .- c[1]) .^ 2 .+ (sy .- c[2]) .^ 2 .+ (sz .- c[3]) .^ 2) .< rad^2
+            count(m) < 50 && return nothing
+            c = [mean(sx[m]), mean(sy[m]), mean(sz[m])]
+        end
+        rad <= HF_R && break
         T = (suf[k+1] + radii[k+1]) * 1.01 + 1e-6
         sel = _hf_sel(sx, sy, sz, Float64(c[1]), Float64(c[2]), Float64(c[3]), T^2)
         sel === nothing && continue
