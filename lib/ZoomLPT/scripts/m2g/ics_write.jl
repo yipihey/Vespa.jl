@@ -11,6 +11,8 @@
 # The law (ode_law_all / LawTime, as prepare17) has 3 components at a_start: x-weights w = (D0, 0, w3), p-weights dW/da = (0, dw2, dw3).  The MUSIC field is
 # written as psi_1 = displacement / D0 (x only) and psi_2 = p / (a^3 E dw2) (p only), psi_3 = 0: x = q + sum_o w_o (psi_o - mean), p = a^3 E sum_o dw_o (psi_o - mean) are
 # then EXACTLY the MUSIC displacement and velocity (frame-relative, V-weighted mean over the particles, as hybrid_particles / the streamed writer do).
+# OUT-OF-CORE (step 7): the dense layout is read in particle chunks, x/v are gathered level by level into a file-backed Float32 scratch (6 x N, Mmap) and the writer
+# (ZL.write_deep_zoom_ics_blocks) pulls particle blocks from it: host anon memory O(chunk + one level of dumps), no N-sized heap arrays.  Output identical to the in-core version.
 using ZoomLPT, HDF5, Printf, Statistics, Mmap, TOML, LinearAlgebra
 const ZL = ZoomLPT; const NB = 4
 include(joinpath(@__DIR__, "ics_common.jl"))
@@ -61,75 +63,79 @@ function nearest_idx(q::Matrix{Float64}, r::UnitRange{Int})
     return bi[k]
 end
 
+"element data of the block e0 .. e0+m-1 from the Float32 x/v scratch (type-stable kernel behind a function barrier)"
+function fill_block_src!(B::DZSrcBlock, XV::Matrix{Float32}, lev::Vector{UInt8}, li_of::Vector{UInt8}, Vlev::Vector{Float64}, e0::Int, m::Int, want_psi::Bool, L::Float64, D0::Float64, b1::NTuple{3,Float64}, b2::NTuple{3,Float64}, s1::Float64, den2::Float64)
+    p1 = B.psi[1]; p2 = B.psi[2]; p3 = B.psi[3]
+    Threads.@threads for i in 1:m
+        @inbounds begin
+            e = e0 + i - 1; li = li_of[Int(lev[e])+1]; B.li[i] = li; B.V[i] = Vlev[Int(li)]
+            if want_psi
+                for c in 1:3
+                    p1[c, i] = L * Float64(XV[c, e]) / D0 - b1[c]; p2[c, i] = s1 * Float64(XV[3+c, e]) / den2 - b2[c]; p3[c, i] = 0.0
+                end
+            end
+        end
+    end
+    return nothing
+end
 function main(denseDir, dumpDir, xvDir, outDir)
     mkpath(outDir); LOGF[] = open(joinpath(outDir, "ics_write.log"), "a")
     ip_d = joinpath(denseDir, "ics.h5"); tp_d = joinpath(denseDir, "ics_tiers.h5"); rc = TOML.parsefile(joinpath(denseDir, "run.toml"))
     meta = read_m2g_meta(dumpDir); L = meta.L
-    t0 = time(); d = dense_cells(ip_d); lg(@sprintf("[prof] dense_cells %.1f s", time() - t0)); issorted(d.lev) || error("dense particle order is not level-ascending")
-    ic = ZL.read_deep_zoom_ics(ip_d; lean=true); qrel = ZL._dz_collect(ic.q)          # only q (lattice qrel), a_start, R_T, q_c, R_N are used
-    lg(@sprintf("[prof] read_deep_zoom_ics %.1f s", time() - t0)); a0 = ic.a_start; R_T = ic.RT; lmax = d.levs[end]; N = d.N
+    t0 = time(); lay = open_layout(ip_d); d = lay; lg(@sprintf("[prof] open_layout %.1f s", time() - t0))
+    a0 = lay.a_start; R_T = lay.RT; lmax = lay.levs[end]; N = lay.N
     lawtask = Threads.@spawn build_law(a0, lmax)          # the growth law (10 s) runs while the coverage / gather loops use the other threads
-    lg("layout from ", ip_d, ": ", N, " particles, levels ", d.levs, ", a_start ", a0, ", R_T ", R_T, @sprintf("  [%.1f s]", time() - t0))
-    # ---- coverage: every particle cell inside the Poisson interior of its level
-    nbad = 0; ranges = Dict{Int,Tuple{UnitRange{Int},UnitRange{Int}}}()
+    lg("layout from ", ip_d, ": ", N, " particles, levels ", lay.levs, ", a_start ", a0, ", R_T ", R_T, @sprintf("  [%.1f s]", time() - t0))
+    # ---- coverage: every particle cell inside the Poisson interior of its level (+ the particle nearest q_ref on the finest level, for the bulk)
+    nbad = 0; qn = 0; qnv = Inf
     lg("COVERAGE (tier cells vs MUSIC Poisson interior, cell index relative to the box origin; margin = distance of the tier bbox to the box edge)")
-    for l in sort(d.levs; rev=true)
-        lo_ = findfirst(==(l), d.lev); hi_ = findlast(==(l), d.lev); ranges[l] = (lo_:hi_, 1:0)
-        st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l
-        lo, hi, nout = level_cover(d.tt, lo_:hi_, st, pn, nl)
+    for l in sort(lay.levs; rev=true)
+        r = lay.ranges[l]; st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l
+        LO = fill(typemax(Int), 3); HI = fill(typemin(Int), 3); nout = 0
+        foreach_chunk(lay, r) do rr, tt, qrel, m
+            lo, hi, no = level_cover(tt, 1:m, st, pn, nl)
+            LO .= min.(LO, lo); HI .= max.(HI, hi); nout += no
+            if l == lmax
+                i = nearest_idx(qrel, 1:m); w = abs2(qrel[1, i]) + abs2(qrel[2, i]) + abs2(qrel[3, i])
+                w < qnv && (qnv = w; qn = first(rr) + i - 1)
+            end
+        end
         nbad += nout
-        lg(@sprintf("  L%d (tier %d): %d cells, bbox lo %s hi %s, box [0,%s), outside %d, margin lo %s hi %s", l, lmax - l, hi_ - lo_ + 1, string(lo), string(hi), string(pn), nout, string(lo), string([pn[a] - 1 - hi[a] for a in 1:3])))
+        lg(@sprintf("  L%d (tier %d): %d cells, bbox lo %s hi %s, box [0,%s), outside %d, margin lo %s hi %s", l, lmax - l, length(r), string(LO), string(HI), string(pn), nout, string(LO), string([pn[a] - 1 - HI[a] for a in 1:3])))
     end
     lg(@sprintf("[prof] coverage %.1f s", time() - t0)); nbad == 0 || error("$nbad particle cells lie outside the MUSIC Poisson boxes (see COVERAGE above): rerun with a MUSIC config whose boxes cover the tiers")
     # ---- law, momentum conversion
     t1 = time(); LT = fetch(lawtask); D0 = ZL.lt_D(LT, a0); w = ZL.lt_weights(LT, D0); dwda = ZL.lt_dWda(LT, D0); pref = a0^3 * ZL.lt_E(LT, a0)
     length(w) == 3 && w[2] == 0.0 && dwda[1] == 0.0 || error("unexpected law structure w=$w dwda=$dwda")
     lg(@sprintf("law: D0 %.8e w %s dW/da %s a^3E %.6e  [%.1f s]", D0, string(w), string(dwda), pref, time() - t1))
-    # ---- gather x, v at the particle cells.  Covered cells (all 8 children inside the level-(l+1) box): M2G_COVERED selects what a tier-l particle in such a cell gets
-    #   mg   MUSIC's output as dumped: level lmax-1 = 8-mean of level lmax (coarsen_density), levels < lmax-1 = FD gradient of the FAS state u_L (u_L = restricted fine u under the finer box)
-    #   own  as mg, but level lmax-1 from its own solution BEFORE the lmax -> lmax-1 restriction (xv dir ../pre, written by l27_stream.jl with M2G_PRE_DIR)
-    #   fine (default) every covered cell = 8-mean of the (recursively treated) children, down from lmax: the mean over the 8^m cells of the finest covering level (mass-consistent, centre of mass of the finest descendants)
+    # ---- gather x, v at the particle cells into the scratch (Float32 exactly as dumped / fine-averaged).  Covered cells: M2G_COVERED = fine (default) | mg | own, as before
     cmode = get(ENV, "M2G_COVERED", "fine"); cmode in ("mg", "own", "fine") || error("M2G_COVERED=$cmode")
     lg("covered-cell mode: ", cmode)
-    t2 = time(); GC.enable(false); X = zeros(3, N); V = zeros(3, N); TG = zeros(3); lg(@sprintf("[prof] zeros %.1f s", time() - t2))
-    prevdir = get(ENV, "M2G_PRE_DIR", joinpath(xvDir, "pre"))
-    for c in 0:2, (nm, dst) in (("x", X), ("v", V))
-        prev = nothing
-        for l in sort(d.levs; rev=true)
-            st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; r = ranges[l][1]
-            base = (cmode == "own" && l == lmax - 1) ? joinpath(prevdir, @sprintf("%s_%d_L%02d", nm, c, l)) : joinpath(xvDir, @sprintf("%s_%d_L%02d", nm, c, l))
-            t_ = time(); A = open_level(base, pn; NB); TG[1] += time() - t_                                    # dense padded .f32 (Mmap) or sparse .tiles (TileLevel)
-            if cmode == "fine" && prev !== nothing && l <= lmax - 2
-                pv, pst, ppn, pl = prev
-                t_ = time(); A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB); TG[2] += time() - t_
-            end
-            t_ = time(); gather_level!(dst, c, A, d.tt, r, st, nl, 1.0, NB); TG[3] += time() - t_
-            prev = (A, st, pn, l)
+    t2 = time(); scr = joinpath(outDir, "scratch"); mkpath(scr); XV = scratch_array(joinpath(scr, "xv.f32"), Float32, 6, N)
+    prevdir = get(ENV, "M2G_PRE_DIR", joinpath(xvDir, "pre")); TP = Dict{String,Float64}()
+    bases(s, l) = (nm = s <= 3 ? "x" : "v"; c = (s - 1) % 3; (cmode == "own" && l == lmax - 1) ? joinpath(prevdir, @sprintf("%s_%d_L%02d", nm, c, l)) : joinpath(xvDir, @sprintf("%s_%d_L%02d", nm, c, l)))
+    stream_gather(meta, lay, bases, 6; cmode, NB, tprof=TP) do l, rr, G, m
+        Threads.@threads for e in 1:m
+            @inbounds for s in 1:6; XV[s, first(rr)+e-1] = Float32(G[s, e]); end
         end
     end
-    GC.enable(true); lg(@sprintf("gathered x, v at %d cells [%.1f s]  (open %.1f, fine_average %.1f, gather %.1f; gc total %.1f s)", N, time() - t2, TG..., Base.gc_time_ns() / 1e9))
-    # ---- NestedSources (all particles are own cells inside R_T): psi_1 = L x / D0, psi_2 = a v L / 100 / (a^3 E dw2), psi_3 = 0; bulk = psi at the particle nearest q_ref (finest level)
-    lg(@sprintf("[prof] pre-sources t=%.1f s", time() - t0)); levels = d.levs; nlev = length(levels); dxl = [L / 2.0^l for l in levels]
-    li = Vector{UInt8}(undef, N); for (i, l) in enumerate(levels); li[ranges[l][1]] .= UInt8(i); end         # the particles are level-sorted (checked above)
-    qn = nearest_idx(qrel, ranges[lmax][1])
+    lg(@sprintf("gathered x, v at %d cells [%.1f s]  (open+fine_average %.1f, gather %.1f; gc total %.1f s)", N, time() - t2, get(TP, "levels", 0.0), get(TP, "gather", 0.0), Base.gc_time_ns() / 1e9))
+    # ---- sources: psi_1 = L x / D0, psi_2 = a v L / 100 / (a^3 E dw2), psi_3 = 0; bulk = psi at the particle nearest q_ref (finest level)
+    lg(@sprintf("[prof] pre-sources t=%.1f s", time() - t0)); levels = lay.levs; dxl = [L / 2.0^l for l in levels]
+    li_of = zeros(UInt8, 256); for (i, l) in enumerate(levels); li_of[l+1] = UInt8(i); end
     s1 = a0 * 0.01 * L; den2 = pref * dwda[2]
-    b1 = [L * X[c, qn] / D0 for c in 1:3]; b2 = [s1 * V[c, qn] / den2 for c in 1:3]; bulk = hcat(b1, b2, zeros(3))
-    psi1 = Matrix{Float64}(undef, 3, N); psi2 = Matrix{Float64}(undef, 3, N); Vc = Vector{Float64}(undef, N)
-    Threads.@threads for e in 1:N
-        @inbounds begin
-            for c in 1:3; psi1[c, e] = L * X[c, e] / D0 - b1[c]; psi2[c, e] = s1 * V[c, e] / den2 - b2[c]; end
-            Vc[e] = dxl[li[e]]^3
-        end
+    b1 = [L * Float64(XV[c, qn]) / D0 for c in 1:3]; b2 = [s1 * Float64(XV[3+c, qn]) / den2 for c in 1:3]; bulk = hcat(b1, b2, zeros(3))
+    Vlev = dxl .^ 3
+    TTB = Matrix{Int}(undef, 3, min(ZL.DZ2_CHUNK[], N)); lev8 = lay.lev; b1t = (b1[1], b1[2], b1[3]); b2t = (b2[1], b2[2], b2[3]); XVm = XV
+    function load_block!(B::DZSrcBlock, e0::Int, e1::Int, want_psi::Bool)
+        layout_chunk!(TTB, B.qr, lay, e0:e1)
+        fill_block_src!(B, XVm, lev8, li_of, Vlev, e0, e1 - e0 + 1, want_psi, L, D0, b1t, b2t, s1, den2)
+        return nothing
     end
-    psi = [psi1, psi2, zeros(3, N)]
-    offs = [findfirst(==(l), d.lev) - 1 for l in levels]; sizes = [length(ranges[l][1]) for l in levels]
-    src = ZL.NestedSources(L, meta.lmin, collect(Float64.(ic.q_c)), 3, levels, dxl, [meta.lev[l].pn for l in levels], [true_start(meta, l) for l in levels], offs, sizes, li,
-                           qrel, Vc, psi, bulk, Float64[])
-    lg(@sprintf("[prof] NestedSources built t=%.1f s", time() - t0))
-    # ---- write ics.h5 (the prepare17 writer) and ics_tiers.h5 (the make_ics block)
-    ip = joinpath(outDir, "ics.h5"); t3 = time(); origin = (; level=d.ql, idx2=Tuple(d.idx2), boxlength=L)
-    ats = Dict("R_N" => ic.RN, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13, "source" => "m2g (MUSIC2 GPU port, ic-music2gpu)")
-    wr = ZL.write_deep_zoom_ics_streamed(ip, src, R_T; a0, Omega_m=COSMO13.Omega_m, law=LT, attrs=ats, origin)
+    # ---- write ics.h5 (blockwise, the prepare17 arithmetic) and ics_tiers.h5 (the make_ics block)
+    ip = joinpath(outDir, "ics.h5"); t3 = time()
+    ats = Dict("R_N" => lay.RN, "R_T" => R_T, "levelmax" => lmax, "spec" => "zoom_P17", "descriptor" => DESC13, "source" => "m2g (MUSIC2 GPU port, ic-music2gpu)")
+    wr = ZL.write_deep_zoom_ics_blocks(ip, N, levels, dxl, lay.q_c, bulk, R_T, load_block!; a0, law=LT, attrs=ats, origin=lay.origin)
     lg(@sprintf("[prof] writer validate pass %.1f s", wr.t_validate)); lg(@sprintf("ics.h5 deepzoom-ics/2: %d particles, %.1f B/particle, written in %.1f s; x_c0_rel %s p_f0 %s", wr.n, filesize(ip) / wr.n, time() - t3, string(wr.x_c0_rel), string(wr.p_f0)))
     wr.n == N || error("particle count $(wr.n) != $N")
     tier_of = Int8.(lmax .- wr.level)
@@ -143,6 +149,7 @@ function main(denseDir, dumpDir, xvDir, outDir)
     # ---- run.toml (the dense run's, with our ics / tiers)
     rc["ics"] = ip; rc["tiers"] = joinpath(outDir, "ics_tiers.h5"); rc["name"] = "zoom_m2g"
     open(joinpath(outDir, "run.toml"), "w") do io; TOML.print(io, rc); end
+    close(lay.h); rm(scr; recursive=true, force=true)
     lg(@sprintf("ics_write total %.1f s", time() - T00))
     println("===== EXIT 0 =====")
 end

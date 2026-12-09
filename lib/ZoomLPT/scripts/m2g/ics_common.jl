@@ -193,3 +193,129 @@ function fill_crop!(C::Array{Float32,4}, c::Int, A, r0, n, scale::Float64, NB::I
     end
     return nothing
 end
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# OUT-OF-CORE post-pass helpers (step 7): the dense particle layout is read in particle chunks (no N-sized Int/Float64 arrays), the per-level dumps are gathered level by level
+# (descending: fine_average needs the finer level) in particle chunks, and every N-sized intermediate lives in a file-backed Mmap scratch array (page cache, not anon).
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+"dense layout (deepzoom-ics/1 or /2 file) read in chunks: per-particle level bytes + the per-level lattice constants; `layout_chunk!` gives tt (absolute cell index) and qrel of a particle range"
+struct StreamLayout
+    h::HDF5.File
+    v2::Bool
+    N::Int
+    lev::Vector{UInt8}
+    levs::Vector{Int}
+    ranges::Dict{Int,UnitRange{Int}}
+    L::Float64
+    Ic::Dict{Int,NTuple{3,Int}}          # lattice cell of q_ref per level (mod 2^l)
+    fv1::Dict{Int,NTuple{3,Float64}}     # v1: fractional offset per level
+    lat::Any                             # v2: ZoomLPT DZLattice
+    a_start::Float64; RT::Float64; RN::Float64; q_c::Vector{Float64}
+    origin::Any
+end
+function open_layout(ip)
+    h = h5open(ip, "r"); a = attributes(h); fmt = read(a["format"]); v2 = fmt == "deepzoom-ics/2"
+    lev = UInt8.(read(h["level"])); N = length(lev); levs = sort!(unique(Int.(lev)))
+    ranges = Dict{Int,UnitRange{Int}}()
+    for l in levs; ranges[l] = findfirst(==(UInt8(l)), lev):findlast(==(UInt8(l)), lev); end
+    issorted(lev) || error("dense particle order is not level-ascending")
+    ql = Int(read(a["q_ref_level"])); idx2 = parse.(Int128, split(read(a["q_ref_idx2"]), ',')); L = Float64(read(a["boxlength"]))
+    Ic = Dict{Int,NTuple{3,Int}}(); fv1 = Dict{Int,NTuple{3,Float64}}()
+    for l in levs
+        k = ql - l; nl = Int128(2)^l
+        if v2
+            Ic[l] = ntuple(ax -> k >= 0 ? Int(mod(fldmod(idx2[ax], Int128(2)^(k + 1))[1], nl)) : Int(mod(idx2[ax] * Int128(2)^(-k - 1), nl)), 3)
+        else      # v1: Ic as dense_cells_v1 (fldmod / exact product), then mod nl at use
+            Ic[l] = ntuple(ax -> k >= 0 ? Int(mod(fldmod(idx2[ax], Int128(2)^(k + 1))[1], nl)) : Int(mod(idx2[ax] * Int128(2)^(-k - 1), nl)), 3)
+            fv1[l] = ntuple(ax -> k >= 0 ? Float64(fldmod(idx2[ax], Int128(2)^(k + 1))[2]) / Float64(Int128(2)^(k + 1)) : 0.0, 3)
+        end
+    end
+    origin = (; level=ql, idx2=Tuple(idx2), boxlength=L)
+    lat = v2 ? ZoomLPT._dz2_lattice(h) : nothing
+    return StreamLayout(h, v2, N, lev, levs, ranges, L, Ic, fv1, lat, Float64(read(a["a_start"])), Float64(read(a["R_T"])), haskey(a, "R_N") ? Float64(read(a["R_N"])) : NaN, Float64.(read(a["q_ref"])), origin)
+end
+"fill tt[:, 1:m] (Int) and qrel[:, 1:m] (Float64) for the particles r (global indices) of the layout"
+function layout_chunk!(tt::Matrix{Int}, qrel::Matrix{Float64}, lay::StreamLayout, r::UnitRange{Int})
+    m = length(r); lev = lay.lev; Ic = lay.Ic; L = lay.L
+    if lay.v2
+        qi = Int.(lay.h["qidx"][:, r]); lat = lay.lat
+        Threads.@threads for i in 1:m
+            @inbounds begin
+                l = Int(lev[first(r)+i-1]); nl = 2^l; c0 = Ic[l]
+                for ax in 1:3
+                    tt[ax, i] = mod(c0[ax] + qi[ax, i], nl)
+                    qrel[ax, i] = (Float64(qi[ax, i]) + 0.5 - lat.fc[ax, l+1]) * lat.dx[l+1]
+                end
+            end
+        end
+    else
+        q = lay.h["qrel"][:, r]; fv1 = lay.fv1
+        Threads.@threads for i in 1:m
+            @inbounds begin
+                l = Int(lev[first(r)+i-1]); nl = 2^l; dx = L / nl; c0 = Ic[l]; f = fv1[l]
+                for ax in 1:3
+                    qrel[ax, i] = q[ax, i]
+                    nr = round(Int, q[ax, i] / dx - 0.5 + f[ax])
+                    tt[ax, i] = mod(c0[ax] + nr, nl)
+                end
+            end
+        end
+    end
+    return nothing
+end
+"call f(rr, tt, qrel, m) for the particles r in chunks of `chunk` (tt, qrel are reused buffers; columns 1:m valid)"
+function foreach_chunk(f, lay::StreamLayout, r::UnitRange{Int}; chunk::Int=1 << 22)
+    cap = min(chunk, max(length(r), 1)); tt = Matrix{Int}(undef, 3, cap); qrel = Matrix{Float64}(undef, 3, cap)
+    for c0 in first(r):cap:last(r)
+        rr = c0:min(c0 + cap - 1, last(r)); layout_chunk!(tt, qrel, lay, rr); f(rr, tt, qrel, length(rr))
+    end
+    return nothing
+end
+"file-backed scratch array (Mmap, created/overwritten): page cache, not anonymous memory"
+function scratch_array(path, ::Type{T}, dims...) where {T}
+    io = open(path, "w+"); A = Mmap.mmap(io, Array{T,length(dims)}, dims); close(io); return A
+end
+"gather_chunk!(G, s, A, tt, m, st, nl, NB): G[s, i] = Float64 value of level data A at the cell of particle i (threaded)"
+function gather_chunk!(G::Matrix{Float64}, s::Int, A, tt::Matrix{Int}, m::Int, st, nl::Int, NB::Int)
+    nch = max(1, min(8 * Threads.nthreads(), m ÷ 4096))
+    Threads.@threads for ch in 1:nch
+        i0 = div((ch - 1) * m, nch) + 1; i1 = div(ch * m, nch)
+        @inbounds for e in i0:i1
+            i = mod(tt[1, e] - st[1], nl); j = mod(tt[2, e] - st[2], nl); k = mod(tt[3, e] - st[3], nl)
+            G[s, e] = Float64(lvget(A, i, j, k; NB))
+        end
+    end
+    return nothing
+end
+"""
+    stream_gather(f, meta, lay, bases, ns; levels, cmode, NB, chunk, on_level)
+
+Level-by-level (descending) gather of `ns` series of per-level dumps (`bases(s, l)` = path base of series s at level l, dense .f32 or .tiles) at the particle cells of the layout, in particle chunks:
+`f(l, rr, G, m)` with G[s, i] = Float64 value (UNSCALED) of series s at particle rr[i].  cmode "fine": covered cells = 8-mean of the finer level (fine_average, as the in-core code).
+`on_level(l, As, st, pn, nl)` (optional) is called once per level with the (averaged) level data of all series, e.g. to cut crops.
+"""
+function stream_gather(f, meta, lay::StreamLayout, bases, ns::Int; levels=sort(lay.levs; rev=true), cmode="fine", NB=4, chunk::Int=1 << 22, on_level=nothing, tprof=nothing, lmax=maximum(lay.levs))
+    prev = Vector{Any}(fill(nothing, ns)); cap = chunk; tt = Matrix{Int}(undef, 3, cap); qrel = Matrix{Float64}(undef, 3, cap); G = Matrix{Float64}(undef, ns, cap)
+    for l in levels
+        st = true_start(meta, l); pn = meta.lev[l].pn; nl = 2^l; As = Vector{Any}(undef, ns)
+        for s in 1:ns
+            t_ = time(); A = open_level(bases(s, l), pn; NB)
+            if cmode == "fine" && prev[s] !== nothing && l <= lmax - 2
+                pv, pst, ppn, pl = prev[s]; A = fine_average(A, pv, st, pn, nl, pst, ppn, pl; NB)
+            end
+            tprof === nothing || (tprof["levels"] = get(tprof, "levels", 0.0) + time() - t_)
+            As[s] = A; prev[s] = (A, st, pn, l)
+        end
+        on_level === nothing || on_level(l, As, st, pn, nl)
+        haskey(lay.ranges, l) || continue
+        r = lay.ranges[l]
+        for c0 in first(r):cap:last(r)
+            rr = c0:min(c0 + cap - 1, last(r)); m = length(rr); t_ = time()
+            layout_chunk!(tt, qrel, lay, rr)
+            for s in 1:ns; gather_chunk!(G, s, As[s], tt, m, st, nl, NB); end
+            tprof === nothing || (tprof["gather"] = get(tprof, "gather", 0.0) + time() - t_)
+            f(l, rr, G, m)
+        end
+    end
+    return nothing
+end
