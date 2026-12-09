@@ -429,7 +429,12 @@ function set_frame_accel!(hz, gx)
     d = get(_DYNFRAME, hz, nothing); d === nothing && error("set_frame_accel!: needs a dynamic frame (set_dynamic_frame! / set_baryon_frame!)")
     g1 = Float64.(collect(gx)); Δ = g1 .- d.gx
     if hz.acc_valid && any(!iszero, Δ)
-        L = hz.L; hz.ax .-= Float32(Δ[1] / L); hz.ay .-= Float32(Δ[2] / L); hz.az .-= Float32(Δ[3] / L)
+        L = hz.L; ps = get(_PSTREAM, hz, nothing)
+        if ps === nothing
+            hz.ax .-= Float32(Δ[1] / L); hz.ay .-= Float32(Δ[2] / L); hz.az .-= Float32(Δ[3] / L)
+        else          # streamed particles: the cached acceleration lives in the pinned host store -- the same Float32 subtraction as a deferred op (applied before the next kick); without it the DM's K1 of the boosted step missed the boost (half the kick)
+            push!(ps.pend, (:sub, (Float32(Δ[1] / L), Float32(Δ[2] / L), Float32(Δ[3] / L))))
+        end
         d.g .+= Δ
     end
     d.gx .= g1

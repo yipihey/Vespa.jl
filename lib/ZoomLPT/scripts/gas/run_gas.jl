@@ -305,7 +305,7 @@ pool(hier, lev, k::Symbol) = (r = BA.poolref(hier, lev, k); r isa Symbol ? BA.ho
 # particle accessors that work for resident and streamed (GAS_PSTREAM) particles: the streamed store is read back in the ORIGINAL order (one O(N) host copy per field and call)
 hostpart(hz, k::Symbol) = BA._hz_host(hz, k)
 hz_ps_host_() = haskey(BA._PSTREAM, hz) ? BA._PSTREAM[hz].main.host : Dict{Symbol,Any}()
-core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(BA.hz_gather_host(hz, k, coreidx)) : Float64.(Array(getproperty(hz.parts, k)[coredev]))
+core_part(hz, k::Symbol) = haskey(BA._PSTREAM, hz) ? Float64.(BA.hz_gather_host_cur(hz, (k,), coreidx)[1]) : Float64.(Array(getproperty(hz.parts, k)[coredev]))      # streamed: the pending deferred ops are applied to the gathered subset (no full-store flush pass)
 function core_state(hz)
     PSOPT === nothing || return core_state_ps(hz)
     P = hz.parts; r = core_state_dev(P.px[coredev], P.py[coredev], P.pz[coredev], L, RCORE)
@@ -314,11 +314,21 @@ function core_state(hz)
     end
     return r
 end
+function core_state_host(px, py, pz, L, RCORE)      # == core_state_ref / core_state_dev for host Float32 arrays: exact order statistics by threaded radix select, the same elementwise Float64 expression
+    med(x) = (n = length(x); k = (n + 1) ÷ 2; vals = isodd(n) ? Float64[BA.kth_smallest_host(x, k)] : Float64[BA.kth_smallest_host(x, k), BA.kth_smallest_host(x, k + 1)]; Statistics.median!(vals))
+    cx = med(px); cy = med(py); cz = med(pz); n = length(px); r = Vector{Float64}(undef, n)
+    Threads.@threads :static for i in 1:n; @inbounds r[i] = sqrt((Float64(px[i]) - cx)^2 + (Float64(py[i]) - cy)^2 + (Float64(pz[i]) - cz)^2) * L; end
+    r10 = BA.kth_smallest_host(r, max(2, n ÷ 10)); return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
+end
+HOSTPROF = get(ENV, "GAS_HOSTPROF", "0") == "1"
 function core_state_ps(hz)
-    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
-    cx, cy, cz = median(px), median(py), median(pz)
-    r = sqrt.((px .- cx) .^ 2 .+ (py .- cy) .^ 2 .+ (pz .- cz) .^ 2) .* L
-    r10 = partialsort!(r, max(2, length(r) ÷ 10)); return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))      # == sort!(r)[k], O(n)
+    tg = @elapsed ((px, py, pz) = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx))
+    tc = @elapsed (r = core_state_host(px, py, pz, L, RCORE))
+    HOSTPROF && say(@sprintf("   HOSTPROF core_state: n=%d gather %.2f s, compute %.2f s", length(px), tg, tc))
+    if get(ENV, "GAS_PSCHECK", "0") == "1"
+        ref = core_state_ref(px, py, pz, L, RCORE); say(@sprintf("   PSCHECK step %d core_state: %s", step isa Integer ? step : 0, r == ref ? "IDENTICAL" : "DIFFER $r vs $ref"))
+    end
+    return r
 end
 function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
@@ -506,15 +516,62 @@ function dm_core_vel()
     end
     return r
 end
-function dm_core_vel_ps()
-    P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = collect(st.c); rad = 0.3 * RL / L; m = falses(length(px))
-    for _ in 1:40
-        rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
-        count(m) < 50 && return nothing
-        c = [mean(px[m]), mean(py[m]), mean(pz[m])]; rad <= HF_R && break
+function _hf_sel(sx, sy, sz, c1::Float64, c2::Float64, c3::Float64, r2::Float64; maxfrac = 0.5)      # order-preserving threaded selection of the elements with Float64 distance^2 < r2 (count pass, then fill pass); nothing when it would keep more than maxfrac of them (no gain)
+    n = length(sx); nt = Threads.nthreads(); ch = cld(max(n, 1), nt); cnt = zeros(Int, nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); c = 0
+        @inbounds for i in lo:hi; c += ((Float64(sx[i]) - c1)^2 + (Float64(sy[i]) - c2)^2 + (Float64(sz[i]) - c3)^2) < r2; end
+        cnt[t] = c
     end
-    m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
-    return (; c, n = count(m), v = ntuple(d -> mean(core_part(hz, (:vx, :vy, :vz)[d])[m]), 3))
+    sum(cnt) > maxfrac * n && return nothing
+    off = cumsum(cnt) .- cnt; out = Vector{Int}(undef, sum(cnt))
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); w = off[t]
+        @inbounds for i in lo:hi; ((Float64(sx[i]) - c1)^2 + (Float64(sy[i]) - c2)^2 + (Float64(sz[i]) - c3)^2) < r2 && (w += 1; out[w] = i); end
+    end
+    return out
+end
+_tgat(x::AbstractVector, idx::Vector{Int}) = (o = similar(x, length(idx)); Threads.@threads :static for a in eachindex(idx); @inbounds o[a] = x[idx[a]]; end; o)
+"""
+== dm_core_vel_ref (the original host algorithm, on the particles' own Float32 element type) with the working set SHRUNK between the shrinking-sphere iterations: every later mask lies inside
+ball(c_k, sum of the remaining radii + the next one) (|c_j - c_(j-1)| <= rad_j: the mean of points inside rad_j of c_(j-1)), so the elements are the same, in the same order, and every mask, count and
+mean is evaluated on exactly the elements the original evaluated them on (bit-identical result; ~2 passes over the 1e8-particle core instead of ~16).  `vel_of(idx)` returns the Float32 velocity vectors of core elements `idx`.
+"""
+function dm_core_vel_host(px, py, pz, vel_of, c0, rad0, HF_R)
+    radii = Float64[]; r_ = rad0
+    for _ in 1:40; r_ = max(HF_R, r_ * 0.75); push!(radii, r_); r_ <= HF_R && break; end
+    push!(radii, HF_R); suf = reverse(cumsum(reverse(radii)))
+    c = collect(c0); rad = rad0; sx = px; sy = py; sz = pz; sidx = nothing
+    sel0 = _hf_sel(px, py, pz, Float64(c0[1]), Float64(c0[2]), Float64(c0[3]), (suf[1] * 1.01 + 1e-6)^2; maxfrac = 0.7)      # every mask of the loop lies inside ball(c0, sum of all radii)
+    sel0 === nothing || (sidx = sel0; sx = _tgat(px, sel0); sy = _tgat(py, sel0); sz = _tgat(pz, sel0))
+    for k in 1:40
+        rad = max(HF_R, rad * 0.75); m = ((sx .- c[1]) .^ 2 .+ (sy .- c[2]) .^ 2 .+ (sz .- c[3]) .^ 2) .< rad^2
+        count(m) < 50 && return nothing
+        c = [mean(sx[m]), mean(sy[m]), mean(sz[m])]; rad <= HF_R && break
+        T = (suf[k+1] + radii[k+1]) * 1.01 + 1e-6
+        sel = _hf_sel(sx, sy, sz, Float64(c[1]), Float64(c[2]), Float64(c[3]), T^2)
+        sel === nothing && continue
+        sidx = sidx === nothing ? sel : _tgat(sidx, sel); sx = _tgat(sx, sel); sy = _tgat(sy, sel); sz = _tgat(sz, sel)
+    end
+    m = ((sx .- c[1]) .^ 2 .+ (sy .- c[2]) .^ 2 .+ (sz .- c[3]) .^ 2) .< HF_R^2
+    idx = sidx === nothing ? findall(m) : sidx[m]; vel = vel_of(idx)
+    return (; c, n = count(m), v = ntuple(d -> mean(vel[d]), 3))
+end
+function dm_core_vel_ps()      # streamed particles: positions / velocities with every pending deferred op applied to the gathered subset (hz_gather_host_cur: no full-store pass)
+    tg = @elapsed ((px, py, pz) = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx))
+    vel_of = idx -> BA.hz_gather_host_cur(hz, (:vx, :vy, :vz), coreidx[idx])
+    tc = @elapsed (r = dm_core_vel_host(px, py, pz, vel_of, st.c, 0.3 * RL / L, HF_R))
+    HOSTPROF && say(@sprintf("   HOSTPROF dm_core_vel: n=%d gather %.2f s, compute (incl. velocity gather) %.2f s", length(px), tg, tc))
+    if get(ENV, "GAS_PSCHECK", "0") == "1"
+        vfull = BA.hz_gather_host_cur(hz, (:vx, :vy, :vz), coreidx); ref = dm_core_vel_ref(px, py, pz, vfull, st.c, 0.3 * RL / L, HF_R)
+        say(@sprintf("   PSCHECK step %d dm_core_vel: %s", step, r == ref ? "IDENTICAL" : "DIFFER $r vs $ref"))
+    end
+    if get(ENV, "GAS_HFCHECK", "0") == "1" && r !== nothing      # gate: the same velocities after a FULL flush of the pending ops (what the resident path holds) must be bit-identical
+        idx = findall(((px .- r.c[1]) .^ 2 .+ (py .- r.c[2]) .^ 2 .+ (pz .- r.c[3]) .^ 2) .< HF_R^2); vc = BA.hz_gather_host_cur(hz, (:vx, :vy, :vz), coreidx[idx])
+        BA._ps_ready!(hz); vf = ntuple(d -> BA.hz_gather_host(hz, (:vx, :vy, :vz)[d], coreidx[idx]), 3)
+        say(@sprintf("   HFCHECK step %d: pending-op subset velocities vs full flush: %s", step, all(d -> vc[d] == vf[d], 1:3) ? "IDENTICAL" : "DIFFER"))
+    end
+    return r
 end
 function hf_step!(an)       # called before every root step a -> an
     HFMON || return nothing

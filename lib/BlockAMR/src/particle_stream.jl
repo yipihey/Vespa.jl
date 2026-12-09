@@ -509,6 +509,58 @@ function _ps_trim(ids::Vector{Int}, rt::AbstractVector, jm, px::AbstractVector, 
     drop(i) = @inbounds(rt[i] == jm && sqrt((Float64(px[i]) - 0.5)^2 + (Float64(py[i]) - 0.5)^2 + (Float64(pz[i]) - 0.5)^2) * L > rcut)
     return _ps_tfind(a -> !drop(@inbounds ids[a]), length(ids))
 end
+# threaded elementwise helpers of the streamed tier-0 envelope (same Float32 expressions as the broadcasts they replace)
+function _ps_trel(x::AbstractVector{Float32}, c, ref::Float32)
+    n = length(x); o = Vector{Float32}(undef, n)
+    if c === nothing
+        Threads.@threads :static for i in 1:n; @inbounds o[i] = x[i] - ref; end
+    else
+        Threads.@threads :static for i in 1:n; @inbounds o[i] = (x[i] - ref) + c[i]; end
+    end
+    return o
+end
+function _ps_tr2(a::AbstractVector{Float32}, b::AbstractVector{Float32}, c::AbstractVector{Float32}, ma::Float32, mb::Float32, mc::Float32)
+    n = length(a); o = Vector{Float32}(undef, n)
+    Threads.@threads :static for i in 1:n; @inbounds o[i] = (a[i] - ma)^2 + (b[i] - mb)^2 + (c[i] - mc)^2; end
+    return o
+end
+_rks_key(x::Float32) = (u = reinterpret(UInt32, x); (u >> 31) == 0x00000001 ? ~u : (u | 0x80000000))
+_rks_key(x::Float64) = (u = reinterpret(UInt64, x); (u >> 63) == 0x0000000000000001 ? ~u : (u | 0x8000000000000000))
+_rks_inv(::Type{Float32}, k::UInt32) = reinterpret(Float32, (k >> 31) == 0x00000001 ? (k & 0x7fffffff) : ~k)
+_rks_inv(::Type{Float64}, k::UInt64) = reinterpret(Float64, (k >> 63) == 0x0000000000000001 ? (k & 0x7fffffffffffffff) : ~k)
+function _rks_hist!(hist, x::AbstractVector{T}, prefix::U, sh::Int, first::Bool, ch::Int) where {T,U}      # function barrier: no captured, reassigned variables in the threaded closure
+    n = length(x); nt = length(hist); hs = first ? 0 : sh + 16; pf = first ? zero(U) : (prefix >> hs)
+    Threads.@threads :static for t in 1:nt
+        h = hist[t]; lo = (t - 1) * ch + 1; hi = min(n, t * ch)
+        if first
+            @inbounds for i in lo:hi; h[Int((_rks_key(x[i]) >> sh) & 0xffff) + 1] += 1; end
+        else
+            @inbounds for i in lo:hi
+                key = _rks_key(x[i]); (key >> hs) == pf && (h[Int((key >> sh) & 0xffff) + 1] += 1)
+            end
+        end
+    end
+    return nothing
+end
+"k-th smallest (1-based) of the host vector `x` (no NaN): exact, threaded 16-bit radix select on the order-preserving integer key (2 passes for Float32, 4 for Float64); == `partialsort!(copy(x), k)[k]` == `sort(x)[k]`."
+function kth_smallest_host(x::AbstractVector{T}, k::Integer) where {T<:Union{Float32,Float64}}
+    U = typeof(_rks_key(zero(T))); nb = 8 * sizeof(U); n = length(x); nt = Threads.nthreads(); ch = cld(max(n, 1), nt)
+    prefix = zero(U); kr = Int(k)
+    for pass in 1:(nb ÷ 16)
+        sh = nb - 16 * pass
+        hist = [zeros(Int, 65536) for _ in 1:nt]
+        _rks_hist!(hist, x, prefix, sh, pass == 1, ch)
+        tot = zeros(Int, 65536); for h in hist; tot .+= h; end
+        cum = 0; d = 0
+        for dd in 0:65535
+            c = tot[dd + 1]
+            if cum + c >= kr; d = dd; break; end
+            cum += c
+        end
+        kr -= cum; prefix |= U(d) << sh
+    end
+    return _rks_inv(T, prefix)
+end
 function _ps_tgather!(h, src, ids; nt::Int = Threads.nthreads())
     n = length(ids); ch = cld(max(n, 1), nt)
     Threads.@threads :static for t in 1:nt
@@ -614,6 +666,34 @@ function hz_gather_host(hz, k::Symbol, idx::AbstractVector{<:Integer})
     h = ps.main.host[k]; sl = _psg_slots_t(ps, idx)      # threaded slot lookup (same slots)
     out = similar(h, length(idx)); Threads.@threads :static for a in eachindex(sl); @inbounds out[a] = h[sl[a]]; end
     return out
+end
+"""
+Classes `ks` (a tuple of Symbols) of the particles `idx` (original indices) with EVERY pending op applied (kicks included), without a full-store pass: the pending ops
+run on the gathered subset with the same kernels as the streamed passes (`hz_gather_host` flushes only pending MOVES, so a velocity read after a lone kick missed that half-kick).
+"""
+function hz_gather_host_cur(hz, ks::Tuple, idx::AbstractVector{<:Integer}; chunk::Int = 1 << 24)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing && return map(k -> hz_gather_host(hz, k, idx), ks)
+    if isempty(ps.pend) || (ps.pb !== nothing && ps.pb.active)
+        isempty(ps.pend) || (_ps_flush!(ps); _ps_sync!(ps))
+        return map(k -> hz_gather_host(hz, k, idx), ks)
+    end
+    _ps_sync!(ps)
+    h = ps.main.host; n = length(idx); sl = _psg_slots_t(ps, idx); L, _ = _ps_pend_classes(ps)
+    cls = unique(vcat(L, collect(ks)))
+    outs = map(k -> similar(h[k], n), ks)
+    for lo in 1:chunk:max(n, 1)
+        hi = min(n, lo + chunk - 1); m = hi - lo + 1; m > 0 || break
+        t = Dict{Symbol,Any}()
+        for k in cls
+            src = h[k]; tmp = similar(src, m)
+            Threads.@threads :static for a in 1:m; @inbounds tmp[a] = src[sl[lo + a - 1]]; end
+            t[k] = to_device(ps.be, tmp, eltype(tmp))
+        end
+        _ps_apply_pending!(ps, t, m); KernelAbstractions.synchronize(ps.be)
+        for (q, k) in enumerate(ks); copyto!(outs[q], lo, Array(t[k]), 1, m); end
+    end
+    return outs
 end
 "Number of particles of `hz` (streamed or not)."
 hz_nparticles(hz) = haskey(_PSTREAM, hz) ? _PSTREAM[hz].main.n : length(hz.parts.px)
