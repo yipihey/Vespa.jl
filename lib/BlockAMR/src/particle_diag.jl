@@ -424,13 +424,36 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
         ps.pend = Any[op for op in pend0 if op[1] !== :sub]
     end
     try
+    # Phase B: exact tile skipping.  Sweep 1 records the bounding box of the MEMBERS of every tile (min/max of the positions the sweeps see, pending ops applied); a later sweep never loads a tile whose
+    # box lies outside its ball (such a tile contributes exactly zero to every sum).  Off for the lean store (virtual classes do not support per-tile plans): BAM_HFSKIP=0 disables.
+    skipok = get(ENV, "BAM_HFSKIP", "1") != "0" && isempty(get(_PSVIRT, ps, Dict{Symbol,Any}()))
+    bb = skipok ? device_zeros(be, Float32, (6 * nt,)) : nothing
+    bbh = Ref{Any}(nothing); nskip = Ref(0)
     function sweep(c, rad2, needv)
-        fill!(R, 0.0)
+        fill!(R, 0.0); tsw = time(); nskip[] = 0
         c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3])
-        _ps_pass!(ps, ps.main, loads_(needv), Symbol[]; tag = :ps_hf) do t, r, k
+        mkbb = skipok && bbh[] === nothing
+        ld_ = loads_(needv)
+        plan = (skipok && bbh[] !== nothing) ? (k -> begin
+            b = bbh[]; j = 6 * (k - 1); d2 = 0.0
+            for (q, cc) in enumerate((c1, c2, c3))
+                lo = Float64(b[j + q]); hi = Float64(b[j + 3 + q])
+                d = max(lo - cc, cc - hi, 0.0); d2 += d * d
+            end
+            d2 < rad2 * (1 + 1e-9) ? (ld_, Symbol[]) : (nskip[] += 1; nothing)
+        end) : nothing
+        _ps_pass!(ps, ps.main, ld_, Symbol[]; tag = :ps_hf, plan = plan) do t, r, k
             _ps_apply_pending!(ps, t, length(r))
             x, y, z = t[:px], t[:py], t[:pz]
             mt = _pd_tile_mask!(mk, co.mtile, r, length(r))
+            if mkbb
+                xs = (x, y, z)
+                for (q, a_) in enumerate(xs)
+                    amin = mt === nothing ? a_ : ifelse.(mt .!= 0x00, a_, Inf32); amax = mt === nothing ? a_ : ifelse.(mt .!= 0x00, a_, -Inf32)
+                    _devreduce!(view(bb, 6 * (k - 1) + q:6 * (k - 1) + q), identity, min, amin)
+                    _devreduce!(view(bb, 6 * (k - 1) + 3 + q:6 * (k - 1) + 3 + q), identity, max, amax)
+                end
+            end
             if mt !== nothing; x = ifelse.(mt .!= 0x00, x, Inf32); end          # non-members: +Inf never inside a sphere
             inb(a, b, c_) = (da = Float64(a) - c1; db = Float64(b) - c2; dc = Float64(c_) - c3; da * da + db * db + dc * dc < rad2)
             j = 5 * (k - 1)
@@ -447,6 +470,8 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
         end
         KA.synchronize(be); h = Array(R); s = zeros(4)
         for t in 1:nt, d in 1:4; s[d] += h[5 * (t - 1) + d]; end
+        mkbb && (bbh[] = Array(bb))
+        _pdwhy("hf sweep rad=", sqrt(rad2), " count=", s[1], " needv=", needv, " tiles skipped=", nskip[], "/", nt, " t=", round(time() - tsw, digits = 3))
         return s            # count, sum1..3
     end
     c = collect(Float64.(c0)); rad = Float64(rad0)
