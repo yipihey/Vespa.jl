@@ -82,10 +82,10 @@ end
 function _pd_get!(ps::PStream, q::Real)
     pd = get(_PDIAG, ps, nothing)
     if pd === nothing
-        be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 23
+        be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 24
         Z(T, n) = device_zeros(be, T, (n,))
         pd = PDiag(nothing, Z(UInt8, ps.tile), cap, Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float64, 3 * nt), Z(Float64, nt), Z(Int32, 1), Z(Float32, 3 * cap),
-                   Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.05, 0, 0, false, nothing)
+                   Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.005, 0, 0, false, nothing)
         _PDIAG[ps] = pd
     end
     return pd
@@ -197,7 +197,11 @@ function pass_envelope(hz; q::Real = 0.99, src = nothing)
     nbelow = round(Int, sum(Array(pd.below)))
     nband = Int(Array(pd.cnt)[1])
     kq = clamp(ceil(Int, q * n), 1, n)
-    ok = nband <= pd.cap
+    if nband > pd.cap          # band too wide for the buffer: narrow it (proportionally), the host path re-seeds
+        pd.n_fail += 1; pd.seeded = false; pd.w = max(pd.w * 0.5 * pd.cap / nband, 2e-4)
+        return _pdwhy("envelope: band overflow nband=", nband, " -> w=", pd.w)
+    end
+    ok = true
     j = kq - nbelow
     v = Float32(NaN); δ = NaN
     if ok && 1 <= j <= nband
@@ -408,6 +412,11 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
         return unique(vcat(L, collect(_PS_X), needv ? collect(_PS_V) : Symbol[]))
     end
     R = device_zeros(be, Float64, (5 * nt,))
+    pend0 = ps.pend
+    if !any(op -> op[1] === :kick || op[1] === :binkick, pend0)      # :sub only changes the acceleration, which the read-only passes never use (no :kick after it): do not load it
+        ps.pend = Any[op for op in pend0 if op[1] !== :sub]
+    end
+    try
     function sweep(c, rad2, needv)
         fill!(R, 0.0)
         c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3])
@@ -444,4 +453,7 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
     s = sweep(c, Float64(HF_R)^2, true)
     s[1] < 1 && return nothing
     return (; c, n = Int(round(s[1])), v = ntuple(d -> s[1 + d] / s[1], 3))
+    finally
+        ps.pend = pend0
+    end
 end

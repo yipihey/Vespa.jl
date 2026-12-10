@@ -342,9 +342,29 @@ function core_state_host(px, py, pz, L, RCORE)      # == core_state_ref / core_s
 end
 HOSTPROF = get(ENV, "GAS_HOSTPROF", "0") == "1"
 function core_state_ps(hz)
+    PASSDIAG = get(ENV, "BAM_PASSDIAG", "1") != "0"
+    if PASSDIAG      # in-pass exact record (particle_diag.jl; the core is the whole store): no host gather / selection
+        r0 = BA.pass_core_state(hz; L, RCORE, ncore = length(coreidx))
+        if r0 !== nothing
+            if get(ENV, "GAS_PDCHECK", "0") == "1"
+                px_, py_, pz_ = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx); rr = core_state_host(px_, py_, pz_, L, RCORE)
+                say(@sprintf("   PDCHECK step %d core_state: %s", step isa Integer ? step : 0, r0 == rr ? "IDENTICAL" : "DIFFER $r0 vs $rr"))
+                if r0 != rr && BA._PDC_DBG !== nothing
+                    dbg = BA._PDC_DBG; hb = ntuple(d -> count(<(dbg.lo[d]), (px_, py_, pz_)[d]), 3); hc = ntuple(d -> count(x -> dbg.lo[d] <= x <= dbg.hi[d], (px_, py_, pz_)[d]), 3)
+                    d2h = (px_ .- dbg.est[1]) .^ 2 .+ (py_ .- dbg.est[2]) .^ 2 .+ (pz_ .- dbg.est[3]) .^ 2
+                    let dv = sort(BA._pdc_bandvals(hz, 1)), hv = sort(filter(x -> dbg.lo[1] <= x <= dbg.hi[1], px_)); j_ = (dbg.n + 1) ÷ 2 - dbg.nbelow[1]
+                        say("   PDDBG band1: dev==host multiset ", dv == hv, " | dev[j] ", dv[j_], " dev[j+1] ", dv[j_+1], " host[j] ", hv[j_], " | kth host ", BA.kth_smallest_host(px_, (dbg.n + 1) ÷ 2), " | j ", j_, " nb ", length(dv), " lo ", dbg.lo[1], " hi ", dbg.hi[1])
+                    end
+                    say("   PDDBG dev nbelow ", dbg.nbelow, " cnt ", dbg.cnt, " n ", dbg.n, " | host nbelow ", hb, count(<(dbg.lo2), d2h), " band ", hc, count(x -> dbg.lo2 <= x <= dbg.hi2, d2h), " n ", length(px_))
+                end
+            end
+            return r0
+        end
+    end
     tg = @elapsed ((px, py, pz) = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx))
     tc = @elapsed (r = core_state_host(px, py, pz, L, RCORE))
     HOSTPROF && say(@sprintf("   HOSTPROF core_state: n=%d gather %.2f s, compute %.2f s", length(px), tg, tc))
+    PASSDIAG && BA.pass_core_seed!(hz, r; L, idx = coreidx)
     if get(ENV, "GAS_PSCHECK", "0") == "1"
         ref = core_state_ref(px, py, pz, L, RCORE); say(@sprintf("   PSCHECK step %d core_state: %s", step isa Integer ? step : 0, r == ref ? "IDENTICAL" : "DIFFER $r vs $ref"))
     end
@@ -585,6 +605,17 @@ function dm_core_vel_host(px, py, pz, vel_of, c0, rad0, HF_R)
     return (; c, n = count(m), v = ntuple(d -> mean(vel[d]), 3))
 end
 function dm_core_vel_ps()      # streamed particles: positions / velocities with every pending deferred op applied to the gathered subset (hz_gather_host_cur: no full-store pass)
+    if get(ENV, "BAM_PASSDIAG", "1") != "0" && get(ENV, "GAS_HFDEV", "1") != "0"      # read-only tile passes (particle_diag.jl) when the core is the whole store
+        td = @elapsed (rd = BA.pass_core_vel(hz; c0 = st.c, rad0 = 0.3 * RL / L, HF_R, idx = coreidx))
+        if rd !== nothing
+            HOSTPROF && say(@sprintf("   HOSTPROF dm_core_vel (device passes): %.2f s", td))
+            if get(ENV, "GAS_PDCHECK", "0") == "1"
+                px_, py_, pz_ = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx); rh = dm_core_vel_host(px_, py_, pz_, idx -> BA.hz_gather_host_cur(hz, (:vx, :vy, :vz), coreidx[idx]), st.c, 0.3 * RL / L, HF_R)
+                rh === nothing || say(@sprintf("   PDCHECK step %d dm_core_vel: n %d vs %d | |dc| %.3e box (R=%.3e) | |dv| %.3e (|v| %.3e)", step, rd.n, rh.n, norm(rd.c .- rh.c), HF_R, norm(collect(rd.v) .- collect(rh.v)), norm(collect(rh.v))))
+            end
+            return rd
+        end
+    end
     tg = @elapsed ((px, py, pz) = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx))
     vel_of = idx -> BA.hz_gather_host_cur(hz, (:vx, :vy, :vz), coreidx[idx])
     tc = @elapsed (r = dm_core_vel_host(px, py, pz, vel_of, st.c, 0.3 * RL / L, HF_R))
@@ -878,6 +909,7 @@ try
         end
         tdiag[6] += time() - tpre0 - (tdiag[1] - tlim0)
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
+        (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
         ts = time(); BA.gaszoom_step!(gs, an); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         global a = gs.a; global step += 1
         if NSYSW !== nothing      # GAS_NSYS=a:b: cudaProfilerApi capture window (run under `nsys profile --capture-range=cudaProfilerApi`); diagnostics only
