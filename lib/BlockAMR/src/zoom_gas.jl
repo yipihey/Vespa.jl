@@ -884,7 +884,7 @@ function tier0_envelope(hz; q::Real = 0.99)
         # O(n_fine) threaded gathers through the store's inverse permutation (hz_gather_host: same values, same order as the full original-order copy + index, which cost
         # ~6 x 1.4e9-element host copies per call at L29); positions only need the pending MOVES applied, which hz_gather_host does
         if _passdiag_on()
-            e = pass_envelope(hz; q, src = hz.fine_idx)                     # in-pass exact record of the last pass A (particle_diag.jl)
+            _tpe = time(); e = pass_envelope(hz; q, src = hz.fine_idx); _pdwhy("envelope pass_envelope ", round(time() - _tpe, digits = 3), " s")                     # in-pass exact record of the last pass A (particle_diag.jl)
             if e !== nothing && get(ENV, "BAM_PDCHECK", "0") != "1"; return e; end
             _PD_LAST[] = e
         end

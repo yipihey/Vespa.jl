@@ -229,6 +229,7 @@ function pass_envelope(hz; q::Real = 0.99, src = nothing)
         return _pdwhy("envelope: margin/band failed nband=", nband, " nbelow=", nbelow, " j=", j, " n=", n, " δ=", δ, " lo2=", pd.lo2, " hi2=", pd.hi2)
     end
     pd.n_ok += 1
+    _pdwhy("envelope hit: nband=", nband, " nbelow=", nbelow, " w=", pd.w)
     r = sqrt(Float64(v))
     center = ntuple(d -> Float64(pd.ref[d]) + mrel[d], 3)
     # adapt the band: the motion of the centre and of the radius since the last call, generously

@@ -888,7 +888,7 @@ function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixe
 get(ENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow && !(isfile(STOPFILE) && (say("STOPFILE ", STOPFILE, " found: stopping with a checkpoint"); global WALLSTOP = true; true))
-        tpre0 = time(); tlim0 = tdiag[1]; refresh_region!()
+        tpre0 = time(); tlim0 = tdiag[1]; refresh_region!(); HOSTPROF && say(@sprintf("   HOSTPROF refresh_region! %.2f s", time() - tpre0))
         dl = dlna_dm(a, st)
         if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3 && (nH_now > LIMNH || step % LIMEV == 0)      # GAS_LIMNH/GAS_LIMEV: below n_H = LIMNH the (host-side, ~20 s) limiter diagnostics run only every LIMEV steps
             (tm0 = time(); jeans_update!(hier, gc, a); limstep[] = step + 1; tdiag[1] += time() - tm0)     # every step: the collapse outruns a 2-step cadence
