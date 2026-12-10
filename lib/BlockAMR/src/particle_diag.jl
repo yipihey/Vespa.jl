@@ -35,6 +35,8 @@ mutable struct PDiag
     r::Float64                    # envelope radius
     w::Float64                    # relative band half-width
     n_ok::Int; n_fail::Int
+    env_on::Bool                  # the envelope is computed in the pass in progress
+    core::Any                     # PDCore or nothing
 end
 
 function _pd_get!(ps::PStream, q::Real)
@@ -43,7 +45,7 @@ function _pd_get!(ps::PStream, q::Real)
         be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 23
         Z(T, n) = device_zeros(be, T, (n,))
         pd = PDiag(cap, Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float64, 3 * nt), Z(Float64, nt), Z(Int32, 1), Z(Float32, 3 * cap),
-                   Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.05, 0, 0)
+                   Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.05, 0, 0, false, nothing)
         _PDIAG[ps] = pd
     end
     return pd
@@ -79,16 +81,23 @@ Called by pass A right before the tile loop.  Returns the armed state when the i
 function _pd_begin!(hz, ps::PStream, mv::Bool)
     _passdiag_on() || return nothing
     pd = get(_PDIAG, ps, nothing)
-    (pd === nothing || !pd.seeded) && return nothing
+    pd === nothing && return nothing
     (ps.pb !== nothing && ps.pb.active) && return nothing
-    (!mv && pd.stamp == _ps_moves_count(ps)) && return nothing        # a valid record of these positions exists already
-    ref = _pd_ref(hz, ps)
-    c = pd.center
-    est = ntuple(d -> Float32(c[d] - Float64(ref[d])), 3)
-    lo = pd.r * (1 - pd.w); hi = pd.r * (1 + pd.w)
-    pd.ref = ref; pd.est = est; pd.lo2 = Float32(lo^2); pd.hi2 = Float32(hi^2)
-    fill!(pd.cnt, Int32(0)); fill!(pd.sums, 0.0); fill!(pd.below, 0.0)
-    pd.stamp = -1
+    mc = _ps_moves_count(ps)
+    env = pd.seeded && (mv || pd.stamp != mc)
+    co = pd.core; coreon = co !== nothing && co.armed && co.seeded && (mv || co.stamp != mc)
+    (env || coreon) || return nothing
+    pd.env_on = env
+    if env
+        ref = _pd_ref(hz, ps)
+        c = pd.center
+        est = ntuple(d -> Float32(c[d] - Float64(ref[d])), 3)
+        lo = pd.r * (1 - pd.w); hi = pd.r * (1 + pd.w)
+        pd.ref = ref; pd.est = est; pd.lo2 = Float32(lo^2); pd.hi2 = Float32(hi^2)
+        fill!(pd.cnt, Int32(0)); fill!(pd.sums, 0.0); fill!(pd.below, 0.0)
+        pd.stamp = -1
+    end
+    coreon ? _pdc_begin!(co) : (co === nothing || (co.on = false))
     return pd
 end
 
@@ -96,6 +105,8 @@ end
 function _pd_tile!(ps::PStream, pd::PDiag, t, k::Int, n::Int)
     be = ps.be
     px, py, pz = t[:px], t[:py], t[:pz]
+    (pd.core !== nothing && pd.core.on) && _pdc_tile!(ps, pd.core, t, k, n)
+    pd.env_on || return nothing
     rx = view(pd.rx, 1:n); ry = view(pd.ry, 1:n); rz = view(pd.rz, 1:n); d2 = view(pd.d2, 1:n)
     r1, r2_, r3 = pd.ref
     if ps.comp
@@ -113,7 +124,13 @@ function _pd_tile!(ps::PStream, pd::PDiag, t, k::Int, n::Int)
 end
 
 "The pass is over: stamp the record."
-_pd_end!(ps::PStream, pd::PDiag) = (pd.stamp = _ps_moves_count(ps); nothing)
+function _pd_end!(ps::PStream, pd::PDiag)
+    mc = _ps_moves_count(ps)
+    pd.env_on && (pd.stamp = mc)
+    (pd.core !== nothing && pd.core.on) && (pd.core.stamp = mc; pd.core.on = false)
+    pd.env_on = false
+    return nothing
+end
 
 """
     pass_envelope(hz; q) -> (; center, r, n) or nothing
@@ -172,4 +189,189 @@ function pass_envelope_seed!(hz, e; q::Real = 0.99)
     pd = _pd_get!(ps, q)
     pd.q = Float64(q); pd.center = e.center; pd.r = e.r; pd.seeded = true; pd.stamp = -1
     return nothing
+end
+
+
+# ── DM core state (core_state feeds the time step through rho10): exact medians + r10 from the same pass ───────────────────────────────────
+mutable struct PDCore
+    cap::Int
+    armed::Bool; seeded::Bool; on::Bool
+    stamp::Int
+    # prediction
+    c::NTuple{3,Float64}; cprev::NTuple{3,Float64}; r10::Float64      # r10 in BOX units
+    wm::NTuple{3,Float64}          # half-width of the median bands (box units)
+    wr::Float64                    # relative half-width of the r10 band
+    # pass in progress
+    lo::NTuple{3,Float32}; hi::NTuple{3,Float32}; est::NTuple{3,Float32}; lo2::Float32; hi2::Float32
+    d2::Any
+    below::Any                     # (3 + 1) x ntile Float64
+    cnt::Any                       # 4 Int32
+    bandm::Any                     # 3 x cap Float32 (coordinate bands)
+    bandr::Any                     # 3 x cap Float32 (r10 band triples)
+    n_ok::Int; n_fail::Int
+end
+function _pdc_get!(ps::PStream)
+    pd = _pd_get!(ps, 0.99)
+    if pd.core === nothing
+        be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 24
+        Z(T, n) = device_zeros(be, T, (n,))
+        pd.core = PDCore(cap, false, false, false, -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0,
+                         (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, Z(Float32, ps.tile), Z(Float64, 4 * nt), Z(Int32, 4), Z(Float32, 3 * cap), Z(Float32, 3 * cap), 0, 0)
+    end
+    return pd.core
+end
+"Arm the in-pass core state for the NEXT step's pass A (call before the step whose result `core_state` will read)."
+function arm_core_state!(hz)
+    ps = get(_PSTREAM, hz, nothing); (ps === nothing || !_passdiag_on()) && return nothing
+    _pdc_get!(ps).armed = true; return nothing
+end
+function _pdc_begin!(co::PDCore)
+    p = co.c
+    # linear extrapolation of the median (the bulk motion is smooth), the band half-width adapts to the residual
+    pe = ntuple(d -> p[d] + (p[d] - co.cprev[d]), 3)
+    pe = all(isfinite, pe) ? pe : p
+    co.lo = ntuple(d -> Float32(pe[d] - co.wm[d]), 3); co.hi = ntuple(d -> Float32(pe[d] + co.wm[d]), 3)
+    co.est = ntuple(d -> Float32(pe[d]), 3)
+    lo = co.r10 * (1 - co.wr); hi = co.r10 * (1 + co.wr)
+    co.lo2 = Float32(lo^2); co.hi2 = Float32(hi^2)
+    fill!(co.cnt, Int32(0)); fill!(co.below, 0.0)
+    co.on = true
+    return nothing
+end
+@kernel function _pdc_bandm_k!(cnt, band, @Const(x), lo::Float32, hi::Float32, cap::Int32, off::Int32, slot::Int32)
+    p = @index(Global)
+    @inbounds begin
+        v = x[p]
+        if v >= lo && v <= hi
+            i = KA.@atomic cnt[slot] += Int32(1)
+            i <= cap && (band[Int(off) + Int(i)] = v)
+        end
+    end
+end
+function _pdc_tile!(ps::PStream, co::PDCore, t, k::Int, n::Int)
+    be = ps.be; nt = cld(ps.main.n, ps.tile)
+    X = (t[:px], t[:py], t[:pz])
+    for d in 1:3
+        lo = co.lo[d]; hi = co.hi[d]
+        _devreduce!(view(co.below, (4 * (k - 1) + d):(4 * (k - 1) + d)), x -> Float64(x < lo), +, X[d])
+        _pdc_bandm_k!(be)(co.cnt, co.bandm, X[d], lo, hi, Int32(co.cap), Int32((d - 1) * co.cap), Int32(d); ndrange = n)
+    end
+    e1, e2, e3 = co.est
+    d2 = view(co.d2, 1:n)
+    d2 .= (X[1] .- e1) .^ 2 .+ (X[2] .- e2) .^ 2 .+ (X[3] .- e3) .^ 2
+    lo2 = co.lo2; hi2 = co.hi2
+    _devreduce!(view(co.below, (4 * (k - 1) + 4):(4 * (k - 1) + 4)), x -> Float64(x < lo2), +, d2)
+    _pd_band_k!(be)(view(co.cnt, 4:4), co.bandr, d2, X[1], X[2], X[3], lo2, hi2, Int32(co.cap); ndrange = n)
+    return nothing
+end
+
+"""
+    pass_core_state(hz; L, RCORE, ncore) -> (; r10, ρ10, c) or nothing
+
+== the host `core_state_host` (medians of the coordinates, r10 = the (n÷10)-th smallest distance*L from the median centre), from the in-pass record of the last armed pass A
+(only when the core is the WHOLE store: `ncore == n`).  Exact order statistics; `nothing` = no valid record / a margin check failed (the caller runs the host algorithm and seeds).
+"""
+function pass_core_state(hz; L::Real, RCORE::Real, ncore::Integer)
+    ps = get(_PSTREAM, hz, nothing); ps === nothing && return nothing
+    pd = get(_PDIAG, ps, nothing); (pd === nothing || pd.core === nothing) && return nothing
+    co = pd.core; n = ps.main.n
+    (co.seeded && ncore == n && co.stamp == _ps_moves_count(ps) && !_ps_moves(ps)) || return nothing
+    KA.synchronize(ps.be)
+    nt = cld(n, ps.tile)
+    bl = Array(co.below); cnt = Array(co.cnt)
+    nbelow = zeros(Int, 4); for t in 1:nt, d in 1:4; nbelow[d] += round(Int, bl[4 * (t - 1) + d]); end
+    fail() = (co.n_fail += 1; co.seeded = false; co.wr = min(2 * co.wr + 0.01, 0.5); co.wm = ntuple(d -> min(2 * co.wm[d] + 1e-5, 0.1), 3); nothing)
+    if any(d -> cnt[d] > co.cap, 1:4); co.n_fail += 1; co.seeded = false; co.wr = max(co.wr / 2, 1e-3); co.wm = ntuple(d -> co.wm[d] / 2, 3); return nothing; end
+    k = (n + 1) ÷ 2; need = isodd(n) ? 1 : 2
+    med = zeros(3)
+    for d in 1:3
+        nb = Int(cnt[d]); j = k - nbelow[d]
+        (1 <= j && j + need - 1 <= nb) || return fail()
+        v = Array(view(co.bandm, (d - 1) * co.cap + 1:(d - 1) * co.cap + nb))
+        a = partialsort!(v, j); b = need == 2 ? v[j+1] : a      # v[j+1] after partialsort!: the smallest of the rest only if sorted -> use full minimum of the tail
+        if need == 2; b = minimum(view(v, j+1:nb)); end
+        med[d] = isodd(n) ? Float64(a) : (Float64(a) + Float64(b)) / 2
+    end
+    # r10 band: members' exact distances from the TRUE median centre, same Float64 expression as the host
+    nb = Int(cnt[4]); k10 = max(2, n ÷ 10); j = k10 - nbelow[4]
+    (1 <= j <= nb) || return fail()
+    bd = Array(view(co.bandr, 1:3 * nb))
+    r = Vector{Float64}(undef, nb)
+    @inbounds for i in 1:nb; r[i] = sqrt((Float64(bd[3i - 2]) - med[1])^2 + (Float64(bd[3i - 1]) - med[2])^2 + (Float64(bd[3i]) - med[3])^2) * L; end
+    r10 = partialsort!(r, j)
+    δ = sqrt(sum(d -> (med[d] - Float64(co.est[d]))^2, 1:3))
+    rl = sqrt(Float64(co.lo2)); rh = sqrt(Float64(co.hi2)); δp = δ + 1e-5 * rh
+    s = r10 / L
+    ok = (nbelow[4] == 0 || rl + δp < s) && (nbelow[4] + nb == n || s < rh - δp)
+    ok || return fail()
+    co.n_ok += 1
+    c = (med[1], med[2], med[3])
+    rb = r10 / L
+    co.wr = clamp(4 * (δ + abs(rb - co.r10)) / max(rb, 1e-30) + 5e-3, 5e-3, 0.3)
+    co.wm = ntuple(d -> clamp(4 * abs(c[d] - (2 * co.c[d] - co.cprev[d])) + 0.01 * rb, 0.01 * rb, 0.1), 3)
+    co.cprev = co.c; co.c = c; co.r10 = rb; co.armed = false
+    return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c)
+end
+
+"Seed / re-seed the in-pass core state with an exact (host) result (`L`: box length of the host's r10 scaling); disarms until the driver re-arms."
+function pass_core_seed!(hz, st; L::Real)
+    ps = get(_PSTREAM, hz, nothing); (ps === nothing || !_passdiag_on()) && return nothing
+    co = _pdc_get!(ps)
+    c = Tuple(Float64.(st.c)); rb = st.r10 / L
+    co.cprev = co.seeded ? co.c : c; co.c = c; co.r10 = rb
+    if co.wm[1] == 0.0; co.wm = ntuple(_ -> 0.02 * rb, 3); co.wr = 0.05; end
+    co.seeded = true; co.stamp = -1; co.armed = false
+    return nothing
+end
+
+# ── HF core velocity: shrinking-sphere centre + mean velocity of the DM core as read-only tile passes (no host gather of the 1.3e9-particle core) ──
+"""
+    pass_core_vel(hz; c0, rad0, HF_R, ncore) -> (; c, n, v) or nothing
+
+The shrinking-sphere core velocity of `dm_core_vel_host` (same radii, same predicates, positions/velocities with every pending op applied) from 3-4 read-only streamed passes over the
+particle tiles, with Float64 sums/means (the host reference averages in Float32: agreement ~1e-6 of the sphere radius in the centre).  Core must be the whole store.
+"""
+function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, ncore::Integer)
+    ps = get(_PSTREAM, hz, nothing); ps === nothing && return nothing
+    (ncore == ps.main.n && !(ps.pb !== nothing && ps.pb.active)) || return nothing
+    be = ps.be; nt = cld(ps.main.n, ps.tile)
+    function loads_(needv)
+        L, _ = _ps_pend_classes(ps)
+        return unique(vcat(L, collect(_PS_X), needv ? collect(_PS_V) : Symbol[]))
+    end
+    R = device_zeros(be, Float64, (5 * nt,))
+    function sweep(c, rad2, needv)
+        fill!(R, 0.0)
+        c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3])
+        _ps_pass!(ps, ps.main, loads_(needv), Symbol[]; tag = :ps_hf) do t, r, k
+            _ps_apply_pending!(ps, t, length(r))
+            x, y, z = t[:px], t[:py], t[:pz]
+            inb(a, b, c_) = (da = Float64(a) - c1; db = Float64(b) - c2; dc = Float64(c_) - c3; da * da + db * db + dc * dc < rad2)
+            j = 5 * (k - 1)
+            _devreduce!(view(R, j + 1:j + 1), (a, b, c_) -> inb(a, b, c_) ? 1.0 : 0.0, +, x, y, z)
+            if needv
+                _devreduce!(view(R, j + 2:j + 2), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, t[:vx])
+                _devreduce!(view(R, j + 3:j + 3), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, t[:vy])
+                _devreduce!(view(R, j + 4:j + 4), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, t[:vz])
+            else
+                _devreduce!(view(R, j + 2:j + 2), (a, b, c_) -> inb(a, b, c_) ? Float64(a) : 0.0, +, x, y, z)
+                _devreduce!(view(R, j + 3:j + 3), (a, b, c_) -> inb(a, b, c_) ? Float64(b) : 0.0, +, x, y, z)
+                _devreduce!(view(R, j + 4:j + 4), (a, b, c_) -> inb(a, b, c_) ? Float64(c_) : 0.0, +, x, y, z)
+            end
+        end
+        KA.synchronize(be); h = Array(R); s = zeros(4)
+        for t in 1:nt, d in 1:4; s[d] += h[5 * (t - 1) + d]; end
+        return s            # count, sum1..3
+    end
+    c = collect(Float64.(c0)); rad = Float64(rad0)
+    for _ in 1:40
+        rad = max(HF_R, rad * 0.75)
+        s = sweep(c, rad^2, false)
+        s[1] < 50 && return nothing
+        c = [s[2] / s[1], s[3] / s[1], s[4] / s[1]]
+        rad <= HF_R && break
+    end
+    s = sweep(c, Float64(HF_R)^2, true)
+    s[1] < 1 && return nothing
+    return (; c, n = Int(round(s[1])), v = ntuple(d -> s[1 + d] / s[1], 3))
 end

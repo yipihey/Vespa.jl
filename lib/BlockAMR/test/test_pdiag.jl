@@ -29,3 +29,59 @@ end
     @info "pdiag" pd.n_ok pd.n_fail pd.w
     @test pd.n_ok >= 8
 end
+
+# core state: the core = the whole store; host reference = median / r10 of the host-gathered positions
+function _core_host(hz, L, RCORE)
+    ps = BA._PSTREAM[hz]; BA._ps_flush!(ps); BA._ps_sync!(ps)
+    h = ps.main.host
+    med(x) = (n = length(x); k = (n + 1) ÷ 2; vals = isodd(n) ? Float64[BA.kth_smallest_host(x, k)] : Float64[BA.kth_smallest_host(x, k), BA.kth_smallest_host(x, k + 1)]; sum(vals) / length(vals))
+    cx = med(h[:px]); cy = med(h[:py]); cz = med(h[:pz]); n = length(h[:px])
+    r = [sqrt((Float64(h[:px][i]) - cx)^2 + (Float64(h[:py][i]) - cy)^2 + (Float64(h[:pz][i]) - cz)^2) * L for i in 1:n]
+    r10 = BA.kth_smallest_host(r, max(2, n ÷ 10)); (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c = (cx, cy, cz))
+end
+@testset "in-pass core state == host" begin
+    BA.set_overlap!(:s1)
+    hz = _make_hz(:cpu; dyn = true, n = 20000)
+    BA.enable_particle_stream!(hz; tile = 3000, K = 2)
+    L = 1.0; a = 0.02; nok = 0
+    for s in 1:16
+        a *= 1.02
+        s % 2 == 0 && BA.arm_core_state!(hz)
+        BA.hybrid_step!(hz, a)
+        if s % 2 == 0
+            h = _core_host(hz, L, 0.1)
+            e = BA.pass_core_state(hz; L, RCORE = 0.1, ncore = BA.hz_nparticles(hz))
+            if e !== nothing
+                nok += 1
+                @test e.r10 == h.r10 && e.c == h.c && e.ρ10 == h.ρ10
+            end
+            BA.pass_core_seed!(hz, h; L)
+        end
+    end
+    @info "core" nok
+    @test nok >= 5
+end
+
+# HF core velocity: streamed passes vs a brute-force Float64 shrinking-sphere on the host-ordered arrays (pending ops applied by a flush)
+@testset "pass_core_vel == host shrinking sphere" begin
+    BA.set_overlap!(:s1)
+    hz = _make_hz(:cpu; dyn = true, n = 20000)
+    BA.enable_particle_stream!(hz; tile = 3000, K = 2)
+    a = 0.02
+    for s in 1:5; a *= 1.02; BA.hybrid_step!(hz, a); end
+    c0 = (0.501, 0.499, 0.5005); rad0 = 0.1; HF_R = 0.02
+    r = BA.pass_core_vel(hz; c0, rad0, HF_R, ncore = BA.hz_nparticles(hz))
+    BA._ps_ready!(hz); h = BA._PSTREAM[hz].main.host
+    px, py, pz = Float64.(h[:px]), Float64.(h[:py]), Float64.(h[:pz])
+    c = collect(Float64.(c0)); rad = rad0
+    for _ in 1:40
+        rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
+        c = [sum(px[m]) / count(m), sum(py[m]) / count(m), sum(pz[m]) / count(m)]; rad <= HF_R && break
+    end
+    m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
+    vref = ntuple(d -> sum(Float64.(h[(:vx, :vy, :vz)[d]])[m]) / count(m), 3)
+    @test r !== nothing && r.n == count(m)
+    @test maximum(abs.(r.c .- c)) < 1e-12
+    @test maximum(abs.(collect(r.v) .- collect(vref))) < 1e-12 * max(1, maximum(abs.(vref)))
+    @info "hf" r.n r.c r.v
+end
