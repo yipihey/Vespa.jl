@@ -89,8 +89,8 @@ function _ps_pass!(f, ps::PStream, st::PStore, loads, stores; tag::Symbol = :ps_
     (virt !== nothing && isempty(virt)) && (virt = nothing)
     vk_all = Symbol[]
     if virt !== nothing
-        plan === nothing || error("lean particle store: per-tile plans (S9 particle bins) are not supported (BAM_PLEAN=0)")
         loads, vk_all = _virt_split(virt, loads)
+        (plan === nothing || isempty(vk_all)) || error("lean particle store: per-tile plans with virtual classes (S9 particle bins) are not supported (BAM_PLEAN=0)")
     end
     _t = nested ? 0.0 : _tic(be)                 # (a nested pass is timed by its grid pass: no synchronisation inside)
     pbf = (fresh && st === ps.main && ps.pb !== nothing && ps.pb.active) ? ps.pb : nothing    # ADR-0009 S9: positions of inactive tiles are PREDICTED
@@ -588,11 +588,10 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
     H = ps.main.host
     _ps_lean_prepare!(ps)
     lean = LEAN[] && H[:mass] isa VirtVec && _psg(ps) === nothing
-    lean && rim !== nothing && error("set_tier_refinement!: mask-shaped tiers (rim) need the non-lean particle store: set BAM_PLEAN=0 (the lean device predicate is spherical)")
-    lean && _ps_lean_freeze!(ps, rt)
+    lean && _ps_lean_freeze!(ps, rt; rtier = rim === nothing)
     pxh = lean ? nothing : copy(H[:px]); pyh = lean ? nothing : copy(H[:py]); pzh = lean ? nothing : copy(H[:pz])
     function sel(l)
-        lean && return _ps_lean_sel!(ps, hz, l, lj, rt, r_out, nbuf, marg_fac)
+        lean && return rim === nothing ? _ps_lean_sel!(ps, hz, l, lj, rt, r_out, nbuf, marg_fac) : _ps_lean_sel_rim!(ps, hz, l, lj, rt, rim, nbuf, marg_fac)
         haskey(ps.subs, l) && return PSel(ps, ps.subs[l], _PS_X, :mass)
         # P18: threaded and order-preserving (the same ids, in the same order, as the serial findall / mask of the reference; level 28's
         # 8.3e8 particles took minutes per static level single-threaded)

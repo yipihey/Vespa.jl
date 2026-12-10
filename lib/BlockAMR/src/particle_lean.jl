@@ -27,6 +27,12 @@ struct VSelMass
 end
 _virt_deps(::VMassTab) = (:mcls,)
 _virt_deps(::VSelMass) = (:mcls, :rtier, :fx, :fy, :fz)
+"Mask-shaped (rim) static selection of level l: membership = bit l of the per-particle UInt32 :selbits (set on the host by the rim callback, all levels at the first use), mass = the class mass."
+struct VSelBits
+    tab::Vector{Float32}; tab_d::Any
+    l::Int
+end
+_virt_deps(::VSelBits) = (:mcls, :selbits)
 
 "Host view of a virtual class (readers of the host dict keep working: `Float64.(host[:mass])`, copyto!, …)."
 struct VirtVec <: AbstractVector{Float32}
@@ -53,6 +59,11 @@ end
     i = @index(Global)
     @inbounds out[i] = tab[Int(mcls[i]) + 1]
 end
+@inline _virt_value(s::VSelBits, H, i) = @inbounds (((H[:selbits][i] >> UInt32(s.l)) & 0x00000001) != 0x00000000 ? s.tab[Int(H[:mcls][i]) + 1] : 0.0f0)
+@kernel function _vselbits_k!(out, @Const(mcls), @Const(selbits), @Const(tab), l::UInt32)
+    i = @index(Global)
+    @inbounds out[i] = ((selbits[i] >> l) & 0x00000001) != 0x00000000 ? tab[Int(mcls[i]) + 1] : 0.0f0
+end
 @kernel function _vselmass_k!(out, @Const(mcls), @Const(rtier), @Const(fx), @Const(fy), @Const(fz), @Const(tab), @Const(mem),
                               jm::Int32, cut::Float64, trim::Bool, L::Float64)
     i = @index(Global)
@@ -67,6 +78,9 @@ end
 end
 function _virt_gen!(ps::PStream, s::VMassTab, out, t, n::Int)
     _vmass_k!(ps.be)(out, t[:mcls], s.tab_d; ndrange = n)
+end
+function _virt_gen!(ps::PStream, s::VSelBits, out, t, n::Int)
+    _vselbits_k!(ps.be)(out, t[:mcls], t[:selbits], s.tab_d, UInt32(s.l); ndrange = n)
 end
 function _virt_gen!(ps::PStream, s::VSelMass, out, t, n::Int)
     _vselmass_k!(ps.be)(out, t[:mcls], t[:rtier], t[:fx], t[:fy], t[:fz], s.tab_d, s.mem_d, Int32(s.jm), s.cut, s.trim, s.L; ndrange = n)
@@ -139,12 +153,13 @@ function _ps_lean_prepare!(ps::PStream)
 end
 
 "Register the lean static selections: frozen positions, the refinement tier, the per-level virtual masses (called from set_tier_refinement!)."
-function _ps_lean_freeze!(ps::PStream, rt::AbstractVector)
+function _ps_lean_freeze!(ps::PStream, rt::AbstractVector; rtier::Bool = true)
     st = ps.main; H = st.host; n = st.n; be = ps.be
     _ps_flush!(ps; positions = true); _ps_sync!(ps)
     for (k, s) in ((:fx, :px), (:fy, :py), (:fz, :pz))
         h = _st_host_alloc(be, Float32, n); _psg_tcopy!(h, H[s]); H[k] = h
     end
+    rtier || return nothing                                  # rim selections: membership bits instead (_ps_lean_sel_rim!)
     r8 = _st_host_alloc(be, UInt8, n); nt = Threads.nthreads(); ch = cld(max(n, 1), nt)
     Threads.@threads :static for t in 1:nt
         lo = (t - 1) * ch + 1; hi = min(n, t * ch)
@@ -188,6 +203,43 @@ function _ps_lean_sel!(ps::PStream, hz, l::Int, lj, rt, r_out, nbuf, marg_fac)
         end
         mt = H[:mass].spec.tab
         spec = VSelMass(mt, H[:mass].spec.tab_d, mem, to_device(ps.be, mem, UInt8), jm, cut, trim, Float64(hz.L))
+        virt[key] = spec; H[key] = VirtVec(H, spec, n)
+    end
+    return PSel(ps, ps.main, (:fx, :fy, :fz), key)
+end
+
+"""
+    _ps_lean_sel_rim!(ps, hz, l, lj, rt, rim, nbuf, marg_fac)
+
+Lean static selection for MASK-SHAPED tiers (`rim` callback on the frozen positions): the same ids as the host sub-store path (tier rule, empty-selection fallback, rim trim of the outermost
+driving tier), stored as bit `l` of ONE UInt32 per particle (:selbits, shared by all levels <= 31) over the frozen positions (:fx, :fy, :fz).  Deposits stream the main store with the virtual mass
+`selm_l` (class mass where the bit is set, 0 elsewhere: a zero-mass particle adds exactly 0 to the CIC deposit).  ~17 B/particle for all levels instead of 16 B per member per level.
+"""
+function _ps_lean_sel_rim!(ps::PStream, hz, l::Int, lj, rt, rim, nbuf::Int, marg_fac)
+    H = ps.main.host; n = ps.main.n; htop = hz.L / hz.N; be = ps.be
+    key = Symbol(:selm_, l)
+    virt = get!(() -> Dict{Symbol,Any}(), _PSVIRT, ps)
+    if !haskey(H, :selbits)
+        # FIRST USE.  The legacy store evaluates the rim on the positions of the set_tier_refinement! call (host copy) but gathers the sub-store positions at the first use (after a restart: the restored
+        # positions).  Same here: the bits of ALL levels are computed now from the set-time copy (:fx..:fz), then the frozen positions are re-frozen from the current ones.
+        sb = _st_host_alloc(be, UInt32, n); fill!(sb, 0x00000000)
+        for lv in 0:31
+            ids = _ps_tfind(i -> lj[Int(rt[i]) + 1] >= lv + 1, length(rt))
+            isempty(ids) && (ids = _ps_tfind(i -> rt[i] == 0, length(rt)))
+            jm = maximum(rt[ids]); hl = htop / 2.0^lv; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+            kp = rim(Int(jm), Float64(marg), _ps_f64at(H[:fx], ids), _ps_f64at(H[:fy], ids), _ps_f64at(H[:fz], ids))
+            kept = findall(a -> kp[a] || rt[ids[a]] != jm, eachindex(ids))
+            isempty(kept) || (ids = ids[kept])
+            bit = UInt32(1) << UInt32(lv)
+            Threads.@threads :static for a in eachindex(ids); @inbounds sb[ids[a]] |= bit; end
+        end
+        H[:selbits] = sb
+        _ps_flush!(ps; positions = true); _ps_sync!(ps)
+        for (k, s_) in ((:fx, :px), (:fy, :py), (:fz, :pz)); _psg_tcopy!(H[k], H[s_]); end
+    end
+    haskey(virt, key) || begin
+        l < 32 || error("lean rim selections: static level $l >= 32")
+        spec = VSelBits(H[:mass].spec.tab, H[:mass].spec.tab_d, l)
         virt[key] = spec; H[key] = VirtVec(H, spec, n)
     end
     return PSel(ps, ps.main, (:fx, :fy, :fz), key)

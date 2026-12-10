@@ -3,7 +3,7 @@
 # (dynamic frame / zero-mean) is re-associated over tiles; otherwise (and on the GPU, device atomics) within the
 # reference's own run-to-run spread (floored at 1e-5, as the other HybridZoom gates).
 
-function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = false, lathole = false, tref = false, n = 6000, plmax = 2, pmr = 1, bad_ok = false)
+function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = false, lathole = false, tref = false, n = 6000, plmax = 2, pmr = 1, bad_ok = false, rim = nothing, stream_first = false, late = false)
     hz = _make_hz(BE; dyn = false, n)
     np = length(hz.parts.px)
     tier = [mod(i, 3) for i in 1:np]
@@ -15,12 +15,13 @@ function _pst_setup(BE; dyn = false, zero_mean = false, tiers = false, bins = fa
         q = BA.hybrid_positions_rel(hz; to = :frame)
         BA.set_lattice_hole!(hz, q)
     end
+    stream_first && enable_particle_stream!(hz; tile = 1000, K = 2)       # the tier refinement is then set on the STREAMED store (the L29 driver's order)
     if tref
         htop = hz.L / hz.N
         hz.policy = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = plmax, dm_criterion = true,
                                           must_refine_lmax = pmr)
-        BA.set_tier_refinement!(hz, [htop / 1.5, 2htop, 4htop]; rtier = Int8.(tier))
-        BA.tier_regrid!(hz); BA.tier_regrid!(hz)
+        BA.set_tier_refinement!(hz, [htop / 1.5, 2htop, 4htop]; rtier = Int8.(tier), rim, marg_fac = 0.05)
+        late || (BA.tier_regrid!(hz); BA.tier_regrid!(hz))
     end
     bad_ok && (BA._ALLOW_BAD_EXT[hz] = true)
     dyn && BA.set_dynamic_frame!(hz; source = :gathered)
@@ -231,6 +232,32 @@ for BE in BACKENDS
         @test BA.RGSKIPPED[] == sk1
     finally
         BA.FUSE_STATIC[], BA.ASTORE_SKIP[], BA.RGSKIP[] = old
+    end
+end
+end
+
+# BAM_COMPACT: the lean store with MASK-SHAPED tiers (rim -> membership bits over the frozen positions) ≡ the host sub-store store
+for BE in BACKENDS
+@testset "lean store + rim (selbits) ≡ legacy sub-stores, streamed [$BE]" begin
+    old = BA.LEAN[]
+    try
+        rim = (jm, marg, x, y, z) -> [sqrt((x[e] - 0.5)^2 + (y[e] - 0.5)^2 + (z[e] - 0.5)^2) <= 0.3 - marg for e in eachindex(x)]
+        for late in (false, true)          # late: the first use of the static selections is after the particles moved (the restart case: rim on the set-time positions, deposits on the first-use positions)
+            BA.LEAN[] = false
+            r0 = _pst_run(BE, true; tref = true, lathole = true, rim, stream_first = true, late, nsteps = 6)
+            BA.LEAN[] = true
+            r1 = _pst_run(BE, true; tref = true, lathole = true, rim, stream_first = true, late, nsteps = 6)
+            ps = BA._PSTREAM[r1.hz]
+            @test haskey(ps.main.host, :selbits) && isempty(ps.subs) && count(!=(0x00000000), ps.main.host[:selbits]) > 0         # the lean rim path was taken
+            @test r1.live == r0.live
+            if _deterministic(BE)
+                @test r1.x == r0.x && r1.p == r0.p && r1.ax == r0.ax
+            else
+                @test max(maximum(abs, r1.x .- r0.x), maximum(abs, r1.p .- r0.p)) <= 1e-5
+            end
+        end
+    finally
+        BA.LEAN[] = old
     end
 end
 end
