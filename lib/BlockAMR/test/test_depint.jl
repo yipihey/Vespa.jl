@@ -15,7 +15,8 @@ for BE in BACKENDS
     mk(ord) = (px = to_device(be, xs[ord], Float32), py = to_device(be, ys[ord], Float32), pz = to_device(be, zs[ord], Float32),
                vx = to_device(be, zeros(Float32, n), Float32), vy = to_device(be, zeros(Float32, n), Float32), vz = to_device(be, zeros(Float32, n), Float32))
     id = collect(1:n); sh = shuffle(MersenneTwister(1), id)
-    for variant in (:scalar, :multimass)
+    for variant in (:scalar, :multimass, :spread)
+        variant === :spread && (ENV["BAM_PSPREAD"] = "1"; BlockAMR._RHODM[] = 1.0; ms[1:300] .*= 4.0f4)      # adaptive top-hat cloud for the heavy particles
         outs = map((id, sh)) do ord
             deposit_particles_level!(hier, 1, mk(ord); mass_code = variant === :scalar ? 1.0e-6 : to_device(be, ms[ord], Float32))
             copy(Array(hier.levels[2].dm))
@@ -23,6 +24,7 @@ for BE in BACKENDS
         BlockAMR.dm_depint_check()
         @test outs[1] == outs[2]                                   # bit-identical under particle reordering
         @test any(!iszero, outs[1])
+        variant === :spread && (delete!(ENV, "BAM_PSPREAD"); BlockAMR._RHODM[] = 0.0; continue)      # no CIC reference for the top-hat cloud
         # Float64 reference (active cells of the two blocks)
         lev1 = hier.levels[2]; dx1 = BlockAMR.level_dx(hier, 1)
         ref = Dict{NTuple{3,Int},Float64}()

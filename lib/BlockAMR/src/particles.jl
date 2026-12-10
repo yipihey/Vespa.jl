@@ -354,7 +354,7 @@ end
                             wx = (min(xlo + w, Float32(i0 + c1 + 1)) - max(xlo, Float32(i0 + c1))) * invw
                             wx <= 0.0f0 && continue
                             idx = bslot + _lidx(li + c1, lj + c2, lk + c3, nd)
-                            KA.@atomic dm[idx] += m * wx * wy * wz
+                            _dadd!(dm, idx, m * wx * wy * wz, S)
                         end
                     end
                 end
