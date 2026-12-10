@@ -395,7 +395,7 @@ function pass_core_seed!(hz, st; L::Real, idx = nothing)
     mk = _pd_mask_cached(ps, co.mask, idx); mk === nothing && return nothing
     co.mask = mk
     c = Tuple(Float64.(st.c)); rb = st.r10 / L
-    co.cprev = co.seeded ? co.c : c; co.c = c; co.r10 = rb
+    co.cprev = any(!iszero, co.c) ? co.c : c; co.c = c; co.r10 = rb      # keep the motion of the previous record even after a failed (re-seeded) call
     if co.wm[1] == 0.0; co.wm = ntuple(_ -> 0.003 * rb, 3); co.wr = 0.01; end
     co.seeded = true; co.stamp = -1; co.armed = false
     return nothing
