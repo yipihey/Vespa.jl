@@ -70,12 +70,15 @@ end
 end
 
 # HF core velocity: streamed passes vs a brute-force Float64 shrinking-sphere on the host-ordered arrays (pending ops applied by a flush)
-@testset "pass_core_vel == host shrinking sphere" begin
+for compact in (false, true)
+@testset "pass_core_vel == host shrinking sphere (BAM_COMPACT=$compact)" begin
+    ENV["BAM_COMPACT"] = compact ? "1" : "0"
     BA.set_overlap!(:s1)
     hz = _make_hz(BE; dyn = true, n = 20000)
     BA.enable_particle_stream!(hz; tile = 3000, K = 2)
     a = 0.02
     for s in 1:5; a *= 1.02; BA.hybrid_step!(hz, a); end
+    compact && BA._ps_flush!(BA._PSTREAM[hz])                 # the member cache needs no pending ops
     c0 = (0.501, 0.499, 0.5005); rad0 = 0.1; HF_R = 0.02
     idx = _subset(20000, 0.8); r = BA.pass_core_vel(hz; c0, rad0, HF_R, idx)
     BA._ps_ready!(hz); h = BA._PSTREAM[hz].main.host
@@ -91,6 +94,8 @@ end
     @test maximum(abs.(r.c .- c)) < 1e-12
     @test maximum(abs.(collect(r.v) .- collect(vref))) < 1e-12 * max(1, maximum(abs.(vref)))
     @info "hf" r.n r.c r.v
+    ENV["BAM_COMPACT"] = "0"
+end
 end
 
 # regression: the (k+1)-th order statistic of a large unsorted band (partialsort! leaves the tail unordered)

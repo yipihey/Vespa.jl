@@ -427,30 +427,20 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
     try
     # Phase B: exact tile skipping.  Sweep 1 records the bounding box of the MEMBERS of every tile (min/max of the positions the sweeps see, pending ops applied); a later sweep never loads a tile whose
     # box lies outside its ball (such a tile contributes exactly zero to every sum).  Off for the lean store (virtual classes do not support per-tile plans): BAM_HFSKIP=0 disables.
-    skipok = get(ENV, "BAM_HFSKIP", "1") != "0" && isempty(get(_PSVIRT, ps, Dict{Symbol,Any}()))
+    skipok = get(ENV, "BAM_HFSKIP", "1") != "0"
     bb = skipok ? device_zeros(be, Float32, (6 * nt,)) : nothing
     bbh = Ref{Any}(nothing); nskip = Ref(0)
-    # Phase B: a device tile cache.  The shrinking balls are nested up to the (tiny) centre moves, so the tiles of the later sweeps are the tiles nearest the centre of the earlier ones: sweeps >= 2 copy the
-    # (member-masked) positions of the nearest tiles into a persistent device pool (device-to-device) and every later sweep reads those tiles from the pool instead of the PCIe link.  Exact: a cached tile holds
-    # precisely what the sweep would have loaded (no pending ops: BAM_HFCACHE=0 disables; capacity in tiles = BAM_HFCACHE_GB / tile bytes).
-    pool = get!(() -> Any[], _HF_POOL, ps)
-    ccap = skipok && isempty(ps.pend) ? min(nt, Int(floor(parse(Float64, get(ENV, "BAM_HFCACHE_GB", "4")) * 2.0^30 / (12 * ps.tile)))) : 0
-    cache = Dict{Int,Any}(); nused = Ref(0); capnow = Ref(ccap)
-    function acquire_slot(n)
-        nused[] >= capnow[] && return nothing
-        if nused[] >= length(pool)
-            try
-                push!(pool, (device_zeros(be, Float32, (ps.tile,)), device_zeros(be, Float32, (ps.tile,)), device_zeros(be, Float32, (ps.tile,))))
-            catch err
-                capnow[] = nused[]; return nothing                # out of device memory: the cache stops growing here
-            end
-        end
-        nused[] += 1; b = pool[nused[]]
-        return (view(b[1], 1:n), view(b[2], 1:n), view(b[3], 1:n))
-    end
+    # Phase B / BAM_COMPACT: a COMPACT device member cache.  The shrinking balls are nested up to the (tiny) centre moves.  A sweep >= 2 that loads a tile compacts the MEMBERS inside its ball (positions
+    # + the tile-local index, 16 B per member instead of 12 B x tile) into a device cache entry stamped with that ball; a later sweep whose ball lies inside the stamped ball (|c'-c| + r' <= r) reads the
+    # entry from the device (no PCIe), a velocity sweep loads only V of the tile and gathers it at the stored indices, an entry with no members is never loaded, and an entry is re-compacted to the
+    # smaller ball when that frees >= 30 % (the memory then admits more tiles).  Exact: a cached entry holds precisely the points the sweep would have loaded and kept (sums differ from the dense
+    # tile reduction only by the Float64 summation order).  Only without pending ops; BAM_COMPACT=1 enables (BAM_HFCACHE=0 disables); budget BAM_HFCACHE_GB (default 12).
+    capb = skipok && isempty(ps.pend) && get(ENV, "BAM_COMPACT", "0") == "1" && get(ENV, "BAM_HFCACHE", "1") != "0" ? parse(Float64, get(ENV, "BAM_HFCACHE_GB", "12")) * 2.0^30 : 0.0
+    cache = Dict{Int,Any}(); cbytes = Ref(0.0); lastcnt = Ref(0.0); nact_last = Ref(1); full = Ref(false)
+    centry_bytes(m) = 16.0 * m
     function sweep(c, rad2, needv)
         fill!(R, 0.0); tsw = time(); nskip[] = 0
-        c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3])
+        c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3]); rad_ = sqrt(rad2)
         mkbb = skipok && bbh[] === nothing
         ld_ = loads_(needv)
         d2t(k) = (b = bbh[]; j = 6 * (k - 1); d2 = 0.0;
@@ -471,36 +461,52 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
                 _devreduce!(view(R, j + 4:j + 4), (a, b, c_) -> inb(a, b, c_) ? Float64(c_) : 0.0, +, x, y, z)
             end
         end
+        # an entry serves this sweep when its stamped ball contains this one
+        contained(e) = (dc_ = sqrt((c1 - e.c[1])^2 + (c2 - e.c[2])^2 + (c3 - e.c[3])^2); dc_ + rad_ <= e.r * (1 - 1e-9))
+        function recompact!(k, e)                         # shrink the entry to this sweep's ball when that frees a lot
+            e.m == 0 && return
+            mk_ = map(inb, e.x, e.y, e.z); ix = findall(mk_); m2 = length(ix)
+            m2 > 0.7 * e.m && return
+            cbytes[] -= centry_bytes(e.m)
+            cache[k] = (x = e.x[ix], y = e.y[ix], z = e.z[ix], ix = e.ix[ix], m = m2, c = (c1, c2, c3), r = rad_)
+            cbytes[] += centry_bytes(m2); full[] = false
+        end
         # tiles served from the cache without any transfer (position-only sweeps)
         ncache = 0
         if act !== nothing && !needv
             for k in act
-                haskey(cache, k) || continue
-                x, y, z = cache[k]; body(k, x, y, z, nothing); ncache += 1
+                e = get(cache, k, nothing)
+                (e === nothing || !contained(e)) && continue
+                e.m > 0 && body(k, e.x, e.y, e.z, nothing); ncache += 1
+                recompact!(k, e)
             end
         end
-        # tiles that will be inserted into the cache by this sweep (the nearest ones, up to the free capacity)
+        # tiles that will be inserted into the cache by this sweep (the nearest ones the budget admits; members per tile estimated from the previous sweep's count)
         ins = Set{Int}()
-        if act !== nothing && !needv && ccap > 0
-            free = capnow[] - nused[]
-            if free > 0
-                cand = [k for k in act if !haskey(cache, k)]
-                sort!(cand; by = d2t); for k in first(cand, free); push!(ins, k); end
-            end
+        if act !== nothing && !needv && capb > 0 && !full[]
+            cand = [k for k in act if !(haskey(cache, k) && contained(cache[k]))]
+            per = max(16.0 * (lastcnt[] / max(nact_last[], 1)), 16.0 * 1024)
+            nfit = Int(clamp(floor(max(capb - cbytes[], 0.0) / per), 0, length(cand)))
+            sort!(cand; by = d2t); for k in first(cand, nfit); push!(ins, k); end
         end
         cvk = collect(Symbol, _PS_V)
         plan = act === nothing ? nothing : (k -> begin
             if !(k in actset); nskip[] += 1; return nothing; end
-            if haskey(cache, k)
+            e = get(cache, k, nothing)
+            if e !== nothing && contained(e)
+                e.m == 0 && (nskip[] += 1; return nothing)
                 return needv ? (cvk, Symbol[]) : (nskip[] += 1; nothing)
             end
             return (ld_, Symbol[])
         end)
         _ps_pass!(ps, ps.main, ld_, Symbol[]; tag = :ps_hf, plan = plan) do t, r, k
             n = length(r)
-            if haskey(cache, k)                                   # velocity sweep over a cached tile: positions from the pool, V from the link
-                x, y, z = cache[k]
-                body(k, x, y, z, (t[:vx], t[:vy], t[:vz]))
+            e = get(cache, k, nothing)
+            if e !== nothing && act !== nothing && contained(e)   # velocity sweep over a cached tile: positions from the cache, V gathered at the members
+                if e.m > 0
+                    vv = (view(t[:vx], 1:n)[e.ix], view(t[:vy], 1:n)[e.ix], view(t[:vz], 1:n)[e.ix])
+                    body(k, e.x, e.y, e.z, vv)
+                end
                 return
             end
             _ps_apply_pending!(ps, t, n)
@@ -515,18 +521,27 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
             end
             if mt !== nothing; x = ifelse.(mt .!= 0x00, x, Inf32); end          # non-members: +Inf never inside a sphere
             body(k, x, y, z, needv ? (t[:vx], t[:vy], t[:vz]) : nothing)
-            if k in ins
-                sl = acquire_slot(n)
-                if sl !== nothing
-                    copyto!(sl[1], x); copyto!(sl[2], y); copyto!(sl[3], z)
-                    cache[k] = sl
+            if k in ins && !full[]
+                try
+                    ix = findall(map(inb, x, y, z)); m = length(ix)
+                    if cbytes[] + centry_bytes(m) > capb
+                        full[] = true
+                    else
+                        haskey(cache, k) && (cbytes[] -= centry_bytes(cache[k].m))
+                        cache[k] = (x = x[ix], y = y[ix], z = z[ix], ix = Int32.(ix), m, c = (c1, c2, c3), r = rad_)
+                        cbytes[] += centry_bytes(m)
+                    end
+                catch err
+                    err isa OutOfMemoryError || (err isa ErrorException && occursin("memory", lowercase(err.msg))) || rethrow()
+                    full[] = true                                  # out of device memory: the cache stops growing
                 end
             end
         end
         KA.synchronize(be); h = Array(R); s = zeros(4)
         for t in 1:nt, d in 1:4; s[d] += h[5 * (t - 1) + d]; end
         mkbb && (bbh[] = Array(bb))
-        _pdwhy("hf sweep rad=", sqrt(rad2), " count=", s[1], " needv=", needv, " tiles skipped=", nskip[], " from cache=", ncache, " cached=", length(cache), "/", nt, " t=", round(time() - tsw, digits = 3))
+        !needv && (lastcnt[] = s[1]; nact_last[] = act === nothing ? nt : length(act))
+        _pdwhy("hf sweep rad=", sqrt(rad2), " count=", s[1], " needv=", needv, " tiles skipped=", nskip[], " from cache=", ncache, " cached=", length(cache), "/", nt, " cache GB=", round(cbytes[] / 2.0^30, digits = 2), " t=", round(time() - tsw, digits = 3))
         return s            # count, sum1..3
     end
     c = collect(Float64.(c0)); rad = Float64(rad0)
@@ -542,5 +557,6 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
     return (; c, n = Int(round(s[1])), v = ntuple(d -> s[1 + d] / s[1], 3))
     finally
         ps.pend = pend0
+        @isdefined(cache) && empty!(cache)
     end
 end
