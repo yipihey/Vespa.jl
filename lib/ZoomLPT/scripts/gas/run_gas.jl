@@ -990,6 +990,15 @@ if get(ENV, "GAS_WALLCKPT", "1") == "1" && (WALLSTOP || (time() - T00 >= MAXWALL
 end
 DEVCHECK && say(@sprintf("DEVCHECK summary: core_state %d calls %d mismatches; dm_core_vel %d calls %d mismatches", devchk...))
 get(ENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
+# GAS_PDUMP=stride: gate hook (BAM_COMPACT): positions (F32 + compensation), velocities of every stride-th particle in the original order, pending ops applied, as raw Float32 (header: n, a)
+if get(ENV, "GAS_PDUMP", "") != ""
+    nn_ = BA.hz_nparticles(hz); idx_ = collect(1:parse(Int, ENV["GAS_PDUMP"]):nn_)
+    cl_ = hz.parts isa NamedTuple && haskey(hz.parts, :cx) || BA.is_particle_streamed(hz) ? (:px, :py, :pz, :cx, :cy, :cz, :vx, :vy, :vz) : (:px, :py, :pz, :vx, :vy, :vz)
+    cl_ = BA.is_particle_streamed(hz) && !haskey(BA._PSTREAM[hz].main.host, :cx) ? (:px, :py, :pz, :vx, :vy, :vz) : cl_
+    g_ = BA.hz_gather_host_cur(hz, cl_, idx_)
+    open(joinpath(out, "pdump.bin"), "w") do io_; write(io_, Int64(length(idx_)), Int64(length(cl_)), Float64(a)); for v_ in g_; write(io_, Float32.(v_)); end; end
+    say("PDUMP ", length(idx_), " particles x ", length(cl_), " classes -> pdump.bin")
+end
 snap_flush()
 say("RGSTATS ", rg_report())
 isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say("STREAMREPORT re-streams: host stores reused ", BA._ST_RESTREAM[:reuse], ", migrated ", BA._ST_RESTREAM[:migrate]); say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
