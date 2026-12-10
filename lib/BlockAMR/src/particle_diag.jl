@@ -16,7 +16,7 @@ const _PS_MOVES = IdDict{Any,Int}()           # PStream -> number of passes that
 @inline _ps_moves_count(ps) = get(_PS_MOVES, ps, 0)
 @inline _ps_note_moves!(ps) = (_PS_MOVES[ps] = get(_PS_MOVES, ps, 0) + 1; nothing)
 _passdiag_on() = get(ENV, "BAM_PASSDIAG", "1") != "0"
-_pdwhy(args...) = (get(ENV, "BAM_PDVERBOSE", "0") == "1" && println(stderr, "   PDWHY ", args...); nothing)
+_pdwhy(args...) = (get(ENV, "BAM_PDVERBOSE", "0") == "1" && (println(stderr, "   PDWHY ", args...); flush(stderr)); nothing)
 
 # membership of a particle subset (tier-0 envelope set / DM core set) by store slot: a host UInt8 array uploaded tile by tile (nothing = the whole store)
 struct PDMask
@@ -76,6 +76,8 @@ mutable struct PDiag
     w::Float64                    # relative band half-width
     n_ok::Int; n_fail::Int
     env_on::Bool                  # the envelope is computed in the pass in progress
+    cprev::NTuple{3,Float64}; rprev::Float64; have_prev::Bool    # previous record (linear extrapolation of the centre and radius)
+    cpred::NTuple{3,Float64}; rpred::Float64
     core::Any                     # PDCore or nothing
 end
 
@@ -85,7 +87,7 @@ function _pd_get!(ps::PStream, q::Real)
         be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 24
         Z(T, n) = device_zeros(be, T, (n,))
         pd = PDiag(nothing, Z(UInt8, ps.tile), cap, Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float64, 3 * nt), Z(Float64, nt), Z(Int32, 1), Z(Float32, 3 * cap),
-                   Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.005, 0, 0, false, nothing)
+                   Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.005, 0, 0, false, (0.0, 0.0, 0.0), 0.0, false, (0.0, 0.0, 0.0), 0.0, nothing)
         _PDIAG[ps] = pd
     end
     return pd
@@ -130,9 +132,11 @@ function _pd_begin!(hz, ps::PStream, mv::Bool)
     pd.env_on = env
     if env
         ref = _pd_ref(hz, ps, pd.mask.refidx)
-        c = pd.center
+        c = pd.have_prev ? ntuple(d -> 2 * pd.center[d] - pd.cprev[d], 3) : pd.center
+        rp = pd.have_prev ? 2 * pd.r - pd.rprev : pd.r
+        pd.cpred = c; pd.rpred = rp
         est = ntuple(d -> Float32(c[d] - Float64(ref[d])), 3)
-        lo = pd.r * (1 - pd.w); hi = pd.r * (1 + pd.w)
+        lo = rp * (1 - pd.w); hi = rp * (1 + pd.w)
         pd.ref = ref; pd.est = est; pd.lo2 = Float32(lo^2); pd.hi2 = Float32(hi^2)
         fill!(pd.cnt, Int32(0)); fill!(pd.sums, 0.0); fill!(pd.below, 0.0)
         pd.stamp = -1
@@ -198,7 +202,7 @@ function pass_envelope(hz; q::Real = 0.99, src = nothing)
     nband = Int(Array(pd.cnt)[1])
     kq = clamp(ceil(Int, q * n), 1, n)
     if nband > pd.cap          # band too wide for the buffer: narrow it (proportionally), the host path re-seeds
-        pd.n_fail += 1; pd.seeded = false; pd.w = max(pd.w * 0.5 * pd.cap / nband, 2e-4)
+        pd.n_fail += 1; pd.seeded = false; pd.have_prev = false; pd.w = max(pd.w * 0.5 * pd.cap / nband, 5e-5)
         return _pdwhy("envelope: band overflow nband=", nband, " -> w=", pd.w)
     end
     ok = true
@@ -221,14 +225,16 @@ function pass_envelope(hz; q::Real = 0.99, src = nothing)
         ok = false
     end
     if !ok
-        pd.n_fail += 1; pd.w = min(2 * pd.w + 0.01, 0.5); pd.seeded = false      # re-seeded by the host fallback
+        pd.n_fail += 1; pd.w = min(2 * pd.w + 0.01, 0.5); pd.seeded = false; pd.have_prev = false      # re-seeded by the host fallback
         return _pdwhy("envelope: margin/band failed nband=", nband, " nbelow=", nbelow, " j=", j, " n=", n, " δ=", δ, " lo2=", pd.lo2, " hi2=", pd.hi2)
     end
     pd.n_ok += 1
     r = sqrt(Float64(v))
     center = ntuple(d -> Float64(pd.ref[d]) + mrel[d], 3)
     # adapt the band: the motion of the centre and of the radius since the last call, generously
-    pd.w = clamp(4 * (δ + abs(r - pd.r)) / max(r, 1e-30) + 2e-3, 2e-3, 0.2)
+    resid = sqrt(sum(d -> (center[d] - pd.cpred[d])^2, 1:3)) + abs(r - pd.rpred)      # miss of the linear prediction
+    pd.w = clamp(8 * resid / max(r, 1e-30) + 1e-4, 1e-4, 0.2)
+    pd.cprev = pd.center; pd.rprev = pd.r; pd.have_prev = true
     pd.center = center; pd.r = r
     return (; center, r, n)
 end
@@ -241,7 +247,7 @@ function pass_envelope_seed!(hz, e; q::Real = 0.99, idx = nothing, src = nothing
     mk = _pd_mask_cached(ps, pd.mask, idx)
     mk === nothing && return nothing
     pd.mask = mk; _PD_SRC[ps] = src
-    pd.q = Float64(q); pd.center = e.center; pd.r = e.r; pd.seeded = true; pd.stamp = -1
+    pd.q = Float64(q); pd.center = e.center; pd.r = e.r; pd.seeded = true; pd.stamp = -1; pd.have_prev = false
     return nothing
 end
 
@@ -374,8 +380,8 @@ function pass_core_state(hz; L::Real, RCORE::Real, ncore::Integer)
     co.n_ok += 1
     c = (med[1], med[2], med[3])
     rb = r10 / L
-    co.wr = clamp(4 * (δ + abs(rb - co.r10)) / max(rb, 1e-30) + 5e-3, 5e-3, 0.3)
-    co.wm = ntuple(d -> clamp(4 * abs(c[d] - (2 * co.c[d] - co.cprev[d])) + 0.01 * rb, 0.01 * rb, 0.1), 3)
+    co.wr = clamp(6 * (δ + abs(rb - co.r10)) / max(rb, 1e-30) + 1e-3, 1e-3, 0.3)
+    co.wm = ntuple(d -> clamp(6 * abs(c[d] - (2 * co.c[d] - co.cprev[d])) + 0.001 * rb, 0.001 * rb, 0.1), 3)
     co.cprev = co.c; co.c = c; co.r10 = rb; co.armed = false
     return (; r10, ρ10 = 0.1 * (RCORE / r10)^3, c)
 end
@@ -389,7 +395,7 @@ function pass_core_seed!(hz, st; L::Real, idx = nothing)
     co.mask = mk
     c = Tuple(Float64.(st.c)); rb = st.r10 / L
     co.cprev = co.seeded ? co.c : c; co.c = c; co.r10 = rb
-    if co.wm[1] == 0.0; co.wm = ntuple(_ -> 0.02 * rb, 3); co.wr = 0.05; end
+    if co.wm[1] == 0.0; co.wm = ntuple(_ -> 0.003 * rb, 3); co.wr = 0.01; end
     co.seeded = true; co.stamp = -1; co.armed = false
     return nothing
 end
