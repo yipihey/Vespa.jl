@@ -494,11 +494,17 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # P20: the frozen static selections of ALL static levels are deposited in ONE pass over the particle store (the lean selections
     # share their classes: one H2D of fx,fy,fz,mcls,rtier instead of one per level); `_criterion_flags` then skips its own deposit
     predone = Set{Int}()
+    # Phase B: the adaptive levels' live-position deposits in ONE pass (and the static sub-store deposits from the topology cache), exactly as the regrid trigger does,
+    # instead of one full pass over the particle store per level inside `_criterion_flags` (rg_flag was ~12 s per regrid at L29: ~13 levels x ~1 s of PCIe)
+    if parts isa PSel && conf_parts === nothing && pol.dm_criterion
+        pd_ = _ps_trigger_deposits!(hier, pol, (; parts, static_parts), ltop)
+        for l in pd_; haskey(stold, l) || push!(predone, l); end
+    end
     if static_parts isa Function && FUSE_STATIC[] && pol.dm_criterion && pol.must_refine_lmax > 0
         fl = Int[]; fs = Any[]
         for l in 0:ltop
             lev = hier.levels[l + 1]
-            (isempty(lev.live) || haskey(stold, l) || l >= pol.must_refine_lmax || l > particle_lmax(hier)) && continue
+            (isempty(lev.live) || haskey(stold, l) || l in predone || l >= pol.must_refine_lmax || l > particle_lmax(hier)) && continue
             sp = static_parts(l)
             (sp isa PSel && sp.pos == (:fx, :fy, :fz) && sp.st === sp.ps.main) || continue
             push!(fl, l); push!(fs, sp)
