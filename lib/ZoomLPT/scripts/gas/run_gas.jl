@@ -356,7 +356,7 @@ function core_state_ps(hz)
     tg = @elapsed ((px, py, pz) = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx))
     tc = @elapsed (r = core_state_host(px, py, pz, L, RCORE))
     HOSTPROF && say(@sprintf("   HOSTPROF core_state: n=%d gather %.2f s, compute %.2f s", length(px), tg, tc))
-    PASSDIAG && BA.pass_core_seed!(hz, r; L)
+    PASSDIAG && BA.pass_core_seed!(hz, r; L, idx = coreidx)
     if get(ENV, "GAS_PSCHECK", "0") == "1"
         ref = core_state_ref(px, py, pz, L, RCORE); say(@sprintf("   PSCHECK step %d core_state: %s", step isa Integer ? step : 0, r == ref ? "IDENTICAL" : "DIFFER $r vs $ref"))
     end
@@ -598,7 +598,7 @@ function dm_core_vel_host(px, py, pz, vel_of, c0, rad0, HF_R)
 end
 function dm_core_vel_ps()      # streamed particles: positions / velocities with every pending deferred op applied to the gathered subset (hz_gather_host_cur: no full-store pass)
     if get(ENV, "BAM_PASSDIAG", "1") != "0" && get(ENV, "GAS_HFDEV", "1") != "0"      # read-only tile passes (particle_diag.jl) when the core is the whole store
-        td = @elapsed (rd = BA.pass_core_vel(hz; c0 = st.c, rad0 = 0.3 * RL / L, HF_R, ncore = length(coreidx)))
+        td = @elapsed (rd = BA.pass_core_vel(hz; c0 = st.c, rad0 = 0.3 * RL / L, HF_R, idx = coreidx))
         if rd !== nothing
             HOSTPROF && say(@sprintf("   HOSTPROF dm_core_vel (device passes): %.2f s", td))
             if get(ENV, "GAS_PDCHECK", "0") == "1"

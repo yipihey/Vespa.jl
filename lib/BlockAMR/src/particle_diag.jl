@@ -9,12 +9,50 @@
 # Results equal the host algorithm's: order statistics bit-for-bit, centres to the Float64 summation order (~1e-16 relative).
 
 const _PDIAG = IdDict{Any,Any}()              # PStream -> PDiag
+const _PD_SRC = IdDict{Any,Any}()             # PStream -> the fine_idx object the envelope mask was built from
 const _PS_MOVES = IdDict{Any,Int}()           # PStream -> number of passes that consumed position-moving pending ops (stamp of the in-pass records)
 @inline _ps_moves_count(ps) = get(_PS_MOVES, ps, 0)
 @inline _ps_note_moves!(ps) = (_PS_MOVES[ps] = get(_PS_MOVES, ps, 0) + 1; nothing)
 _passdiag_on() = get(ENV, "BAM_PASSDIAG", "1") != "0"
+_pdwhy(args...) = (get(ENV, "BAM_PDVERBOSE", "0") == "1" && println(stderr, "   PDWHY ", args...); nothing)
+
+# membership of a particle subset (tier-0 envelope set / DM core set) by store slot: a host UInt8 array uploaded tile by tile (nothing = the whole store)
+struct PDMask
+    host::Union{Nothing,Vector{UInt8}}
+    nmem::Int
+    key::NTuple{4,Int}
+    refidx::Vector{Int}           # the first <=1000 member indices (original order of the subset): the reference of the envelope
+end
+_pdkey(idx) = isempty(idx) ? (0, 0, 0, 0) : (length(idx), Int(idx[1]), Int(idx[end]), Int(idx[(length(idx) + 1) ÷ 2]))
+function _pd_mask(ps::PStream, idx)
+    n = ps.main.n
+    g = _psg(ps); (g === nothing || g.inv === nothing) || return nothing          # sorted (S8) stores: not supported -> host path
+    ri = Int[Int(idx[i]) for i in 1:min(1000, length(idx))]
+    if length(idx) == n && (n == 0 || (idx isa UnitRange && first(idx) == 1))
+        return PDMask(nothing, n, _pdkey(idx), ri)
+    end
+    m = zeros(UInt8, n)
+    nt = Threads.nthreads(); ch = cld(length(idx), nt)
+    Threads.@threads :static for t in 1:nt
+        @inbounds for a in (t - 1) * ch + 1:min(length(idx), t * ch); m[idx[a]] = 0x01; end
+    end
+    return PDMask(m, count(!iszero, m), _pdkey(idx), ri)
+end
+"mask for `idx`, reusing `old` when it is the same subset"
+function _pd_mask_cached(ps::PStream, old, idx)
+    (old !== nothing && old.key == _pdkey(idx)) && return old
+    return _pd_mask(ps, idx)
+end
+"upload the membership of tile `r` into the device buffer `buf` (returns the device view, or nothing for the whole store)"
+function _pd_tile_mask!(mk::PDMask, buf, r::UnitRange{Int}, n::Int)
+    mk.host === nothing && return nothing
+    v = view(buf, 1:n); copyto!(v, 1, mk.host, first(r), n)
+    return v
+end
 
 mutable struct PDiag
+    mask::Any                     # PDMask of the envelope subset
+    mtile::Any                    # device UInt8 tile buffer
     cap::Int
     # tile work buffers (device, Float32, length = tile)
     rx::Any; ry::Any; rz::Any; d2::Any
@@ -44,7 +82,7 @@ function _pd_get!(ps::PStream, q::Real)
     if pd === nothing
         be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 23
         Z(T, n) = device_zeros(be, T, (n,))
-        pd = PDiag(cap, Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float64, 3 * nt), Z(Float64, nt), Z(Int32, 1), Z(Float32, 3 * cap),
+        pd = PDiag(nothing, Z(UInt8, ps.tile), cap, Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float32, ps.tile), Z(Float64, 3 * nt), Z(Float64, nt), Z(Int32, 1), Z(Float32, 3 * cap),
                    Float64(q), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, -1, false, (0.0, 0.0, 0.0), 0.0, 0.05, 0, 0, false, nothing)
         _PDIAG[ps] = pd
     end
@@ -66,9 +104,9 @@ end
 end
 
 "the reference of the envelope: the Float32 mean of the first 1000 particles (original order) — what `tier0_envelope` uses — with the pending ops applied to the gathered subset"
-function _pd_ref(hz, ps::PStream)
-    n = min(ps.main.n, 1000)
-    xs = hz_gather_host_cur(hz, (:px, :py, :pz), 1:n)
+function _pd_ref(hz, ps::PStream, refidx)
+    n = length(refidx)
+    xs = hz_gather_host_cur(hz, (:px, :py, :pz), refidx)
     return ntuple(d -> Float32(sum(identity, view(xs[d], 1:n)) / n), 3)
 end
 
@@ -84,12 +122,12 @@ function _pd_begin!(hz, ps::PStream, mv::Bool)
     pd === nothing && return nothing
     (ps.pb !== nothing && ps.pb.active) && return nothing
     mc = _ps_moves_count(ps)
-    env = pd.seeded && (mv || pd.stamp != mc)
+    env = pd.seeded && pd.mask !== nothing && (mv || pd.stamp != mc)
     co = pd.core; coreon = co !== nothing && co.armed && co.seeded && (mv || co.stamp != mc)
     (env || coreon) || return nothing
     pd.env_on = env
     if env
-        ref = _pd_ref(hz, ps)
+        ref = _pd_ref(hz, ps, pd.mask.refidx)
         c = pd.center
         est = ntuple(d -> Float32(c[d] - Float64(ref[d])), 3)
         lo = pd.r * (1 - pd.w); hi = pd.r * (1 + pd.w)
@@ -102,10 +140,10 @@ function _pd_begin!(hz, ps::PStream, mv::Bool)
 end
 
 "One tile of pass A (positions final): relative coordinates, Float64 sums, below-band counts, band members."
-function _pd_tile!(ps::PStream, pd::PDiag, t, k::Int, n::Int)
+function _pd_tile!(ps::PStream, pd::PDiag, t, r::UnitRange{Int}, k::Int, n::Int)
     be = ps.be
     px, py, pz = t[:px], t[:py], t[:pz]
-    (pd.core !== nothing && pd.core.on) && _pdc_tile!(ps, pd.core, t, k, n)
+    (pd.core !== nothing && pd.core.on) && _pdc_tile!(ps, pd.core, t, r, k, n)
     pd.env_on || return nothing
     rx = view(pd.rx, 1:n); ry = view(pd.ry, 1:n); rz = view(pd.rz, 1:n); d2 = view(pd.d2, 1:n)
     r1, r2_, r3 = pd.ref
@@ -114,9 +152,14 @@ function _pd_tile!(ps::PStream, pd::PDiag, t, k::Int, n::Int)
     else
         rx .= px .- r1; ry .= py .- r2_; rz .= pz .- r3
     end
+    mt = _pd_tile_mask!(pd.mask, pd.mtile, r, n)
+    if mt !== nothing                                  # non-members: zero in the sums, +Inf distance (never below / in the band)
+        rx .= ifelse.(mt .!= 0x00, rx, 0f0); ry .= ifelse.(mt .!= 0x00, ry, 0f0); rz .= ifelse.(mt .!= 0x00, rz, 0f0)
+    end
     for (d, rr) in enumerate((rx, ry, rz)); j = 3 * (k - 1) + d; _devreduce!(view(pd.sums, j:j), Float64, +, rr); end
     e1, e2, e3 = pd.est
     d2 .= (rx .- e1) .^ 2 .+ (ry .- e2) .^ 2 .+ (rz .- e3) .^ 2
+    mt === nothing || (d2 .= ifelse.(mt .!= 0x00, d2, Inf32))
     lo2 = pd.lo2; hi2 = pd.hi2
     _devreduce!(view(pd.below, k:k), x -> Float64(x < lo2), +, d2)
     _pd_band_k!(be)(pd.cnt, pd.band, d2, rx, ry, rz, lo2, hi2, Int32(pd.cap); ndrange = n)
@@ -138,12 +181,13 @@ end
 The tier-0 envelope of the streamed particles from the in-pass record of the last pass A (exact order statistic, see the file header); `nothing` = no valid record / margin check failed
 (the caller falls back to the host algorithm and calls `pass_envelope_seed!`).
 """
-function pass_envelope(hz; q::Real = 0.99)
+function pass_envelope(hz; q::Real = 0.99, src = nothing)
     ps = get(_PSTREAM, hz, nothing); ps === nothing && return nothing
+    get(_PD_SRC, ps, nothing) === src || return _pdwhy("envelope: subset object changed")
     pd = get(_PDIAG, ps, nothing)
-    (pd === nothing || !pd.seeded || pd.q != Float64(q)) && return nothing
-    (pd.stamp == _ps_moves_count(ps) && !_ps_moves(ps) && !(ps.pb !== nothing && ps.pb.active)) || return nothing
-    n = ps.main.n; ntile = cld(n, ps.tile)
+    (pd === nothing || !pd.seeded || pd.q != Float64(q)) && return _pdwhy("envelope: not seeded ", pd === nothing ? "nopd" : (pd.seeded, pd.q, q))
+    (pd.stamp == _ps_moves_count(ps) && !_ps_moves(ps) && !(ps.pb !== nothing && ps.pb.active)) || return _pdwhy("envelope: stale record stamp=", pd.stamp, " moves=", _ps_moves_count(ps), " pendmoves=", _ps_moves(ps), " pb=", ps.pb !== nothing)
+    n = pd.mask.nmem; ntile = cld(ps.main.n, ps.tile)
     KA.synchronize(ps.be)
     msum = zeros(3); sm = Array(pd.sums)
     for t in 1:ntile, d in 1:3; msum[d] += sm[3 * (t - 1) + d]; end
@@ -172,7 +216,7 @@ function pass_envelope(hz; q::Real = 0.99)
     end
     if !ok
         pd.n_fail += 1; pd.w = min(2 * pd.w + 0.01, 0.5); pd.seeded = false      # re-seeded by the host fallback
-        return nothing
+        return _pdwhy("envelope: margin/band failed nband=", nband, " nbelow=", nbelow, " j=", j, " n=", n, " δ=", δ, " lo2=", pd.lo2, " hi2=", pd.hi2)
     end
     pd.n_ok += 1
     r = sqrt(Float64(v))
@@ -184,9 +228,13 @@ function pass_envelope(hz; q::Real = 0.99)
 end
 
 "Seed / re-seed the prediction of the in-pass envelope with an exact (host) result."
-function pass_envelope_seed!(hz, e; q::Real = 0.99)
+function pass_envelope_seed!(hz, e; q::Real = 0.99, idx = nothing, src = nothing)
     ps = get(_PSTREAM, hz, nothing); (ps === nothing || !_passdiag_on()) && return nothing
     pd = _pd_get!(ps, q)
+    idx === nothing && (idx = 1:ps.main.n)
+    mk = _pd_mask_cached(ps, pd.mask, idx)
+    mk === nothing && return nothing
+    pd.mask = mk; _PD_SRC[ps] = src
     pd.q = Float64(q); pd.center = e.center; pd.r = e.r; pd.seeded = true; pd.stamp = -1
     return nothing
 end
@@ -194,6 +242,7 @@ end
 
 # ── DM core state (core_state feeds the time step through rho10): exact medians + r10 from the same pass ───────────────────────────────────
 mutable struct PDCore
+    mask::Any; mtile::Any
     cap::Int
     armed::Bool; seeded::Bool; on::Bool
     stamp::Int
@@ -215,7 +264,7 @@ function _pdc_get!(ps::PStream)
     if pd.core === nothing
         be = ps.be; nt = cld(ps.main.n, ps.tile); cap = 1 << 24
         Z(T, n) = device_zeros(be, T, (n,))
-        pd.core = PDCore(cap, false, false, false, -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0,
+        pd.core = PDCore(nothing, Z(UInt8, ps.tile), cap, false, false, false, -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0,
                          (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), (0f0, 0f0, 0f0), 0f0, 0f0, Z(Float32, ps.tile), Z(Float64, 4 * nt), Z(Int32, 4), Z(Float32, 3 * cap), Z(Float32, 3 * cap), 0, 0)
     end
     return pd.core
@@ -248,17 +297,25 @@ end
         end
     end
 end
-function _pdc_tile!(ps::PStream, co::PDCore, t, k::Int, n::Int)
-    be = ps.be; nt = cld(ps.main.n, ps.tile)
+function _pdc_tile!(ps::PStream, co::PDCore, t, r::UnitRange{Int}, k::Int, n::Int)
+    be = ps.be
     X = (t[:px], t[:py], t[:pz])
+    mt = _pd_tile_mask!(co.mask, co.mtile, r, n)
     for d in 1:3
         lo = co.lo[d]; hi = co.hi[d]
-        _devreduce!(view(co.below, (4 * (k - 1) + d):(4 * (k - 1) + d)), x -> Float64(x < lo), +, X[d])
-        _pdc_bandm_k!(be)(co.cnt, co.bandm, X[d], lo, hi, Int32(co.cap), Int32((d - 1) * co.cap), Int32(d); ndrange = n)
+        if mt === nothing
+            _devreduce!(view(co.below, (4 * (k - 1) + d):(4 * (k - 1) + d)), x -> Float64(x < lo), +, X[d])
+            _pdc_bandm_k!(be)(co.cnt, co.bandm, X[d], lo, hi, Int32(co.cap), Int32((d - 1) * co.cap), Int32(d); ndrange = n)
+        else
+            xm = view(co.d2, 1:n); xm .= ifelse.(mt .!= 0x00, X[d], Inf32)     # non-members: +Inf (neither below nor in the band)
+            _devreduce!(view(co.below, (4 * (k - 1) + d):(4 * (k - 1) + d)), x -> Float64(x < lo), +, xm)
+            _pdc_bandm_k!(be)(co.cnt, co.bandm, xm, lo, hi, Int32(co.cap), Int32((d - 1) * co.cap), Int32(d); ndrange = n)
+        end
     end
     e1, e2, e3 = co.est
     d2 = view(co.d2, 1:n)
     d2 .= (X[1] .- e1) .^ 2 .+ (X[2] .- e2) .^ 2 .+ (X[3] .- e3) .^ 2
+    mt === nothing || (d2 .= ifelse.(mt .!= 0x00, d2, Inf32))
     lo2 = co.lo2; hi2 = co.hi2
     _devreduce!(view(co.below, (4 * (k - 1) + 4):(4 * (k - 1) + 4)), x -> Float64(x < lo2), +, d2)
     _pd_band_k!(be)(view(co.cnt, 4:4), co.bandr, d2, X[1], X[2], X[3], lo2, hi2, Int32(co.cap); ndrange = n)
@@ -274,13 +331,13 @@ end
 function pass_core_state(hz; L::Real, RCORE::Real, ncore::Integer)
     ps = get(_PSTREAM, hz, nothing); ps === nothing && return nothing
     pd = get(_PDIAG, ps, nothing); (pd === nothing || pd.core === nothing) && return nothing
-    co = pd.core; n = ps.main.n
-    (co.seeded && ncore == n && co.stamp == _ps_moves_count(ps) && !_ps_moves(ps)) || return nothing
+    co = pd.core; n = co.mask === nothing ? 0 : co.mask.nmem
+    (co.seeded && ncore == n && co.stamp == _ps_moves_count(ps) && !_ps_moves(ps)) || return _pdwhy("core: seeded=", co.seeded, " ncore=", ncore, " n=", n, " stamp=", co.stamp, " moves=", _ps_moves_count(ps), " pend=", _ps_moves(ps), " armed=", co.armed)
     KA.synchronize(ps.be)
-    nt = cld(n, ps.tile)
+    nt = cld(ps.main.n, ps.tile)
     bl = Array(co.below); cnt = Array(co.cnt)
     nbelow = zeros(Int, 4); for t in 1:nt, d in 1:4; nbelow[d] += round(Int, bl[4 * (t - 1) + d]); end
-    fail() = (co.n_fail += 1; co.seeded = false; co.wr = min(2 * co.wr + 0.01, 0.5); co.wm = ntuple(d -> min(2 * co.wm[d] + 1e-5, 0.1), 3); nothing)
+    fail() = (_pdwhy("core: band/margin failed cnt=", cnt, " nbelow=", nbelow, " n=", n); co.n_fail += 1; co.seeded = false; co.wr = min(2 * co.wr + 0.01, 0.5); co.wm = ntuple(d -> min(2 * co.wm[d] + 1e-5, 0.1), 3); nothing)
     if any(d -> cnt[d] > co.cap, 1:4); co.n_fail += 1; co.seeded = false; co.wr = max(co.wr / 2, 1e-3); co.wm = ntuple(d -> co.wm[d] / 2, 3); return nothing; end
     k = (n + 1) ÷ 2; need = isodd(n) ? 1 : 2
     med = zeros(3)
@@ -314,9 +371,12 @@ function pass_core_state(hz; L::Real, RCORE::Real, ncore::Integer)
 end
 
 "Seed / re-seed the in-pass core state with an exact (host) result (`L`: box length of the host's r10 scaling); disarms until the driver re-arms."
-function pass_core_seed!(hz, st; L::Real)
+function pass_core_seed!(hz, st; L::Real, idx = nothing)
     ps = get(_PSTREAM, hz, nothing); (ps === nothing || !_passdiag_on()) && return nothing
     co = _pdc_get!(ps)
+    idx === nothing && (idx = 1:ps.main.n)
+    mk = _pd_mask_cached(ps, co.mask, idx); mk === nothing && return nothing
+    co.mask = mk
     c = Tuple(Float64.(st.c)); rb = st.r10 / L
     co.cprev = co.seeded ? co.c : c; co.c = c; co.r10 = rb
     if co.wm[1] == 0.0; co.wm = ntuple(_ -> 0.02 * rb, 3); co.wr = 0.05; end
@@ -331,9 +391,11 @@ end
 The shrinking-sphere core velocity of `dm_core_vel_host` (same radii, same predicates, positions/velocities with every pending op applied) from 3-4 read-only streamed passes over the
 particle tiles, with Float64 sums/means (the host reference averages in Float32: agreement ~1e-6 of the sphere radius in the centre).  Core must be the whole store.
 """
-function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, ncore::Integer)
+function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
     ps = get(_PSTREAM, hz, nothing); ps === nothing && return nothing
-    (ncore == ps.main.n && !(ps.pb !== nothing && ps.pb.active)) || return nothing
+    (ps.pb !== nothing && ps.pb.active) && return nothing
+    co = _pdc_get!(ps); mk = _pd_mask_cached(ps, co.mask, idx); mk === nothing && return _pdwhy("hf: no mask")
+    co.mask = mk
     be = ps.be; nt = cld(ps.main.n, ps.tile)
     function loads_(needv)
         L, _ = _ps_pend_classes(ps)
@@ -346,6 +408,8 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, ncore::Integer)
         _ps_pass!(ps, ps.main, loads_(needv), Symbol[]; tag = :ps_hf) do t, r, k
             _ps_apply_pending!(ps, t, length(r))
             x, y, z = t[:px], t[:py], t[:pz]
+            mt = _pd_tile_mask!(mk, co.mtile, r, length(r))
+            if mt !== nothing; x = ifelse.(mt .!= 0x00, x, Inf32); end          # non-members: +Inf never inside a sphere
             inb(a, b, c_) = (da = Float64(a) - c1; db = Float64(b) - c2; dc = Float64(c_) - c3; da * da + db * db + dc * dc < rad2)
             j = 5 * (k - 1)
             _devreduce!(view(R, j + 1:j + 1), (a, b, c_) -> inb(a, b, c_) ? 1.0 : 0.0, +, x, y, z)

@@ -832,7 +832,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         _ta = _tic(be)
         pbA === nothing ? _ps_apply_pending!(ps, t, n) : _pb_tile_apply!(ps, pbA, t, n, k; materialize = false)
         _toc(be, :pa_apply, 0, _ta); _ta = _tic(be)
-        pdA === nothing || _pd_tile!(ps, pdA, t, k, n)
+        pdA === nothing || _pd_tile!(ps, pdA, t, r, k, n)
         _toc(be, :pa_diag, 0, _ta); _ta = _tic(be)
         if useR
             px_, py_, pz_ = t[:px], t[:py], t[:pz]

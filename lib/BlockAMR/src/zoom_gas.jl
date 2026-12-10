@@ -883,8 +883,8 @@ function tier0_envelope(hz; q::Real = 0.99)
     if haskey(_PSTREAM, hz)            # gaszoom-stream G5: streamed particles — host copies of the tier-0 subset (original order), same arithmetic on the host
         # O(n_fine) threaded gathers through the store's inverse permutation (hz_gather_host: same values, same order as the full original-order copy + index, which cost
         # ~6 x 1.4e9-element host copies per call at L29); positions only need the pending MOVES applied, which hz_gather_host does
-        if hz.fine_idx === nothing && _passdiag_on()
-            e = pass_envelope(hz; q)                     # in-pass exact record of the last pass A (particle_diag.jl)
+        if _passdiag_on()
+            e = pass_envelope(hz; q, src = hz.fine_idx)                     # in-pass exact record of the last pass A (particle_diag.jl)
             if e !== nothing && get(ENV, "BAM_PDCHECK", "0") != "1"; return e; end
             _PD_LAST[] = e
         end
@@ -906,12 +906,12 @@ function tier0_envelope(hz; q::Real = 0.99)
         r = sqrt(Float64(kth_smallest_host(r2, clamp(ceil(Int, q * n), 1, n))))      # the kq-th order statistic: == sort!(r2)[kq] == partialsort!(r2, kq)
         prof && println(stderr, "   HOSTPROF tier0_envelope: n=$n flush $(round(tf, digits = 2)) s, gather $(round(tgat, digits = 2)) s, rel+sums+r2+select $(round(time() - t0 - tf - tgat, digits = 2)) s")
         res = (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
-        if hz.fine_idx === nothing && _passdiag_on()
+        if _passdiag_on()
             if get(ENV, "BAM_PDCHECK", "0") == "1" && _PD_LAST[] !== nothing
                 f = _PD_LAST[]; println(stderr, "   PDCHECK envelope: r ", f.r == res.r ? "IDENTICAL" : "DIFFER $(f.r) vs $(res.r)", " | centre max|d| ", maximum(abs.(f.center .- res.center)))
                 _PD_LAST[] = nothing
             end
-            pass_envelope_seed!(hz, res; q)
+            pass_envelope_seed!(hz, res; q, idx = ix, src = hz.fine_idx)
         end
         return res
     end
