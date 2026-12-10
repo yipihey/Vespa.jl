@@ -227,6 +227,6 @@ include("memaudit.jl")         # opt-in device-memory inventory of a live object
 
 # (P18: TOPDEP64 / TOPDEP64_CHUNK are re-read here — a `const Ref(get(ENV, …))` initializer runs at precompile time and ignored the run's env)
 __init__() = (LEAN[] = get(ENV, "BAM_PLEAN", "1") != "0"; FUSE_STATIC[] = get(ENV, "P20_FUSE_STATIC", "1") != "0"; ASTORE_SKIP[] = get(ENV, "P20_ASTORE_SKIP", "1") != "0"; RGSKIP[] = get(ENV, "P20_REGRID_SKIP", "1") != "0"; _ST_SHARE[] = get(ENV, "BAM_STREAM_SHARE", "0") == "1"; _overlap_from_env!(); _mgsolver_from_env!(); TOPDEP64[] = get(ENV, "BAM_TOPDEP64", "1") == "1"; SLIM_POOLS[] = get(ENV, "BAM_SLIM", "0") == "1"; DEEP_GAS_TERM[] = get(ENV, "BAM_DEEP_GAS_TERM", "0") == "1"; SLIM_PARTS[] = parse(Int, get(ENV, "BAM_SLIM_PARTS", "31"));
-              TOPDEP64_CHUNK[] = parse(Int, get(ENV, "BAM_TOPDEP64_CHUNK", string(1 << 20))); nothing)
+              DEPRUN[] = parse(Int, get(ENV, "BAM_DEPRUN", "32")); TOPDEP64_CHUNK[] = parse(Int, get(ENV, "BAM_TOPDEP64_CHUNK", string(1 << 20))); nothing)
 
 end # module BlockAMR

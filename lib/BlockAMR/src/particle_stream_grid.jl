@@ -428,6 +428,7 @@ function _stream_deposit_ps!(hier::AMRHierarchy, l::Int, sel::PSel)
     proxy = _st_proxy!(ss, hier)
     fbd = ss.fb[:dm]
     first_ = Ref(true)
+    _DMI_KEEP[] += 1
     _st_pass!(ss, Symbol[], Symbol[:dm]; tag = :st_deposit_ps) do ch, cl
         proxy.levels[l + 1] = cl
         _dm_prepare!(proxy, l)
@@ -446,13 +447,13 @@ function _stream_deposit_ps!(hier::AMRHierarchy, l::Int, sel::PSel)
             _dm_deposit_views!(proxy, l, view(o[:px], 1:no), view(o[:py], 1:no), view(o[:pz], 1:no), mc)
         end
         _dm_fold!(proxy, l)
-        _sx_export!(be, fbd, cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
+        _sx_export!(be, fbd, eltype(fbd) === Int64 ? _dmi_get(be, l, cl.cap * cl.stride) : cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
     end
+    _DMI_KEEP[] -= 1
     _st_pass!(ss, Symbol[:dm], Symbol[:dm]; tag = :st_fold) do ch, cl
-        X = ch.xexp
-        X.total > 0 && _sx_foldadd_k!(be)(cl.dm, fbd, X.jobs, X.cellstart, Int32(X.njobs), Int32(cl.nd),
-                                          Int32(cl.stride); ndrange = X.total)
+        _sx_dmfold!(be, l, cl, fbd, ch.xexp)
     end
+    _dmi_release!(be, l)
     proxy.levels[l + 1] = lev
     ps.poison && _ps_check_poison(ps)
     return nothing

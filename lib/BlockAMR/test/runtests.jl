@@ -51,4 +51,5 @@ const BACKENDS = (:cpu,
     include("test_slim.jl")         # slim pools: shared O twins / chem scratch / pool trimming ≡ private pools (RK2 parent-first)
     include("test_leaf_select.jl")  # device-side ordered leaf-cell selection ≡ host loops (snapshot writer)
     include("test_pstream_grid.jl")   # ADR-0009 S8: streamed particles + streamed grid levels
+    include("test_depint.jl")       # BAM_DEPINT: Int64 fixed-point deposits, bit-reproducible
 end

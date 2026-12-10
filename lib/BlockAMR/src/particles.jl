@@ -106,11 +106,74 @@ end
     return Int32(0)
 end
 
+# ── fixed-point (Int64) deposits: BAM_DEPINT ────────────────────────────────────────────────────────────────────────
+# Float32 atomic adds are order-dependent (the GPU's atomic order is arbitrary), so identical runs differ by ~ulp·sqrt(N/cell), amplified
+# by the 1/δ_rms of the gravity source.  With BAM_DEPINT=1 (default) every CIC term m·w is converted to round(m·w·S) in Int64 (S = 2^BAM_DEPINT_LOG2,
+# a power of two so m·w·S is exact in Float32 and only the final rounding is lossy) and added to an Int64 scratch: integer addition is
+# associative, hence the sum is independent of particle and atomic order.  The scratch is folded (ghost → owner) in Int64 and converted ONCE to
+# Float32 into lev.dm.  Bound: density is in code units (mean matter = 1); with S = 2^33 the quantum is 2^-33 = 1.2e-10 (below Float32's 6e-8
+# relative resolution for cells ≥ 2e-3 mean density) and the largest representable per-cell sum is 2^62/S = 2^29 = 5e8 (overflow is
+# flagged by the converter; `dm_depint_check()` throws).  BAM_DEPINT=0: legacy Float32 atomics.  Runtime switches (no ENV const: precompile-safe).
+_depint_on() = get(ENV, "BAM_DEPINT", "1") != "0"
+_depint_S() = ldexp(1.0f0, parse(Int, get(ENV, "BAM_DEPINT_LOG2", "33")))
+@inline _dterm(::Type{Float32}, x::Float32, S::Float32) = x
+@inline _dterm(::Type{Int64}, x::Float32, S::Float32) = unsafe_trunc(Int64, x * S + 0.5f0)
+@inline _dadd!(dm::AbstractArray{Float32}, idx, x::Float32, S::Float32) = (KA.@atomic dm[idx] += x; nothing)
+@inline _dadd!(dm::AbstractArray{Int64}, idx, x::Float32, S::Float32) = (KA.@atomic dm[idx] += unsafe_trunc(Int64, x * S + 0.5f0); nothing)
+
+# Int64 scratch pool: arrays are acquired per (backend, level) between `_dm_prepare!` and the fold/export and returned to a grow-only free list, so
+# all levels (and all streamed chunks) reuse the same few buffers; fused multi-level deposits hold one per level at a time.
+const _DMI_POOL = IdDict{Any,Vector{Any}}()
+const _DMI_ACTIVE = Dict{Tuple{Any,Int},Any}()
+const _DMI_KEEP = Ref(0)            # >0: a streamed pass owns the scratch (the fold must not release it before the export)
+function _dmi_acquire!(be, l::Int, n::Int)
+    haskey(_DMI_ACTIVE, (be, l)) && length(_DMI_ACTIVE[(be, l)]) >= n && return _DMI_ACTIVE[(be, l)]
+    haskey(_DMI_ACTIVE, (be, l)) && _dmi_release!(be, l)
+    pool = get!(() -> Any[], _DMI_POOL, be)
+    i = findfirst(a -> length(a) >= n, pool)
+    if i === nothing
+        empty!(pool); GC.gc(false)                      # undersized buffers are dropped
+        a = device_zeros(be, Int64, (n,))
+    else
+        a = popat!(pool, i)
+    end
+    _DMI_ACTIVE[(be, l)] = a
+    return a
+end
+_dmi_get(be, l::Int, n::Int) = _dmi_acquire!(be, l, n)
+function _dmi_release!(be, l::Int)
+    a = pop!(_DMI_ACTIVE, (be, l), nothing)
+    a === nothing || push!(get!(() -> Any[], _DMI_POOL, be), a)
+    return nothing
+end
+const _DMI_FLAG = IdDict{Any,Any}()
+_dmi_flag(be) = get!(() -> device_zeros(be, Int32, (1,)), _DMI_FLAG, be)
+# Int64 → Float32 (one rounding), flags |I| ≥ 2^62 (overflow guard)
+@kernel function _dm_i2f_k!(dm, @Const(I), invS::Float32, flag)
+    i = @index(Global)
+    @inbounds begin
+        v = I[i]
+        dm[i] = Float32(v) * invS
+        (v >= Int64(0x4000000000000000) || v <= -Int64(0x4000000000000000)) && (flag[1] = Int32(1))
+    end
+end
+"""throw if any Int64 fixed-point deposit overflowed since the last check (one tiny D2H)"""
+function dm_depint_check()
+    for (be, f) in _DMI_FLAG
+        KernelAbstractions.synchronize(be)
+        if Array(f)[1] != 0
+            fill!(f, Int32(0))
+            error("BAM_DEPINT: Int64 fixed-point dm overflow (|ρ| ≥ 2^62/S); lower BAM_DEPINT_LOG2 (now $(get(ENV, "BAM_DEPINT_LOG2", "33"))) or set BAM_DEPINT=0")
+        end
+    end
+    return nothing
+end
+
 # per-particle CIC deposit into the owner block's dm pool (ghosts included)
 @kernel function _pdeposit_k!(dm, @Const(px), @Const(py), @Const(pz),
                               @Const(pkey), @Const(pslot), nkey::Int32,
                               mass::Float32, N::Float32, B::Int32, ng::Int32,
-                              nd::Int32, stride::Int32)
+                              nd::Int32, stride::Int32, S::Float32)
     p = @index(Global)
     @inbounds begin
         # containing cell (owner) and CIC cloud on cell centers
@@ -133,7 +196,7 @@ end
                 w = (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) *
                     (c3 == 0 ? 1.0f0 - fz : fz)
                 idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
-                KA.@atomic dm[idx] += mass * w
+                _dadd!(dm, idx, mass * w, S)
             end
         end
     end
@@ -155,7 +218,7 @@ end
                                  @Const(pkey), @Const(pslot), nkey::Int32,
                                  invdx3::Float32, invmb::Float32, N::Float32,
                                  B::Int32, ng::Int32,
-                                 nd::Int32, stride::Int32)
+                                 nd::Int32, stride::Int32, S::Float32)
     p = @index(Global)
     @inbounds begin
         gx = px[p] * N; gy = py[p] * N; gz = pz[p] * N
@@ -176,7 +239,7 @@ end
                     w = (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) *
                         (c3 == 0 ? 1.0f0 - fz : fz)
                     idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
-                    KA.@atomic dm[idx] += m * w
+                    _dadd!(dm, idx, m * w, S)
                 end
             else
                 w = min(wcl, 3.0f0); invw = 1.0f0 / w
@@ -197,7 +260,7 @@ end
                             wx = (min(xlo + w, Float32(i0 + c1 + 1)) - max(xlo, Float32(i0 + c1))) * invw
                             wx <= 0.0f0 && continue
                             idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
-                            KA.@atomic dm[idx] += m * wx * wy * wz
+                            _dadd!(dm, idx, m * wx * wy * wz, S)
                         end
                     end
                 end
@@ -209,7 +272,7 @@ end
 # P20: RUN-AGGREGATED level deposit (see `_cic_top_run_k!`): R consecutive particles per work item; the block slot of the previous particle is
 # reused while its block key is unchanged (saves the binary search) and the 8 CIC corner weights are summed in registers while the cell is the
 # same.  Same per-particle weights / spreading rule as `_pdeposit_mm_k!`; only the Float32 summation order changes.  BAM_DEPRUN = R.
-@inline function _pd_flush!(dm, idx0::Int32, nd::Int32, a0::Float32, a1::Float32, a2::Float32, a3::Float32, a4::Float32, a5::Float32, a6::Float32, a7::Float32)
+@inline function _pd_flush!(dm, idx0::Int32, nd::Int32, a0, a1, a2, a3, a4, a5, a6, a7)
     nn = nd * nd
     KA.@atomic dm[idx0] += a0
     KA.@atomic dm[idx0 + Int32(1)] += a1
@@ -224,7 +287,7 @@ end
 @kernel function _pdeposit_mm_run_k!(dm, @Const(px), @Const(py), @Const(pz), @Const(pm),
                                      @Const(pkey), @Const(pslot), nkey::Int32,
                                      invdx3::Float32, invmb::Float32, N::Float32,
-                                     B::Int32, ng::Int32, nd::Int32, stride::Int32, n::Int32, ::Val{T}, ::Val{R}) where {T,R}
+                                     B::Int32, ng::Int32, nd::Int32, stride::Int32, n::Int32, S::Float32, ::Val{T}, ::Val{R}) where {T,R}
     # workgroup of T work items = T*R consecutive particles staged coalesced in shared memory (R odd), each work item sums its R particles
     lid = @index(Local, Linear); grp = @index(Group, Linear)
     sx = @localmem Float32 (T * R); sy = @localmem Float32 (T * R); sz = @localmem Float32 (T * R); sm = @localmem Float32 (T * R)
@@ -241,7 +304,8 @@ end
     lid = @index(Local, Linear); base = (Int32(@index(Group, Linear)) - Int32(1)) * Int32(T * R)      # re-derived: the CPU backend splits the kernel at the barrier
     curkey = Int64(-1); slot = Int32(0)
     cur = Int32(-1)
-    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+    TD = eltype(dm); z0 = zero(TD)
+    a0 = z0; a1 = z0; a2 = z0; a3 = z0; a4 = z0; a5 = z0; a6 = z0; a7 = z0
     @inbounds for i in Int32(1):Int32(R)
       sidx = (Int32(lid) - Int32(1)) * Int32(R) + i
       if base + sidx <= n
@@ -266,13 +330,13 @@ end
                 if idx0 != cur
                     cur >= Int32(0) && _pd_flush!(dm, cur, nd, a0, a1, a2, a3, a4, a5, a6, a7)
                     cur = idx0
-                    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+                    a0 = z0; a1 = z0; a2 = z0; a3 = z0; a4 = z0; a5 = z0; a6 = z0; a7 = z0
                 end
                 gx0 = 1.0f0 - fx; gy0 = 1.0f0 - fy; gz0 = 1.0f0 - fz
-                a0 += m * (gx0 * gy0 * gz0); a1 += m * (fx * gy0 * gz0)
-                a2 += m * (gx0 * fy * gz0);  a3 += m * (fx * fy * gz0)
-                a4 += m * (gx0 * gy0 * fz);  a5 += m * (fx * gy0 * fz)
-                a6 += m * (gx0 * fy * fz);   a7 += m * (fx * fy * fz)
+                a0 += _dterm(TD, m * (gx0 * gy0 * gz0), S); a1 += _dterm(TD, m * (fx * gy0 * gz0), S)
+                a2 += _dterm(TD, m * (gx0 * fy * gz0), S);  a3 += _dterm(TD, m * (fx * fy * gz0), S)
+                a4 += _dterm(TD, m * (gx0 * gy0 * fz), S);  a5 += _dterm(TD, m * (fx * gy0 * fz), S)
+                a6 += _dterm(TD, m * (gx0 * fy * fz), S);   a7 += _dterm(TD, m * (fx * fy * fz), S)
             else
                 w = min(wcl, 3.0f0); invw = 1.0f0 / w
                 xlo = gx - 0.5f0 * w; ylo = gy - 0.5f0 * w; zlo = gz - 0.5f0 * w
@@ -314,7 +378,7 @@ end
         gidx = (jobs[b+1] - Int32(1)) * stride + (dk * nd + dj) * nd + di + Int32(1)
         aidx = (jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)
         v = F[gidx]
-        v != 0.0f0 && (KA.@atomic F[aidx] += v)
+        !iszero(v) && (KA.@atomic F[aidx] += v)
     end
 end
 
@@ -352,6 +416,7 @@ end
 function _dm_prepare!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
     haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
+    _depint_on() && (fill!(view(_dmi_acquire!(lev.be, l, lev.cap * lev.stride), 1:lev.cap * lev.stride), Int64(0)))
     # dm is lazy: first deposit on this level allocates it (levels that never
     # deposit — l > the driver's LDM cap — never pay the cap·stride f32 pool)
     length(lev.dm) < lev.cap * lev.stride &&
@@ -361,6 +426,8 @@ function _dm_prepare!(hier::AMRHierarchy, l::Int)
 end
 function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; mass_all = mass_r)
     lev = hier.levels[l + 1]
+    dmt = _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm       # accumulation target (Int64 fixed point or legacy Float32)
+    S = _depint_S()
     cnt = length(pxr)
     cnt == 0 && return nothing
     N = Float32(hier.nbase[1] * exp2(l))
@@ -378,24 +445,24 @@ function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; m
         end
         if DEPRUN[] > 1
             T = DEPRUN_T
-            _pdeposit_mm_run_k!(lev.be, T)(lev.dm, pxr, pyr, pzr, mass_r,
+            _pdeposit_mm_run_k!(lev.be, T)(dmt, pxr, pyr, pzr, mass_r,
                                            lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
                                            invmb, N,
                                            Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                                           Int32(lev.stride), Int32(cnt), Val(T), Val(15); ndrange = cld(cnt, T * 15) * T)
+                                           Int32(lev.stride), Int32(cnt), S, Val(T), Val(15); ndrange = cld(cnt, T * 15) * T)
         else
-            _pdeposit_mm_k!(lev.be)(lev.dm, pxr, pyr, pzr, mass_r,
+            _pdeposit_mm_k!(lev.be)(dmt, pxr, pyr, pzr, mass_r,
                                     lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
                                     invmb, N,
                                     Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                                    Int32(lev.stride); ndrange = cnt)
+                                    Int32(lev.stride), S; ndrange = cnt)
         end
     else
         ρ1 = Float32(mass_r / level_dx(hier, l)^3)
-        _pdeposit_k!(lev.be)(lev.dm, pxr, pyr, pzr,
+        _pdeposit_k!(lev.be)(dmt, pxr, pyr, pzr,
                              lev.tabs[:pkey], lev.tabs[:pslot], nkey, ρ1, N,
                              Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
-                             Int32(lev.stride); ndrange = cnt)
+                             Int32(lev.stride), S; ndrange = cnt)
     end
     return nothing
 end
@@ -403,9 +470,15 @@ function _dm_fold!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
     sib = _tabt(lev, :sib)
     if sib.total > 0
-        _rect_accum_rev_k!(lev.be)(lev.dm, sib.jobs, sib.cellstart,
+        dmt = _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm
+        _rect_accum_rev_k!(lev.be)(dmt, sib.jobs, sib.cellstart,
                                    Int32(sib.njobs), Int32(lev.nd),
                                    Int32(lev.stride); ndrange = sib.total)
+    end
+    if _depint_on()                 # one conversion Int64 → Float32 into lev.dm (the scratch keeps the integers for the streamed export)
+        n = lev.cap * lev.stride
+        _dm_i2f_k!(lev.be)(lev.dm, _dmi_get(lev.be, l, n), 1.0f0 / _depint_S(), _dmi_flag(lev.be); ndrange = n)
+        _DMI_KEEP[] == 0 && _dmi_release!(lev.be, l)
     end
     return nothing
 end

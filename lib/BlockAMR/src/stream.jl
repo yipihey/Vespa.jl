@@ -317,6 +317,53 @@ end
         v != 0.0f0 && (KA.@atomic A[(jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)] += v)
     end
 end
+# BAM_DEPINT cross-chunk fold in Int64 (order independent): scratch[owner] = round(S·A[owner]); scratch[owner] += imports; A[owner] = scratch/S.
+# The three launches write identical values from jobs that share an owner cell, so the duplicate stores are benign.
+@kernel function _sx_foldi_init_k!(Is, @Const(A), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32, S::Float32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    @inbounds begin
+        si = jobs[b+6] + ri; sj = jobs[b+7] + rj; sk = jobs[b+8] + rk
+        aidx = (jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)
+        Is[aidx] = unsafe_trunc(Int64, round(A[aidx] * S))
+    end
+end
+@kernel function _sx_foldi_add_k!(Is, @Const(fb), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    _, r0 = _sx_r0(cellstart, njobs, t0)
+    @inbounds begin
+        si = jobs[b+6] + ri; sj = jobs[b+7] + rj; sk = jobs[b+8] + rk
+        v = fb[jobs[b+12] + r0 + Int32(1)]
+        v != Int64(0) && (KA.@atomic Is[(jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)] += v)
+    end
+end
+@kernel function _sx_foldi_out_k!(A, @Const(Is), @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32, invS::Float32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    @inbounds begin
+        si = jobs[b+6] + ri; sj = jobs[b+7] + rj; sk = jobs[b+8] + rk
+        aidx = (jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)
+        A[aidx] = Float32(Is[aidx]) * invS
+    end
+end
+"""the cross-chunk dm fold of one chunk (`X` = its export table): Int64 and order independent when the exchange buffer `fb` is Int64, else the legacy Float32 atomics"""
+function _sx_dmfold!(be, l::Int, cl, fb, X)
+    X.total > 0 || return nothing
+    if eltype(fb) === Int64
+        Is = _dmi_get(be, l, cl.cap * cl.stride); S = _depint_S()
+        args = (X.jobs, X.cellstart, Int32(X.njobs), Int32(cl.nd), Int32(cl.stride))
+        _sx_foldi_init_k!(be)(Is, cl.dm, args..., S; ndrange = X.total)
+        _sx_foldi_add_k!(be)(Is, fb, args...; ndrange = X.total)
+        _sx_foldi_out_k!(be)(cl.dm, Is, args..., 1.0f0 / S; ndrange = X.total)
+    else
+        _sx_foldadd_k!(be)(cl.dm, fb, X.jobs, X.cellstart, Int32(X.njobs), Int32(cl.nd), Int32(cl.stride); ndrange = X.total)
+    end
+    return nothing
+end
 @kernel function _sx_regcopy_k!(dst, @Const(src), @Const(idx), w::Int32, gather::Bool)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
@@ -648,7 +695,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         for q in 1:nsp; fb[_spok(q)] = [device_zeros(be, UInt16, (nxa,))]; end
     end
     fb[:phi] = [device_zeros(be, Float32, (nxa,)), device_zeros(be, Float32, (nxa,))]
-    fb[:dm] = device_zeros(be, Float32, (nxa,))
+    fb[:dm] = device_zeros(be, _depint_on() ? Int64 : Float32, (nxa,))      # BAM_DEPINT: ghost deposits are exchanged as Int64 fixed point
     ss = StreamLevel(l, nb, cb, stride, nsp, go, host, hostkeys, setkeys, chunks, sets, shared, fb, nx,
                      share ? _SLOTPOOLS[_slotpool_key(be, pack, rk2, go)].eng : _st_engine(be, length(sets)), proxy, device_zeros(be, Float32, (nch,)), false,
                      Dict{Symbol,Float64}(:h2d => 0, :d2h => 0, :passes => 0, :h2d_n => 0, :d2h_n => 0),
@@ -1233,6 +1280,7 @@ function _stream_deposit!(hier::AMRHierarchy, l::Int, parts; mass_code)
     lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
     proxy = _st_proxy!(ss, hier)
     fbd = ss.fb[:dm]
+    _DMI_KEEP[] += 1
     _st_pass!(ss, Symbol[], Symbol[:dm]; tag = :st_deposit) do ch, cl
         proxy.levels[l + 1] = cl
         # ADR-0009 S2: with the particles sorted by owner block, the chunk's particles are ONE range of the SoA (O(N_part) over all chunks)
@@ -1243,13 +1291,13 @@ function _stream_deposit!(hier::AMRHierarchy, l::Int, parts; mass_code)
             _PSORT_STATS[1] += 1; _PSORT_STATS[2] += length(rng)
             deposit_particles_level!(proxy, l, map(a -> view(a, rng), parts); mass_code = mass_code isa AbstractVector ? view(mass_code, rng) : mass_code)
         end
-        _sx_export!(be, fbd, cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
+        _sx_export!(be, fbd, eltype(fbd) === Int64 ? _dmi_get(be, l, cl.cap * cl.stride) : cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
     end
+    _DMI_KEEP[] -= 1
     _st_pass!(ss, Symbol[:dm], Symbol[:dm]; tag = :st_fold) do ch, cl
-        X = ch.xexp
-        X.total > 0 && _sx_foldadd_k!(be)(cl.dm, fbd, X.jobs, X.cellstart, Int32(X.njobs), Int32(cl.nd),
-                                          Int32(cl.stride); ndrange = X.total)
+        _sx_dmfold!(be, l, cl, fbd, ch.xexp)
     end
+    _dmi_release!(be, l)
     proxy.levels[l + 1] = lev
     return nothing
 end

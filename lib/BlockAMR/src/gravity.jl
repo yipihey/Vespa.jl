@@ -194,8 +194,8 @@ end
         base = (slot - Int32(1)) * stride
         ci = c % B; cj = (c ÷ B) % B; ck = c ÷ (B * B)
         idx = base + _lidx(ci + ng, cj + ng, ck + ng, nd)
-        ρ = Float32(D[idx]) * Dsc[slot]
-        hasdm && (ρ += Float32(dmp[idx]))
+        ρ = Float64(D[idx]) * Float64(Dsc[slot])       # source = gas + dm − ρ̄ formed in Float64 (the cancellation against ρ̄ is where Float32 amplifies the dm deposit's rounding), one Float32 store
+        hasdm && (ρ += Float64(dmp[idx]))
         if hasext
             x = Float32(gi0[3*(slot-Int32(1))+Int32(1)]) + gfr[3*(slot-Int32(1))+Int32(1)] +
                 (Float32(ci) + 0.5f0) * hlev
@@ -203,9 +203,9 @@ end
                 (Float32(cj) + 0.5f0) * hlev
             z = Float32(gi0[3*(slot-Int32(1))+Int32(3)]) + gfr[3*(slot-Int32(1))+Int32(3)] +
                 (Float32(ck) + 0.5f0) * hlev
-            ρ += _phi_tl(ext, x, y, z, n1, n2, n3)
+            ρ += Float64(_phi_tl(ext, x, y, z, n1, n2, n3))
         end
-        rhs[idx] = h2coef * (ρ - rho0)
+        rhs[idx] = Float32(Float64(h2coef) * (ρ - Float64(rho0)))
     end
 end
 
