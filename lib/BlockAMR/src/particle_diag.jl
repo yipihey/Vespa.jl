@@ -12,6 +12,7 @@ const _PDIAG = IdDict{Any,Any}()              # PStream -> PDiag
 const _PD_SRC = IdDict{Any,Any}()             # PStream -> the fine_idx object the envelope mask was built from
 _PDC_DBG = nothing
 _pdc_bandvals(hz, d) = (ps = _PSTREAM[hz]; co = _PDIAG[ps].core; nb = Int(Array(co.cnt)[d]); Array(view(co.bandm, (d - 1) * co.cap + 1:(d - 1) * co.cap + nb)))
+const _HF_POOL = IdDict{Any,Any}()          # PStream -> persistent device tile buffers of the HF sweep cache (x, y, z per slot)
 const _PS_MOVES = IdDict{Any,Int}()           # PStream -> number of passes that consumed position-moving pending ops (stamp of the in-pass records)
 @inline _ps_moves_count(ps) = get(_PS_MOVES, ps, 0)
 @inline _ps_note_moves!(ps) = (_PS_MOVES[ps] = get(_PS_MOVES, ps, 0) + 1; nothing)
@@ -429,49 +430,103 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
     skipok = get(ENV, "BAM_HFSKIP", "1") != "0" && isempty(get(_PSVIRT, ps, Dict{Symbol,Any}()))
     bb = skipok ? device_zeros(be, Float32, (6 * nt,)) : nothing
     bbh = Ref{Any}(nothing); nskip = Ref(0)
+    # Phase B: a device tile cache.  The shrinking balls are nested up to the (tiny) centre moves, so the tiles of the later sweeps are the tiles nearest the centre of the earlier ones: sweeps >= 2 copy the
+    # (member-masked) positions of the nearest tiles into a persistent device pool (device-to-device) and every later sweep reads those tiles from the pool instead of the PCIe link.  Exact: a cached tile holds
+    # precisely what the sweep would have loaded (no pending ops: BAM_HFCACHE=0 disables; capacity in tiles = BAM_HFCACHE_GB / tile bytes).
+    pool = get!(() -> Any[], _HF_POOL, ps)
+    ccap = skipok && isempty(ps.pend) ? min(nt, Int(floor(parse(Float64, get(ENV, "BAM_HFCACHE_GB", "4")) * 2.0^30 / (12 * ps.tile)))) : 0
+    cache = Dict{Int,Any}(); nused = Ref(0); capnow = Ref(ccap)
+    function acquire_slot(n)
+        nused[] >= capnow[] && return nothing
+        if nused[] >= length(pool)
+            try
+                push!(pool, (device_zeros(be, Float32, (ps.tile,)), device_zeros(be, Float32, (ps.tile,)), device_zeros(be, Float32, (ps.tile,))))
+            catch err
+                capnow[] = nused[]; return nothing                # out of device memory: the cache stops growing here
+            end
+        end
+        nused[] += 1; b = pool[nused[]]
+        return (view(b[1], 1:n), view(b[2], 1:n), view(b[3], 1:n))
+    end
     function sweep(c, rad2, needv)
         fill!(R, 0.0); tsw = time(); nskip[] = 0
         c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3])
         mkbb = skipok && bbh[] === nothing
         ld_ = loads_(needv)
-        plan = (skipok && bbh[] !== nothing) ? (k -> begin
-            b = bbh[]; j = 6 * (k - 1); d2 = 0.0
-            for (q, cc) in enumerate((c1, c2, c3))
-                lo = Float64(b[j + q]); hi = Float64(b[j + 3 + q])
-                d = max(lo - cc, cc - hi, 0.0); d2 += d * d
-            end
-            d2 < rad2 * (1 + 1e-9) ? (ld_, Symbol[]) : (nskip[] += 1; nothing)
-        end) : nothing
-        _ps_pass!(ps, ps.main, ld_, Symbol[]; tag = :ps_hf, plan = plan) do t, r, k
-            _ps_apply_pending!(ps, t, length(r))
-            x, y, z = t[:px], t[:py], t[:pz]
-            mt = _pd_tile_mask!(mk, co.mtile, r, length(r))
-            if mkbb
-                xs = (x, y, z)
-                for (q, a_) in enumerate(xs)
-                    amin = mt === nothing ? a_ : ifelse.(mt .!= 0x00, a_, Inf32); amax = mt === nothing ? a_ : ifelse.(mt .!= 0x00, a_, -Inf32)
-                    _devreduce!(view(bb, 6 * (k - 1) + q:6 * (k - 1) + q), identity, min, amin)
-                    _devreduce!(view(bb, 6 * (k - 1) + 3 + q:6 * (k - 1) + 3 + q), identity, max, amax)
-                end
-            end
-            if mt !== nothing; x = ifelse.(mt .!= 0x00, x, Inf32); end          # non-members: +Inf never inside a sphere
-            inb(a, b, c_) = (da = Float64(a) - c1; db = Float64(b) - c2; dc = Float64(c_) - c3; da * da + db * db + dc * dc < rad2)
+        d2t(k) = (b = bbh[]; j = 6 * (k - 1); d2 = 0.0;
+                  for (q, cc) in enumerate((c1, c2, c3)); lo = Float64(b[j + q]); hi = Float64(b[j + 3 + q]); d = max(lo - cc, cc - hi, 0.0); d2 += d * d; end; d2)
+        act = (skipok && bbh[] !== nothing) ? [k for k in 1:nt if d2t(k) < rad2 * (1 + 1e-9)] : nothing
+        actset = act === nothing ? nothing : Set(act)
+        inb(a, b, c_) = (da = Float64(a) - c1; db = Float64(b) - c2; dc = Float64(c_) - c3; da * da + db * db + dc * dc < rad2)
+        function body(k, x, y, z, vv)
             j = 5 * (k - 1)
             _devreduce!(view(R, j + 1:j + 1), (a, b, c_) -> inb(a, b, c_) ? 1.0 : 0.0, +, x, y, z)
-            if needv
-                _devreduce!(view(R, j + 2:j + 2), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, t[:vx])
-                _devreduce!(view(R, j + 3:j + 3), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, t[:vy])
-                _devreduce!(view(R, j + 4:j + 4), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, t[:vz])
+            if vv !== nothing
+                _devreduce!(view(R, j + 2:j + 2), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, vv[1])
+                _devreduce!(view(R, j + 3:j + 3), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, vv[2])
+                _devreduce!(view(R, j + 4:j + 4), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, vv[3])
             else
                 _devreduce!(view(R, j + 2:j + 2), (a, b, c_) -> inb(a, b, c_) ? Float64(a) : 0.0, +, x, y, z)
                 _devreduce!(view(R, j + 3:j + 3), (a, b, c_) -> inb(a, b, c_) ? Float64(b) : 0.0, +, x, y, z)
                 _devreduce!(view(R, j + 4:j + 4), (a, b, c_) -> inb(a, b, c_) ? Float64(c_) : 0.0, +, x, y, z)
             end
         end
+        # tiles served from the cache without any transfer (position-only sweeps)
+        ncache = 0
+        if act !== nothing && !needv
+            for k in act
+                haskey(cache, k) || continue
+                x, y, z = cache[k]; body(k, x, y, z, nothing); ncache += 1
+            end
+        end
+        # tiles that will be inserted into the cache by this sweep (the nearest ones, up to the free capacity)
+        ins = Set{Int}()
+        if act !== nothing && !needv && ccap > 0
+            free = capnow[] - nused[]
+            if free > 0
+                cand = [k for k in act if !haskey(cache, k)]
+                sort!(cand; by = d2t); for k in first(cand, free); push!(ins, k); end
+            end
+        end
+        cvk = collect(Symbol, _PS_V)
+        plan = act === nothing ? nothing : (k -> begin
+            if !(k in actset); nskip[] += 1; return nothing; end
+            if haskey(cache, k)
+                return needv ? (cvk, Symbol[]) : (nskip[] += 1; nothing)
+            end
+            return (ld_, Symbol[])
+        end)
+        _ps_pass!(ps, ps.main, ld_, Symbol[]; tag = :ps_hf, plan = plan) do t, r, k
+            n = length(r)
+            if haskey(cache, k)                                   # velocity sweep over a cached tile: positions from the pool, V from the link
+                x, y, z = cache[k]
+                body(k, x, y, z, (t[:vx], t[:vy], t[:vz]))
+                return
+            end
+            _ps_apply_pending!(ps, t, n)
+            x, y, z = t[:px], t[:py], t[:pz]
+            mt = _pd_tile_mask!(mk, co.mtile, r, n)
+            if mkbb
+                for (q, a_) in enumerate((x, y, z))
+                    amin = mt === nothing ? a_ : ifelse.(mt .!= 0x00, a_, Inf32); amax = mt === nothing ? a_ : ifelse.(mt .!= 0x00, a_, -Inf32)
+                    _devreduce!(view(bb, 6 * (k - 1) + q:6 * (k - 1) + q), identity, min, amin)
+                    _devreduce!(view(bb, 6 * (k - 1) + 3 + q:6 * (k - 1) + 3 + q), identity, max, amax)
+                end
+            end
+            if mt !== nothing; x = ifelse.(mt .!= 0x00, x, Inf32); end          # non-members: +Inf never inside a sphere
+            body(k, x, y, z, needv ? (t[:vx], t[:vy], t[:vz]) : nothing)
+            if k in ins
+                sl = acquire_slot(n)
+                if sl !== nothing
+                    copyto!(sl[1], x); copyto!(sl[2], y); copyto!(sl[3], z)
+                    cache[k] = sl
+                end
+            end
+        end
         KA.synchronize(be); h = Array(R); s = zeros(4)
         for t in 1:nt, d in 1:4; s[d] += h[5 * (t - 1) + d]; end
         mkbb && (bbh[] = Array(bb))
-        _pdwhy("hf sweep rad=", sqrt(rad2), " count=", s[1], " needv=", needv, " tiles skipped=", nskip[], "/", nt, " t=", round(time() - tsw, digits = 3))
+        _pdwhy("hf sweep rad=", sqrt(rad2), " count=", s[1], " needv=", needv, " tiles skipped=", nskip[], " from cache=", ncache, " cached=", length(cache), "/", nt, " t=", round(time() - tsw, digits = 3))
         return s            # count, sum1..3
     end
     c = collect(Float64.(c0)); rad = Float64(rad0)
