@@ -246,7 +246,7 @@ function _ps_flush!(ps::PStream; positions::Bool = false)
     _ps_pass!(ps, ps.main, L, S; tag = :ps_flush) do t, r, k
         _ps_apply_pending!(ps, t, length(r))
     end
-    empty!(ps.pend)
+    empty!(ps.pend); mv && _ps_note_moves!(ps)
     g = _psg(ps); (mv && g !== nothing) && (g.ovf_ok = false)       # ADR-0009 S8: the overflow list is for the old positions
     return nothing
 end
@@ -824,11 +824,16 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     # P20: pass B overwrites the acceleration of EVERY particle before anything reads it again, so the pending ops' write-back of :ax:ay:az
     # (the `:sub` op) is dead (bit-identical; host readers see the raw gather, as after pass B)
     (pbA === nothing && ASTORE_SKIP[]) && (S_ = Symbol[k for k in S_ if !(k in _PS_A)])
+    mvA = _ps_moves(ps)
+    pdA = (pbA === nothing && !gmode) ? _pd_begin!(hz, ps, mvA) : nothing       # in-pass envelope (particle_diag.jl)
+    (pdA !== nothing && ps.comp) && (loads = unique(vcat(loads, collect(_PS_C))))
     _ps_pass!(ps, ps.main, loads, S_; tag = :ps_passA, plan = planA) do t, r, k
         n = length(r)
         _ta = _tic(be)
         pbA === nothing ? _ps_apply_pending!(ps, t, n) : _pb_tile_apply!(ps, pbA, t, n, k; materialize = false)
         _toc(be, :pa_apply, 0, _ta); _ta = _tic(be)
+        pdA === nothing || _pd_tile!(ps, pdA, t, k, n)
+        _toc(be, :pa_diag, 0, _ta); _ta = _tic(be)
         if useR
             px_, py_, pz_ = t[:px], t[:py], t[:pz]
             _devreduce!(view(ps.tmax, k:k), identity, max, (px_ .- c1) .^ 2 .+ (py_ .- c2) .^ 2 .+ (pz_ .- c3) .^ 2)
@@ -850,7 +855,8 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         end
         gmode && _psg_misplace!(ps, gst, t, r)              # S8: the particles the drift moved out of their chunk bucket
     end
-    empty!(ps.pend)
+    empty!(ps.pend); mvA && _ps_note_moves!(ps)
+    pdA === nothing || _pd_end!(ps, pdA)
     if pbA !== nothing && pbA.pending_new
         pbA.init_sums && (R_ = Array(sum(reshape(view(pbA.gpartb, 1:3 * 8 * ntile), 3, 8, ntile); dims = 3)); pbA.S .= reshape(R_, 3, 8); pbA.init_sums = false)
         ps.main.host[:bin], ps.main.host[:bin2] = ps.main.host[:bin2], ps.main.host[:bin]

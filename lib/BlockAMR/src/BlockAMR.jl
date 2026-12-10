@@ -218,6 +218,7 @@ include("stream_model.jl")     # ADR-0009 S6: cost model, predicted-vs-measured 
 include("stream_parent.jl")    # ADR-0009 S7: streamed parent levels (parent windows, restriction/reflux into a streamed parent)
 include("stream_regrid.jl")    # ADR-0009 S7: regrid with streamed levels (chunk-wise flags, re-stream with migrated pools)
 include("particle_stream.jl")  # ADR-0009 S7: particles as a streamed class (pinned host SoA, O(tile) device residency)
+include("particle_diag.jl")    # l29: in-pass exact reductions (envelope / core state) on the streamed passes
 include("particle_lean.jl")    # l29-run: lean streamed store (virtual mass classes, predicate static selections)
 include("particle_bins.jl")    # ADR-0009 S9: hierarchical (block) particle time steps
 include("levelstep_census.jl") # ADR-0009 S10: per-level time-step census (measurement)

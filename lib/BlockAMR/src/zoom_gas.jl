@@ -878,10 +878,16 @@ end
 
 Centre (mean) and q-quantile radius (box units) of the fine (tier-0, `hz.fine_idx`) particles: the envelope of the uncontaminated fine region.  Device reductions, no particle host copy.
 """
+const _PD_LAST = Ref{Any}(nothing)
 function tier0_envelope(hz; q::Real = 0.99)
     if haskey(_PSTREAM, hz)            # gaszoom-stream G5: streamed particles — host copies of the tier-0 subset (original order), same arithmetic on the host
         # O(n_fine) threaded gathers through the store's inverse permutation (hz_gather_host: same values, same order as the full original-order copy + index, which cost
         # ~6 x 1.4e9-element host copies per call at L29); positions only need the pending MOVES applied, which hz_gather_host does
+        if hz.fine_idx === nothing && _passdiag_on()
+            e = pass_envelope(hz; q)                     # in-pass exact record of the last pass A (particle_diag.jl)
+            if e !== nothing && get(ENV, "BAM_PDCHECK", "0") != "1"; return e; end
+            _PD_LAST[] = e
+        end
         ix = hz.fine_idx === nothing ? (1:hz_nparticles(hz)) : Array(hz.fine_idx)
         comp = haskey(_PSTREAM[hz].main.host, :cx)
         prof = get(ENV, "GAS_HOSTPROF", "0") == "1"; t0 = time()
@@ -899,7 +905,15 @@ function tier0_envelope(hz; q::Real = 0.99)
         r2 = _ps_tr2(rel[1], rel[2], rel[3], Float32(mrel[1]), Float32(mrel[2]), Float32(mrel[3]))
         r = sqrt(Float64(kth_smallest_host(r2, clamp(ceil(Int, q * n), 1, n))))      # the kq-th order statistic: == sort!(r2)[kq] == partialsort!(r2, kq)
         prof && println(stderr, "   HOSTPROF tier0_envelope: n=$n flush $(round(tf, digits = 2)) s, gather $(round(tgat, digits = 2)) s, rel+sums+r2+select $(round(time() - t0 - tf - tgat, digits = 2)) s")
-        return (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+        res = (; center = ntuple(d -> Float64(ref[d]) + mrel[d], 3), r, n)
+        if hz.fine_idx === nothing && _passdiag_on()
+            if get(ENV, "BAM_PDCHECK", "0") == "1" && _PD_LAST[] !== nothing
+                f = _PD_LAST[]; println(stderr, "   PDCHECK envelope: r ", f.r == res.r ? "IDENTICAL" : "DIFFER $(f.r) vs $(res.r)", " | centre max|d| ", maximum(abs.(f.center .- res.center)))
+                _PD_LAST[] = nothing
+            end
+            pass_envelope_seed!(hz, res; q)
+        end
+        return res
     end
     # ic-l29: chunked (the former whole-array gathers + sort! allocated ~10 GiB transient at 1.6e8 fine particles and OOM'd the 44 GiB card); the q-quantile of r² is found by bisection on counts
     P = hz.parts; ix = hz.fine_idx
@@ -1024,7 +1038,7 @@ function _gz_vmax(hz)
             _ps_apply_pending!(ps, t, length(r))
             for (j, q) in enumerate((:vx, :vy, :vz)); _devreduce!(view(vm, (3 * (k - 1) + j):(3 * (k - 1) + j)), abs, max, t[q]); end
         end
-        empty!(ps.pend)
+        empty!(ps.pend); mv && _ps_note_moves!(ps)
         g = _psg(ps); (mv && g !== nothing) && (g.ovf_ok = false)
     else
         _ps_flush!(ps)
