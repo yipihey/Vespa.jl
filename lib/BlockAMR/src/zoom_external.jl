@@ -15,7 +15,7 @@
 @inline _li(l, m) = l * l + l + m + 1
 
 # ── CIC onto the cell-centred N³ grid (non-periodic; counts nodes closer than 2 cells to the edge) ──
-@inline function _cic_add!(rho, ux::Float32, uy::Float32, uz::Float32, w::Float32, N::Int32, bad)
+@inline function _cic_add!(rho, ux::Float32, uy::Float32, uz::Float32, w::Float32, N::Int32, bad, S::Float32 = 1.0f0)
     gx = ux * N - 0.5f0; gy = uy * N - 0.5f0; gz = uz * N - 0.5f0
     i0 = unsafe_trunc(Int32, floor(gx)); j0 = unsafe_trunc(Int32, floor(gy)); k0 = unsafe_trunc(Int32, floor(gz))
     if i0 < Int32(2) || j0 < Int32(2) || k0 < Int32(2) || i0 > N - Int32(4) || j0 > N - Int32(4) || k0 > N - Int32(4) ||
@@ -26,14 +26,14 @@
     fx = gx - Float32(i0); fy = gy - Float32(j0); fz = gz - Float32(k0)
     for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
         wt = w * (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
-        KA.@atomic rho[(i0 + c1) + N * ((j0 + c2) + N * (k0 + c3)) + Int32(1)] += wt
+        _dadd!(rho, (i0 + c1) + N * ((j0 + c2) + N * (k0 + c3)) + Int32(1), wt, S)
     end
     return nothing
 end
 
-@kernel function _cic_top_k!(rho, @Const(px), @Const(py), @Const(pz), @Const(m), fac::Float32, N::Int32, bad)
+@kernel function _cic_top_k!(rho, @Const(px), @Const(py), @Const(pz), @Const(m), fac::Float32, N::Int32, bad, S::Float32)
     p = @index(Global)
-    @inbounds _cic_add!(rho, px[p], py[p], pz[p], m[p] * fac, N, bad)
+    @inbounds _cic_add!(rho, px[p], py[p], pz[p], m[p] * fac, N, bad, S)
 end
 
 # P20: RUN-AGGREGATED CIC deposit.  One work item handles `R` consecutive particles (the streamed store is in Lagrangian order, so consecutive
@@ -42,7 +42,7 @@ end
 # run length.  The same per-particle weights as `_cic_add!`; only the Float32 summation order changes (the atomic order was already arbitrary).
 # `BAM_DEPRUN` > 1 enables it (default 32; the run length is fixed at 15 particles per work item, 0/1 = the per-particle kernel).
 const DEPRUN = Ref(parse(Int, get(ENV, "BAM_DEPRUN", "32")))
-@inline function _cic_flush!(rho, lin::Int32, N::Int32, a0::Float32, a1::Float32, a2::Float32, a3::Float32, a4::Float32, a5::Float32, a6::Float32, a7::Float32)
+@inline function _cic_flush!(rho, lin::Int32, N::Int32, a0, a1, a2, a3, a4, a5, a6, a7)
     NN = N * N
     KA.@atomic rho[lin + Int32(1)] += a0
     KA.@atomic rho[lin + Int32(2)] += a1
@@ -54,7 +54,7 @@ const DEPRUN = Ref(parse(Int, get(ENV, "BAM_DEPRUN", "32")))
     KA.@atomic rho[lin + NN + N + Int32(2)] += a7
     return nothing
 end
-@kernel function _cic_top_run_k!(rho, @Const(px), @Const(py), @Const(pz), @Const(m), fac::Float32, N::Int32, bad, n::Int32, ::Val{T}, ::Val{R}) where {T,R}
+@kernel function _cic_top_run_k!(rho, @Const(px), @Const(py), @Const(pz), @Const(m), fac::Float32, N::Int32, bad, n::Int32, S::Float32, ::Val{T}, ::Val{R}) where {T,R}
     # a workgroup of T work items handles T*R consecutive particles: the four classes are staged COALESCED into shared memory, then each work
     # item sums its R consecutive particles (R odd: conflict-free shared access)
     lid = @index(Local, Linear); grp = @index(Group, Linear)
@@ -71,7 +71,8 @@ end
     @synchronize
     lid = @index(Local, Linear); base = (Int32(@index(Group, Linear)) - Int32(1)) * Int32(T * R)      # re-derived: the CPU backend splits the kernel at the barrier
     cell = Int32(-1)
-    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+    TD = eltype(rho); z0 = zero(TD)
+    a0 = z0; a1 = z0; a2 = z0; a3 = z0; a4 = z0; a5 = z0; a6 = z0; a7 = z0
     @inbounds for i in Int32(1):Int32(R)
         s = (Int32(lid) - Int32(1)) * Int32(R) + i
         if base + s <= n
@@ -86,14 +87,14 @@ end
                 if lin != cell
                     cell >= Int32(0) && _cic_flush!(rho, cell, N, a0, a1, a2, a3, a4, a5, a6, a7)
                     cell = lin
-                    a0 = 0.0f0; a1 = 0.0f0; a2 = 0.0f0; a3 = 0.0f0; a4 = 0.0f0; a5 = 0.0f0; a6 = 0.0f0; a7 = 0.0f0
+                    a0 = z0; a1 = z0; a2 = z0; a3 = z0; a4 = z0; a5 = z0; a6 = z0; a7 = z0
                 end
                 fx = gx - Float32(i0); fy = gy - Float32(j0); fz = gz - Float32(k0)
                 gx0 = 1.0f0 - fx; gy0 = 1.0f0 - fy; gz0 = 1.0f0 - fz
-                a0 += w * gx0 * gy0 * gz0; a1 += w * fx * gy0 * gz0
-                a2 += w * gx0 * fy * gz0;  a3 += w * fx * fy * gz0
-                a4 += w * gx0 * gy0 * fz;  a5 += w * fx * gy0 * fz
-                a6 += w * gx0 * fy * fz;   a7 += w * fx * fy * fz
+                a0 += _dterm(TD, w * gx0 * gy0 * gz0, S); a1 += _dterm(TD, w * fx * gy0 * gz0, S)
+                a2 += _dterm(TD, w * gx0 * fy * gz0, S);  a3 += _dterm(TD, w * fx * fy * gz0, S)
+                a4 += _dterm(TD, w * gx0 * gy0 * fz, S);  a5 += _dterm(TD, w * fx * gy0 * fz, S)
+                a6 += _dterm(TD, w * gx0 * fy * fz, S);   a7 += _dterm(TD, w * fx * fy * fz, S)
             end
         end
     end
@@ -102,12 +103,12 @@ end
 const DEPRUN_T = 128                           # work items per workgroup
 """the top-grid CIC deposit of one tile (run-aggregated, shared-memory staged, unless `BAM_DEPRUN` ≤ 1)"""
 function _cic_top_tile!(be, rho, px, py, pz, m, fac::Float32, N::Int32, bad, n::Int)
-    R = DEPRUN[]
+    R = DEPRUN[]; S = _dS(rho)
     if R <= 1
-        _cic_top_k!(be)(rho, px, py, pz, m, fac, N, bad; ndrange = n)
+        _cic_top_k!(be)(rho, px, py, pz, m, fac, N, bad, S; ndrange = n)
     else
         T = DEPRUN_T
-        _cic_top_run_k!(be, T)(rho, px, py, pz, m, fac, N, bad, Int32(n), Val(T), Val(15); ndrange = cld(n, T * 15) * T)
+        _cic_top_run_k!(be, T)(rho, px, py, pz, m, fac, N, bad, Int32(n), S, Val(T), Val(15); ndrange = cld(n, T * 15) * T)
     end
     return nothing
 end
@@ -130,7 +131,7 @@ function deposit_topgrid!(rho, parts, mass_code, N::Int, bad; top64::Bool = TOPD
     fill!(rho, 0.0f0)
     for r in ptile_ranges(length(parts.px))
         _cic_top_k!(get_backend(rho))(rho, view(parts.px, r), view(parts.py, r), view(parts.pz, r),
-                                      view(mass_code, r), Float32(N)^3, Int32(N), bad; ndrange = length(r))
+                                      view(mass_code, r), Float32(N)^3, Int32(N), bad, 1.0f0; ndrange = length(r))
     end
     return rho
 end
@@ -154,15 +155,18 @@ const _TOP64BUF = IdDict{Any,Any}()
 mutable struct _Top64Buf; acc::Any; part::Any; cur::Int; end
 function _top64_bufs(rho)
     b = get(_TOP64BUF, rho, nothing)
-    if b === nothing || length(b.acc) != length(rho)
+    TP = _depint_on() ? Int64 : Float32          # BAM_DEPINT: the partial grid is Int64 fixed point (order-independent atomics), exact into the Float64 accumulator
+    if b === nothing || length(b.acc) != length(rho) || eltype(b.part) !== TP
         be = get_backend(rho)
-        b = _Top64Buf(KA.zeros(be, Float64, length(rho)), KA.zeros(be, Float32, length(rho)), -1)
+        b = _Top64Buf(KA.zeros(be, Float64, length(rho)), KA.zeros(be, TP, length(rho)), -1)
         _TOP64BUF[rho] = b
     end
     return b
 end
 "Start a Float64-accumulated deposit into `rho` (returns the accumulator, zeroed)."
-_top64_begin!(rho) = (b = _top64_bufs(rho); fill!(b.acc, 0.0); fill!(b.part, 0.0f0); b.cur = -1; b.acc)
+_top64_begin!(rho) = (b = _top64_bufs(rho); fill!(b.acc, 0.0); fill!(b.part, zero(eltype(b.part))); b.cur = -1; b.acc)
+_dS(rho) = eltype(rho) === Int64 ? _depint_S() : 1.0f0
+_top64_flush!(acc, b) = (eltype(b.part) === Int64 ? (invS = Float64(1.0 / _depint_S()); acc .+= invS .* b.part) : (acc .+= b.part); fill!(b.part, zero(eltype(b.part))); nothing)
 "Deposit particles `i0 … i0+n-1` (global index; box units, code masses) into the partial grid of their chunk; a completed chunk is added to `acc` in Float64."
 function _top64_add!(acc, rho, px, py, pz, m, N::Int, bad; i0::Int = 1)
     b = _top64_bufs(rho); be = get_backend(rho); n = length(px); ch = max(1, TOPDEP64_CHUNK[])
@@ -170,7 +174,7 @@ function _top64_add!(acc, rho, px, py, pz, m, N::Int, bad; i0::Int = 1)
     while lo <= n
         g = i0 + lo - 1; c = (g - 1) ÷ ch; hi = min(n, lo + (c + 1) * ch - g)
         if c != b.cur
-            b.cur >= 0 && (acc .+= b.part; fill!(b.part, 0.0f0))
+            b.cur >= 0 && _top64_flush!(acc, b)
             b.cur = c
         end
         _cic_top_tile!(be, b.part, view(px, lo:hi), view(py, lo:hi), view(pz, lo:hi), view(m, lo:hi), Float32(N)^3, Int32(N), bad, hi - lo + 1)
@@ -181,7 +185,7 @@ end
 "Add the last partial grid and round the accumulator once into `rho`."
 function _top64_finish!(rho, acc)
     b = _top64_bufs(rho)
-    b.cur >= 0 && (acc .+= b.part; fill!(b.part, 0.0f0); b.cur = -1)
+    b.cur >= 0 && (_top64_flush!(acc, b); b.cur = -1)
     rho .= acc
     return rho
 end

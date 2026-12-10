@@ -49,3 +49,37 @@ for BE in BACKENDS
     end
 end
 end
+
+for BE in BACKENDS
+@testset "Int64 fixed-point top-grid deposit (TOPDEP64 partial grids): order independent, vs Float64 [$BE]" begin
+    be = BlockAMR.backend(BE); N = 32; n = 60000
+    rng = MersenneTwister(11)
+    xs = Float32.(0.3 .+ 0.1 .* rand(rng, n)); ys = Float32.(0.3 .+ 0.1 .* rand(rng, n)); zs = Float32.(0.3 .+ 0.1 .* rand(rng, n))
+    ms = Float32.(1e-6 .* (0.5 .+ rand(rng, n)))
+    mk(ord) = (px = to_device(be, xs[ord], Float32), py = to_device(be, ys[ord], Float32), pz = to_device(be, zs[ord], Float32))
+    id = collect(1:n); sh = shuffle(MersenneTwister(2), id)
+    old = BlockAMR.TOPDEP64_CHUNK[]; BlockAMR.TOPDEP64_CHUNK[] = 10000
+    try
+        bad = device_zeros(be, Int32, (1,))
+        outs = map((id, sh)) do ord
+            rho = device_zeros(be, Float32, (N^3,))
+            BlockAMR.deposit_topgrid!(rho, mk(ord), to_device(be, ms[ord], Float32), N, bad; top64 = true)
+            copy(Array(rho))
+        end
+        @test outs[1] == outs[2]
+        # a CHUNK is a range of the global index, so a shuffled order changes the chunk membership: compare the Float64 reference
+        ref = zeros(Float64, N^3)
+        for p in 1:n
+            g = (xs[p], ys[p], zs[p]) .* N .- 0.5; i0 = floor.(Int, g); f = g .- i0
+            for c3 in 0:1, c2 in 0:1, c1 in 0:1
+                w = (c1 == 0 ? 1 - f[1] : f[1]) * (c2 == 0 ? 1 - f[2] : f[2]) * (c3 == 0 ? 1 - f[3] : f[3])
+                ref[(i0[1]+c1) + N * ((i0[2]+c2) + N * (i0[3]+c3)) + 1] += Float64(ms[p]) * N^3 * w
+            end
+        end
+        @test maximum(abs.(Float64.(outs[1]) .- ref) ./ max.(abs.(ref), 1e-3)) < 2e-6
+        @test sum(Float64.(outs[1])) ≈ sum(ref) rtol = 1e-6
+    finally
+        BlockAMR.TOPDEP64_CHUNK[] = old
+    end
+end
+end

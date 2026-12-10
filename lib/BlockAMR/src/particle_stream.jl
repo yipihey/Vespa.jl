@@ -443,7 +443,7 @@ function _ps_sub_add!(be, top64, accg, rho, gi, spt, msub, N, bad, ifirst, ns3)
     if top64
         _top64_add!(accg[gi], rho, spt.px, spt.py, spt.pz, msub, N, bad; i0 = (ifirst - 1) * ns3 + 1)
     else
-        _cic_top_k!(be)(rho, spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), bad; ndrange = length(msub))
+        _cic_top_k!(be)(rho, spt.px, spt.py, spt.pz, msub, Float32(N)^3, Int32(N), bad, 1.0f0; ndrange = length(msub))
     end
 end
 
@@ -479,7 +479,7 @@ function _ps_qdep!(hz::HybridZoom, ps::PStream, lat, s = (0.0, 0.0, 0.0))
         if top64
             _top64_add!(acc64, qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], N, bad0; i0 = first(r))
         else
-            _cic_top_k!(be)(qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], Float32(N)^3, Int32(N), bad0; ndrange = length(r))
+            _cic_top_k!(be)(qdep, t[:qx], t[:qy], t[:qz], t[ps.massk], Float32(N)^3, Int32(N), bad0, 1.0f0; ndrange = length(r))
         end
         for g in ps.groups[k]
             tq = Dict{Symbol,Any}(:px => t[:qx], :py => t[:qy], :pz => t[:qz])
@@ -842,7 +842,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         if top64
             _top64_add!(acc64, hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], N, hz.bad; i0 = first(r))
         else
-            _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad; ndrange = n)
+            _cic_top_k!(be)(hz.rho, t[:px], t[:py], t[:pz], t[ps.massk], Float32(N)^3, Int32(N), hz.bad, 1.0f0; ndrange = n)
         end
         _toc(be, :pa_top, 0, _ta); _ta = _tic(be)
         for g in ps.groups[k]
