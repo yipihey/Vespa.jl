@@ -640,6 +640,7 @@ function particle_stream_stats(hz)
     return (; h2d = ps.stats[:h2d], d2h = ps.stats[:d2h], passes = ps.stats[:passes], tiles = cld(ps.main.n, ps.tile),
             tile = ps.tile, K = ps.K, device_bytes = db, host_bytes = hb)
 end
+particle_stream_tag_stats(hz) = (s = _PSTREAM[hz].stats; sort!([(k, Float64(v)) for (k, v) in s if endswith(string(k), "_h2d") || endswith(string(k), "_d2h")]; by = x -> string(x[1])))   # per-pass PCIe bytes
 particle_stream_reset_stats!(hz) = (s = _PSTREAM[hz].stats; for k in keys(s); s[k] = 0; end; nothing)
 
 # ── host readers ─────────────────────────────────────────────────────────────────────────────────────────────────────

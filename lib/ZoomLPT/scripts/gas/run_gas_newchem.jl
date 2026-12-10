@@ -998,6 +998,7 @@ if TIMERS && length(tl) > 1
     nb = length(tl) - 1; tw = time() - TBENCH0 - TCK
     say(@sprintf("BENCH backend=%s steps_timed=%d wall_per_step=%.3f gaszoom_step_mean=%.3f host_outside_step=%.3f (diag/limiter/probe: %s s total)", GBE, nb, tw / nb, mean(tl[2:end]), tw / nb - mean(tl[2:end]), join((@sprintf("%.1f", x) for x in tdiag .- TDIAG0), "/")))
     BA.timer_report()
+    try; for (k_, v_) in BA.particle_stream_tag_stats(hz); say(@sprintf("PSBYTES %-22s %8.1f GB total  %7.2f GB/step", k_, v_ / 1e9, v_ / 1e9 / max(length(tl), 1))); end; catch; end
 end
 GBE === :cuda && say(@sprintf("GPU mem: %.2f GiB used by CUDA.jl pool (free %.1f / %.1f GiB); hier blocks/level: %s", (CUDA.total_memory() - CUDA.available_memory()) / 2^30, CUDA.available_memory() / 2^30, CUDA.total_memory() / 2^30,
              join((length(l.live) for l in hier.levels), ",")))

@@ -94,7 +94,7 @@ export stream_predict, stream_predict_counts, stream_set_measured!, stream_autot
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, defer_level!, set_time_bins!, clear_time_bins!
 export set_particle_bins!, clear_particle_bins!, particle_bins, particle_bins_report
-export enable_particle_stream!, is_particle_streamed, particle_grid_stats, particle_stream_stats, particle_stream_reset_stats!, hz_nparticles
+export enable_particle_stream!, is_particle_streamed, particle_grid_stats, particle_stream_stats, particle_stream_tag_stats, particle_stream_reset_stats!, hz_nparticles
 export set_overlap!, set_overlap_managed!, overlap_mode, hybrid_check!, invalidate_mass_cache!
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
