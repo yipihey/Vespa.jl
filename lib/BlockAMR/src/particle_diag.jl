@@ -10,6 +10,8 @@
 
 const _PDIAG = IdDict{Any,Any}()              # PStream -> PDiag
 const _PD_SRC = IdDict{Any,Any}()             # PStream -> the fine_idx object the envelope mask was built from
+_PDC_DBG = nothing
+_pdc_bandvals(hz, d) = (ps = _PSTREAM[hz]; co = _PDIAG[ps].core; nb = Int(Array(co.cnt)[d]); Array(view(co.bandm, (d - 1) * co.cap + 1:(d - 1) * co.cap + nb)))
 const _PS_MOVES = IdDict{Any,Int}()           # PStream -> number of passes that consumed position-moving pending ops (stamp of the in-pass records)
 @inline _ps_moves_count(ps) = get(_PS_MOVES, ps, 0)
 @inline _ps_note_moves!(ps) = (_PS_MOVES[ps] = get(_PS_MOVES, ps, 0) + 1; nothing)
@@ -337,6 +339,7 @@ function pass_core_state(hz; L::Real, RCORE::Real, ncore::Integer)
     nt = cld(ps.main.n, ps.tile)
     bl = Array(co.below); cnt = Array(co.cnt)
     nbelow = zeros(Int, 4); for t in 1:nt, d in 1:4; nbelow[d] += round(Int, bl[4 * (t - 1) + d]); end
+    global _PDC_DBG = (; lo = co.lo, hi = co.hi, est = co.est, nbelow = copy(nbelow), cnt = copy(cnt), n, lo2 = co.lo2, hi2 = co.hi2)
     fail() = (_pdwhy("core: band/margin failed cnt=", cnt, " nbelow=", nbelow, " n=", n); co.n_fail += 1; co.seeded = false; co.wr = min(2 * co.wr + 0.01, 0.5); co.wm = ntuple(d -> min(2 * co.wm[d] + 1e-5, 0.1), 3); nothing)
     if any(d -> cnt[d] > co.cap, 1:4); co.n_fail += 1; co.seeded = false; co.wr = max(co.wr / 2, 1e-3); co.wm = ntuple(d -> co.wm[d] / 2, 3); return nothing; end
     k = (n + 1) ÷ 2; need = isodd(n) ? 1 : 2
@@ -345,8 +348,11 @@ function pass_core_state(hz; L::Real, RCORE::Real, ncore::Integer)
         nb = Int(cnt[d]); j = k - nbelow[d]
         (1 <= j && j + need - 1 <= nb) || return fail()
         v = Array(view(co.bandm, (d - 1) * co.cap + 1:(d - 1) * co.cap + nb))
-        a = partialsort!(v, j); b = need == 2 ? v[j+1] : a      # v[j+1] after partialsort!: the smallest of the rest only if sorted -> use full minimum of the tail
-        if need == 2; b = minimum(view(v, j+1:nb)); end
+        if need == 2
+            ab = partialsort!(v, j:j + 1); a = ab[1]; b = ab[2]      # (partialsort!(v, j) leaves the tail unordered: its minimum is NOT the next order statistic)
+        else
+            a = partialsort!(v, j); b = a
+        end
         med[d] = isodd(n) ? Float64(a) : (Float64(a) + Float64(b)) / 2
     end
     # r10 band: members' exact distances from the TRUE median centre, same Float64 expression as the host

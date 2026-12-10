@@ -349,6 +349,14 @@ function core_state_ps(hz)
             if get(ENV, "GAS_PDCHECK", "0") == "1"
                 px_, py_, pz_ = BA.hz_gather_host_cur(hz, (:px, :py, :pz), coreidx); rr = core_state_host(px_, py_, pz_, L, RCORE)
                 say(@sprintf("   PDCHECK step %d core_state: %s", step isa Integer ? step : 0, r0 == rr ? "IDENTICAL" : "DIFFER $r0 vs $rr"))
+                if r0 != rr && BA._PDC_DBG !== nothing
+                    dbg = BA._PDC_DBG; hb = ntuple(d -> count(<(dbg.lo[d]), (px_, py_, pz_)[d]), 3); hc = ntuple(d -> count(x -> dbg.lo[d] <= x <= dbg.hi[d], (px_, py_, pz_)[d]), 3)
+                    d2h = (px_ .- dbg.est[1]) .^ 2 .+ (py_ .- dbg.est[2]) .^ 2 .+ (pz_ .- dbg.est[3]) .^ 2
+                    let dv = sort(BA._pdc_bandvals(hz, 1)), hv = sort(filter(x -> dbg.lo[1] <= x <= dbg.hi[1], px_)); j_ = (dbg.n + 1) ÷ 2 - dbg.nbelow[1]
+                        say("   PDDBG band1: dev==host multiset ", dv == hv, " | dev[j] ", dv[j_], " dev[j+1] ", dv[j_+1], " host[j] ", hv[j_], " | kth host ", BA.kth_smallest_host(px_, (dbg.n + 1) ÷ 2), " | j ", j_, " nb ", length(dv), " lo ", dbg.lo[1], " hi ", dbg.hi[1])
+                    end
+                    say("   PDDBG dev nbelow ", dbg.nbelow, " cnt ", dbg.cnt, " n ", dbg.n, " | host nbelow ", hb, count(<(dbg.lo2), d2h), " band ", hc, count(x -> dbg.lo2 <= x <= dbg.hi2, d2h), " n ", length(px_))
+                end
             end
             return r0
         end

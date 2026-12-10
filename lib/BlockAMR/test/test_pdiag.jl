@@ -92,3 +92,11 @@ end
     @test maximum(abs.(collect(r.v) .- collect(vref))) < 1e-12 * max(1, maximum(abs.(vref)))
     @info "hf" r.n r.c r.v
 end
+
+# regression: the (k+1)-th order statistic of a large unsorted band (partialsort! leaves the tail unordered)
+@testset "partialsort pair" begin
+    using Random
+    v = rand(Xoshiro(3), Float32, 2_000_000); j = 777_777
+    s = sort(v); ab = partialsort!(copy(v), j:j+1)
+    @test ab[1] == s[j] && ab[2] == s[j+1]
+end
