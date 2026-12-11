@@ -10,7 +10,7 @@
 #      GAS_JCONF (default 1.0 = the tier-0 envelope, ~R_f) = confine gas Jeans refinement, the free-fall/Jeans time-step limiters and the n_H,max / clump / snapshot diagnostics to GAS_JCONF x the tier-0 particle envelope (99 % radius) about
 #               the tier-0 centroid (uncontaminated fine region); 0 = off (old behaviour).  Dense gas OUTSIDE is reported separately as a CONTAMINATION line.
 #      GAS_RESTART = path of a ckpt.jls written by this driver: full two-fluid resume (hierarchy + species + particles + counters; the setup is rebuilt normally, the gas IC is skipped).  GAS_CKPT_STEP = also write a ckpt at that step.
-using BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates, FFTW, Serialization
+using Profile, BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates, FFTW, Serialization
 import ChemistryKernels
 const BA = BlockAMR; const ZL = ZoomLPT; const CK = ChemistryKernels
 wd = ARGS[1]; outdir = ARGS[2]; maxsteps = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 0; TAG = length(ARGS) >= 4 ? ARGS[4] : "run"
@@ -79,7 +79,7 @@ end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
 get(ENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(ENV, "GAS_REGRID", "4")),
-                mg = (ncycle = 12, mgeps = 1e-5), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, pstream = PSOPT, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
+                mg = (ncycle = parse(Int, get(ENV, "GAS_MGNCYC", "12")), mgeps = parse(Float64, get(ENV, "GAS_MGEPS", "1e-5"))), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, pstream = PSOPT, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(ENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
 RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out; Lbox = (hasproperty(ic, :origin) && ic.origin !== nothing ? ic.origin.boxlength : 16384.0))
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM, lcap = lstat, shell_slack = parse(Float64, get(ENV, "GAS_SHELL_SLACK", "0")))      # slack: with GAS_LSTATCAP the P10c shell rule (2B+1 finest cells) is measured in the capped cells; the L28 shells are 16 of 17
@@ -704,6 +704,36 @@ while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.
 st = RS === nothing ? core_state(hz) : RS.st; tgt_c[] = st.c; step = RS === nothing ? 0 : RS.step; a = RS === nothing ? a0 : RS.a; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
+# GAS_STEPHASH=1 (diagnostic): hashes of the grid/particle state before the first step and after each step (cross-process nondeterminism bisection)
+function stephash(tag)
+    h_(a, n) = string(hash(Array(a)[1:n]), base = 16)[1:4]
+    flds = (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :dm)
+    per = join((join((h_(getfield(l, f), length(l.live) * l.stride) for f in flds if length(l.live) > 0 && length(getfield(l, f)) >= length(l.live) * l.stride), "/") for l in hier.levels[1:min(end, 8)]), "  ")
+    ix_ = collect(1:997:BA.hz_nparticles(hz)); g_ = BA.hz_gather_host_cur(hz, (:px, :py, :pz, :vx, :vy, :vz, :ax, :ay, :az), ix_)
+    if get(ENV, "GAS_STEPHASH", "0") == "2"     # full dump of the first levels (cell-level diff of two processes)
+        d_ = Dict{String,Any}("meta" => [(l.ng, l.nd, l.stride, length(l.live)) for l in hier.levels[1:min(end, 8)]], "live" => [copy(l.live) for l in hier.levels[1:min(end, 8)]])
+        for (li, l) in enumerate(hier.levels[1:min(end, 8)]), f in (:D, :S1, :Tau, :Ge, :phi, :rhs, :dm)
+            length(l.live) > 0 && length(getfield(l, f)) >= length(l.live) * l.stride && (d_["$(f)_$(li)"] = Array(getfield(l, f))[1:length(l.live)*l.stride])
+        end
+        d_["top_rho"] = Array(hz.rho); d_["top_rhos"] = Array(hz.rhos); d_["top_phi"] = Array(hz.φ); d_["top_rhoext"] = Array(hz.rhoext)
+        d_["acc"] = BA.hz_gather_host_cur(hz, (:ax, :ay, :az), collect(1:997:BA.hz_nparticles(hz)))
+        Serialization.serialize(joinpath(out, "stephash_$(tag).jls"), d_)
+    end
+    say("STEPHASH ", tag, " rho=", string(hash(Array(hz.rho)), base = 16)[1:5], " parts=", join((string(hash(Float32.(v)), base = 16)[1:4] for v in g_), "/"), " | levels D/S1/S2/S3/Tau/Ge/phi/dm: ", per)
+end
+# GAS_ACCREP=n (diagnostic, nondeterminism bisection): recompute the acceleration n times from the SAME state and compare the dumped particles' accelerations bit-wise
+let nrep_ = parse(Int, get(ENV, "GAS_ACCREP", "0"))
+    if nrep_ > 0
+        ix_ = collect(1:997:BA.hz_nparticles(hz)); gacc_() = Tuple(Float64.(v) for v in BA.hz_gather_host_cur(hz, (:ax, :ay, :az), ix_))
+        g0_ = gacc_()
+        hsh_() = (string(hash(Array(hz.rho)), base = 16)[1:6], string(hash(Array(hz.rhoext)), base = 16)[1:6], join((string(hash(Array(l.dm)[1:length(l.live)*l.stride]), base = 16)[1:4] * "/" * string(hash(Array(l.rhs)[1:length(l.live)*l.stride]), base = 16)[1:4] * "/" * string(hash(Array(l.phi)[1:length(l.live)*l.stride]), base = 16)[1:4] for l in hier.levels[1:min(end, 7)]), " "))
+        say("ACCREP hashes(rho rhoext | per level dm/rhs/phi): ", hsh_())
+        for k_ in 1:nrep_
+            BA.hybrid_compute_accel!(hz, a0); gsync(); g1_ = gacc_(); say("ACCREP hashes: ", hsh_())
+            say(@sprintf("ACCREP %d: identical ax %d ay %d az %d of %d ; rel rms diff %.3e %.3e %.3e", k_, count(g0_[1] .== g1_[1]), count(g0_[2] .== g1_[2]), count(g0_[3] .== g1_[3]), length(ix_), (sqrt(sum(abs2, g0_[d] .- g1_[d]) / sum(abs2, g0_[d])) for d in 1:3)...))
+        end
+    end
+end
 function stream_new_levels!()
     isempty(SLEV) && return nothing
     BA._ensure_all_tables!(hier)
@@ -886,6 +916,7 @@ end
 get(ENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(ENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(ENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(ENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(ENV, "GAS_RGMAXINT", "16")), verify = get(ENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(ENV, "GAS_RGFULL", "1")), backoff = get(ENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
 function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
 get(ENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
+get(ENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step0")
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow && !(isfile(STOPFILE) && (say("STOPFILE ", STOPFILE, " found: stopping with a checkpoint"); global WALLSTOP = true; true))
         tpre0 = time(); tlim0 = tdiag[1]; refresh_region!(); HOSTPROF && say(@sprintf("   HOSTPROF refresh_region! %.2f s", time() - tpre0))
@@ -910,8 +941,10 @@ try
         tdiag[6] += time() - tpre0 - (tdiag[1] - tlim0)
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
-        ts = time(); BA.gaszoom_step!(gs, an); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
+        ts = time(); (get(ENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
+        get(ENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
+        get(ENV, "GAS_STEPHASH", "0") == "1" && stephash("step$(step)")
         if NSYSW !== nothing      # GAS_NSYS=a:b: cudaProfilerApi capture window (run under `nsys profile --capture-range=cudaProfilerApi`); diagnostics only
             step == NSYSW[1] - 1 && CUDA.Profile.start()
             step == NSYSW[2] && CUDA.Profile.stop()
@@ -995,8 +1028,10 @@ if get(ENV, "GAS_PDUMP", "") != ""
     nn_ = BA.hz_nparticles(hz); idx_ = collect(1:parse(Int, ENV["GAS_PDUMP"]):nn_)
     cl_ = hz.parts isa NamedTuple && haskey(hz.parts, :cx) || BA.is_particle_streamed(hz) ? (:px, :py, :pz, :cx, :cy, :cz, :vx, :vy, :vz) : (:px, :py, :pz, :vx, :vy, :vz)
     cl_ = BA.is_particle_streamed(hz) && !haskey(BA._PSTREAM[hz].main.host, :cx) ? (:px, :py, :pz, :vx, :vy, :vz) : cl_
+    get(ENV, "GAS_PDUMPX", "0") == "1" && (cl_ = (cl_..., :ax, :ay, :az))      # GAS_PDUMPX=1: + accelerations and the store slot's tile index (nondeterminism bisection)
     g_ = BA.hz_gather_host_cur(hz, cl_, idx_)
-    open(joinpath(out, "pdump.bin"), "w") do io_; write(io_, Int64(length(idx_)), Int64(length(cl_)), Float64(a)); for v_ in g_; write(io_, Float32.(v_)); end; end
+    get(ENV, "GAS_PDUMPX", "0") == "1" && BA.is_particle_streamed(hz) && (g_ = (g_..., Float32.((BA._psg_slots_t(BA._PSTREAM[hz], idx_) .- 1) .÷ BA._PSTREAM[hz].tile)))
+    open(joinpath(out, "pdump.bin"), "w") do io_; write(io_, Int64(length(idx_)), Int64(length(g_)), Float64(a)); for v_ in g_; write(io_, Float32.(v_)); end; end
     say("PDUMP ", length(idx_), " particles x ", length(cl_), " classes -> pdump.bin")
 end
 snap_flush()
