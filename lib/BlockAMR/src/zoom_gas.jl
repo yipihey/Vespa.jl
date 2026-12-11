@@ -1345,6 +1345,13 @@ clear_adaptive_regrid!(gs) = delete!(_RGTRIG, gs)
 regrid_trigger(gs) = get(_RGTRIG, gs, nothing)
 # exact restart: the trigger's decision state (born sets, last regrid step, growth reference, streak, ...) is carried through the checkpoint
 regrid_trigger_snapshot(gs) = (t = get(_RGTRIG, gs, nothing); t === nothing ? nothing : deepcopy(t))
+# exact restart: the regrid bookkeeping that lives outside the trigger -- the level birth registry (newlev_delay gate) and the no-change regrid streak (regrid skipping)
+regrid_misc_snapshot(gs) = (; lev_born = copy(_LEV_BORN), rgfix = get(_RGFIX, gs.hz, 0))
+function regrid_misc_apply!(gs, snap)
+    snap === nothing && return false
+    empty!(_LEV_BORN); merge!(_LEV_BORN, snap.lev_born); _RGFIX[gs.hz] = snap.rgfix
+    return true
+end
 function regrid_trigger_apply!(gs, snap)
     t = get(_RGTRIG, gs, nothing); (t === nothing || snap === nothing) && return false
     for f in (:born, :vlog, :fullevery, :since_full, :streak, :go, :last, :dref, :nchk, :nreg, :reasons, :tchk, :nviol_skipped)

@@ -953,11 +953,13 @@ const SNAP_ZS = parse.(Float64, filter(!isempty, split(get(CFGENV, "GAS_SNAPZ", 
 const CKPT_ZS = parse.(Float64, filter(!isempty, split(get(CFGENV, "GAS_CKPT_Z", ""), ","))); const CKPT_ZDONE = Float64[]
 function write_ckpt(name = "ckpt.jls")
     fn = joinpath(out, name); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
-    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), rgtrig = BA.regrid_trigger_snapshot(gs), hf = (on = hf_on[], lna0 = hf_lna0[], cum = hf_cum[]), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
+    isfile(fn) && mv(fn, fn * ".prev"; force = true)      # keep the previous checkpoint until the new one is complete (save_checkpoint writes tmp + rename)
+    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), rgtrig = BA.regrid_trigger_snapshot(gs), rgmisc = BA.regrid_misc_snapshot(gs), hf = (on = hf_on[], lna0 = hf_lna0[], cum = hf_cum[]), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
     say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
 end
 get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(CFGENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(CFGENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(CFGENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(CFGENV, "GAS_RGMAXINT", "16")), verify = get(CFGENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(CFGENV, "GAS_RGFULL", "1")), backoff = get(CFGENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
 RS !== nothing && hasproperty(RS, :rgtrig) && BA.regrid_trigger_apply!(gs, RS.rgtrig) && say("RESTART: regrid trigger state restored")
+RS !== nothing && hasproperty(RS, :rgmisc) && BA.regrid_misc_apply!(gs, RS.rgmisc) && say("RESTART: level birth registry and regrid streak restored")
 function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
 get(CFGENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step0")
