@@ -297,6 +297,7 @@ function _child_nsub(hier::AMRHierarchy, l::Int, λ::Float32)
     dt_l = Float64(λ) * level_dx(hier, l)
     own = _own_dt(hier, l + 1, p.cfl)
     isfinite(own) || return 1
+    get(ENV, "BAM_NSUBDBG", "0") == "1" && println("NSUBDBG l=", l, " lam=", repr(λ), " dt_l=", repr(dt_l), " own=", repr(own), " ratio=", repr(dt_l / own))      # restart-continuity diagnostics
     return clamp(ceil(Int, dt_l / own - 1e-6), 1, p.nmax)
 end
 

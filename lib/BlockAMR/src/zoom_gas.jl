@@ -1247,7 +1247,14 @@ function gas_restart_state(gs::GasZoom)
     P = hz.parts; o = gs.outside
     # streamed particles (gaszoom-stream G5): the pinned host store in the ORIGINAL order (pending ops applied first)
     pparts = haskey(_PSTREAM, hz) ? NamedTuple{keys(P)}(map(k -> Array(_hz_host(hz, k)), keys(P))) : NamedTuple{keys(P)}(map(a -> Array(a), values(P)))
-    return (; parts = pparts, hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
+    # exact-restart state: the per-particle acceleration carried into the next step's first kick (computed at the END of the last step with the mid-step gas state, so a recompute at restart
+    # differs at the 1e-4 level), the top-grid potential and the levels' potentials (the latter are in the checkpoint's level records)
+    acc = ntuple(i -> Array(_hz_host(hz, (:ax, :ay, :az)[i])), 3)
+    # the frozen static-refinement selections (positions at the time of their first use, z = 200): without them a restart re-selects from the CURRENT positions (a different particle set, and the cold
+    # rebuild that made the first step after a restore 3x slower)
+    ps0 = get(_PSTREAM, hz, nothing)
+    subs = ps0 === nothing ? nothing : Dict{Int,Any}(l => (; n = s.n, px = s.host[:px], py = s.host[:py], pz = s.host[:pz], mass = s.host[:mass]) for (l, s) in ps0.subs)
+    return (; parts = pparts, acc, subs, phitop = Array(hz.φ), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
             outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD),
             dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab), gx = copy(d.gx))))
 end
@@ -1266,6 +1273,13 @@ function restore_gas_restart_state!(gs::GasZoom, st)
         Set(k for k in keys(P) if !(k in cmp_)) == Set(k for k in sk if !(k in cmp_)) || error("restore_gas_restart_state!: particle fields differ ($(keys(P)) vs $sk)")
     end
     ps_ = get(_PSTREAM, hz, nothing)
+    if ps_ !== nothing && hasproperty(st, :subs) && st.subs !== nothing      # the frozen static selections of the checkpointed run (BEFORE anything can freeze new ones from the current positions)
+        for (l, sb) in st.subs
+            hh = Dict{Symbol,Any}()
+            for k in (:px, :py, :pz, :mass); a_ = _st_host_alloc(ps_.be, Float32, sb.n); copyto!(a_, getfield(sb, k)); hh[k] = a_; end
+            ps_.subs[l] = PStore(sb.n, hh)
+        end
+    end
     if ps_ !== nothing; _ps_flush!(ps_); _ps_sync!(ps_); _psg_unsort!(ps_); end              # host store back in the original order, then overwritten
     dst(k) = ps_ === nothing ? getfield(P, k) : ps_.main.host[k]
     for k in keys(P)
@@ -1286,7 +1300,22 @@ function restore_gas_restart_state!(gs::GasZoom, st)
         _DYNFRAME[hz] = DynFrame(:l1, copy(st.dyn.xd), copy(st.dyn.pd), copy(st.dyn.g), copy(st.dyn.xtab), hasproperty(st.dyn, :gx) ? copy(st.dyn.gx) : zeros(3)); hz.xcq .= st.dyn.xd; hz.pf .= st.dyn.pd; _BARYFRAME[gs] = true
     end
     hz.a = st.hz_a; hz.acc_valid = false
-    hybrid_compute_accel!(hz, st.hz_a)
+    exact = hasproperty(st, :acc) && st.acc !== nothing
+    lphi = exact ? [copy(l.phi) for l in hz.hier.levels] : nothing          # the checkpoint's level potentials (the recompute below overwrites them)
+    hybrid_compute_accel!(hz, st.hz_a)                                      # re-derives the frame, the deposits, the force fields ...
+    if exact       # ... and then the carried state of the last step is put back: the particle accelerations, the top-grid and level potentials
+        be = hz.hier.be
+        for (l, ph) in zip(hz.hier.levels, lphi); length(l.phi) == length(ph) && copyto!(l.phi, ph); end
+        copyto!(hz.φ, to_device(be, st.phitop, eltype(hz.φ)))
+        ps2 = get(_PSTREAM, hz, nothing)
+        if ps2 !== nothing
+            _ps_flush!(ps2); _ps_sync!(ps2); _psg_unsort!(ps2)
+            for (i, k) in enumerate((:ax, :ay, :az)); copyto!(ps2.main.host[k], st.acc[i]); end
+        else
+            for (i, k) in enumerate((:ax, :ay, :az)); copyto!(getfield(hz, k), to_device(be, st.acc[i], eltype(getfield(hz, k)))); end
+        end
+        hz.acc_valid = true
+    end
     return gs
 end
 
@@ -1313,6 +1342,15 @@ const _RGTRIG = IdDict{Any,RegridTrigger}()
 set_adaptive_regrid!(gs; kw...) = (_RGTRIG[gs] = RegridTrigger(; kw...))
 clear_adaptive_regrid!(gs) = delete!(_RGTRIG, gs)
 regrid_trigger(gs) = get(_RGTRIG, gs, nothing)
+# exact restart: the trigger's decision state (born sets, last regrid step, growth reference, streak, ...) is carried through the checkpoint
+regrid_trigger_snapshot(gs) = (t = get(_RGTRIG, gs, nothing); t === nothing ? nothing : deepcopy(t))
+function regrid_trigger_apply!(gs, snap)
+    t = get(_RGTRIG, gs, nothing); (t === nothing || snap === nothing) && return false
+    for f in (:born, :vlog, :fullevery, :since_full, :streak, :go, :last, :dref, :nchk, :nreg, :reasons, :tchk, :nviol_skipped)
+        setfield!(t, f, deepcopy(getfield(snap, f)))
+    end
+    return true
+end
 
 function _scaled_policy(pol::BlockRefinementPolicy, m::Real)
     kw = Dict{Symbol,Any}(f => getfield(pol, f) for f in fieldnames(BlockRefinementPolicy))
@@ -1476,6 +1514,7 @@ function _regrid_due!(gs, trig::RegridTrigger, a)
     else
         update_jeans_region!(gs)
         rm = _level_rhomax(hier)
+        get(ENV, "BAM_NSUBDBG", "0") == "1" && println("RGDBG nstep=", hz.nstep, " last=", trig.last, " rhomax=", rm[1:min(end, 8)], " dref=", trig.dref[1:min(end, 8)])
         for l in 1:min(length(rm), length(trig.dref))
             trig.dref[l] > 0 && rm[l] > trig.growth * trig.dref[l] && (reason = :growth; break)
         end

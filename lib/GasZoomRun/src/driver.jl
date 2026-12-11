@@ -72,10 +72,18 @@ say(@sprintf("n1: B = %d NB = %d hole.rl = %.4f zoom_r = %.4f (box units)", BBLK
 ICMODE = get(CFGENV, "GAS_IC", "species"); OUTMODE = get(CFGENV, "GAS_OUTER", "lpt")
 FOLLOW = get(CFGENV, "GAS_FOLLOW", "0") == "1"
 REF = get(CFGENV, "GAS_REF", "0") == "1"      # reference: CDM from the species ICs (mass f_c), baryons a uniform, pinned (non-clustering) background; needs GAS_VBC=0
-SPEC = ICMODE == "species" ? deserialize(get(CFGENV, "GAS_SPEC", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L25/species.jls")) : nothing
+# restart: only npart / vbc / db_shift of the species file are needed (the CDM positions come from the checkpoint, the gas IC is skipped); a small sidecar <species.jls>.meta.jls (written on the first full read) saves the ~1 min deserialize of the 50 GB file at L29
+function load_spec(path)
+    meta = path * ".meta.jls"
+    if RESTART != "" && isfile(meta) && mtime(meta) >= mtime(path); say("species ICs: sidecar ", meta); return deserialize(meta); end
+    sp = deserialize(path)
+    try; serialize(meta * ".tmp$(getpid())", (; npart = sp.npart, vbc = sp.vbc, db_shift = sp.db_shift)); mv(meta * ".tmp$(getpid())", meta; force = true); catch e; say("species sidecar not written: ", sprint(showerror, e)); end
+    return sp
+end
+SPEC = ICMODE == "species" ? load_spec(get(CFGENV, "GAS_SPEC", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L25/species.jls")) : nothing
 if SPEC !== nothing
     SPEC.npart == size(ic.q, 2) || error("species file has $(SPEC.npart) particles, the prep $(size(ic.q, 2))")
-    FOLLOW || (global ic = merge(ic, (; xrel = SPEC.xrel_new, prel = SPEC.prel_new)))         # CDM from dc (displacement) and Gc (velocity) in correction form; control: the matter ICs
+    (FOLLOW || RESTART != "") || (global ic = merge(ic, (; xrel = SPEC.xrel_new, prel = SPEC.prel_new)))     # restart: the matter-IC positions build the store, the checkpoint overwrites them         # CDM from dc (displacement) and Gc (velocity) in correction form; control: the matter ICs
     say(@sprintf("species ICs (%s): CDM %s; v_bc(species) = (%.4f %.4f %.4f) km/s |%.4f|; baryon displacement offset d_b = (%.3e %.3e %.3e) Mpc/h = %.3f R_L", get(CFGENV, "GAS_SPEC", "L25"), FOLLOW ? "= matter ICs (control)" : "from dc/Gc",
                  SPEC.vbc..., norm(SPEC.vbc), SPEC.db_shift..., norm(SPEC.db_shift) / RL))
 end
@@ -120,7 +128,7 @@ Wd = BA.to_device(be, Wh, Float32); bgd = BA.to_device(be, -fb .* Wh, Float32)
 attach_gas!(hz, GasGravity(be, N; wmask = Wd, background = bgd)); get(CFGENV, "GAS_BARYONFRAME", "0") != "0" && BA.set_gas_taper!(BA._GASHOOK[hz]; R_T = R_T, L = L, fb = fb)      # baryon frame: W and -fb W follow the expansion centre
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 81: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 tmark("attach_gas")
-BA.hybrid_compute_accel!(hz, a0); gsync()          # also fills hz.rho (particle deposit on the topgrid)
+RESTART == "" && (BA.hybrid_compute_accel!(hz, a0); gsync())          # also fills hz.rho (particle deposit on the topgrid); restart: restore_gas_restart_state! re-derives the force at the checkpoint time
 # ---- cosmology, thermodynamics at z=200 ---------------------------------------------------------------------------------------------------------
 tmark("first accel")
 E = a -> ZL.lt_E(LT, a)
@@ -176,7 +184,7 @@ if ICMODE == "species"
     # species-resolved gas: delta_b and v_b from the per-level CLASS fields (crops of the MUSIC level lattices = the AMR levels 0..lstat), cubic interpolation at the Lagrangian position
     # q = x_rel - d_b (x_rel: Eulerian, relative to the CDM frame; d_b the baryon-CDM displacement offset), falling back to the coarser level outside a crop.  No top-grid ratio filtering.
     cb0 = collect(BA._expansion_cb(hz)); vfac = BA.gas_code_velocity(gc, a0, (1.0, 0.0, 0.0))[1]
-    sVBC = parse(Float64, get(CFGENV, "GAS_VBC", "1")); boost = parse(Float64, get(CFGENV, "GAS_BOOST", "1")); SPEC.lamr0 + lstat <= SPEC.lmax || error("species file lacks levels")
+    sVBC = parse(Float64, get(CFGENV, "GAS_VBC", "1")); boost = parse(Float64, get(CFGENV, "GAS_BOOST", "1")); RESTART != "" || SPEC.lamr0 + lstat <= SPEC.lmax || error("species file lacks levels")
     rin_ = (R_T / L) - 3 * dx0
     function species_eval(l, X, Y, Z)
         n = length(X)
@@ -189,7 +197,9 @@ if ICMODE == "species"
         return (fb .* (1 .+ boost .* ifelse.(ok, D, 0.0)), [vfac .* boost .* ifelse.(ok, V[a], 0.0) .- vfac .* vbcu[a] .* (FOLLOW ? 0 : 1) .* ok for a in 1:3]..., ok)
     end
     species_fs = REF ? nothing : species_eval
-    set_gas_outer_lpt!(gs, fb); st0 = BA.gas_outer_lpt_fields!(gs, a0)
+    set_gas_outer_lpt!(gs, fb)
+    if RESTART == ""      # restart: the gas comes from the checkpoint
+    st0 = BA.gas_outer_lpt_fields!(gs, a0)
     xs = [(i - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]; ys = [(j - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]; zs = [(k - 0.5) / N for i in 1:N, j in 1:N, k in 1:N]
     D0_, vx0_, vy0_, vz0_, ok0 = species_eval(0, vec(xs), vec(ys), vec(zs))
     Dt0 = Float64.(BA.to_host(st0.Dt))
@@ -198,10 +208,13 @@ if ICMODE == "species"
         stc = Float64.(BA.to_host((st0.S1, st0.S2, st0.S3)[d])); V_ .= ifelse.(ok0, v0, stc ./ Dt0)
     end
     if REF; Dg .= fb; for (V_, d) in ((VX, 1), (VY, 2), (VZ, 3)); V_ .= vb0[d]; end; set_gas_outer_lpt!(gs, nothing); end     # reference: uniform gas (velocity = stream)
+    end
     OUTMODE == "lpt" || set_gas_outer_lpt!(gs, nothing)
+    if RESTART == ""
     dd_ = D0_[ok0] ./ fb .- 1
     say(@sprintf("IC (GAS_IC=species%s): level 0, %d interior cells: rms delta_b = %.4e, mean %.2e; rms v_rel = %.4f km/s (code vfac %.4e)", FOLLOW ? ", FOLLOW (control)" : "", count(ok0), std(dd_), mean(dd_),
                  sqrt(mean(abs2, vx0_[ok0] ./ vfac)), vfac))
+    end
 end
 if ICMODE == "lpt"
     TFm = ZL.TwoFluid; CLASSDIR = "/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class"; CZ = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
@@ -315,7 +328,7 @@ if BARYON && RESTART == ""
     say(@sprintf("BARYONFRAME: expected DM drift through the grid z=%.0f -> 20: %.2f ckpc/h (v_bc a0/(H0 sqrt(Om)) * 2 (a0^-1/2 - a1^-1/2), EdS estimate)", zs0, 1000 * norm(pb) * 2 * (a0^-0.5 - (1 / 21)^-0.5) / (a0^0 * sqrt(Ωm)) ))
 end
 tmark("baryon frame")
-hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); gsync()
+RESTART == "" && (hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); gsync())
 # ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------
 RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
     m = rin_mask_early = vec([sqrt(((i - 0.5) / N - 0.5)^2 + ((j - 0.5) / N - 0.5)^2 + ((k - 0.5) / N - 0.5)^2) < 0.5 * R_T / L for i in 1:N, j in 1:N, k in 1:N])
@@ -721,6 +734,7 @@ catch e_; say("MEMAUDIT failed: ", sprint(showerror, e_)); end
 get(CFGENV, "GAS_MEMREP", "0") == "1" && try; io_ = IOBuffer(); BA.memory_report(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("MEMREP ", l_); end; catch e_; say("MEMREP failed: ", e_); end
 refresh_region!()
 bud0 = gas_budget(hier); M0, rows0 = gas_diag(hier, gc, a0)
+RS !== nothing && hasproperty(RS, :hf) && (hf_on[] = RS.hf.on; hf_lna0[] = RS.hf.lna0; hf_cum[] = RS.hf.cum; say(@sprintf("RESTART: HF frame-following state restored (on=%s, ln a0 %.6f, cumulative boost %.3e)", hf_on[], hf_lna0[], norm(collect(hf_cum[])))))
 RS !== nothing && (bud0 = RS.bud0; M0 = RS.M0; isdefined(@__MODULE__, :dstd0) || (global dstd0 = RS.dstd0))
 say(@sprintf("level-0 budget at a0: M=%.6e P=(%.4e,%.4e,%.4e) Eth=%.5e Ek=%.4e ; leaf-cell gas mass %.6e", bud0.M, bud0.P..., bud0.Eth, bud0.Ek, M0))
 say(@sprintf("outside: T0=%.2f K (CLASS), xe0=%.4e, v_bc0=%.3f km/s, Γ/H=%.3f, hier levels %d", T0, xe0, norm(VBC0), BA.gas_drag_over_H(gc, a0, xe0), length(hier.levels)))
@@ -747,7 +761,8 @@ function stephash(tag)
         d_["acc"] = BA.hz_gather_host_cur(hz, (:ax, :ay, :az), collect(1:997:BA.hz_nparticles(hz)))
         Serialization.serialize(joinpath(out, "stephash_$(tag).jls"), d_)
     end
-    say("STEPHASH ", tag, " rho=", string(hash(Array(hz.rho)), base = 16)[1:5], " parts=", join((string(hash(Float32.(v)), base = 16)[1:4] for v in g_), "/"), " | levels D/S1/S2/S3/Tau/Ge/phi/dm: ", per)
+    smx = join((string(BA.max_signal(l, hier.gamma)) for l in hier.levels[1:min(end, 8)] if length(l.live) > 0), "/")      # the per-level CFL signal speeds (they set the substep counts)
+    say("STEPHASH ", tag, " smax=", smx, " rho=", string(hash(Array(hz.rho)), base = 16)[1:5], " parts=", join((string(hash(Float32.(v)), base = 16)[1:4] for v in g_), "/"), " | levels D/S1/S2/S3/Tau/Ge/phi/dm: ", per)
 end
 # GAS_ACCREP=n (diagnostic, nondeterminism bisection): recompute the acceleration n times from the SAME state and compare the dumped particles' accelerations bit-wise
 let nrep_ = parse(Int, get(CFGENV, "GAS_ACCREP", "0"))
@@ -938,10 +953,11 @@ const SNAP_ZS = parse.(Float64, filter(!isempty, split(get(CFGENV, "GAS_SNAPZ", 
 const CKPT_ZS = parse.(Float64, filter(!isempty, split(get(CFGENV, "GAS_CKPT_Z", ""), ","))); const CKPT_ZDONE = Float64[]
 function write_ckpt(name = "ckpt.jls")
     fn = joinpath(out, name); up = BA._upos(hz); vv = BA._hz_vel_host(hz)
-    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
+    BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), rgtrig = BA.regrid_trigger_snapshot(gs), hf = (on = hf_on[], lna0 = hf_lna0[], cum = hf_cum[]), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
     say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
 end
 get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(CFGENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(CFGENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(CFGENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(CFGENV, "GAS_RGMAXINT", "16")), verify = get(CFGENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(CFGENV, "GAS_RGFULL", "1")), backoff = get(CFGENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
+RS !== nothing && hasproperty(RS, :rgtrig) && BA.regrid_trigger_apply!(gs, RS.rgtrig) && say("RESTART: regrid trigger state restored")
 function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
 get(CFGENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step0")
