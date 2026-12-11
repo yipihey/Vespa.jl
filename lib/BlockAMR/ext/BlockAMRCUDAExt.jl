@@ -317,4 +317,23 @@ function BlockAMR.profile_device(f; top::Int = 25)
             by_api = [(name = k, n = v[1], s = v[2]) for (k, v) in sa[1:min(top, end)]])
 end
 
+# PrecompileTools workload INSIDE the extension: loading this extension adds methods (device_zeros, _devreduce!, _st_*) that invalidate the
+# callers of the generic fallbacks cached in BlockAMR's own pkgimage (~2500 MethodInstances: CPU fixture 0.3 s -> 21 s once CUDA is present).
+# Compiling the same CPU fixture here caches those callers WITH the extension's methods in the world, so they stay valid at load.  CPU backend, no GPU, no ENV.
+import PrecompileTools
+PrecompileTools.@setup_workload begin
+    PrecompileTools.@compile_workload begin
+        try
+            hz = BlockAMR._pcw_hz(:cpu)
+            a = 0.02
+            for _ in 1:3; a *= 1.02; BlockAMR.hybrid_step!(hz, a); end
+            ck = tempname() * ".jls"
+            BlockAMR.save_checkpoint(ck, hz.hier; extra = (mark = 1,))
+            rm(ck; force = true)
+        catch e
+            @warn "BlockAMRCUDAExt precompile workload failed (precompilation continues)" exception = (e, catch_backtrace())
+        end
+    end
+end
+
 end # module

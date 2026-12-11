@@ -4,7 +4,7 @@
 #   2. the BlockAMR workload fixture (tiers + streamed particles + 3 hybrid steps) must run within the budget in a fresh process WITH CUDA loaded (measured: 1.9 s with BlockAMR alone, 46 s once CUDA is loaded: its load invalidates ~3600 MethodInstances of the generic stack; a sysimage of the stable stack would remove that).
 # Exit 1 when a budget is exceeded.  Run it off NUMA node 6 (e.g. numactl --cpunodebind=9).
 PRJ=${1:-/zpool/nvme/data/tabel_scratch/chem_unified/env_gas_l29gs}; B1=${2:-15}; B2=${3:-60}
-J=$HOME/.juliaup/bin/julia
+J="$HOME/.juliaup/bin/julia ${SYSIMG:+-J $SYSIMG}"      # SYSIMG=<stable-stack sysimage>: measure with it (use an env dir with its own pkgimage cache, e.g. a copy)
 $J --startup-file=no --project=$PRJ -e 'using Pkg; Pkg.precompile()' > /dev/null 2>&1
 OUT=$($J --startup-file=no --project=$PRJ -e '
 t0 = time(); using GasZoomRun, BlockAMR; tl = time() - t0

@@ -21,6 +21,7 @@ const BA = BlockAMR; const ZL = ZoomLPT; const CK = ChemistryKernels
 wd = CFGRUN.wd; outdir = CFGRUN.outdir; maxsteps = CFGRUN.maxsteps; TAG = CFGRUN.tag      # GasZoomRun: the script arguments come from the RunConfig
 out = joinpath(outdir, TAG); mkpath(out)
 logio = open(joinpath(out, "run.log"), "a"); say(args...) = (s = string("[", Dates.format(Dates.now(), "HH:MM:SS"), "] ", args...); println(s); println(logio, s); flush(logio); flush(stdout))
+const TSETUP0 = time(); tmark(s) = say("SETUPT ", s, " +", round(time() - TSETUP0, digits = 1), " s")
 interp1(x, y, x0) = (j = clamp(searchsortedlast(x, x0), 1, length(x) - 1); t = (log(x0) - log(x[j])) / (log(x[j+1]) - log(x[j])); y[j] * (1 - t) + y[j+1] * t)
 NDYN = parse(Int, get(CFGENV, "GAS_NDYN", "3")); NJ = parse(Float64, get(CFGENV, "GAS_JEANS", "16")); JFL = parse(Float64, get(CFGENV, "GAS_JFLOOR", "30"))
 ETA = parse(Float64, get(CFGENV, "GAS_ETA", "0.05")); DMAX = parse(Float64, get(CFGENV, "GAS_DMAX", "0.01")); DMIN = parse(Float64, get(CFGENV, "GAS_DMIN", "2e-4")); NREF = parse(Float64, get(CFGENV, "GAS_NREF", "8"))
@@ -29,6 +30,7 @@ TT = get(CFGENV, "GAS_T", "Float32") == "Float16" ? Float16 : Float32; TT === Fl
 ZSTOP = parse(Float64, get(CFGENV, "GAS_ZSTOP", "0")); MAXWALL = parse(Float64, get(CFGENV, "GAS_MAXWALL", "1e9")); BBLK = parse(Int, get(CFGENV, "GAS_B", "16")); NGG = parse(Int, get(CFGENV, "GAS_NG", "3")); NBUF = 2
 JCONF = parse(Float64, get(CFGENV, "GAS_JCONF", "1.0")); RESTART = get(CFGENV, "GAS_RESTART", "")
 ENV["BAM_TCMB_FLOOR"] = get(CFGENV, "GAS_TCMBFLOOR", "1")
+tmark("driver start")
 cfg = TOML.parsefile(joinpath(wd, "run.toml")); GBE = Symbol(get(CFGENV, "GAS_BACKEND", "cuda")); be = BA.backend(GBE)
 gsync() = GBE === :cuda ? CUDA.synchronize() : nothing    # GAS_BACKEND=cpu: KernelAbstractions CPU backend (benchmark vs GPU)
 gmem() = GBE === :cuda ? (CUDA.total_memory() - CUDA.available_memory()) / 2^30 : 0.0
@@ -36,8 +38,10 @@ get(CFGENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)  
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
 tier_h5 = h5open(cfg["tiers"], "r") do h; (; tier = Int.(read(h["tier"])), r_out = read(h["r_out"]), d = read(h["d"])); end
 # ic-l29: mask-shaped finest tiers: the outer-rim trim of the tier-following refinement follows the mask regions (ZoomLPT.make_rim_trim); needs the non-lean particle store (BAM_PLEAN=0)
+tmark("tab+ICs read")
 const MASKM = h5open(h -> haskey(h, "tiermask") ? ZoomLPT.read_tier_mask(h) : nothing, cfg["tiers"], "r")
 MASKM !== nothing && get(CFGENV, "BAM_PLEAN", "1") != "0" && get(CFGENV, "BAM_COMPACT", "0") != "1" && error("this IC set has mask-shaped tiers: run with BAM_PLEAN=0 (the lean particle store's device trim is spherical; BAM_COMPACT=1 uses the lean store with membership bits)")
+tmark("tiers+mask read")
 NB = cfg["NB"]; L = cfg["L"]; Ωm = cfg["Omega_m"]; RL = cfg["R_L"]; R_T = cfg["R_T"]; h_top = cfg["h_top"]
 LT = ZL.LawTime(tab.growth); bgc = LT.bg; Ωb = bgc.Ωb; Ωc_ = bgc.Ωc; fc = Ωc_ / (Ωb + Ωc_); fb = 1 - fc
 haskey(CFGENV, "GAS_FB") && (fb = parse(Float64, CFGENV["GAS_FB"]); fc = 1 - fb)      # control (c): ~0 gas mass, DM carries the matter (run-B-like)
@@ -47,12 +51,14 @@ LSTATCAP = parse(Int, get(CFGENV, "GAS_LSTATCAP", "99"))      # ic-l29: finest s
 lstat = min(LSTATCAP, maximum(max(0, ceil(Int, log2(h_top / d) - 1e-9)) for d in d_tier)); lmax = lstat + NDYN
 say("Ωb=$Ωb Ωc=$Ωc_ f_b=$(round(fb, digits=4)) h=$hlittle lstat=$lstat lmax=$lmax T=$TT nsp=$NSP Jeans=$NJ floor=$JFL")
 spec = BA.zoom_spec(be, tab; N = NB, L, Ωm, lin = ZL.lin_option(bgc, :all))
+tmark("zoom_spec")
 hier = AMRHierarchy(; nbase = (NB, NB, NB), ng = NGG, B = BBLK, backend = GBE, T = TT, nsp = NSP, gamma = 5/3, cfl = 0.3, Lcap = lmax, scheme = :rk2)
 init_base_level!(hier); build_level_tables!(hier, 0)
 # gaszoom-stream G5: GAS_PSTREAM=tile,K keeps the CDM particles in pinned host memory (tiles streamed through the device; ADR-0009 S7); BAM_PLEAN=0 is required with streamed grid levels (G6)
 PSOPT = (s_ = get(CFGENV, "GAS_PSTREAM", ""); isempty(s_) ? nothing : (v_ = parse.(Int, split(s_, ",")); (; tile = v_[1], K = length(v_) > 1 ? v_[2] : 3)))
 say("particle store: LEAN=$(BA.LEAN[]) (BAM_PLEAN=$(get(CFGENV, "BAM_PLEAN", "unset"))), GAS_PSTREAM=$(PSOPT)")
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+tmark("hier base level")
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
 pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")),
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
@@ -83,10 +89,14 @@ if ICAMP
 end
 Vp = ic.V .* fc                                              # CDM particles carry the CDM fraction of the matter
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 67: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+tmark("policy/species file (before HybridZoom)")
 hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a0, mode = :frame, gradient = :fd4amr, amr_levels = lmax, policy = pol, regrid_every = parse(Int, get(CFGENV, "GAS_REGRID", "4")),
                 mg = (ncycle = parse(Int, get(CFGENV, "GAS_MGNCYC", "12")), mgeps = parse(Float64, get(CFGENV, "GAS_MGEPS", "1e-5"))), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, pstream = PSOPT, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(CFGENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
+tmark("HybridZoom constructed")
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
+tmark("set_tiers")
 RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out; Lbox = (hasproperty(ic, :origin) && ic.origin !== nothing ? ic.origin.boxlength : 16384.0))
+tmark("rim trim")
 BA.set_tier_refinement!(hz, d_tier; rtier = mtier, r_out = tier_h5.r_out, nbuf = NBUF, marg_fac = 3.0, rim = RIM, lcap = lstat, shell_slack = parse(Float64, get(CFGENV, "GAS_SHELL_SLACK", "0")))      # slack: with GAS_LSTATCAP the P10c shell rule (2B+1 finest cells) is measured in the capped cells; the L28 shells are 16 of 17
 if pol.conf_lmin < typemax(Int)
     MASKM === nothing || error("GAS_CONFMASK indexes the level-24 particle set; mask-tier ICs are already confined (tier 0 = the mask): unset GAS_CONFMASK / GAS_CONFL")
@@ -95,8 +105,10 @@ if pol.conf_lmin < typemax(Int)
     BA.set_conf_mark!(hz, cidx); say(@sprintf("Lagrangian DM confinement: %d marked particles, DM refinement at l >= %d only in their Eulerian image", length(cidx), pol.conf_lmin))
 end
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 71: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+tmark("set_tier_refinement")
 BA.set_lattice_hole!(hz, ic.q)                               # hole removes the f_c lattice + the (full-weight) shell; the gas background is removed below with -f_b W
 # ---- gas: taper weight W(r) (smooth, 1 inside R_T - 3 dx0) and its background ---------------------------------------------------------------------
+tmark("lattice hole")
 dx0 = 1 / NB; N = NB
 Wh = zeros(Float32, N^3); r3 = Float64[]
 for k in 0:N-1, j in 0:N-1, i in 0:N-1
@@ -107,8 +119,10 @@ get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 79
 Wd = BA.to_device(be, Wh, Float32); bgd = BA.to_device(be, -fb .* Wh, Float32)
 attach_gas!(hz, GasGravity(be, N; wmask = Wd, background = bgd)); get(CFGENV, "GAS_BARYONFRAME", "0") != "0" && BA.set_gas_taper!(BA._GASHOOK[hz]; R_T = R_T, L = L, fb = fb)      # baryon frame: W and -fb W follow the expansion centre
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 81: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
+tmark("attach_gas")
 BA.hybrid_compute_accel!(hz, a0); gsync()          # also fills hz.rho (particle deposit on the topgrid)
 # ---- cosmology, thermodynamics at z=200 ---------------------------------------------------------------------------------------------------------
+tmark("first accel")
 E = a -> ZL.lt_E(LT, a)
 om, ol = BA.match_chem_cosmology(E, hlittle, collect(15.0:15.0:210.0))
 gc = GasCosmo(; E, drift = spec.drift_factor, kick = spec.kick_factor, Ωb, Ωc = Ωc_, h = hlittle, box = L, Om_chem = om, OL_chem = ol)
@@ -218,7 +232,9 @@ if ICMODE == "lpt"
                  icinfo.n, icinfo.sdc, icinfo.sdb, icinfo.sdb / icinfo.sdc, (interp1(ctab.k, ctab.db[izc, :] ./ ctab.dc[izc, :], k_) for k_ in (20.0, 100.0, 300.0))..., icinfo.cor, icinfo.vc_rms, icinfo.dvbc_rms,
                  (interp1(ctab.k, ctab.tb[izc, :] ./ ctab.tc[izc, :], k_) - 1 for k_ in (20.0, 100.0, 300.0))...))
 end
+tmark("gas IC")
 RESTART == "" && set_level0_gas!(hier; D = Dg, vx = VX, vy = VY, vz = VZ, e = fill(e0, N^3), sp1 = fill(sp0[1], N^3), sp2 = fill(sp0[2], N^3), sp3 = USEHD ? fill(sp0[3], N^3) : nothing)
+tmark("set_level0_gas")
 RESTART == "" && lmax > 0 && for k_ in 1:parse(Int, get(CFGENV, "GAS_INITREGRID", string(lmax + 1)))      # GAS_INITREGRID: rounds of the initial cascade (lstat + 2 suffice when only the static levels exist yet)
     BA.tier_regrid!(hz)
     GC.gc(); CUDA.reclaim()                    # ic-l29: the per-level particle deposit/sort buffers of a 2e8-particle static selection (3.4 GB per level at L28) stay in the CUDA pool otherwise
@@ -245,6 +261,7 @@ if species_fs !== nothing && RESTART == ""
         length(xg) > 10 && say(@sprintf("   level %d leaf cells %d: gas delta_b mean %.3e rms %.4e min %.3e max %.3e", l, length(xg), mean(xg), std(xg), minimum(xg), maximum(xg)))
     end
 end
+tmark("species gas/initial regrid")
 RESTART == "" && for l in 0:length(hier.levels)-1; BA.update_scales!(hier, l); end
 BARYONMODE = get(CFGENV, "GAS_BARYONFRAME", "0"); BARYON = BARYONMODE != "0"         # "1": baryon frame; "2": control, the dynamic-frame machinery with ZERO offset (must reproduce the table frame)
 const _TIER0_D = Dict{Symbol,Any}()
@@ -297,6 +314,7 @@ if BARYON && RESTART == ""
                  BA.gas_kms(gc, a0, vg2)..., norm(BA.gas_kms(gc, a0, vg2)), BA.gas_kms(gc, a0, vd2)..., norm(BA.gas_kms(gc, a0, vd2)), norm(BA.gas_kms(gc, a0, vm2)), norm(vm2), norm(vm)))
     say(@sprintf("BARYONFRAME: expected DM drift through the grid z=%.0f -> 20: %.2f ckpc/h (v_bc a0/(H0 sqrt(Om)) * 2 (a0^-1/2 - a1^-1/2), EdS estimate)", zs0, 1000 * norm(pb) * 2 * (a0^-0.5 - (1 / 21)^-0.5) / (a0^0 * sqrt(Ωm)) ))
 end
+tmark("baryon frame")
 hz.acc_valid = false; BA.hybrid_compute_accel!(hz, a0); gsync()
 # ---- step-0 bookkeeping (total matter on the top grid vs the DM-only deposit of run B) -------------------------------------------------------------
 RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.(level0_field(hier, :D)), rhoext = Float64.(Array(hz.rhoext))
@@ -312,11 +330,13 @@ RESTART == "" && let N3 = N^3, rho_dm = Float64.(Array(hz.rho)), gasD = Float64.
     end
     say(@sprintf("   topgrid source rhoext after hole+gas bg (r < R_T/2): mean %.3e, rms %.4f ; Phi_ext table frame |g_f| = %.4e (table built from total matter, outside r > R_T: shell weight 1)", mean(rhoext[m]), std(rhoext[m]), norm(collect(BA._frame(hz.spec, a0)[4]))))
 end
+tmark("bookkeeping/accel")
 REF && BA.set_gas_pinned!(gs, true)
 BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held at the outside state (no LPT-consistent outer gas; see zoom_gas.jl)
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
 STOPFILE = joinpath(out, "STOP"); WALLSTOP = false      # touch <out>/STOP: finish the current step, write ckpt_wall.jls, exit (SIGTERM cannot be caught from Julia: the runtime's own handler kills the process)
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
+tmark("coreidx")
 include(joinpath(SCRIPTDIR, "core_dev.jl"))      # device-side, bit-identical versions of core_state / dm_core_vel / the core particle selections (test_core_dev.jl)
 DEVCHECK = get(CFGENV, "GAS_DEVCHECK", "0") == "1"; const devchk = zeros(4)      # [core_state calls, mismatches, hf calls, mismatches]
 # pool(hier, lev, k): the device pool of a resident level, the HOST store (hostpool) of a streamed one -- the diagnostics below never upload a whole streamed level
@@ -669,6 +689,7 @@ if !isempty(SLEV)
     BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end
+tmark("diagnostic setup (core_dev..jeans)")
 if RESTART != ""
     ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
             bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
@@ -682,6 +703,7 @@ if RESTART != ""
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
+tmark("restore_checkpoint+restart_state")
 GBE === :cuda && get(CFGENV, "GAS_MEMREP", "0") == "1" && try
     say(@sprintf("MEMTRACE after restore, BEFORE reclaim: driver %.2f GiB in use; pool used %.2f cached %.2f GiB", gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
     BA.device_reclaim!(be); CUDA.reclaim()
@@ -706,6 +728,7 @@ ioc = open(joinpath(out, "steps.csv"), "a"); println(ioc, "step,a,z,dlna,wall_st
 iod = open(joinpath(out, "levels.csv"), "a"); println(iod, "step,z,l,dx_kpch,nblk,nleaf,rhomax_over_mean,T_rhomax,xH2_rhomax,xe_rhomax,xH2_w,xHD_w,T_w,lamJ_over_dx_min")
 zdiag = sort(unique(vcat(collect(200.0:-20.0:100.0), collect(90.0:-10.0:40.0), collect(38.0:-2.0:14.0))); rev = true); nzd = 1
 while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.a) * (1 + 1e-9); global nzd += 1; end
+tmark("RESTORE done; first-step state setup")
 st = RS === nothing ? core_state(hz) : RS.st; tgt_c[] = st.c; step = RS === nothing ? 0 : RS.step; a = RS === nothing ? a0 : RS.a; T00 = time(); tl = Float64[]
 amax = ZSTOP > 0 ? 1 / (1 + ZSTOP) : a_end
 say(@sprintf("run: a %.6f -> %.6f (z %.1f -> %.2f)", a0, amax, 1 / a0 - 1, 1 / amax - 1))
@@ -949,7 +972,7 @@ try
         ts = time(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
-        get(CFGENV, "GAS_STEPHASH", "0") == "1" && stephash("step$(step)")
+        get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step$(step)")
         if NSYSW !== nothing      # GAS_NSYS=a:b: cudaProfilerApi capture window (run under `nsys profile --capture-range=cudaProfilerApi`); diagnostics only
             step == NSYSW[1] - 1 && CUDA.Profile.start()
             step == NSYSW[2] && CUDA.Profile.stop()
