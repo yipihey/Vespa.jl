@@ -117,9 +117,9 @@ end
 _depint_on() = get(ENV, "BAM_DEPINT", "1") != "0"
 _depint_S() = ldexp(1.0f0, parse(Int, get(ENV, "BAM_DEPINT_LOG2", "33")))
 @inline _dterm(::Type{Float32}, x::Float32, S::Float32) = x
-@inline _dterm(::Type{Int64}, x::Float32, S::Float32) = unsafe_trunc(Int64, x * S + 0.5f0)
+@inline _dterm(::Type{Int64}, x::Float32, S::Float32) = unsafe_trunc(Int64, x * S + copysign(0.5f0, x))      # round half away from zero (signed terms: shell momenta)
 @inline _dadd!(dm::AbstractArray{Float32}, idx, x::Float32, S::Float32) = (KA.@atomic dm[idx] += x; nothing)
-@inline _dadd!(dm::AbstractArray{Int64}, idx, x::Float32, S::Float32) = (KA.@atomic dm[idx] += unsafe_trunc(Int64, x * S + 0.5f0); nothing)
+@inline _dadd!(dm::AbstractArray{Int64}, idx, x::Float32, S::Float32) = (KA.@atomic dm[idx] += unsafe_trunc(Int64, x * S + copysign(0.5f0, x)); nothing)
 
 # Int64 scratch pool: arrays are acquired per (backend, level) between `_dm_prepare!` and the fold/export and returned to a grow-only free list, so
 # all levels (and all streamed chunks) reuse the same few buffers; fused multi-level deposits hold one per level at a time.

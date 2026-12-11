@@ -193,7 +193,7 @@ end
 # ── zone-S shell: positions x_rel = qrel + dq + Σ_n D^n ψ_n (physical, rel. to x_c), u = (x_rel + cb·L)/L ──
 @kernel function _shell_dep_k!(rho, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32,
                                pw1::Float32, pw2::Float32, pw3::Float32, pw4::Float32,
-                               o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad)
+                               o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad, S::Float32)
     j = @index(Global)
     @inbounds begin
         v1 = qrel[1, j]; v2 = qrel[2, j]; v3 = qrel[3, j]
@@ -201,7 +201,7 @@ end
             pw = o == 1 ? pw1 : o == 2 ? pw2 : o == 3 ? pw3 : pw4
             v1 += pw * psi[1, j, o]; v2 += pw * psi[2, j, o]; v3 += pw * psi[3, j, o]
         end
-        _cic_add!(rho, (v1 + o1) * invL, (v2 + o2) * invL, (v3 + o3) * invL, wv[j] * fac, N, bad)
+        _cic_add!(rho, (v1 + o1) * invL, (v2 + o2) * invL, (v3 + o3) * invL, wv[j] * fac, N, bad, S)
     end
 end
 
@@ -227,20 +227,26 @@ ShellData(qrel, psi, vw, nS, nord) = ShellData(qrel, psi, vw, nS, nord, nothing)
 CIC-deposit the zone-S elements at x = q + Σ Dⁿψₙ − x_c + `offset_phys` (the box-coordinate offset
 `dq + c_b·L`, host Float64 → Float32) with weights V·W_S, density in ρ̄ units (weight V W N³/L³).
 """
+# Int64 scratch grids (BAM_DEPINT) for the shell deposits, one per (backend, length, slot)
+const _I64GRID = Dict{Tuple{Any,Int,Int},Any}()
+_i64grid(rho, k::Int) = get!(() -> KA.zeros(get_backend(rho), Int64, length(rho)), _I64GRID, (get_backend(rho), length(rho), k))
 function deposit_shell!(rho, sh::ShellData, D::Real, offset_phys, L::Real, N::Int, bad)
     fill!(rho, 0.0f0)
     sh.nS == 0 && return rho
     pw = sh.wfun === nothing ? ntuple(o -> Float32(D^o), 4) : (w = sh.wfun(D); ntuple(o -> o <= length(w) ? Float32(w[o]) : 0.0f0, 4))
-    _shell_dep_k!(get_backend(rho))(rho, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pw...,
+    di = _depint_on(); tgt = di ? _i64grid(rho, 1) : rho; S = di ? _depint_S() : 1.0f0     # BAM_DEPINT: Int64 accumulation (order independent), one Float32 rounding
+    di && fill!(tgt, Int64(0))
+    _shell_dep_k!(get_backend(rho))(tgt, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pw...,
                                     Float32(offset_phys[1]), Float32(offset_phys[2]), Float32(offset_phys[3]),
-                                    Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad; ndrange = sh.nS)
+                                    Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad, S; ndrange = sh.nS)
+    di && (rho .= Float32.(tgt) .* (1.0f0 / S))
     return rho
 end
 
 # zone-S momentum: the same CIC as `_shell_dep_k!`, depositing weight x (frame-relative code velocity p/L) into three arrays; p = Σ_o vw_o ψ_o
 @kernel function _shell_mom_k!(mx, my, mz, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32,
                                pw1::Float32, pw2::Float32, pw3::Float32, pw4::Float32, vw1::Float32, vw2::Float32, vw3::Float32, vw4::Float32,
-                               o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad)
+                               o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad, S::Float32)
     j = @index(Global)
     @inbounds begin
         v1 = qrel[1, j]; v2 = qrel[2, j]; v3 = qrel[3, j]
@@ -253,9 +259,9 @@ end
         end
         ux = (v1 + o1) * invL; uy = (v2 + o2) * invL; uz = (v3 + o3) * invL
         w = wv[j] * fac
-        _cic_add!(mx, ux, uy, uz, w * p1 * invL, N, bad)
-        _cic_add!(my, ux, uy, uz, w * p2 * invL, N, bad)
-        _cic_add!(mz, ux, uy, uz, w * p3 * invL, N, bad)
+        _cic_add!(mx, ux, uy, uz, w * p1 * invL, N, bad, S)
+        _cic_add!(my, ux, uy, uz, w * p2 * invL, N, bad, S)
+        _cic_add!(mz, ux, uy, uz, w * p3 * invL, N, bad, S)
     end
 end
 
@@ -269,9 +275,12 @@ function deposit_shell_mom!(mx, my, mz, sh::ShellData, pw_pos, pw_vel, offset_ph
     fill!(mx, 0.0f0); fill!(my, 0.0f0); fill!(mz, 0.0f0)
     sh.nS == 0 && return mx
     pp = ntuple(o -> o <= length(pw_pos) ? Float32(pw_pos[o]) : 0.0f0, 4); pv = ntuple(o -> o <= length(pw_vel) ? Float32(pw_vel[o]) : 0.0f0, 4)
-    _shell_mom_k!(get_backend(mx))(mx, my, mz, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pp..., pv...,
+    di = _depint_on(); tx, ty, tz = di ? (_i64grid(mx, 1), _i64grid(mx, 2), _i64grid(mx, 3)) : (mx, my, mz); S = di ? _depint_S() : 1.0f0
+    di && (fill!(tx, Int64(0)); fill!(ty, Int64(0)); fill!(tz, Int64(0)))
+    _shell_mom_k!(get_backend(mx))(tx, ty, tz, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), pp..., pv...,
                                     Float32(offset_phys[1]), Float32(offset_phys[2]), Float32(offset_phys[3]),
-                                    Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad; ndrange = sh.nS)
+                                    Float32(1 / L), Float32(N^3 / L^3), Int32(N), bad, S; ndrange = sh.nS)
+    di && (mx .= Float32.(tx) .* (1.0f0 / S); my .= Float32.(ty) .* (1.0f0 / S); mz .= Float32.(tz) .* (1.0f0 / S))
     return mx
 end
 
