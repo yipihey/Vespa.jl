@@ -499,13 +499,18 @@ end
 # P18: order-preserving threaded findall over 1:n (chunked by thread, concatenated in chunk order = the serial result)
 function _ps_tfind(pred, n::Int; nt::Int = Threads.nthreads(), nmin::Int = 1 << 20)
     (nt == 1 || n < nmin) && return Int[i for i in 1:n if pred(i)]
-    ch = cld(n, nt); parts = Vector{Vector{Int}}(undef, nt)
-    Threads.@threads :static for t in 1:nt
-        lo = (t - 1) * ch + 1; hi = min(n, t * ch); v = Int[]
-        @inbounds for i in lo:hi; pred(i) && push!(v, i); end
-        parts[t] = v
+    ch = cld(n, nt); cnt = zeros(Int, nt)
+    Threads.@threads :static for t in 1:nt                       # pass 1: per-chunk counts (the predicate is cheap; no push!/vcat growth of 1e8-element vectors)
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); c = 0
+        @inbounds for i in lo:hi; c += pred(i) ? 1 : 0; end
+        cnt[t] = c
     end
-    return reduce(vcat, parts)
+    off = cumsum(cnt) .- cnt; out = Vector{Int}(undef, sum(cnt))
+    Threads.@threads :static for t in 1:nt                       # pass 2: fill own slice (chunk order = the serial result)
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); k = off[t]
+        @inbounds for i in lo:hi; pred(i) && (k += 1; out[k] = i); end
+    end
+    return out
 end
 # (function barriers: the host store is a Dict{Symbol,Any}; indexing an `Any` array per element boxed every value — ~40 min of setup at level 28)
 function _ps_trim(ids::Vector{Int}, rt::AbstractVector, jm, px::AbstractVector, py::AbstractVector, pz::AbstractVector, L::Float64, rcut::Float64)
@@ -601,10 +606,10 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
         ids = _ps_tfind(i -> lj[Int(rt[i])+1] >= l + 1, length(rt))
         isempty(ids) && (ids = _ps_tfind(i -> rt[i] == 0, length(rt)))
         if rim !== nothing
-            jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
+            jm = maximum(_ps_tgather!(similar(rt, length(ids)), rt, ids)); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
             kp = rim(Int(jm), Float64(marg), _ps_f64at(pxh, ids), _ps_f64at(pyh, ids), _ps_f64at(pzh, ids))
             kept = _ps_keep_idx(kp, rt, ids, jm)
-            isempty(kept) || (ids = ids[kept])
+            isempty(kept) || (ids = _ps_tgather!(similar(ids, length(kept)), ids, kept))
         elseif r_out !== nothing
             jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
             kept = _ps_trim(ids, rt, jm, pxh, pyh, pzh, Float64(hz.L), r_out[Int(jm)+1] - marg)
