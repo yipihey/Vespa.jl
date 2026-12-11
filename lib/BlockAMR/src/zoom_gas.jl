@@ -391,7 +391,13 @@ end
 # (the evolved gas, smoothed by the hydro, then differs from the noisy target by the full LPT velocity every step, measured: 5-12 km/s).  The target is therefore built from RATIOS:
 # value-weighted CIC of the displacement orders ψ_o at the LAGRANGIAN positions (weights cancel), s(a) = Σ W_o ψ_o and p(a) = Σ pw_o ψ_o on the grid, and ρ = 1/det(I + ∂s/∂q) (exact
 # continuity for the Lagrangian lattice, no deposit noise).  Shell taper: s and p are faded with c = clamp(Σw/0.45, 0, 1) where the coverage weight (taper) falls.
-@kernel function _shell_lag_k!(acc, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32, o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad)
+@inline _sadd!(acc::AbstractArray{Float32}, i, x::Float32, S::Float32) = (KA.@atomic acc[i] += x; nothing)
+@inline _sadd!(acc::AbstractArray{Int64}, i, x::Float32, S::Float32) = (KA.@atomic acc[i] += unsafe_trunc(Int64, Float64(x) * Float64(S) + copysign(0.5, Float64(x))); nothing)
+@kernel function _acc_i2f_k!(acc, @Const(acc64), invS::Float64)
+    t = @index(Global)
+    @inbounds acc[t] = Float32(Float64(acc64[t]) * invS)
+end
+@kernel function _shell_lag_k!(acc, @Const(qrel), @Const(psi), @Const(wv), nord::Int32, nS::Int32, o1::Float32, o2::Float32, o3::Float32, invL::Float32, fac::Float32, N::Int32, bad, S::Float32)
     j = @index(Global)
     @inbounds begin
         ux = (qrel[1, j] + o1) * invL; uy = (qrel[2, j] + o2) * invL; uz = (qrel[3, j] + o3) * invL
@@ -404,9 +410,9 @@ end
             for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
                 wt = w * (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
                 cell = (i0 + c1) + N * ((j0 + c2) + N * (k0 + c3)) + Int32(1)
-                KA.@atomic acc[cell] += wt
+                _sadd!(acc, cell, wt, S)
                 for o in Int32(1):nord, c in Int32(1):Int32(3)
-                    KA.@atomic acc[cell + (Int32(3) * (o - Int32(1)) + c) * N3] += wt * psi[c, j, o]
+                    _sadd!(acc, cell + (Int32(3) * (o - Int32(1)) + c) * N3, wt * psi[c, j, o], S)
                 end
             end
         end
@@ -470,6 +476,7 @@ mutable struct GasOuterLPT
     hist::Vector{NamedTuple}     # per step: mismatch between the evolved gas and the target in the bands just outside / inside the buffer radius (before the reset)
 end
 const _GASLPT = IdDict{Any,GasOuterLPT}()
+const _GASLPT_I64 = IdDict{Any,Any}()
 """
     set_gas_outer_lpt!(gs, fb)
 
@@ -494,8 +501,16 @@ function gas_outer_lpt_fields!(gs, a)
     st = _GASLPT[gs]; hz = gs.hz; sp = hz.spec; N = hz.N; L = hz.L; sh = sp.shell; be = gs.hier.be
     D, _, _, _, dq = _frame(sp, a); cb = _expansion_cb(hz)
     off = (dq[1] + cb[1] * L, dq[2] + cb[2] * L, dq[3] + cb[3] * L)
-    fill!(st.bad, Int32(0)); fill!(st.acc, 0.0f0)
-    _shell_lag_k!(be)(st.acc, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), Float32(off[1]), Float32(off[2]), Float32(off[3]), Float32(1 / L), Float32(N^3 / L^3), Int32(N), st.bad; ndrange = sh.nS)
+    wcell = Float64(sum(Array(sh.vw)) / sh.nS) * N^3 / L^3                      # full-coverage weight sum per cell (lattice spacing = cell)
+    fill!(st.bad, Int32(0))
+    if _depint_on()     # BAM_DEPINT: Int64 fixed-point accumulation (order-independent), scale 2^40 per full-coverage cell weight; ONE Float32 rounding
+        S = Float64(Float32(2.0^40 / wcell)); a64 = get!(() -> device_zeros(be, Int64, (13 * N^3,)), _GASLPT_I64, gs); fill!(a64, Int64(0))
+        _shell_lag_k!(be)(a64, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), Float32(off[1]), Float32(off[2]), Float32(off[3]), Float32(1 / L), Float32(N^3 / L^3), Int32(N), st.bad, Float32(S); ndrange = sh.nS)
+        _acc_i2f_k!(be)(st.acc, a64, 1 / S; ndrange = 13 * N^3)
+    else
+        fill!(st.acc, 0.0f0)
+        _shell_lag_k!(be)(st.acc, sh.qrel, sh.psi, sh.vw, Int32(sh.nord), Int32(sh.nS), Float32(off[1]), Float32(off[2]), Float32(off[3]), Float32(1 / L), Float32(N^3 / L^3), Int32(N), st.bad, 1.0f0; ndrange = sh.nS)
+    end
     pp = ntuple(o -> Float32(shell_pos_weights(sh, D)[o]), 4); pv = ntuple(o -> Float32(sp.shell_pw(a)[o]), 4)
     wref = Float32(0.45 * N^3 / L^3 * Float64(sum(Array(sh.vw)) / sh.nS))          # half the full-coverage weight sum per cell (lattice spacing = cell: one element per cell)
     _shell_sp_k!(be)(st.sg[1], st.sg[2], st.sg[3], st.pg[1], st.pg[2], st.pg[3], st.acc, Int32(sh.nord), pp..., pv..., Int32(N^3), wref; ndrange = N^3)
