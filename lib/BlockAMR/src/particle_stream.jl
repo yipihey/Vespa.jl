@@ -572,6 +572,9 @@ function _ps_tgather!(h, src, ids; nt::Int = Threads.nthreads())
     end
     return h
 end
+# threaded, order-preserving `findall(a -> kp[a] || rt[ids[a]] != jm, eachindex(ids))` behind a function barrier (the closure in `sel` captured the re-assigned `ids` -> boxed, dynamically dispatched, serial:
+# 21 s of the 42 s `_ps_trigger_deposits!` of the first step after a restore at L28, ~10x that at L29)
+_ps_keep_idx(kp, rt, ids, jm) = _ps_tfind(a -> (@inbounds kp[a] || rt[ids[a]] != jm), length(ids))
 function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier = nothing, r_out = nothing, nbuf::Int = 2,
                                   marg_fac::Real = 3.0, rim = nothing, lcap::Int = typemax(Int), shell_slack::Real = 0.0)
     ps = _PSTREAM[hz]; tr = _TIERS[hz]
@@ -600,7 +603,7 @@ function _ps_set_tier_refinement!(hz::HybridZoom, d_tier::AbstractVector; rtier 
         if rim !== nothing
             jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
             kp = rim(Int(jm), Float64(marg), _ps_f64at(pxh, ids), _ps_f64at(pyh, ids), _ps_f64at(pzh, ids))
-            kept = findall(a -> kp[a] || rt[ids[a]] != jm, eachindex(ids))
+            kept = _ps_keep_idx(kp, rt, ids, jm)
             isempty(kept) || (ids = ids[kept])
         elseif r_out !== nothing
             jm = maximum(rt[ids]); hl = htop / 2.0^l; marg = marg_fac * (hz.hier.B ÷ 2 - 1 + nbuf) * hl
