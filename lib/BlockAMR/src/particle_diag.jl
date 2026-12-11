@@ -249,7 +249,10 @@ function pass_envelope_seed!(hz, e; q::Real = 0.99, idx = nothing, src = nothing
     mk = _pd_mask_cached(ps, pd.mask, idx)
     mk === nothing && return nothing
     pd.mask = mk; _PD_SRC[ps] = src
-    pd.q = Float64(q); pd.center = e.center; pd.r = e.r; pd.seeded = true; pd.stamp = -1; pd.have_prev = false
+    # keep the motion of the previous record after a failed (re-seeded) call, as pass_core_seed! does: without it the next prediction has no velocity term, the band misses again at large dlna,
+    # and the host fallback (~7 s/step at L29) repeats every step
+    hadp = pd.r > 0 && all(isfinite, pd.center)
+    pd.q = Float64(q); pd.cprev = hadp ? pd.center : e.center; pd.rprev = hadp ? pd.r : e.r; pd.center = e.center; pd.r = e.r; pd.seeded = true; pd.stamp = -1; pd.have_prev = hadp
     return nothing
 end
 

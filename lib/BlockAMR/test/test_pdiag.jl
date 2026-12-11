@@ -9,14 +9,14 @@ let src = read(joinpath(@__DIR__, "test_overlap.jl"), String)
 end
 using Random
 _subset(n, frac) = (rng = Xoshiro(7); idx = shuffle(rng, findall(rand(rng, n) .< frac)); idx)
-function _pd_run(; nsteps = 12, subset = false)
+function _pd_run(; nsteps = 12, subset = false, grow = 1.02)
     BA.set_overlap!(:s1)
     hz = _make_hz(BE; dyn = true, n = 20000)
     BA.enable_particle_stream!(hz; tile = 3000, K = 2)
     subset && (hz.fine_idx = BA.to_device(BA.backend(BE), Int32.(_subset(20000, 0.8)), Int32))
     a = 0.02; res = []
     for s in 1:nsteps
-        a *= 1.02; BA.hybrid_step!(hz, a)
+        a *= grow; BA.hybrid_step!(hz, a)
         e = BA.tier0_envelope(hz; q = 0.99)                # in-pass when seeded
         ENV["BAM_PASSDIAG"] = "0"; h = BA.tier0_envelope(hz; q = 0.99); ENV["BAM_PASSDIAG"] = "1"
         BA.pass_envelope_seed!(hz, h; idx = subset ? Array(hz.fine_idx) : nothing, src = hz.fine_idx)
@@ -35,6 +35,17 @@ for subset in (false, true)
     @info "pdiag" subset pd.n_ok pd.n_fail pd.w
     @test pd.n_ok >= 8
 end
+end
+
+# repeated reseeds with large per-step motion (early-z dlna): results stay exact; the re-seed keeps the previous motion record (have_prev)
+@testset "in-pass envelope == host, large dlna reseeds" begin
+    res, pd = _pd_run(; nsteps = 10, grow = 1.15)
+    for (e, h) in res[2:end]
+        @test e.r == h.r
+        @test maximum(abs.(e.center .- h.center)) < 1e-12
+        @test e.n == h.n
+    end
+    @info "pdiag large dlna" pd.n_ok pd.n_fail pd.have_prev
 end
 
 # core state: the core = the whole store; host reference = median / r10 of the host-gathered positions
