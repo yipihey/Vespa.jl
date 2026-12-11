@@ -33,6 +33,8 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
         hostf = ntuple(i -> hostpool(hier, lev, _ST_GAS[i]), 6)           # streamed levels: the pinned host stores (gaszoom-stream G4)
         hsp = [hostpool(hier, lev, _spk(q)) for q in 1:lev.nsp]
         hphi = hostpool(hier, lev, :phi)
+        hspr = [hostpool(hier, lev, _sprk(q)) for q in 1:lev.nsp]          # sigma-delta carries of the u16 species stores (state: they follow the cell)
+        fspr = [Array{Float32}(undef, B^3, nl) for _ in 1:lev.nsp]
         live = lev.live
         # per-block gather into compacted [B³,nl] columns — disjoint output columns
         # per block ⇒ parallel over blocks (bounded by -t auto; serial otherwise).
@@ -50,6 +52,9 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
                     @inbounds fsp[t][q, i] = hsp[t][idx]
                 end
                 @inbounds fphi[q, i] = hphi[idx]
+                for t in 1:lev.nsp
+                    @inbounds fspr[t][q, i] = hspr[t][idx]
+                end
             end
         end
         li = Int.(lev.live)
@@ -61,7 +66,7 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
         end
         push!(levels, (; origins, parents = pidx, offsets, full,
                        D = gf[1], S1 = gf[2], S2 = gf[3], S3 = gf[4],
-                       Tau = gf[5], Ge = gf[6], sp = fsp, phi = fphi,
+                       Tau = gf[5], Ge = gf[6], sp = fsp, spr = fspr, phi = fphi,
                        Dsc = Array(lev.Dsc)[li], Ssc = Array(lev.Ssc)[li],
                        Esc = Array(lev.Esc)[li], Gsc = Array(lev.Gsc)[li]))
     end
@@ -177,6 +182,7 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
         hosts = ntuple(_ -> zeros(T, n), 6)
         hsp = [zeros(UInt16, n) for _ in 1:lev.nsp]
         hphi = zeros(Float32, n)
+        hspr = hasproperty(ckl, :spr) ? [zeros(Float32, n) for _ in 1:lev.nsp] : nothing
         hDsc = ones(Float32, lev.cap); hSsc = ones(Float32, lev.cap)
         hEsc = ones(Float32, lev.cap); hGsc = ones(Float32, lev.cap)
         ckf = (ckl.D, ckl.S1, ckl.S2, ckl.S3, ckl.Tau, ckl.Ge)
@@ -203,6 +209,7 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
                     @inbounds hsp[t][idx] = cksp[t][q, i]
                 end
                 @inbounds hphi[idx] = ckphi[q, i]
+                hspr === nothing || for t in 1:lev.nsp; @inbounds hspr[t][idx] = ckl.spr[t][q, i]; end
             end
             lev.meta[s].flags &= ~FLAG_NEW
         end
@@ -224,6 +231,7 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
             copyto!(sp, hsp[t])
         end
         copyto!(lev.phi, hphi)
+        hspr === nothing || for (t, a) in enumerate(lev.spr); copyto!(a, hspr[t]); end
         copyto!(lev.Dsc, hDsc); copyto!(lev.Ssc, hSsc); copyto!(lev.Esc, hEsc); copyto!(lev.Gsc, hGsc)
         dbg && (@printf("load: uploaded L%d fields in %.1fs\n", l, _t()-tc); flush(stdout))
     end
@@ -252,12 +260,14 @@ function _restore_stream_fill!(hier::AMRHierarchy, l::Int, ckl)
     B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nsp = lev.nsp
     byo = Dict{Origin,Int}(o => i for (i, o) in enumerate(ckl.origins))
     ckf = (ckl.D, ckl.S1, ckl.S2, ckl.S3, ckl.Tau, ckl.Ge)
-    keys_ = vcat(collect(_ST_GAS), [_spk(q) for q in 1:nsp], [:phi])
+    hasspr = hasproperty(ckl, :spr)
+    keys_ = vcat(collect(_ST_GAS), [_spk(q) for q in 1:nsp], hasspr ? [_sprk(q) for q in 1:nsp] : Symbol[], [:phi])
     stream_map!(hier, l, Symbol[], keys_) do cl, s0
         n = cl.cap
         hg = ntuple(_ -> zeros(T, n * st), 6)
         hs = [zeros(UInt16, n * st) for _ in 1:nsp]
         hp = zeros(Float32, n * st)
+        hr = hasspr ? [zeros(Float32, n * st) for _ in 1:nsp] : nothing
         for b in 1:n
             i = byo[lev.meta[s0 + b - 1].origin]
             base = (b - 1) * st; q = 0
@@ -266,10 +276,12 @@ function _restore_stream_fill!(hier::AMRHierarchy, l::Int, ckl)
                 for f in 1:6; @inbounds hg[f][idx] = ckf[f][q, i]; end
                 for t in 1:nsp; @inbounds hs[t][idx] = ckl.sp[t][q, i]; end
                 @inbounds hp[idx] = ckl.phi[q, i]
+                hr === nothing || for t in 1:nsp; @inbounds hr[t][idx] = ckl.spr[t][q, i]; end
             end
         end
         for (dev, h) in zip(gasfields(cl), hg); copyto!(dev, 1, h, 1, n * st); end
         for (t, h) in enumerate(hs); copyto!(cl.sp[t], 1, h, 1, n * st); end
+        hr === nothing || for (t, h) in enumerate(hr); copyto!(cl.spr[t], 1, h, 1, n * st); end
         copyto!(cl.phi, 1, hp, 1, n * st)
     end
     return nothing
