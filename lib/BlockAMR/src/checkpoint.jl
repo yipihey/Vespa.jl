@@ -53,7 +53,13 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
             end
         end
         li = Int.(lev.live)
-        push!(levels, (; origins, parents = pidx, offsets,
+        # exact restart: the ghost zones of the last step are state too (the hydro reads them before they are refilled: zeros there made the first step after a restore diverge); full padded copies per live block
+        full = nothing
+        if get(ENV, "BAM_CKPT_GHOSTS", "1") == "1" && !(_isstreamed(lev))
+            gcol(h) = (a = Array{eltype(h)}(undef, lev.stride, nl); Threads.@threads for i in eachindex(live); @inbounds copyto!(view(a, :, i), 1, h, (Int(live[i]) - 1) * lev.stride + 1, lev.stride); end; a)
+            full = (; f = ntuple(i -> gcol(hostf[i]), 6), sp = [gcol(h) for h in hsp], phi = gcol(hphi))
+        end
+        push!(levels, (; origins, parents = pidx, offsets, full,
                        D = gf[1], S1 = gf[2], S2 = gf[3], S3 = gf[4],
                        Tau = gf[5], Ge = gf[6], sp = fsp, phi = fphi,
                        Dsc = Array(lev.Dsc)[li], Ssc = Array(lev.Ssc)[li],
@@ -199,6 +205,15 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
                 @inbounds hphi[idx] = ckphi[q, i]
             end
             lev.meta[s].flags &= ~FLAG_NEW
+        end
+        if hasproperty(ckl, :full) && ckl.full !== nothing          # ghost zones of the checkpointed state (overwrites the interior just scattered with the same values)
+            fl = ckl.full
+            Threads.@threads for i in eachindex(smap)
+                base = (Int(smap[i]) - 1) * lev.stride
+                for f in 1:6; copyto!(hosts[f], base + 1, view(fl.f[f], :, i), 1, lev.stride); end
+                for t in 1:lev.nsp; copyto!(hsp[t], base + 1, view(fl.sp[t], :, i), 1, lev.stride); end
+                copyto!(hphi, base + 1, view(fl.phi, :, i), 1, lev.stride)
+            end
         end
         dbg && (@printf("load: scattered L%d (%d blocks) in %.1fs\n", l, length(smap), _t()-ts); flush(stdout))
         tc = _t()

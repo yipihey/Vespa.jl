@@ -1254,7 +1254,7 @@ function gas_restart_state(gs::GasZoom)
     # rebuild that made the first step after a restore 3x slower)
     ps0 = get(_PSTREAM, hz, nothing)
     subs = ps0 === nothing ? nothing : Dict{Int,Any}(l => (; n = s.n, px = s.host[:px], py = s.host[:py], pz = s.host[:pz], mass = s.host[:mass]) for (l, s) in ps0.subs)
-    return (; parts = pparts, acc, subs, phitop = Array(hz.φ), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
+    return (; parts = pparts, acc, subs, phitop = Array(hz.φ), tops = map(Array, (hz.g1, hz.g2, hz.g3, hz.rhoext, hz.rhos)), hz_nstep = hz.nstep, hz_a = hz.a, gs_nstep = gs.nstep, gs_a = gs.a,
             outside = (o.rho, o.e, o.X_HII, o.X_H2, o.a, o.X_HD),
             dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab), gx = copy(d.gx))))
 end
@@ -1307,6 +1307,7 @@ function restore_gas_restart_state!(gs::GasZoom, st)
         be = hz.hier.be
         for (l, ph) in zip(hz.hier.levels, lphi); length(l.phi) == length(ph) && copyto!(l.phi, ph); end
         copyto!(hz.φ, to_device(be, st.phitop, eltype(hz.φ)))
+        hasproperty(st, :tops) && for (d, h) in zip((hz.g1, hz.g2, hz.g3, hz.rhoext, hz.rhos), st.tops); copyto!(d, to_device(be, h, eltype(d))); end
         ps2 = get(_PSTREAM, hz, nothing)
         if ps2 !== nothing
             _ps_flush!(ps2); _ps_sync!(ps2); _psg_unsort!(ps2)
