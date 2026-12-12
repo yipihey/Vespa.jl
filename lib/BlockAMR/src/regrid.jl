@@ -125,15 +125,20 @@ Base.@kwdef struct BlockRefinementPolicy
     # the criterion tests contains ONLY the marked particles (regrid! kwargs `conf_parts`, `conf_mass` = mass x 0/1 mark), so DM refinement can occur only in the Eulerian image of the marked
     # Lagrangian region (the flag dilation `nbuf` then adds the margin).  The gas Jeans / floor terms are untouched.  typemax = off: bit-identical to the unconfined code.
     conf_lmin :: Int = typemax(Int)
+    # CAP of the DM / total-matter per-level threshold multiplier (`dm_mass_factor`): the threshold in tier-0 particle masses per cell is min(NREFCAP, NREF·2^(e (l-l0))) at l >= l0, i.e. the factor is capped at
+    # NREFCAP/NREF.  Inf = no cap, bit-identical to the uncapped code (driver: GAS_NREFCAP).
+    dm_factor_cap :: Float64 = Inf
 end
 
 """
     dm_mass_factor(pol, l) -> Float64
 
-Multiplier on the DM / total-matter per-level threshold `dthresh·8^l` (or `dm_thresh·8^l`): `2^(mass_exponent·(l - l0))` (Enzo: MinimumMass·RefineBy^(level·exponent), RefineBy = 2) for `l > l0 = must_refine_lmax`, else exactly 1.0.
+Multiplier on the DM / total-matter per-level threshold `dthresh·8^l` (or `dm_thresh·8^l`): `2^(mass_exponent·(l - l0))` (Enzo: MinimumMass·RefineBy^(level·exponent), RefineBy = 2) for `l > l0 = must_refine_lmax`, else exactly 1.0; capped at `dm_factor_cap` for l >= l0.
 """
-dm_mass_factor(pol::BlockRefinementPolicy, l::Integer) =
-    (pol.mass_exponent == 0.0 || l <= pol.must_refine_lmax) ? 1.0 : exp2(pol.mass_exponent * (l - pol.must_refine_lmax))
+function dm_mass_factor(pol::BlockRefinementPolicy, l::Integer)
+    f = (pol.mass_exponent == 0.0 || l <= pol.must_refine_lmax) ? 1.0 : exp2(pol.mass_exponent * (l - pol.must_refine_lmax))
+    return l >= pol.must_refine_lmax ? min(f, pol.dm_factor_cap) : f      # cap (default Inf: no-op) at l >= l0, where the adaptive DM test starts
+end
 
 # Gas-density term of the criterion on a level where the DM term is NOT evaluated.  In DM-REPLACE mode (dm_criterion, dm_thresh = 0) the gas term is
 # off by construction (`gthr = Inf` on every level l ≤ particle_lmax).  Deeper than `particle_lmax` (L18 and beyond at nbase = 112, B = 8) the DM term

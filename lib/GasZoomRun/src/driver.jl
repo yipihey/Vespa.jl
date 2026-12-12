@@ -60,7 +60,7 @@ say("particle store: LEAN=$(BA.LEAN[]) (BAM_PLEAN=$(get(CFGENV, "BAM_PLEAN", "un
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 tmark("hier base level")
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
-pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")),
+pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")), dm_factor_cap = parse(Float64, get(CFGENV, "GAS_NREFCAP", "Inf")) / NREF,      # GAS_NREFCAP: cap of the per-level DM threshold in tier-0 particles/cell (default Inf = off)
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(CFGENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
                             jeans_ncells = get(CFGENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb,
