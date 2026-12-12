@@ -538,6 +538,8 @@ const CACHE_SIG = cache_signature(); lg("cache signature ", CACHE_SIG)
 cin = haskey(ENV, "P17_CACHE_IN") ? ENV["P17_CACHE_IN"] : joinpath(wd, "cache", "src_in_$(CACHE_SIG).jls"); cout = joinpath(wd, "cache", "src_out_$(CACHE_SIG).jls")      # P17_CACHE_IN: an explicit src_in cache (the inside sources do not depend on the outside truncation)
 # IC-fast 3: P17_SINGLE=1 (default on the fast GEO path): inside and outside DeepDisp in ONE sweep over the levels (tiered_sources_multi: every chain of both
 # fields per level, one shared KAWork = one set of FFT plans/buffers, the delta converted once per level and field, threaded assembly; bit-identical sources)
+# P17_TABLE_ONLY=1 (regeneration of table.h5 only): block-local runs skip the inside DeepDisp (the table is built from the outside sources alone), no particles / ics files / run.toml are made, exit after the table is written
+const TABLE_ONLY = get(ENV, "P17_TABLE_ONLY", "0") == "1"
 const SINGLE = GEO && !BLOCKLOCAL && get(ENV, "P17_SINGLE", "1") == "1" && !isfile(cin) && !isfile(cout)
 function mkprov_shared(lays, w, fld)
     return function (f, o)
@@ -574,6 +576,7 @@ if SINGLE
     lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
 end
 if SINGLE
+elseif TABLE_ONLY && BLOCKLOCAL; global src_in = nothing; lg("P17_TABLE_ONLY: inside sources skipped")
 elseif isfile(cin); lg("loading cached src_in"); src_in = deserialize(cin)
 else
     tic("deepdisp_in")
@@ -584,7 +587,7 @@ else
     toc("deepdisp_in"); BLOCKLOCAL && BL.release_all!(); FAST && (lg("  deepdisp_in chains: ", string(tmc)); log_kaprof("deepdisp_in")); CACHE && serialize(cin, src_in)
     BLOCKLOCAL && (CUDA.synchronize(); lg("CUDA sync after deepdisp_in: OK (no pending device fault from the block-local tier)"))
 end
-SINGLE || lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
+(SINGLE || src_in === nothing) || lg(@sprintf("inside sources: %d cells in s < %.0f R_L", length(src_in), smax_in / RL))
 SINGLE || (tic("music_outside"); global out1 = music_job("outside", tf_out, s8_out); toc("music_outside"))
 if SINGLE
 elseif FAST && out1.levelmax == lmax
@@ -628,7 +631,7 @@ let mx = 0.0, bad = String[]
 end
 toc("checks")
 # ---- frame from the OUTSIDE (filtered) field; table; hybrid particles (as P12)
-lg("bulk psi (out - in): ", string(round.(src_out.bulk .- src_in.bulk, sigdigits=3)))
+src_in === nothing || lg("bulk psi (out - in): ", string(round.(src_out.bulk .- src_in.bulk, sigdigits=3)))
 tic("mean_psi"); mpsi = ZL.nested_mean_psi(src_out, R_T); toc("mean_psi")
 tic("nested_setup"); NS = ZL.nested_setup(src_out; R_N=R_T, w=w_factor * R_T, h_top, t=t_, l_max=24, mean_psi=mpsi, law=LT)
 toc("nested_setup"); lg("nested_setup info: ", string(NS.info))
@@ -655,7 +658,7 @@ else
     tic("valid_range"); vr = ZL.nested_valid_range(NS; Dgrid=vr_grid, device=vr_dev); toc("valid_range"); finish_valid_range(vr)
 end
 # (c) the frame question: zone-N mean displacement of the inside (unfiltered) and outside (filtered) fields, per order, in units of R_T at D(a_start) and D(z_end)
-tic("frames"); let mi = ZL.nested_mean_psi(src_in, R_T), mo = mpsi
+tic("frames"); src_in === nothing || let mi = ZL.nested_mean_psi(src_in, R_T), mo = mpsi
     for (lab, D) in (("a_start", LT.D[1]), ("z=15", D_end15))
         w = ZL.lt_weights(LT, D)[1:size(mi, 2)]; xi = [sum(w[o] * mi[c, o] for o in eachindex(w)) for c in 1:3]; xo = [sum(w[o] * mo[c, o] for o in eachindex(w)) for c in 1:3]
         lg(@sprintf("FRAME (i) %s: zone-N mean displacement  inside(unfiltered) %s  outside(filtered, the table frame) %s  difference %.3e = %.3e R_T (|outside| %.3e)", lab,
@@ -696,8 +699,8 @@ function make_ics()
     end
     return (; n=n_, th, tw=time() - t1)
 end
-ics_task = OVERLAP ? Threads.@spawn(make_ics()) : nothing
-if !OVERLAP
+ics_task = (OVERLAP && !TABLE_ONLY) ? Threads.@spawn(make_ics()) : nothing
+if !OVERLAP && !TABLE_ONLY
     tic("hybrid"); ics_res = make_ics(); toc("hybrid")
 end
 function build_table(D_run)
@@ -719,6 +722,7 @@ tab.criterion["q_ref_level"] = origin.level; tab.criterion["q_ref_idx2"] = join(
 ZL.GPU_LAST[] isa NamedTuple && haskey(ZL.GPU_LAST[], :timers) && lg("  table timers: ", join([@sprintf("%s %.1f", k, v) for (k, v) in sort(collect(ZL.GPU_LAST[].timers); by=first)], ", "), " ; M = ", ZL.GPU_LAST[].M)
 tic("write_table"); tp = joinpath(wd, "table.h5"); ZL.write_table(tp, tab); toc("write_table")
 lg(@sprintf("table: D in [%.5f, %.5f], shell %d elements (order %d)", tab.domain[1], tab.domain[2], length(tab.shell.V), tab.lpt_order))
+TABLE_ONLY && (write_timing(); lg("table written (P17_TABLE_ONLY): ", tp, " sha256 root checksum in the file"); exit(0))
 if OVERLAP
     tic("ics_wait"); ics_res = fetch(ics_task); toc("ics_wait")
     lg(@sprintf("  particles on the host task (overlapped with the table): hybrid %.1f s, ics writes %.1f s", ics_res.th, ics_res.tw))
