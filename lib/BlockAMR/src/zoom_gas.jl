@@ -1478,11 +1478,11 @@ function _ps_trigger_deposits!(hier::AMRHierarchy, pol::BlockRefinementPolicy, k
     end
     return done
 end
-function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::BlockRefinementPolicy, kw; report = nothing)
+function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::BlockRefinementPolicy, kw; report = nothing, only_level = nothing)
     ltop = min(min(pol.lmax, hier.Lcap) - 1, length(hier.levels) - 1)
     nv = 0
-    predone = _ps_trigger_deposits!(hier, pol, kw, ltop)
-    for l in 0:ltop
+    predone = only_level === nothing ? _ps_trigger_deposits!(hier, pol, kw, ltop) : Set{Int}()
+    for l in (only_level === nothing ? (0:ltop) : (only_level:only_level))
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
         if _isstreamed(lev)                                  # gaszoom-stream G3: chunk-wise count, nothing is gathered
             cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
@@ -1500,6 +1500,25 @@ function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::
         report === nothing || !any(V) || report(l, Array(V), pol0)
     end
     return nv
+end
+
+"""
+    cap_jeans_violations(gs, a) -> (n, lcap)
+
+Cap-level guard: number of Jeans-flagged leaf cells (λ_J/Δx < jeans_ncells, the regrid's own gas-Jeans flag at margin 0, restricted to the Jeans region and the zoom spheres, no density / DM terms) on the
+CAP level `lcap = min(pol.lmax, Lcap)` -- the level `_flag_violations` never examines because it cannot be refined.  n > 0 means the Jeans criterion is violated on the finest allowed mesh.
+`(0, lcap)` when the cap level is not populated yet or the Jeans criterion is off.
+"""
+function cap_jeans_violations(gs, a::Real)
+    hz = gs.hz; hier = gs.hier; pol0 = hz.policy
+    lcap = min(pol0.lmax, hier.Lcap)
+    (pol0.jeans_ncells > 0 && lcap <= length(hier.levels) - 1 && !isempty(hier.levels[lcap + 1].live)) || return (0, lcap)
+    kw = Dict{Symbol,Any}(f => getfield(pol0, f) for f in fieldnames(BlockRefinementPolicy))
+    kw[:dthresh] = Inf; kw[:dm_criterion] = false; kw[:dm_thresh] = 0.0; kw[:must_refine_lmax] = 0
+    pol = BlockRefinementPolicy(; kw...)
+    jc = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
+    n = _flag_violations(hier, pol0, pol, (; jeans_coef = Float64(jc), jeans_efix = 0.0); only_level = lcap)
+    return (n, lcap)
 end
 
 function _level_rhomax(hier)

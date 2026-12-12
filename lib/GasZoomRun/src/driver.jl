@@ -829,6 +829,7 @@ const limstep = Ref(-1); const tdiag = zeros(7); const tsec = zeros(6)     # tse
 DIAGX = parse(Int, get(CFGENV, "GAS_DIAGX", "4")); ndiagp = Ref(0)
 LIMNH = parse(Float64, get(CFGENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(CFGENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(CFGENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(CFGENV, "GAS_PROBEN", "5"))
 NHSTOP = parse(Float64, get(CFGENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(CFGENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
+JCAPSTOP = get(CFGENV, "GAS_JCAPSTOP", "1") == "1"; JCAPHIT = false      # GAS_JCAPSTOP (default 1): stop + checkpoint (ckpt_jcap.jls; GAS_JCAPCKPT=0 skips the file) when the cap level violates the Jeans criterion
 function fail_save(err); (@isdefined(snap_flush)) && snap_flush(); say("FAILED at step $step a=$a: ", sprint(showerror, err)); get(CFGENV, "GAS_MEMAUDIT", "0") != "0" && try; let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM(fail) ", l); end; end; let io = IOBuffer(); BA.memaudit_all("hz" => hz, "gs" => gs; io, top = 70, mods = (BA, CK)); for l in split(String(take!(io)), '\n'); isempty(l) || say("   AUDIT(fail) ", l); end; end; catch e2; say("audit failed: ", e2); end; end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
 SNAPNH = [parse(Float64, s) for s in split(get(CFGENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH)); RS !== nothing && length(RS.snapdone) == length(SNAPNH) && (snapdone .= RS.snapdone)
@@ -995,6 +996,14 @@ try
             step == NSYSW[1] - 1 && CUDA.Profile.start()
             step == NSYSW[2] && CUDA.Profile.stop()
         end
+        if JCAPSTOP && !stopnow      # GAS_JCAPSTOP=1: the Jeans criterion (GAS_JEANS cells per lambda_J) must hold on the CAP level too; the regrid cannot refine past lmax, so stop with a restartable checkpoint
+            let (nv_, lc_) = BA.cap_jeans_violations(gs, a)
+                if nv_ > 0
+                    say(@sprintf("STOP: JCAPSTOP: %d cap-level (L%d = lmax) cells have lamJ/dx < %.1f (Jeans criterion would refine past lmax) at step %d z=%.4f nH_max %.3e: raise GAS_NDYN and restart from the checkpoint", nv_, lc_, NJ, step, 1 / a - 1, nH_now))
+                    global stopnow = true; global JCAPHIT = true
+                end
+            end
+        end
         (tr_ = BA.regrid_trigger(gs)) !== nothing && tr_.verify && say("   RGVERIFY step $step: ", join(string.(tr_.vlog[max(1, end-1):end]), " "), " | last decision ", get(tr_.reasons, :criteria, 0), " criteria regrids so far")
         if TIMERS && length(tl) == 1; BA.reset_timers!(); global TBENCH0 = time(); global TDIAG0 = copy(tdiag); end      # GAS_TIMERS=1: phase timers (sync-accurate) from step 2 on (step 1 = JIT warm-up)
         step % 4 == 0 && (tm0 = time(); global st = core_state(hz); tgt_c[] = st.c; tdiag[4] += time() - tm0)
@@ -1066,6 +1075,9 @@ end
 # wall-limit / STOP-file exit: always leave a restartable checkpoint (L28k exited at GAS_MAXWALL with none and lost 28 min); GAS_WALLCKPT=0 disables
 if get(CFGENV, "GAS_WALLCKPT", "1") == "1" && (WALLSTOP || (time() - T00 >= MAXWALL && a < amax * (1 - 1e-12) && !stopnow && (maxsteps == 0 || step < maxsteps)))
     say(@sprintf("WALL EXIT at step %d (%.0f s of %.0f s): writing ckpt_wall.jls", step, time() - T00, MAXWALL)); tck0 = time(); snap_flush(); write_ckpt("ckpt_wall.jls"); global TCK += time() - tck0
+end
+if JCAPHIT && get(CFGENV, "GAS_JCAPCKPT", "1") == "1"
+    say(@sprintf("JCAPSTOP at step %d: writing ckpt_jcap.jls", step)); tck0 = time(); snap_flush(); write_ckpt("ckpt_jcap.jls"); global TCK += time() - tck0
 end
 DEVCHECK && say(@sprintf("DEVCHECK summary: core_state %d calls %d mismatches; dm_core_vel %d calls %d mismatches", devchk...))
 get(CFGENV, "GAS_FINALSNAP", "0") == "1" && (write_snapshot(@sprintf("final_z%.4f", 1 / a - 1)); write_ckpt())
