@@ -19,9 +19,10 @@ function run1(fn, outdir)
     ipk = argmax(R); cpk = (X[ipk], Y[ipk], Z[ipk]); dxmin_pc = minimum(DX) * pcbox
     px = Float64.(s.px); py = Float64.(s.py); pz = Float64.(s.pz); mdm = Float64.(s.V) .* (s.Omega_m * 2.775366e11 / h)    # DM mass = V rho_bar_m
     function dists(c, x, y, z_); [sqrt(w1(x[i] - c[1])^2 + w1(y[i] - c[2])^2 + w1(z_[i] - c[3])^2) for i in eachindex(x)] .* pcbox; end
-    edges = 10 .^ range(-2.5, 3.6, step = 1 / 12); nb = length(edges) - 1
+    edges = 10 .^ range(parse(Float64, get(ENV, "CP_LOGRMIN", "-2.5")), 3.6, step = 1 / 12); nb = length(edges) - 1
     for (name, c0) in (("peak", cpk), ("com", nothing))
         (name == "peak" && get(ENV, "CP_SKIPPEAK", "0") == "1") && continue
+        (name == "com" && get(ENV, "CP_SKIPCOM", "0") == "1") && continue
         c = c0
         if c === nothing
             c = collect(cpk)
