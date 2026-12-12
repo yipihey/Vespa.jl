@@ -38,24 +38,6 @@ function _block_geometry_host(lev)
     return hi0, hfr
 end
 
-"Host part of `build_block_lookup!` (sorted packed lattice keys + slots)."
-function _block_lookup_host(hier, l::Int)
-    lev = hier.levels[l + 1]
-    nlat = ntuple(d -> (UInt128(hier.nbase[d]) << l) ÷ UInt128(hier.B), 3)
-    all(n -> n <= UInt128(1) << 21, nlat) ||
-        error("level $l block lattice exceeds the 21-bit particle-lookup key")
-    keys_ = Vector{Int64}(undef, length(lev.live))
-    slots = Vector{Int32}(undef, length(lev.live))
-    for (i, s) in enumerate(lev.live)
-        m = lev.meta[s]
-        k = ntuple(d -> Int64(m.origin[d] ÷ UInt128(hier.B)), 3)
-        keys_[i] = k[1] | (k[2] << 21) | (k[3] << 42)
-        slots[i] = s
-    end
-    p = sortperm(keys_)
-    return keys_[p], slots[p]
-end
-
 # one task per independent build (the large fine levels' sibling / prolongation / MG-cluster builds are each ~0.3 s at
 # 20k blocks; a single task per level left the level-4 build exposed in the N1 benchmark)
 _nothing_task() = (t = Task(() -> nothing); schedule(t); t)
@@ -98,7 +80,7 @@ function _defer_level_tables!(hier::AMRHierarchy, l::Int)
     end
     l >= 1 && delete!(hier.levels[l].tabs, :covmask)
     plev = l >= 1 ? hier.levels[l] : nothing
-    cache = overlap(:cache); lmaxp = particle_lmax(hier)
+    cache = overlap(:cache); lmaxp = max(particle_lmax(hier), _plmax_default(hier))
     lev.tabs[:_pending] = _host_tables(hier, lev, plev, l, cache, lmaxp)
     return nothing
 end
@@ -127,7 +109,7 @@ function _ensure_tables!(hier::AMRHierarchy, l::Int)
     r.proint === nothing || (lev.tabs[:proint] = to_device_table(be, r.proint))
     r.dminj === nothing || (lev.tabs[:dminj] = (to_device(be, r.dminj[1], Int32), to_device(be, r.dminj[2], Int32)))
     if r.pk !== nothing
-        lev.tabs[:pkey] = to_device(be, r.pk[1], Int64)
+        lev.tabs[:pkey] = to_device(be, r.pk[1], eltype(r.pk[1]))
         lev.tabs[:pslot] = to_device(be, r.pk[2], Int32)
     end
     r.mgd === nothing || (lev.tabs[:mgd_host] = r.mgd)

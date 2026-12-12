@@ -1450,7 +1450,7 @@ function _ps_trigger_deposits!(hier::AMRHierarchy, pol::BlockRefinementPolicy, k
         ismr = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
         sp = sp_f isa Function ? sp_f(l) : sp_f
         dparts = (ismr && sp !== nothing) ? sp : parts
-        (pol.dm_criterion && dparts isa PSel && l <= particle_lmax(hier)) || continue
+        (pol.dm_criterion && dparts isa PSel && l <= _plmax_default(hier)) || continue
         if dparts.st === ps.main
             dparts === parts || (dparts.pos == parts.pos && dparts.mass == parts.mass) || continue
             push!(adapt, l)

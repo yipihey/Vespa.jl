@@ -85,7 +85,7 @@ end
 
 # the streamed levels a particle pass couples to (≤ particle_lmax), and the block-lattice key level
 function _psg_streamed_levels(hier::AMRHierarchy)
-    lmaxp = min(length(hier.levels) - 1, particle_lmax(hier))
+    lmaxp = min(length(hier.levels) - 1, _plmax_f32(hier))
     return [l for l in 1:lmaxp if _isstreamed(hier.levels[l + 1]) && !isempty(hier.levels[l + 1].live)]
 end
 
@@ -498,7 +498,7 @@ function _stream_gather_ps!(hier::AMRHierarchy, l::Int, ps::PStream, g::PSGrid; 
     first && no > 0 && fill!(view(o[:gst], 1:no), UInt32(0))
     first_ = Ref(true)
     # resident levels finer than l (gathered first inside this level's tiles: the finest covering level wins)
-    fres = any(l2 -> l2 <= min(lmax_dm, particle_lmax(hier)) && !isempty(hier.levels[l2 + 1].live) && !_isstreamed(hier.levels[l2 + 1]),
+    fres = any(l2 -> l2 <= min(lmax_dm, _plmax_f32(hier)) && !isempty(hier.levels[l2 + 1].live) && !_isstreamed(hier.levels[l2 + 1]),
                l+1:length(hier.levels)-1)
     _st_pass!(ss, Symbol[:phi], Symbol[]; tag = :st_gather_ps) do ch, cl
         rng = _psg_range(g, st, l, ch.c)

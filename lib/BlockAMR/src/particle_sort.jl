@@ -60,7 +60,7 @@ end
 "Build the ordinal tables of `hier` (host) and upload the per-level ordinals aligned with the :pkey lookup tables."
 function build_psort_plan(hier::AMRHierarchy)
     be = hier.be
-    lmaxp = min(length(hier.levels) - 1, particle_lmax(hier))
+    lmaxp = min(length(hier.levels) - 1, _plmax_f32(hier))
     ents = Tuple{UInt64,Int,Int}[]
     for l in 0:lmaxp
         lev = hier.levels[l + 1]
@@ -94,7 +94,7 @@ function build_psort_plan(hier::AMRHierarchy)
 end
 
 _psort_plan_ok(plan::PSortPlan, hier::AMRHierarchy) =
-    plan.lmaxp == min(length(hier.levels) - 1, particle_lmax(hier)) &&
+    plan.lmaxp == min(length(hier.levels) - 1, _plmax_f32(hier)) &&
     all(l -> _topo_epoch(hier.levels[l + 1]) == plan.epochs[l + 1] && length(hier.levels[l + 1].live) == plan.nlive[l + 1], 0:plan.lmaxp)
 
 # lookup returning the INDEX into the sorted key table (so one kernel can read both the slot and the ordinal)
@@ -181,7 +181,7 @@ function _ensure_pk!(hier::AMRHierarchy, l::Int)
     if t !== nothing
         r = fetch(t.pk)
         if r !== nothing
-            lev.tabs[:pkey] = to_device(lev.be, r[1], Int64); lev.tabs[:pslot] = to_device(lev.be, r[2], Int32)
+            lev.tabs[:pkey] = to_device(lev.be, r[1], eltype(r[1])); lev.tabs[:pslot] = to_device(lev.be, r[2], Int32)
         end
     end
     haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
@@ -235,7 +235,7 @@ function _psort_core!(st::PSortState, hier::AMRHierarchy, parts, perms, remaps; 
     t0 = time()
     plan = st.plan
     if plan === nothing || !_psort_plan_ok(plan, hier)
-        for l in 0:min(length(hier.levels) - 1, particle_lmax(hier)); _ensure_pk!(hier, l); end
+        for l in 0:min(length(hier.levels) - 1, _plmax_f32(hier)); _ensure_pk!(hier, l); end
         plan = build_psort_plan(hier); st.plan = plan
     end
     ordp = get!(st.scratch, :ord) do; device_zeros(be, Int32, (np,)); end

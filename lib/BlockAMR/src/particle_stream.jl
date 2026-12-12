@@ -721,8 +721,9 @@ function _ps_deposit_level!(hier::AMRHierarchy, l::Int, sel::PSel)
     (sel.st === sel.ps.main && !binned && sel.pos[1] === :px) && _ps_flush!(sel.ps; positions = true)
     _dm_prepare!(hier, l)
     p1, p2, p3 = sel.pos
-    _ps_pass!(sel.ps, sel.st, [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_deposit, fresh = binned) do t, r, k
-        _dm_deposit_views!(hier, l, t[p1], t[p2], t[p3], t[sel.mass])
+    fin = _isfine(hier, l) && sel.ps.comp && p1 === :px && haskey(sel.st.host, :cx)       # fine level: the double-float position (px + cx)
+    _ps_pass!(sel.ps, sel.st, fin ? [p1, p2, p3, sel.mass, :cx, :cy, :cz] : [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_deposit, fresh = binned) do t, r, k
+        _dm_deposit_views!(hier, l, t[p1], t[p2], t[p3], t[sel.mass]; lo = fin ? (t[:cx], t[:cy], t[:cz]) : (nothing, nothing, nothing))
     end
     _dm_fold!(hier, l)
     return nothing
@@ -835,6 +836,8 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     mvA = _ps_moves(ps)
     pdA = (pbA === nothing && !gmode) ? _pd_begin!(hz, ps, mvA) : nothing       # in-pass envelope (particle_diag.jl)
     (pdA !== nothing && ps.comp) && (loads = unique(vcat(loads, collect(_PS_C))))
+    finA = ps.comp && any(l -> _isfine(hier, l), dlev)                      # BAM_PLMAX > 21-bit bound: the fine deposits read the low parts
+    finA && (loads = unique(vcat(loads, collect(_PS_C))))
     _ps_pass!(ps, ps.main, loads, S_; tag = :ps_passA, plan = planA) do t, r, k
         n = length(r)
         _ta = _tic(be)
@@ -859,7 +862,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         end
         _toc(be, :pa_groups, 0, _ta)
         for l in dlev
-            _dm_deposit_views!(hier, l, t[:px], t[:py], t[:pz], t[:mass])
+            _dm_deposit_views!(hier, l, t[:px], t[:py], t[:pz], t[:mass]; lo = (finA && _isfine(hier, l)) ? (t[:cx], t[:cy], t[:cz]) : (nothing, nothing, nothing))
         end
         gmode && _psg_misplace!(ps, gst, t, r)              # S8: the particles the drift moved out of their chunk bucket
     end
@@ -974,7 +977,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     # S8: the streamed levels gather first (fine → coarse, stamps), pass B the resident ones for the unclaimed particles
     lgs = Int[]; lres = lmax_dm
     if gmode && !fd4
-        lgl = [l for l in min(lmax_dm, length(hier.levels) - 1, particle_lmax(hier)):-1:1 if !isempty(hier.levels[l + 1].live)]
+        lgl = [l for l in min(lmax_dm, length(hier.levels) - 1, _plmax_f32(hier)):-1:1 if !isempty(hier.levels[l + 1].live)]
         lgs = [l for l in lgl if _isstreamed(hier.levels[l + 1])]
         if !isempty(lgs)
             lres = minimum(lgs) - 1
@@ -999,12 +1002,14 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
             pbB.gat[k] = g
             g || return nothing
             pr = pbB.dfacc[k] != 0.0
-            return (unique(vcat(collect(_PS_X), pr ? collect(_PS_V) : Symbol[], (pr && ps.comp) ? collect(_PS_C) : Symbol[], sb ? [:mass, :bin] : Symbol[])), collect(_PS_A))
+            return (unique(vcat(collect(_PS_X), pr ? collect(_PS_V) : Symbol[], ((pr || finB) && ps.comp) ? collect(_PS_C) : Symbol[], sb ? [:mass, :bin] : Symbol[])), collect(_PS_A))
         end
     end
     pbq = ps.pb
     want_tau = pbq !== nothing && (!pbq.active || (hz.nstep - pbq.n0) % (1 << pbq.B) == 0) && _pb_choose_B_dl(pbq, pbq.dl) > 0
     (pbq !== nothing && pbB === nothing) && fill!(pbq.gat, true)
+    finB = ps.comp && _fine_active(hier) && lmax_dm >= _pfine_l0(hier)         # fine gather levels read the low parts
+    finB && (loadsB = unique(vcat(collect(Symbol, loadsB), collect(_PS_C))))
     storesB = want_tau ? vcat(collect(_PS_A), [:tau]) : collect(_PS_A)
     if want_tau && planB !== nothing
         planB0 = planB; planB = k -> (pl = planB0(k); pl === nothing ? nothing : (pl[1], storesB))
@@ -1026,7 +1031,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     _ps_pass!(ps, ps.main, loadsB, storesB; tag = :ps_passB, plan = planB) do t, r, k
         n = length(r)
         pbB === nothing || pbB.dfacc[k] == 0.0 || _pb_predict!(ps, t, n, pbB.dfacc[k])
-        tp = (px = t[:px], py = t[:py], pz = t[:pz])
+        tp = finB ? (px = t[:px], py = t[:py], pz = t[:pz], cx = t[:cx], cy = t[:cy], cz = t[:cz]) : (px = t[:px], py = t[:py], pz = t[:pz])
         if fd4
             _cic_gather_k!(be)(t[:ax], t[:ay], t[:az], hz.g1, hz.g2, hz.g3, t[:px], t[:py], t[:pz], Int32(N); ndrange = n)
         elseif isempty(lgs)
@@ -1176,7 +1181,7 @@ end
 function zoommovie_dm!(mv::ZoomMovie, hier::AMRHierarchy, p::PSel; mass_code = nothing)
     p.st === p.ps.main && _ps_flush!(p.ps; positions = true)
     L = length(hier.levels) - 1
-    lpm = min(L, particle_lmax(hier))
+    lpm = min(L, _plmax_f32(hier))
     B = hier.B
     zls = Dict{Int,Any}()
     for l in L:-1:0

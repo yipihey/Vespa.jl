@@ -22,7 +22,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     sm = static_mass_code isa Function ? static_mass_code(l) : static_mass_code
     dparts = (is_mustref && sp !== nothing) ? sp : parts
     dmcode = (is_mustref && sp !== nothing) ? sm : mass_code
-    usedm = pol.dm_criterion && dparts !== nothing && l <= particle_lmax(hier)
+    usedm = pol.dm_criterion && dparts !== nothing && l <= _plmax_default(hier)
     additive = usedm && pol.dm_thresh > 0
     if usedm
         deposit_particles_level!(hier, l, dparts; mass_code = dmcode)

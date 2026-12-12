@@ -404,7 +404,7 @@ function zoommovie_dm!(mv::ZoomMovie, hier::AMRHierarchy, parts; mass_code)
     (mv.plev === nothing || length(mv.plev) != np) &&
         (mv.plev = device_zeros(hier.be, UInt8, (np,)))
     L = length(hier.levels) - 1
-    lpm = min(L, particle_lmax(hier))
+    lpm = min(L, _plmax_f32(hier))
     particle_levels!(hier, parts, mv.plev; lmax_dm = lpm)
     usepm = mass_code isa AbstractVector
     B = hier.B

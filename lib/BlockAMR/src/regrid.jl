@@ -316,7 +316,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     # (the particle tier saturates its resolution far shallower; PSPREAD caps
     # the deposit) — and the deposit's block lookup hard-errors past the key
     # (the fs16/fs16r L17-era crash, the first runs to survive that deep).
-    usedm = pol.dm_criterion && dparts !== nothing && l <= particle_lmax(hier)
+    usedm = pol.dm_criterion && dparts !== nothing && l <= _plmax_default(hier)
     additive = usedm && pol.dm_thresh > 0
     if usedm
         predone || deposit_particles_level!(hier, l, dparts; mass_code = dmcode)  # fills lev.dm (predone: the fused static pass of regrid! already did)
@@ -509,7 +509,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         fl = Int[]; fs = Any[]
         for l in 0:ltop
             lev = hier.levels[l + 1]
-            (isempty(lev.live) || haskey(stold, l) || l in predone || l >= pol.must_refine_lmax || l > particle_lmax(hier)) && continue
+            (isempty(lev.live) || haskey(stold, l) || l in predone || l >= pol.must_refine_lmax || l > _plmax_default(hier)) && continue
             sp = static_parts(l)
             (sp isa PSel && sp.pos == (:fx, :fy, :fz) && sp.st === sp.ps.main) || continue
             push!(fl, l); push!(fs, sp)

@@ -67,30 +67,61 @@ at a similar depth anyway).  The gather/level loops CLAMP here; the error in
 build_block_lookup! remains as the backstop against uncapped callers (it fired
 the first time any run survived into the L17 era — firststar16, Aug 2026).
 """
-particle_lmax(hier::AMRHierarchy) =
-    Int(21 - ceil(Int, log2(maximum(hier.nbase) / hier.B)))
+_plmax_default(hier::AMRHierarchy) = Int(21 - ceil(Int, log2(maximum(hier.nbase) / hier.B)))
+
+# BAM_PLMAX (runtime switch, precompile-safe): the particle coupling depth.  Unset (or = the 21-bit default) is bit-identical to the original behaviour; lower
+# values clamp every particle loop earlier; HIGHER values need the wide (Int128) block key and the double-float (px + cx) position path (`_FINE` kernels):
+# levels l >= `_pfine_l0` (BAM_PFINE, default = default+1) cell/CIC-fraction arithmetic is done in Float64 from the compensated pair (px, cx).  Capped so the
+# Int32 cell index N = nbase*2^l < 2^31 holds.
+function particle_lmax(hier::AMRHierarchy)
+    d = _plmax_default(hier); s = get(ENV, "BAM_PLMAX", "")
+    isempty(s) && return d
+    return max(0, min(parse(Int, s), 30 - ceil(Int, log2(maximum(hier.nbase)))))
+end
+"The depth the legacy Float32 / 21-bit-key machinery (sorted ordinals, streamed grid levels, zoom movie) can serve: min(particle_lmax, default)."
+_plmax_f32(hier::AMRHierarchy) = min(particle_lmax(hier), _plmax_default(hier))
+"First level whose particle arithmetic uses the double-float (px + cx) Float64 path (BAM_PFINE overrides; default one past the 21-bit key bound)."
+function _pfine_l0(hier::AMRHierarchy)
+    s = get(ENV, "BAM_PFINE", "")
+    return isempty(s) ? _plmax_default(hier) + 1 : parse(Int, s)
+end
+_isfine(hier::AMRHierarchy, l::Int) = l >= _pfine_l0(hier)
+"True when any particle level uses the fine path (a streamed pass then needs the cx/cy/cz low parts)."
+_fine_active(hier::AMRHierarchy) = particle_lmax(hier) >= _pfine_l0(hier)
+
+"Key element type of level l: Int64 (3 x 21 bits) when the block lattice fits, else Int128 (3 x 42 bits)."
+_pkey_type(hier::AMRHierarchy, l::Int) =
+    (get(ENV, "BAM_PKEY128", "0") == "1" ? false : true) &&       # BAM_PKEY128=1 forces the wide key (tests)
+    all(d -> (UInt128(hier.nbase[d]) << l) ÷ UInt128(hier.B) <= UInt128(1) << 21, 1:3) ? Int64 : Int128
+@inline _mkkey(::Type{Int64}, a, b, c) = Int64(a) | (Int64(b) << 21) | (Int64(c) << 42)
+@inline _mkkey(::Type{Int128}, a, b, c) = Int128(a) | (Int128(b) << 42) | (Int128(c) << 84)
+"Host part of `build_block_lookup!` (sorted packed lattice keys + slots)."
+function _block_lookup_host(hier, l::Int)
+    lev = hier.levels[l + 1]
+    K = _pkey_type(hier, l)
+    all(d -> (UInt128(hier.nbase[d]) << l) ÷ UInt128(hier.B) < UInt128(1) << 42, 1:3) ||
+        error("level $l block lattice exceeds the 42-bit particle-lookup key")
+    keys_ = Vector{K}(undef, length(lev.live))
+    slots = Vector{Int32}(undef, length(lev.live))
+    for (i, s) in enumerate(lev.live)
+        m = lev.meta[s]
+        keys_[i] = _mkkey(K, m.origin[1] ÷ UInt128(hier.B), m.origin[2] ÷ UInt128(hier.B), m.origin[3] ÷ UInt128(hier.B))
+        slots[i] = s
+    end
+    p = sortperm(keys_)
+    return keys_[p], slots[p]
+end
 
 "Build the per-level device block-lookup (sorted packed lattice keys + slots)."
 function build_block_lookup!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
-    nlat = ntuple(d -> (UInt128(hier.nbase[d]) << l) ÷ UInt128(hier.B), 3)
-    all(n -> n <= UInt128(1) << 21, nlat) ||
-        error("level $l block lattice exceeds the 21-bit particle-lookup key")
-    keys_ = Vector{Int64}(undef, length(lev.live))
-    slots = Vector{Int32}(undef, length(lev.live))
-    for (i, s) in enumerate(lev.live)
-        m = lev.meta[s]
-        k = ntuple(d -> Int64(m.origin[d] ÷ UInt128(hier.B)), 3)
-        keys_[i] = k[1] | (k[2] << 21) | (k[3] << 42)
-        slots[i] = s
-    end
-    p = sortperm(keys_)
-    lev.tabs[:pkey]  = to_device(lev.be, keys_[p], Int64)
-    lev.tabs[:pslot] = to_device(lev.be, slots[p], Int32)
+    k, s = _block_lookup_host(hier, l)
+    lev.tabs[:pkey]  = to_device(lev.be, k, eltype(k))
+    lev.tabs[:pslot] = to_device(lev.be, s, Int32)
     return nothing
 end
 
-@inline function _lookup_slot(pkey, pslot, nkey::Int32, key::Int64)
+@inline function _lookup_slot(pkey, pslot, nkey::Int32, key::Union{Int64,Int128})
     lo = Int32(1); hi = nkey
     while lo <= hi
         mid = (lo + hi) >> 0x01
@@ -397,14 +428,16 @@ DM (a zoom IC).  Ghost-ring deposits are folded into sibling owners; pool zeroed
 function deposit_particles_level!(hier::AMRHierarchy, l::Int, parts; mass_code)
     lev = hier.levels[l + 1]
     parts isa PSel && return _ps_deposit_level!(hier, l, parts)      # ADR-0009 S7: a streamed particle selection
-    _isstreamed(lev) && return _stream_deposit!(hier, l, parts; mass_code)
+    _isstreamed(lev) && (_isfine(hier, l) && _fine_guard(hier, lev, l); return _stream_deposit!(hier, l, parts; mass_code))
     isempty(lev.live) && return nothing
     _prof = haskey(ENV, "BAM_RGPROF"); _prof && KernelAbstractions.synchronize(lev.be); _t0 = time()
     _dm_prepare!(hier, l)
+    lo = _plow(parts, _isfine(hier, l))
     for r in ptile_ranges(length(parts.px))               # stream: tile the deposit
         length(r) == 0 && continue
         _dm_deposit_views!(hier, l, view(parts.px, r), view(parts.py, r), view(parts.pz, r),
-                           mass_code isa AbstractVector ? view(mass_code, r) : mass_code; mass_all = mass_code)
+                           mass_code isa AbstractVector ? view(mass_code, r) : mass_code; mass_all = mass_code,
+                           lo = _isfine(hier, l) ? _plowv(lo, r) : (nothing, nothing, nothing))
     end
     _prof && KernelAbstractions.synchronize(lev.be); _t1 = time()
     _dm_fold!(hier, l)
@@ -424,8 +457,23 @@ function _dm_prepare!(hier::AMRHierarchy, l::Int)
     fill!(lev.dm, 0.0f0)
     return nothing
 end
-function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; mass_all = mass_r)
+function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; mass_all = mass_r, lo = (nothing, nothing, nothing))
     lev = hier.levels[l + 1]
+    if _isfine(hier, l)
+        dmf = _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm
+        cntf = length(pxr); cntf == 0 && return nothing
+        get(ENV, "BAM_PSPREAD", "0") == "1" && error("BAM_PSPREAD=1 is not supported at fine particle levels (l >= $(_pfine_l0(hier)))")
+        Nf = Float32(hier.nbase[1] * exp2(l))
+        if mass_r isa AbstractVector
+            pmv = mass_r; m0 = Float32(1.0 / level_dx(hier, l)^3)
+        else
+            pmv = nothing; m0 = Float32(mass_r / level_dx(hier, l)^3)
+        end
+        _pdeposit_f_k!(lev.be)(dmf, pxr, pyr, pzr, lo[1], lo[2], lo[3], pmv, m0, lev.tabs[:pkey], lev.tabs[:pslot], Int32(length(lev.live)), Nf,
+                               Int32(hier.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride), _depint_S(); ndrange = cntf)
+        return nothing
+    end
+    eltype(lev.tabs[:pkey]) === Int64 || error("level $l uses a wide block key but is below BAM_PFINE ($(_pfine_l0(hier)))")
     dmt = _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm       # accumulation target (Int64 fixed point or legacy Float32)
     S = _depint_S()
     cnt = length(pxr)
@@ -556,6 +604,95 @@ function dm_from_parent!(hier::AMRHierarchy, l::Int)
     return nothing
 end
 
+# ── FINE levels (l >= _pfine_l0): double-float positions ─────────────────────────────────────────────────────────────────────────
+# Float32 positions in box units have a quantum of 2^-24 on [0.5, 1): at level l (cell = 2^-(log2 nbase + l)) that is 2^(l + log2 nbase - 24) cells, i.e. >= 1 cell from
+# level 17 at nbase = 128.  The compensated drift already carries the low part (true position = px + cx, error-free two-sum), so these kernels form the cell index and the
+# CIC fractions in Float64 from the pair: g = (px + cx) * N (exact: 24 + 24 bits < 53; N is an exact power of two times nbase).  `lx` may be `nothing` (no low part: the
+# Float32 position, quantised).  Keys are generic over the table's element type (Int64 / Int128).  The legacy kernels above/below are untouched (bit-identical at l <= 17).
+@inline _fpos(h::Float32, ::Nothing, p, N::Float32) = Float64(h) * Float64(N)
+@inline _fpos(h::Float32, lo, p, N::Float32) = (Float64(h) + Float64(lo[p])) * Float64(N)
+@inline _fmass(::Nothing, p, m0::Float32) = m0
+@inline _fmass(pm, p, m0::Float32) = pm[p] * m0
+@inline _fcic(g::Float64) = (h = g - 0.5; i0 = unsafe_trunc(Int32, floor(h)); (i0, Float32(h - Float64(i0))))
+
+@kernel function _pdeposit_f_k!(dm, @Const(px), @Const(py), @Const(pz), lx, ly, lz, pm, m0::Float32,
+                                @Const(pkey), @Const(pslot), nkey::Int32, N::Float32,
+                                B::Int32, ng::Int32, nd::Int32, stride::Int32, S::Float32)
+    p = @index(Global)
+    @inbounds begin
+        gx = _fpos(px[p], lx, p, N); gy = _fpos(py[p], ly, p, N); gz = _fpos(pz[p], lz, p, N)
+        cx = unsafe_trunc(Int32, floor(gx)); cy = unsafe_trunc(Int32, floor(gy)); cz = unsafe_trunc(Int32, floor(gz))
+        key = _mkkey(eltype(pkey), cx ÷ B, cy ÷ B, cz ÷ B)
+        slot = _lookup_slot(pkey, pslot, nkey, key)
+        if slot != Int32(0) && cx >= Int32(0) && cy >= Int32(0) && cz >= Int32(0)
+            m = _fmass(pm, p, m0)
+            base = (slot - Int32(1)) * stride
+            i0, fx = _fcic(gx); j0, fy = _fcic(gy); k0, fz = _fcic(gz)
+            li = i0 - (cx ÷ B) * B + ng; lj = j0 - (cy ÷ B) * B + ng; lk = k0 - (cz ÷ B) * B + ng
+            for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
+                w = (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
+                idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
+                _dadd!(dm, idx, m * w, S)
+            end
+        end
+    end
+end
+
+# a = -grad(phi) at the particle from one level's pool (order 2: inv = 1/2h; order 4: inv = 1/12h), fine → coarse via `done`
+@kernel function _pgather_f_k!(ax, ay, az, done, @Const(px), @Const(py), @Const(pz), lx, ly, lz, @Const(phi),
+                               @Const(pkey), @Const(pslot), nkey::Int32, N::Float32, inv::Float32, order::Int32,
+                               B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    p = @index(Global)
+    @inbounds if done[p] == UInt8(0)
+        gx = _fpos(px[p], lx, p, N); gy = _fpos(py[p], ly, p, N); gz = _fpos(pz[p], lz, p, N)
+        cx = unsafe_trunc(Int32, floor(gx)); cy = unsafe_trunc(Int32, floor(gy)); cz = unsafe_trunc(Int32, floor(gz))
+        key = _mkkey(eltype(pkey), cx ÷ B, cy ÷ B, cz ÷ B)
+        slot = _lookup_slot(pkey, pslot, nkey, key)
+        if slot != Int32(0) && cx >= Int32(0) && cy >= Int32(0) && cz >= Int32(0)
+            base = (slot - Int32(1)) * stride
+            i0, fx = _fcic(gx); j0, fy = _fcic(gy); k0, fz = _fcic(gz)
+            li = i0 - (cx ÷ B) * B + ng; lj = j0 - (cy ÷ B) * B + ng; lk = k0 - (cz ÷ B) * B + ng
+            aax = 0.0f0; aay = 0.0f0; aaz = 0.0f0
+            s1 = Int32(1); s2 = nd; s3 = nd * nd
+            for c3 in Int32(0):Int32(1), c2 in Int32(0):Int32(1), c1 in Int32(0):Int32(1)
+                w = (c1 == 0 ? 1.0f0 - fx : fx) * (c2 == 0 ? 1.0f0 - fy : fy) * (c3 == 0 ? 1.0f0 - fz : fz)
+                idx = base + _lidx(li + c1, lj + c2, lk + c3, nd)
+                if order == Int32(4)
+                    aax -= w * (8.0f0 * (Float32(phi[idx + s1]) - Float32(phi[idx - s1])) - (Float32(phi[idx + 2 * s1]) - Float32(phi[idx - 2 * s1]))) * inv
+                    aay -= w * (8.0f0 * (Float32(phi[idx + s2]) - Float32(phi[idx - s2])) - (Float32(phi[idx + 2 * s2]) - Float32(phi[idx - 2 * s2]))) * inv
+                    aaz -= w * (8.0f0 * (Float32(phi[idx + s3]) - Float32(phi[idx - s3])) - (Float32(phi[idx + 2 * s3]) - Float32(phi[idx - 2 * s3]))) * inv
+                else
+                    aax -= w * (Float32(phi[idx + s1]) - Float32(phi[idx - s1])) * inv
+                    aay -= w * (Float32(phi[idx + s2]) - Float32(phi[idx - s2])) * inv
+                    aaz -= w * (Float32(phi[idx + s3]) - Float32(phi[idx - s3])) * inv
+                end
+            end
+            ax[p] = aax; ay[p] = aay; az[p] = aaz
+            done[p] = UInt8(1)
+        end
+    end
+end
+
+@kernel function _plevel_f_k!(plev, @Const(px), @Const(py), @Const(pz), lx, ly, lz,
+                              @Const(pkey), @Const(pslot), nkey::Int32, N::Float32, B::Int32, lid::UInt8)
+    p = @index(Global)
+    @inbounds if plev[p] == UInt8(0xff)
+        gx = _fpos(px[p], lx, p, N); gy = _fpos(py[p], ly, p, N); gz = _fpos(pz[p], lz, p, N)
+        cx = unsafe_trunc(Int32, floor(gx)); cy = unsafe_trunc(Int32, floor(gy)); cz = unsafe_trunc(Int32, floor(gz))
+        key = _mkkey(eltype(pkey), cx ÷ B, cy ÷ B, cz ÷ B)
+        (_lookup_slot(pkey, pslot, nkey, key) != Int32(0) && cx >= Int32(0) && cy >= Int32(0) && cz >= Int32(0)) && (plev[p] = lid)
+    end
+end
+
+"The low parts (cx, cy, cz) of a particle container, or `nothing` (uncompensated store).  Warns once when a fine level has none."
+function _plow(parts, fine::Bool)
+    hasproperty(parts, :cx) && return (parts.cx, parts.cy, parts.cz)
+    fine && @warn "fine particle level (BAM_PLMAX > 21-bit bound) without the compensated low parts cx/cy/cz: positions are Float32-quantised" maxlog = 1
+    return (nothing, nothing, nothing)
+end
+_plowv(lo, r) = lo[1] === nothing ? lo : (view(lo[1], r), view(lo[2], r), view(lo[3], r))
+_fine_guard(hier, lev, l) = (_isstreamed(lev) && error("BAM_PLMAX: streamed grid level $l is beyond the 21-bit particle path (unsupported)"); nothing)
+
 # gather a = −∇φ at particle positions from ONE level's φ pool; particles whose
 # containing cell has no block here keep `done = 0` for the next (coarser) level.
 @kernel function _pgather_k!(ax, ay, az, done,
@@ -651,10 +788,26 @@ function gather_accel_particles!(hier::AMRHierarchy, parts, ax, ay, az;
         isempty(lev.live) && continue
         (skip_streamed && _isstreamed(lev)) && continue       # ADR-0009 S8: gathered by the streamed-particle passes
         if _isstreamed(lev)                         # ADR-0009 S3: one pass over the chunks of a streamed level
+            _isfine(hier, l) && _fine_guard(hier, lev, l)
             _stream_gather!(hier, l, parts, ax, ay, az, done; order)
             continue
         end
         haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
+        if _isfine(hier, l)
+            lo = _plow(parts, true)
+            stream_grav() && prefetch_grav!(lev)
+            Nf = Float32(hier.nbase[1] * exp2(l)); nkf = Int32(length(lev.live))
+            invf = order == 4 ? Float32(1.0 / (12.0 * level_dx(hier, l))) : Float32(1.0 / (2.0 * level_dx(hier, l)))
+            for r in ptile_ranges(np)
+                lr = _plowv(lo, r)
+                _pgather_f_k!(lev.be)(view(ax, r), view(ay, r), view(az, r), view(done, r), view(parts.px, r), view(parts.py, r), view(parts.pz, r),
+                                      lr[1], lr[2], lr[3], lev.phi, lev.tabs[:pkey], lev.tabs[:pslot], nkf, Nf, invf, Int32(order),
+                                      Int32(hier.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = length(r))
+            end
+            stream_grav() && evict_grav!(lev)
+            continue
+        end
+        eltype(lev.tabs[:pkey]) === Int64 || error("level $l uses a wide block key but is below BAM_PFINE ($(_pfine_l0(hier)))")
         stream_grav() && prefetch_grav!(lev)   # optional: bulk-pull this level's φ (else driver faults it in)
         N = Float32(hier.nbase[1] * exp2(l))
         inv2h = Float32(1.0 / (2.0 * level_dx(hier, l)))
@@ -775,6 +928,15 @@ function particle_levels!(hier::AMRHierarchy, parts, plev;
         haskey(lev.tabs, :pkey) || build_block_lookup!(hier, l)
         N = Float32(hier.nbase[1] * exp2(l))
         nkey = Int32(length(lev.live))
+        if _isfine(hier, l)
+            lo = _plow(parts, true)
+            for r in ptile_ranges(np)
+                lr = _plowv(lo, r)
+                _plevel_f_k!(lev.be)(view(plev, r), view(parts.px, r), view(parts.py, r), view(parts.pz, r), lr[1], lr[2], lr[3],
+                                     lev.tabs[:pkey], lev.tabs[:pslot], nkey, N, Int32(hier.B), UInt8(l); ndrange = length(r))
+            end
+            continue
+        end
         for r in ptile_ranges(np)
             _plevel_k!(lev.be)(view(plev, r), view(parts.px, r), view(parts.py, r),
                                view(parts.pz, r), lev.tabs[:pkey], lev.tabs[:pslot],
