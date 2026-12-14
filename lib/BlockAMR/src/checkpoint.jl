@@ -261,6 +261,7 @@ function _restore_stream_fill!(hier::AMRHierarchy, l::Int, ckl)
     byo = Dict{Origin,Int}(o => i for (i, o) in enumerate(ckl.origins))
     ckf = (ckl.D, ckl.S1, ckl.S2, ckl.S3, ckl.Tau, ckl.Ge)
     hasspr = hasproperty(ckl, :spr)
+    fl = hasproperty(ckl, :full) ? ckl.full : nothing
     keys_ = vcat(collect(_ST_GAS), [_spk(q) for q in 1:nsp], hasspr ? [_sprk(q) for q in 1:nsp] : Symbol[], [:phi])
     stream_map!(hier, l, Symbol[], keys_) do cl, s0
         n = cl.cap
@@ -277,6 +278,11 @@ function _restore_stream_fill!(hier::AMRHierarchy, l::Int, ckl)
                 for t in 1:nsp; @inbounds hs[t][idx] = ckl.sp[t][q, i]; end
                 @inbounds hp[idx] = ckl.phi[q, i]
                 hr === nothing || for t in 1:nsp; @inbounds hr[t][idx] = ckl.spr[t][q, i]; end
+            end
+            if fl !== nothing       # ghost zones of the checkpointed state (BAM_CKPT_GHOSTS; same as the resident restore: the hydro reads them before they are refilled)
+                for f in 1:6; copyto!(hg[f], base + 1, view(fl.f[f], :, i), 1, st); end
+                for t in 1:nsp; copyto!(hs[t], base + 1, view(fl.sp[t], :, i), 1, st); end
+                copyto!(hp, base + 1, view(fl.phi, :, i), 1, st)
             end
         end
         for (dev, h) in zip(gasfields(cl), hg); copyto!(dev, 1, h, 1, n * st); end
