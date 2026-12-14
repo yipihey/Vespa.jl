@@ -19,7 +19,7 @@ function block_geometry(lev::Level)
     return lev.tabs[:gi0], lev.tabs[:gfr]
 end
 "Attach per-block device geometry (topgrid cell + fraction) to `lev.tabs`."
-function sync_block_geometry!(lev::Level)
+function _block_geometry_host(lev::Level)
     hi0 = zeros(Int32, 3 * lev.cap)
     hfr = zeros(Float32, 3 * lev.cap)
     l = lev.l
@@ -31,6 +31,10 @@ function sync_block_geometry!(lev::Level)
                                          exp2(l))
         end
     end
+    return hi0, hfr
+end
+function sync_block_geometry!(lev::Level)
+    hi0, hfr = _block_geometry_host(lev)
     lev.tabs[:gi0] = to_device(lev.be, hi0, Int32)
     lev.tabs[:gfr] = to_device(lev.be, hfr, Float32)
     return nothing

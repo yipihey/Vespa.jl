@@ -119,6 +119,33 @@ _st_det(BE) = BE === :cpu && Threads.nthreads() == 1
 
 for BE in BACKENDS
     BE === :metal && continue
+    @testset "stream W7: host-resident chunk metadata + host face buffers: bits and device bytes per block [$BE]" begin
+        ref, _ = _st_run(BE, :device)
+        on, hon = _st_run(BE, :stream)                                   # default: BAM_STREAM_HOSTMETA = BAM_STREAM_HOSTFB = 1
+        off, hoff = withenv("BAM_STREAM_HOSTMETA" => "0", "BAM_STREAM_HOSTFB" => "0") do
+            _st_run(BE, :stream)
+        end
+        @test all(k -> k === :ax || k === :vx || ref[k] == on[k] || _st_maxrel(Dict(k => ref[k]), Dict(k => on[k])) < 5e-6, keys(ref))   # particles: atomic order only
+        @test all(k -> on[k] == off[k], filter(k -> !(k in (:ax, :vx)), collect(keys(on))))                          # the two layouts: same bits
+        # accounting on a larger fixture: the per-block device bytes of the streamed level drop below 2 KB
+        bytes = Dict{Bool,Any}()
+        for hostm in (false, true)
+            BA.set_memory_mode!(:stream)
+            try
+                withenv("BAM_STREAM_HOSTMETA" => hostm ? "1" : "0", "BAM_STREAM_HOSTFB" => hostm ? "1" : "0") do
+                    h = _st_hier(BE; nb = 32, s1 = 64, s2 = 64, nsp = 4)
+                    BA.stream_level!(h, 2; chunk_blocks = 64, K = 2, nresident = 0)
+                    bytes[hostm] = BA.stream_block_bytes(h.levels[3])
+                    hostm && (w7 = BA.stream_w7_inventory(h.levels[3]); @test w7.host_meta > 0 && w7.host_fb > 0)
+                end
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        @test bytes[true].per_block < 0.25 * bytes[false].per_block
+        @test bytes[true].per_block < 4096                    # = MG hierarchy 1.8 KB + the level C/F register of this small cube; the moved classes are gone
+        @test bytes[true].chunks + bytes[true].fb < 64 * 512        # ≲ vb + placeholders: no per-chunk job tables / face buffers left on the device
+    end
     @testset "stream: hydro W-cycle (no gravity) ≡ device [$BE]" begin
         ref, _ = _st_run(BE, :device; grav = false)
         str, h = _st_run(BE, :stream; grav = false)

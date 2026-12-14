@@ -39,7 +39,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     jfloor = Float32(pol.jeans_rho_floor)
     nb = ss.nb; B = lev.B
     cnt_g = device_zeros(be, Int32, (nb,)); oct_g = device_zeros(be, UInt8, (8 * nb,))
-    fbF = device_zeros(be, UInt8, (max(ss.nx, 1),))
+    fbF = ss.fbx === nothing ? device_zeros(be, UInt8, (max(ss.nx, 1),)) : _st_hfb_new!(ss, UInt8, :flag)
     loads = Symbol[]
     ss.gravity_only || push!(loads, :D)
     usedm && push!(loads, :dm)
@@ -183,8 +183,12 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     KA.synchronize(be)
     get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end     # (a shared pool outlives its levels)
     for ch in ss_old.chunks
+        if ch.hm !== nothing                                  # W7: the metadata is host-resident (the slot sets' mt_* arrays are freed with the sets)
+            _st_free_dev!(ch.cl.tabs[:vb]); continue
+        end
         _st_free_dev!((ch.nbr, ch.ximp, ch.xexp, ch.xseed, ch.cfidx, ch.cl.tabs, ch.cl.Dsc, ch.cl.Ssc, ch.cl.Esc, ch.cl.Gsc, ch.cl.live_d)); ch.resident && _st_free_dev!(ch.set)
     end
+    ss_old.fbx === nothing || (for a in values(ss_old.fbx.rstage); finalize(a); end)
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
     for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
     ss_old.host = Dict{Symbol,Any}()
