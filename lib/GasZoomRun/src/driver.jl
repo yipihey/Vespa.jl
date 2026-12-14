@@ -516,7 +516,7 @@ function contam_monitor(hz, z)
 end
 function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
     cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
-    u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); cpk_ρ = 0.0; cpk_c = (0.5, 0.5, 0.5); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
+    u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); cpk_ρ = 0.0; cpk_c = (0.5, 0.5, 0.5); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a); efT = BA.jeans_efix_code(gc, a, hier.gamma)   # efT > 0: GAS_JEANS_TFIX (criterion = lamJ(T_J)/dx)
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l); vol = dx^3
@@ -527,7 +527,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :D); Ge = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :Ge); Gsc = Array(lev.Gsc)
         s2 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp2); s1 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp1); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2)
         gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
-        ljmin = Inf; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
+        ljmin = Inf; ljlive = Inf; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in slots
             base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -542,7 +542,8 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
                     e = Float64(Ge[idx]) * gs_ / ρ; xe = CK.decode_log2sp(Float64, s1[idx]) / fh
                     T = BA.gas_T_of_e(gc, e * u.v^2, xe); h2 = CK.decode_log2sp(Float64, s2[idx]); hd = CK.decode_log2sp(Float64, s3[idx])
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
-                    ljmin = min(ljmin, sqrt(jcoef_a * e / ρ) / dx)          # lambda_J / dx (the Jeans criterion's own formula: lambda_J^2 = jcoef e / rho)
+                    ljlive = min(ljlive, sqrt(jcoef_a * e / ρ) / dx)        # live-T lambda_J / dx (lambda_J^2 = jcoef e / rho)
+                    ljmin = min(ljmin, efT > 0 ? sqrt(jcoef_a * efT / ρ) / dx : sqrt(jcoef_a * e / ρ) / dx)      # the criterion's own value: lamJ(T_J)/dx under GAS_JEANS_TFIX, else the live-T one
                     ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe; hdmax = hd)
                     CONTAM && ρ > cpk_ρ && (cpk_ρ = ρ; cpk_c = (((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N))   # GAS_CONTAM monitor only
                 end
@@ -550,7 +551,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         end
         Mtot += mass
         push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
-                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin))
+                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive))
     end
     CONTAM && (CONTAM_PEAK[] = cpk_c)
     return Mtot, rows
@@ -739,7 +740,7 @@ RS !== nothing && (bud0 = RS.bud0; M0 = RS.M0; isdefined(@__MODULE__, :dstd0) ||
 say(@sprintf("level-0 budget at a0: M=%.6e P=(%.4e,%.4e,%.4e) Eth=%.5e Ek=%.4e ; leaf-cell gas mass %.6e", bud0.M, bud0.P..., bud0.Eth, bud0.Ek, M0))
 say(@sprintf("outside: T0=%.2f K (CLASS), xe0=%.4e, v_bc0=%.3f km/s, Γ/H=%.3f, hier levels %d", T0, xe0, norm(VBC0), BA.gas_drag_over_H(gc, a0, xe0), length(hier.levels)))
 ioc = open(joinpath(out, "steps.csv"), "a"); println(ioc, "step,a,z,dlna,wall_step,wall_total,nblocks,dM,T_out,T_class,xe_out,xe_class,vbc_kms,vbc_expect,rhomax_over_mean,T_at_rhomax,xH2_at_rhomax,Lfinest,ncells_jeans_flagged,nan")
-iod = open(joinpath(out, "levels.csv"), "a"); println(iod, "step,z,l,dx_kpch,nblk,nleaf,rhomax_over_mean,T_rhomax,xH2_rhomax,xe_rhomax,xH2_w,xHD_w,T_w,lamJ_over_dx_min")
+iod = open(joinpath(out, "levels.csv"), "a"); println(iod, "step,z,l,dx_kpch,nblk,nleaf,rhomax_over_mean,T_rhomax,xH2_rhomax,xe_rhomax,xH2_w,xHD_w,T_w,lamJ_over_dx_min,lamJlive_over_dx_min")
 zdiag = sort(unique(vcat(collect(200.0:-20.0:100.0), collect(90.0:-10.0:40.0), collect(38.0:-2.0:14.0))); rev = true); nzd = 1
 while nzd <= length(zdiag) && 1 / (1 + zdiag[nzd]) <= (RS === nothing ? a0 : RS.a) * (1 + 1e-9); global nzd += 1; end
 tmark("RESTORE done; first-step state setup")
@@ -1016,7 +1017,7 @@ try
             nanflag = !all(isfinite, (bud.M, bud.Eth, bud.Ek))
             @printf(ioc, "%d,%.8f,%.4f,%.5f,%.3f,%.1f,%d,%.4e,%.3f,%.3f,%.4e,%.4e,%.4f,%.4f,%.4e,%.3f,%.4e,%d,%.4e,%d\n", step, a, z, dl, dt, time() - T00, sum(r.nblk for r in rows), Mg / M0 - 1, Tout, T_cls(z), BA.gas_xe(gc, outs), xe_cls(z),
                     norm(vcur), norm(VBC0) * a0 / a, rows[rm].ρmax, rows[rm].T_ρmax, rows[rm].h2_ρmax, Lf, sum(r.jeans_cells for r in rows), nanflag); flush(ioc)
-            for r in rows; @printf(iod, "%d,%.3f,%d,%.4f,%d,%d,%.4e,%.2f,%.4e,%.4e,%.4e,%.4e,%.2f,%.2f\n", step, z, r.l, r.dx * L * 1000, r.nblk, r.nleaf, r.ρmax, r.T_ρmax, r.h2_ρmax, r.xe_ρmax, r.h2_w, r.hd_w, r.T_w, r.lj_min); end; flush(iod)
+            for r in rows; @printf(iod, "%d,%.3f,%d,%.4f,%d,%d,%.4e,%.2f,%.4e,%.4e,%.4e,%.4e,%.2f,%.2f,%.2f\n", step, z, r.l, r.dx * L * 1000, r.nblk, r.nleaf, r.ρmax, r.T_ρmax, r.h2_ρmax, r.xe_ρmax, r.h2_w, r.hd_w, r.T_w, r.lj_min, r.lj_live); end; flush(iod)
             say(@sprintf("step %d z=%.3f dlna=%.4f %.2fs/step | dM=%.2e dP/P0=(%.2e,%.2e,%.2e) vs expect | Eth %.4e Ek %.4e | T_out %.2f (CLASS %.2f) xe %.3e (%.3e) | vbc %.3f (%.3f) | blocks %d Lmax %d ρmax/ρ̄ %.3e xH2(ρmax) %.2e",
                          step, z, dl, dt, bud.M / bud0.M - 1, ((bud.P[d] - bud0.P[d]) / abs(bud0.P[d]) for d in 1:3)..., bud.Eth, bud.Ek, Tout, T_cls(z), BA.gas_xe(gc, outs), xe_cls(z), norm(vcur), norm(VBC0) * a0 / a, sum(r.nblk for r in rows), Lf, rows[rm].ρmax, rows[rm].h2_ρmax))
             ts0 = time()

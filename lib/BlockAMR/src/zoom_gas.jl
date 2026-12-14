@@ -1085,6 +1085,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     if hz !== nothing && hz.policy !== nothing && (trig === nothing ? hz.nstep % hz.regrid_every == 0 : _regrid_due!(gs, trig, a))          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
         # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
         update_jeans_region!(gs)
+        set_jeans_efix!(gs.gc, a, hier.gamma)
         jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
         trig !== nothing && trig.verify && get(ENV, "GAS_RGWHERE", "0") == "1" && (empty!(trig.born); for l in 0:length(hier.levels)-1; trig.born[l] = Set{Any}(hier.levels[l + 1].meta[s].origin for s in hier.levels[l + 1].live); end)
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
@@ -1415,6 +1416,7 @@ function _criterion_violations(gs, margin::Real, a::Real; report = nothing)
     pol = margin == 0 ? pol0 : _scaled_policy(pol0, margin)
     tref = get(_TIERREF, hz, nothing)
     kw = tref === nothing ? (;) : (static_parts = tref.static_parts, static_mass_code = tref.static_mass)
+    set_jeans_efix!(gs.gc, a, hier.gamma)
     jc = pol0.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
     jc > 0 && (kw = merge(kw, (jeans_coef = Float64(jc), jeans_efix = 0.0)))
     ps_ = get(_PSTREAM, hz, nothing)
@@ -1516,6 +1518,7 @@ function cap_jeans_violations(gs, a::Real)
     kw = Dict{Symbol,Any}(f => getfield(pol0, f) for f in fieldnames(BlockRefinementPolicy))
     kw[:dthresh] = Inf; kw[:dm_criterion] = false; kw[:dm_thresh] = 0.0; kw[:must_refine_lmax] = 0
     pol = BlockRefinementPolicy(; kw...)
+    set_jeans_efix!(gs.gc, a, hier.gamma)
     jc = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
     n = _flag_violations(hier, pol0, pol, (; jeans_coef = Float64(jc), jeans_efix = 0.0); only_level = lcap)
     return (n, lcap)

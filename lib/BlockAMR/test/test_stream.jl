@@ -146,6 +146,77 @@ for BE in BACKENDS
         @test bytes[true].per_block < 4096                    # = MG hierarchy 1.8 KB + the level C/F register of this small cube; the moved classes are gone
         @test bytes[true].chunks + bytes[true].fb < 64 * 512        # ≲ vb + placeholders: no per-chunk job tables / face buffers left on the device
     end
+    @testset "Jeans criterion at a fixed T_J (GAS_JEANS_TFIX): density thresholds, off ≡ live-T, streamed ≡ resident [$BE]" begin
+        jc = 1.0; NJ = 64.0; efix = 2.5e-3
+        pol = BlockRefinementPolicy(; dthresh = 1e30, lmax = 2, jeans_ncells = NJ, jeans_rho_floor = 0.0)
+        hier = _st_hier(BE)
+        rng = Xoshiro(11)
+        function fill_rho!(hier, l, ρthr)          # ρ = ρthr·exp(±) away from the 0.8–1.25 band; random Ge (must not matter under TFIX)
+            lev = hier.levels[l + 1]; hd = Array(lev.D); hg = Array(lev.Ge)
+            for i in eachindex(hd)
+                x = exp(rand(rng) * 4 - 2); (0.8 < x < 1.25) && (x = x < 1 ? 0.8 : 1.25) * (rand(rng) < 0.5 ? 0.9 : 1.1)
+                hd[i] = eltype(hd)(ρthr * x); hg[i] = eltype(hg)(10.0^(4 * rand(rng) - 3))
+            end
+            copyto!(lev.D, hd); copyto!(lev.Ge, hg)
+            return hd, hg
+        end
+        function active_flags(hier, l, F)
+            lev = hier.levels[l + 1]; Fh = Array(F); out = Tuple{Int,Int}[]; B = lev.B; ng = lev.ng; nd = lev.nd
+            res = Dict{Int,Vector{UInt8}}()
+            for s in lev.live
+                v = UInt8[]; base = (Int(s) - 1) * lev.stride
+                for k in 0:B-1, j in 0:B-1, i in 0:B-1; push!(v, Fh[base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1]); end
+                res[Int(s)] = v
+            end
+            return res
+        end
+        cnts = Dict{Symbol,Any}()
+        try
+            for l in 0:2
+                dx = BA.level_dx(hier, l); ρthr = jc * efix / (NJ * dx)^2
+                hd, hg = fill_rho!(hier, l, ρthr)
+                lev = hier.levels[l + 1]; B = lev.B; ng = lev.ng; nd = lev.nd
+                # TFIX on: the flag set is exactly ρ > ρ_l = jcoef·e_J/(N_J dx_l)²  (λ_J(T_J) < N_J dx), independent of the live Ge
+                BA.JEANS_EFIX[] = efix
+                F, cnt = BA._criterion_flags(hier, l, pol; jeans_coef = jc)
+                af = active_flags(hier, l, F); ok = true
+                for s in lev.live
+                    base = (Int(s) - 1) * lev.stride; n_ = 0
+                    for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                        n_ += 1; r = Float64(hd[base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1]) * Float64(Array(lev.Dsc)[s])
+                        ok &= (af[Int(s)][n_] != 0x00) == (r > ρthr)
+                    end
+                end
+                @test ok
+                hg2 = copy(hg); hg2 .*= 7; copyto!(lev.Ge, hg2)
+                F2, _ = BA._criterion_flags(hier, l, pol; jeans_coef = jc)
+                @test Array(F2) == Array(F)                         # no live-T dependence
+                copyto!(lev.Ge, hg)
+                # TFIX off: the live-T term, bit for bit the kernel's own expression
+                BA.JEANS_EFIX[] = 0.0
+                F0, _ = BA._criterion_flags(hier, l, pol; jeans_coef = jc)
+                a0 = active_flags(hier, l, F0); ok0 = true; jdx2 = Float32((NJ * dx)^2); Gs = Array(lev.Gsc); Ds = Array(lev.Dsc)
+                for s in lev.live
+                    base = (Int(s) - 1) * lev.stride; n_ = 0
+                    for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                        n_ += 1; ix = base + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; ρg = Float32(hd[ix]) * Ds[s]
+                        ok0 &= (a0[Int(s)][n_] != 0x00) == ((Float32(jc) * Float32(hg[ix]) * Gs[s]) < (jdx2 * ρg * ρg))
+                    end
+                end
+                @test ok0
+                BA.JEANS_EFIX[] = efix
+                l == 2 && (cnts[:res] = cnt[lev.live])
+            end
+            # streamed ≡ resident (level 2)
+            BA.set_memory_mode!(:stream)
+            BA.stream_level!(hier, 2; chunk_blocks = 3, K = 2, nresident = 1)
+            cnt_s, _ = BA._stream_criterion!(hier, 2, pol; jeans_coef = jc)
+            @test cnt_s[1:length(cnts[:res])] == cnts[:res]
+            @test sum(cnts[:res]) > 0
+        finally
+            BA.JEANS_EFIX[] = 0.0; BA.set_memory_mode!(:device)
+        end
+    end
     @testset "stream: hydro W-cycle (no gravity) ≡ device [$BE]" begin
         ref, _ = _st_run(BE, :device; grav = false)
         str, h = _st_run(BE, :stream; grav = false)

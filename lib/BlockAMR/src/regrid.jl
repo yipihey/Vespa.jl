@@ -149,6 +149,28 @@ end
 const DEEP_GAS_TERM = Ref(get(ENV, "BAM_DEEP_GAS_TERM", "0") == "1")
 _gas_density_thr(pol, l, dparts) = (!DEEP_GAS_TERM[] && pol.dm_criterion && dparts !== nothing && pol.dm_thresh == 0) ? Inf32 : Float32(pol.dthresh * pol.lfac^l)
 
+# ── W-TFIX: purely density-dependent Jeans criterion ───────────────────────────────────────────────────────────────────────────
+# GAS_JEANS_TFIX = T_J [K] (unset / 0 = off: the live-T term + `jeans_efix` exactly as before).  With T_J set the live-T term is OFF and the
+# cold-T term is the whole criterion: refine where  λ_J²(T_J, ρ) = jcoef·e_J/ρ  <  (N_J dx)²,  e_J = k_B T_J / ((γ-1) μ m_H) in code units
+# (÷ u.v²), μ = GAS_JEANS_MU (default 1.22), applied above the live-T density floor `jeans_rho_floor` (the term's floor2 slot is replaced by it)
+# and only inside the Jeans region (`jon`).  jcoef = 8π²γ(γ-1)/(3Ωm a) encodes λ_J² = π c_s²/(G ρ), c_s² = γ(γ-1) e: the density threshold at level l is
+# ρ_l = (π γ k_B T_J/(G μ m_H)) / (N_J dx_l)²  (physical).  `JEANS_EFIX` (code units) is refreshed by the GasZoom step at its own `a`.
+const JEANS_EFIX = Ref(0.0)
+_jeans_tfix_K() = (v = tryparse(Float64, get(ENV, "GAS_JEANS_TFIX", "0")); v === nothing ? 0.0 : v)
+_jeans_mu() = parse(Float64, get(ENV, "GAS_JEANS_MU", "1.22"))
+"e_J in code units at scale factor `a` for GAS_JEANS_TFIX (0.0 when unset)."
+function jeans_efix_code(gc, a, γ)
+    T = _jeans_tfix_K(); T > 0 || return 0.0
+    u = gas_units(gc, a)
+    return ChemistryKernels.KBOLTZ * T / ((γ - 1) * _jeans_mu() * ChemistryKernels.MH) / u.v^2
+end
+set_jeans_efix!(gc, a, γ) = (JEANS_EFIX[] = jeans_efix_code(gc, a, γ); nothing)
+"(live-T floor, efix, cold-T floor) of the flag kernel: TFIX ⇒ live term never fires, cold term at the live floor."
+function _jeans_terms(pol, efix_arg)
+    JEANS_EFIX[] > 0 && return (Inf32, Float32(JEANS_EFIX[]), Float32(pol.jeans_rho_floor))
+    return (Float32(pol.jeans_rho_floor), Float32(efix_arg), Float32(pol.jeans_rho_floor2))
+end
+
 @kernel function _flag_k!(flags, count, @Const(D), @Const(dm), @Const(live_d), @Const(Dsc),
                           @Const(Ge), @Const(Gsc), thresh::Float32, gthresh::Float32,
                           dmmul::Float32, gmul::Float32,
@@ -342,10 +364,10 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     escarr = usejeans ? lev.Gsc : lev.Dsc     # Ge decodes on its own scale Gsc
     jcoef  = usejeans ? Float32(jeans_coef) : 0.0f0
     jdx2   = usejeans ? Float32((pol.jeans_ncells * level_dx(hier, l))^2) : 0.0f0
-    jfloor = Float32(pol.jeans_rho_floor)
+    jfloor, jef, jfloor2 = _jeans_terms(pol, jeans_efix)
     _flag_k!(lev.be)(flags, count, lev.D, dmarr, lev.live_d, lev.Dsc, gearr, escarr,
-                     thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor, Float32(jeans_efix),
-                     Float32(pol.jeans_rho_floor2), usejeans ? _jeans_block_mask(hier, l) : device_ones(lev.be, UInt8, (lev.cap,)),
+                     thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor, jef,
+                     jfloor2, usejeans ? _jeans_block_mask(hier, l) : device_ones(lev.be, UInt8, (lev.cap,)),
                      Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                      ndrange = length(lev.live) * lev.B^3)
     _hwa!(:rg_flagcount, count, 4 * length(count))
