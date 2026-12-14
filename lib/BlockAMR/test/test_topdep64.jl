@@ -2,6 +2,8 @@
 # that sums the same Float32 CIC weights.  A dense clump (~1e6 particles in a few cells, as the level-28 tier-0 region on the top grid).
 using Test, BlockAMR, KernelAbstractions, Random
 const BA = BlockAMR
+# serial Float64 reference accumulator for the CIC weights (production _dadd! has Float32 / Int64-fixed-point targets only)
+BA._dadd!(dm::AbstractArray{Float64}, idx, x::Float32, S::Float32) = (dm[idx] += Float64(x); nothing)
 @testset "TOPDEP64: Float64-accumulated top-grid deposit" begin
     rng = MersenneTwister(18); N = 16; n = 1_500_000
     px = Float32.(0.5 .+ 0.04 .* (rand(rng, n) .- 0.5)); py = Float32.(0.5 .+ 0.04 .* (rand(rng, n) .- 0.5)); pz = Float32.(0.5 .+ 0.04 .* (rand(rng, n) .- 0.5))
@@ -12,6 +14,9 @@ const BA = BlockAMR
     for p in 1:n; BA._cic_add!(ref, px[p], py[p], pz[p], m[p] * Float32(N)^3, Int32(N), badr); end
     M = sum(ref)
     old = BA.TOPDEP64[]; oldc = BA.TOPDEP64_CHUNK[]
+    # BAM_DEPINT (default on) deposits Int64 fixed point round(m*w*S); the production S = 2^33 is matched to δ_rms ~ 1 cell densities, but here a term is ~1e-6, so
+    # the fixed-point quantum (not the Float64 accumulation) would dominate the mass error: use a finer scale for this unit-mass fixture (|ρ| << 2^62/S still holds)
+    oldS = get(ENV, "BAM_DEPINT_LOG2", nothing); ENV["BAM_DEPINT_LOG2"] = "46"
     try
         BA.TOPDEP64[] = false; rho32 = zeros(Float32, N^3); bad = zeros(Int32, 1)
         BA.deposit_topgrid!(rho32, parts, m, N, bad)
@@ -31,6 +36,7 @@ const BA = BlockAMR
         @test maximum(abs.(rho64c .- ref)) / maximum(ref) < 1e-6
     finally
         BA.TOPDEP64[] = old; BA.TOPDEP64_CHUNK[] = oldc
+        oldS === nothing ? delete!(ENV, "BAM_DEPINT_LOG2") : (ENV["BAM_DEPINT_LOG2"] = oldS)
     end
 end
 
@@ -47,6 +53,7 @@ const _TD64_TOL = 5e-9
     m = Float32.((1 .+ 0.3 .* rand(rng, n)) ./ n)
     Mref = sum(Float64, m); be = KernelAbstractions.CPU()
     old = BA.TOPDEP64[]; oldc = BA.TOPDEP64_CHUNK[]
+    oldS = get(ENV, "BAM_DEPINT_LOG2", nothing); ENV["BAM_DEPINT_LOG2"] = "46"     # fixed-point quantum finer than the ~3e-7 terms of this fixture (see above)
     try
         BA.TOPDEP64[] = true; BA.TOPDEP64_CHUNK[] = 1 << 16
         # (1) deposit_topgrid! (main particles, sub-points in _tier_deposit!, lattice-hole tmp: same call, default top64)
@@ -66,5 +73,6 @@ const _TD64_TOL = 5e-9
         @test bad[1] == 0
     finally
         BA.TOPDEP64[] = old; BA.TOPDEP64_CHUNK[] = oldc
+        oldS === nothing ? delete!(ENV, "BAM_DEPINT_LOG2") : (ENV["BAM_DEPINT_LOG2"] = oldS)
     end
 end
