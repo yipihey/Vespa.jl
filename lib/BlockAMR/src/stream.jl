@@ -625,6 +625,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
                 [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp],
                 [similar(lev.phi, Float32, 0) for _ in 1:nsp], zF, zF, zF, zF, zF, zF, zF, zI, Dict{Symbol,Any}())
         for s in Int32(1):Int32(n); _register!(hl, s); end
+        _phi_share!(hl, lev)
         pro = build_prolong_jobs(hl, PL); proint = build_prolong_jobs(hl, PL; interior = true)
         res = win === nothing ? build_restrict_jobs(hl, plev) : RectJobTable()
         nb6 = zeros(Int32, 6n)
@@ -673,6 +674,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
                 zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
                 [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
                 hm_c ? zF : sc(1), hm_c ? zF : sc(2), hm_c ? zF : sc(3), hm_c ? zF : sc(4), zF, zF, zF, hm_c ? shared[:live_id] : to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
+        _phi_share!(cl, lev)
         hm = nothing
         if hm_c
             proxy.levels[l + 1] = cl
@@ -1022,6 +1024,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
                            rho_ext = nothing, init::Symbol = :warm, ncycle::Int = 6, nu1::Int = 3, nu2::Int = 3,
                            nub::Int = 80, ω::Real = 0.65, bc_phi = nothing, mgeps::Real = 0, kick = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
+    phi_off_ensure!(hier, l)                             # the shared φ-offset record is set before any chunk reads it
     bc_phi = _st_bc(bc_phi)                              # parent-first: a streamed parent's φ ring is evaluated into its host φ first
     mgsolver() === :sparse || error("streamed level $l: the block-sparse MG solver is required (set_mgsolver!(:sparse))")
     init in (:warm, :parent) || error("streamed MG: init = :warm | :parent")
@@ -1059,7 +1062,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         solve_gravity_level!(proxy, l; source_coef, rho_mean, use_dm, rho_ext, nsweep = 0, init, residual = false,
                              bc_phi)
         if init === :parent
-            _run_prolong!(be, ch.xseed, cl.phi, bcφ, bcφ, 0.0f0, nd, st)
+            _phi_seed!(be, ch.xseed, cl.phi, bcφ, nd, st, _phi_delta(cl, proxy.levels[l]))
         else
             _sx_import!(be, cl.phi, ss.fb[:phi][1], ch.ximp, nd, st)
         end
@@ -1163,6 +1166,7 @@ end
 # stage B: ring, [seed], φ += e (guarded), φ ghosts (intra copy + cross base+e), [K1 kick + gas export], φ export
 function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply::Bool; init, bc_phi, kick)
     lev = hier.levels[l + 1]; be = lev.be
+    phi_off_ensure!(hier, l)
     B = Int32(lev.B); ng = lev.ng; nd = lev.nd; st = lev.stride
     proxy = _st_proxy!(ss, hier)
     dokick = kick !== nothing && !ss.gravity_only
@@ -1174,13 +1178,13 @@ function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply:
         proxy.levels[l + 1] = cl
         bcφ = bc_phi === nothing ? proxy.levels[l].phi : bc_phi
         pro = _tabt(cl, :pro)
-        pro.total > 0 && _rect_prolong_tl_k!(be)(cl.phi, bcφ, pro.jobs, pro.cellstart, Int32(pro.njobs), Int32(nd),
-                                                 Int32(st); ndrange = pro.total)
-        init === :parent && _run_prolong!(be, _tabt(cl, :proint), cl.phi, bcφ, bcφ, 0.0f0, nd, st)
+        Δφ = _phi_delta(cl, proxy.levels[l])
+        _phi_ring!(be, cl.phi, bcφ, pro, nd, st, Δφ)
+        init === :parent && _phi_seed!(be, _tabt(cl, :proint), cl.phi, bcφ, nd, st, Δφ)
         apply && _bs_apply_k!(be)(cl.phi, view(x, ch.rng), cl.live_d, Sv, Int32(9), B, Int32(ng), Int32(nd), Int32(st);
                                   ndrange = ch.n * Int(B)^3)
         _run_copy!(be, _tabt(cl, :sib), cl.phi, cl.phi, nd, st)
-        init === :parent && _run_prolong!(be, ch.xseed, cl.phi, bcφ, bcφ, 0.0f0, nd, st)
+        init === :parent && _phi_seed!(be, ch.xseed, cl.phi, bcφ, nd, st, Δφ)
         X = ch.ximp
         X.total > 0 && _sx_import_phi_k!(be)(cl.phi, init === :warm ? _fbin(ss.fb[:phi][1], :imp) : _fbstage(ss.fb[:phi][1], :imp), x, Sv, Int32(9), init === :warm, apply, X.jobs,
                                              X.cellstart, Int32(X.njobs), B, Int32(ng), Int32(nd), Int32(st);

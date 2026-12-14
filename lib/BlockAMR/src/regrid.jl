@@ -805,6 +805,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     end
     isempty(stold) || device_reclaim!(hier.be)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
     for (lc, orgs) in resnews; _st_resident_news!(hier, lc, orgs); end
+    for l in 1:length(hier.levels)-1; phi_off_rebase!(hier, l); end      # per-level φ offsets (phi_offset.jl): re-centre, coarse → fine
     tPH = @elapsed for l in 0:length(hier.levels)-1
         defer && break
         (changed[l + 1] || (l >= 1 && changed[l])) || continue
@@ -1037,8 +1038,8 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
         # (the bamr256L10 Tau runaway ~10 steps after heavy de-refinement:
         # wrong φ → runaway kicks → f16 Tau rot, invisible to max_signal).
         # Prolong the parent's converged φ instead; Dirichlet+sweeps refine it.
-        _run_prolong!(lev.be, tab, lev.phi, plev.phi, plev.phi, 0.0f0,
-                      lev.nd, lev.stride)
+        phi_off_ensure!(hier, lc)
+        _phi_seed!(lev.be, tab, lev.phi, plev.phi, lev.nd, lev.stride, _phi_delta(lev, plev))
         for s in news
             lev.meta[s].flags &= ~FLAG_NEW
         end

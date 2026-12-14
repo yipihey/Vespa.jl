@@ -342,10 +342,9 @@ function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
                          Int32(lev.stride); ndrange = n)
     sib = _tabt(lev, :sib)
     pro = l >= 1 ? _tabt(lev, :pro) : RectJobTable()
+    Δφ = l >= 1 ? (phi_off_ensure!(hier, l); _phi_delta(lev, plev)) : 0.0f0      # per-level φ offset (phi_offset.jl)
     if pro.total > 0                                       # Dirichlet BCs (once)
-        _rect_prolong_tl_k!(lev.be)(lev.phi, bcφ, pro.jobs, pro.cellstart,
-                                    Int32(pro.njobs), Int32(lev.nd),
-                                    Int32(lev.stride); ndrange = pro.total)
+        _phi_ring!(lev.be, lev.phi, bcφ, pro, lev.nd, lev.stride, Δφ)
         # the shell fill also touched sibling-covered ghosts — restore fine data
         # immediately so a warm restart resumes from the converged state
         _run_copy!(lev.be, sib, lev.phi, lev.phi, lev.nd, lev.stride)
@@ -354,8 +353,7 @@ function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
         # ADR-0009 S1 (:cache): the interior-seed table is topology-keyed (build_level_tables! deletes :proint) —
         # building + uploading it on EVERY solve was a host pass + pageable upload per level per force evaluation
         tab = overlap(:cache) ? _proint_table!(lev, plev) : to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true))
-        _run_prolong!(lev.be, tab, lev.phi, bcφ, bcφ, 0.0f0,
-                      lev.nd, lev.stride)
+        _phi_seed!(lev.be, tab, lev.phi, bcφ, lev.nd, lev.stride, Δφ)
     end
     # per-sweep exchange: FACES ONLY (the 7-point stencil never reads
     # edge/corner ghosts; the full 26-rect shell per sweep was ~20% of all GPU
@@ -744,11 +742,8 @@ function refresh_phi_ghosts!(hier::AMRHierarchy, l::Int)
     if l >= 1
         plev = hier.levels[l]
         pro = _tabt(lev, :pro)
-        if pro.total > 0
-            _rect_prolong_tl_k!(lev.be)(lev.phi, plev.phi, pro.jobs, pro.cellstart,
-                                        Int32(pro.njobs), Int32(lev.nd),
-                                        Int32(lev.stride); ndrange = pro.total)
-        end
+        phi_off_ensure!(hier, l)
+        _phi_ring!(lev.be, lev.phi, plev.phi, pro, lev.nd, lev.stride, _phi_delta(lev, plev))
     end
     sib = _tabt(lev, :sib)
     _run_copy!(lev.be, sib, lev.phi, lev.phi, lev.nd, lev.stride)

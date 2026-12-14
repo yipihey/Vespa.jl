@@ -196,26 +196,40 @@ function _pp_get(lev)                              # interior φ of the live blo
     return out
 end
 
-@testset "Float32 φ on a deep nest: relative force error per level vs a Float64 solve [cpu]" begin
+@testset "Float32 φ on a deep nest: relative force error per level vs a Float64 solve, plain vs per-level φ offset [cpu]" begin
     Lmax = 30; nb = 32
     BA.set_mgsolver!(:sparse)
-    hier = _dg_hier(Lmax)
     table = Dict{Int,Any}()
     for rc_cells in (16, 256)
         rc = rc_cells * exp2(-33)                                   # core radius [box units] = rc_cells × dx(level 28)
-        φ64 = Dict{Int,Vector{Float64}}()
         dx(l) = 1 / (nb * exp2(l))
         ρf(l, i, j, k) = 1.0 / (((i + 0.5)^2 + (j + 0.5)^2 + (k + 0.5)^2) * dx(l)^2 + rc^2)
+        φ64 = Dict{Int,Vector{Float64}}()
         φ64[0] = [log(sqrt(((i + 0.5)^2 + (j + 0.5)^2 + (k + 0.5)^2)) * dx(0)) for k in -16:15 for j in -16:15 for i in -16:15]
-        rows = NamedTuple[]
+        g64 = Dict{Int,Vector{Float64}}()
         for l in 1:Lmax
-            lev = hier.levels[l + 1]; plev = hier.levels[l]
             ρ = [ρf(l, i, j, k) for k in -16:15 for j in -16:15 for i in -16:15]
-            ref = _pp_ref(φ64[l - 1], ρ, dx(l)); φ64[l] = ref
-            g64 = _pp_accel(ref); gn = sqrt(sum(abs2, g64))
-            c_l = _pp_ring(φ64[l - 1], 0, 0, 0)                      # parent φ at the child centre (Float64)
-            errs = Float64[]
-            for shift in (0.0, c_l)
+            φ64[l] = _pp_ref(φ64[l - 1], ρ, dx(l)); g64[l] = _pp_accel(φ64[l])
+        end
+        res = Dict{Symbol,Vector{Float64}}()
+        frames = Dict{Symbol,Vector{Float64}}()
+        # :plain  — BAM_PHI_OFFSET off, absolute stored φ (the pre-M3a behaviour)
+        # :given  — frames c_l = parent's absolute φ at the child centre (Float64) set explicitly
+        # :ensure — frames chosen by phi_off_ensure! (parent's stored φ at the first live block's centre) at the level's first solve
+        for mode in (:plain, :given, :ensure)
+            BA.set_phi_offset!(mode !== :plain)
+            hier = _dg_hier(Lmax)
+            errs = zeros(Lmax); cs = zeros(Lmax)
+            for l in 1:Lmax
+                lev = hier.levels[l + 1]; plev = hier.levels[l]
+                cp = BA.phi_offset(plev)
+                if mode === :given
+                    BA.phi_off_restore!(lev, _pp_ring(φ64[l - 1], 0, 0, 0), true)
+                elseif mode === :ensure
+                    BA.phi_off_restore!(lev, 0.0, false)
+                else
+                    BA.phi_off_restore!(lev, 0.0, true)
+                end
                 BA.encode_from_host!(lev, let n = lev.cap * lev.stride, hD = zeros(n)
                     for s in lev.live
                         m = lev.meta[s]
@@ -226,18 +240,27 @@ end
                     end; hD end, zeros(lev.cap * lev.stride), zeros(lev.cap * lev.stride), zeros(lev.cap * lev.stride),
                     ones(lev.cap * lev.stride), ones(lev.cap * lev.stride))
                 fill!(lev.phi, 0.0f0)
-                _pp_put!(plev, (i, j, k) -> _pp_in(i, j, k) ? φ64[l - 1][_pp_idx(i, j, k)] - shift : 0.0)
+                _pp_put!(plev, (i, j, k) -> _pp_in(i, j, k) ? φ64[l - 1][_pp_idx(i, j, k)] - cp : 0.0)   # parent STORED φ = absolute − its frame
                 BA.solve_gravity_level_mg!(hier, l; source_coef = 1.0, ncycle = 12)
                 φ32 = _pp_get(lev)
-                g32 = _pp_accel(φ32 .+ 0.0)                          # Float32-stored values, Float64 differences (what the kick computes up to its own f32 sums)
-                push!(errs, sqrt(sum(abs2, g32 .- g64)) / gn)
+                errs[l] = sqrt(sum(abs2, _pp_accel(φ32 .+ 0.0) .- g64[l])) / sqrt(sum(abs2, g64[l]))
+                cs[l] = BA.phi_offset(lev)
+                # the parent for the next level must hold ITS stored φ in its own frame: re-put the solved φ64 chain (the Float32 solve is the object
+                # under test per level; the chain input is the exact Float64 parent, as in the M2 measurement)
             end
-            push!(rows, (l = l, plain = errs[1], shifted = errs[2], phimag = abs(c_l)))
+            res[mode] = errs; frames[mode] = cs
         end
-        table[rc_cells] = rows
-        @info "φ Float32 relative force error, core radius = $rc_cells dx(L28)" table = join([@sprintf("L%d: %.2e (offset-subtracted %.2e, |φ|=%.1f)", r.l, r.plain, r.shifted, r.phimag) for r in rows if r.l >= 24 || r.l == 1], " | ")
-        @test all(r -> isfinite(r.plain) && isfinite(r.shifted), rows)
-        @test all(r -> r.shifted <= 1e-3, rows)                         # with a per-level φ offset the force is accurate to 1e-3 at every level
+        BA.set_phi_offset!(false)
+        table[rc_cells] = (; res, frames)
+        @info "φ Float32 relative force error, core radius = $rc_cells dx(L28)" table = join([@sprintf("L%d: plain %.1e | offset(given) %.1e | offset(ensure) %.1e", l, res[:plain][l], res[:given][l], res[:ensure][l]) for l in (1, 10, 20:30...)], "\n  ")
+        @test all(isfinite, vcat(values(res)...))
+        @test all(res[:given][24:30] .<= 1e-5)                          # acceptance: offset force error ≤1e-5 at L24–30
+        @test all(res[:given] .<= 1e-5)
+        @test all(res[:ensure] .<= 1e-4)                                # automatically chosen frame (first-block sample) is nearly as good
+        @test all(res[:given][l] <= max(res[:plain][l] * 1.01, 6e-6) for l in 1:Lmax)   # never worse than plain beyond the Float32 noise floor (~2–3e-6)
+        @test all(res[:given][l] < res[:plain][l] for l in 1:Lmax if res[:plain][l] > 6e-6)      # strictly better wherever plain is above the noise
+        rc_cells == 256 && @test res[:plain][30] > 1e-2                 # the problem is real (plain Float32 fails at L30 for the 256-cell core)
+        @test all(frames[:plain] .== 0.0)                               # OFF: the frames stay 0 (Δ ≡ 0, plain kernels)
     end
     global _PP_TABLE = table
 end

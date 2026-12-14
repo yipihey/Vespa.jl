@@ -198,6 +198,7 @@ include("overlap.jl")      # ADR-0009 S1: overlap switches, pinned lagged reads,
 include("regrid.jl")       # dynamic refinement: flag → cluster → rebuild
 include("regrid_async.jl") # ADR-0009 S1: regrid host table builds on CPU threads
 include("gravity.jl")      # KDK half-kicks from the topgrid potential
+include("phi_offset.jl")   # M3a: per-level Float64 φ offset (Float32 force accuracy on deep nests)
 include("gravity_bsmg.jl") # ADR-0009 S5: block-sparse masked multigrid (the default level-MG solver)
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
 include("gamma_eff.jl")    # per-cell effective gamma(x_H2, T) for the RK2 hydro (opt-in)

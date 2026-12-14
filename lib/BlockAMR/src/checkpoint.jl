@@ -64,7 +64,7 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
             gcol(h) = (a = Array{eltype(h)}(undef, lev.stride, nl); Threads.@threads for i in eachindex(live); @inbounds copyto!(view(a, :, i), 1, h, (Int(live[i]) - 1) * lev.stride + 1, lev.stride); end; a)
             full = (; f = ntuple(i -> gcol(hostf[i]), 6), sp = [gcol(h) for h in hsp], phi = gcol(hphi))
         end
-        push!(levels, (; origins, parents = pidx, offsets, full,
+        push!(levels, (; origins, parents = pidx, offsets, full, phioff = phi_off_state(lev),
                        D = gf[1], S1 = gf[2], S2 = gf[3], S3 = gf[4],
                        Tau = gf[5], Ge = gf[6], sp = fsp, spr = fspr, phi = fphi,
                        Dsc = Array(lev.Dsc)[li], Ssc = Array(lev.Ssc)[li],
@@ -167,6 +167,8 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
     end
     for l in 0:length(ck.levels)-1
         lev = hier.levels[l + 1]; ckl = ck.levels[l + 1]
+        # φ frame of the level (phi_offset.jl); pre-offset checkpoints hold ABSOLUTE φ (c = 0, frame set)
+        hasproperty(ckl, :phioff) ? phi_off_restore!(lev, ckl.phioff[1], ckl.phioff[2]) : phi_off_restore!(lev, 0.0, true)
         if l in sl                               # scales only (device, per slot); the data is filled chunk-wise after `stream_level!`
             hDsc = ones(Float32, lev.cap); hSsc = ones(Float32, lev.cap); hEsc = ones(Float32, lev.cap); hGsc = ones(Float32, lev.cap)
             ckGsc = hasproperty(ckl, :Gsc) ? ckl.Gsc : ckl.Esc

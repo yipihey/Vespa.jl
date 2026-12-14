@@ -36,6 +36,7 @@ function _st_sublevel(tmpl::Level, slots::AbstractVector; parents = nothing)
             [similar(tmpl.phi, Float32, 0) for _ in 1:nsp],
             sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
     for s in Int32(1):Int32(n); _register!(wl, s); end
+    _phi_share!(wl, tmpl)
     return wl
 end
 

@@ -223,6 +223,7 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
     lev = hier.levels[l + 1]; plev = hier.levels[l]; be = lev.be
     get(ENV, "BAM_EVAR", "total") == "internal" && error("re-stream: BAM_EVAR=internal is not supported")
     B = lev.B; st = lev.stride; nsp = lev.nsp
+    phi_off_ensure!(hier, l)
     nbat = 512
     for i0 in 1:nbat:length(news)
         sl = news[i0:min(i0 + nbat - 1, length(news))]; n = length(sl)
@@ -247,7 +248,7 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
         for q in 1:nsp
             fd = dz(UInt16); _run_prolong!(be, tab, fd, P.sp[q], P.sp[q], 0.0f0, lev.nd, st); out[_spk(q)] = fd
         end
-        fd = dz(Float32); _run_prolong!(be, tab, fd, P.phi, P.phi, 0.0f0, lev.nd, st); out[:phi] = fd
+        fd = dz(Float32); _phi_seed!(be, tab, fd, P.phi, lev.nd, st, _phi_delta(lev, plev)); out[:phi] = fd
         KA.synchronize(be)
         for (k, d) in out
             hd = Array(d); h = host[k]
@@ -279,7 +280,8 @@ function _st_resident_news!(hier::AMRHierarchy, lc::Int, origins::Vector{Origin}
         for (sd, sR) in zip(lev.sp, plev.sp)
             _run_prolong!(lev.be, tab, sd, sR, sR, 0.0f0, lev.nd, lev.stride)
         end
-        _run_prolong!(lev.be, tab, lev.phi, plev.phi, plev.phi, 0.0f0, lev.nd, lev.stride)
+        phi_off_ensure!(hier, lc)
+        _phi_seed!(lev.be, tab, lev.phi, plev.phi, lev.nd, lev.stride, _phi_delta(lev, plev))
     end
     return nothing
 end
@@ -289,11 +291,11 @@ end
 function _stream_refresh_phi!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; ss = _stream(lev)
     l >= 1 || return nothing
+    phi_off_ensure!(hier, l)
     proxy = _st_proxy!(ss, hier)
     _st_pass!(ss, Symbol[:phi], Symbol[:phi]; tag = :st_refresh_phi, pwin = true) do ch, cl
         p = proxy.levels[l]; pro = _tabt(cl, :pro)
-        pro.total > 0 && _rect_prolong_tl_k!(cl.be)(cl.phi, p.phi, pro.jobs, pro.cellstart, Int32(pro.njobs), Int32(cl.nd),
-                                                     Int32(cl.stride); ndrange = pro.total)
+        _phi_ring!(cl.be, cl.phi, p.phi, pro, cl.nd, cl.stride, _phi_delta(cl, p))
         _run_copy!(cl.be, _tabt(cl, :sib), cl.phi, cl.phi, cl.nd, cl.stride)
         _sx_import!(cl.be, cl.phi, ss.fb[:phi][1], ch.ximp, cl.nd, cl.stride)
     end
