@@ -415,7 +415,7 @@ function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r1
     Mg = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); (gi0, gfr) = BA.block_geometry_exact(lev)
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for (n, sl) in enumerate(Array(lev.live)), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
@@ -430,7 +430,7 @@ function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fa
     mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+        cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); (gi0, gfr) = BA.block_geometry_exact(lev)
         hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3
         for sl in Array(lev.live), k in 0:B-1, j in 0:B-1, i in 0:B-1
             idx = (Int(sl) - 1) * lev.stride + ((k + ng) * nd + (j + ng)) * nd + (i + ng) + 1; cm[idx] != 0x00 && continue
@@ -487,7 +487,7 @@ function contam_monitor(hz, z)
         for l in 0:length(hier.levels)-1
             lev = hier.levels[l+1]; isempty(lev.live) && continue
             r = BA.leaf_cell_densest(hier, l, N, cs, r2s, true); r === nothing && continue
-            r.rho > bρ || continue; bρ = r.rho; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); b0 = 3 * (r.slot - 1)
+            r.rho > bρ || continue; bρ = r.rho; (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l); b0 = 3 * (r.slot - 1)
             CONTAM_PEAK[] = (((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (r.i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (r.j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (r.k + 0.5) * hl) / N)
         end
     end
@@ -526,7 +526,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         slots = dense_slots(lev, Dsc)
         cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :D); Ge = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :Ge); Gsc = Array(lev.Gsc)
         s2 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp2); s1 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp1); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2)
-        gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
+        (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l)
         ljmin = Inf; ljlive = Inf; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in slots
             base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
@@ -802,7 +802,7 @@ function dense_cells_ref(hier, gc, a)      # leaf cells above the Jeans floor: n
         Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); isempty(slots) && continue
         csd = BA.to_device(be, Int32.(slots), Int32); gat(x) = x isa Array && !(csd isa Array) ? reshape(x, lev.stride, :)[:, Array(csd)] : Array(reshape(x, lev.stride, :)[:, csd])
         cm = gat(BA._cov_mask!(hier, l)); D = gat(pool(hier, lev, :D)); Ge = gat(pool(hier, lev, :Ge)); s1 = gat(pool(hier, lev, :sp1)); Gsc = Array(lev.Gsc)
-        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
+        B = lev.B; ng = lev.ng; nd = lev.nd; vol = BA.level_dx(hier, l)^3; (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l)
         for (n, s) in enumerate(slots)
             ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -844,7 +844,7 @@ function write_snapshot_ref(tag; fn_override = nothing)
         for l in 0:length(hier.levels)-1
             lev = hier.levels[l+1]; isempty(lev.live) && continue
             cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); S = (BA.hostpool(hier, lev, :S1), BA.hostpool(hier, lev, :S2), BA.hostpool(hier, lev, :S3)); Ge = BA.hostpool(hier, lev, :Ge); Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc)
-            s1 = BA.hostpool(hier, lev, :sp1); s2 = BA.hostpool(hier, lev, :sp2); s3 = NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2; gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+            s1 = BA.hostpool(hier, lev, :sp1); s2 = BA.hostpool(hier, lev, :sp2); s3 = NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2; (gi0, gfr) = BA.block_geometry_exact(lev)
             hl = 2.0^(-l); B = lev.B; ng = lev.ng; nd = lev.nd; dx = BA.level_dx(hier, l)
             X = Float64[]; Y = Float64[]; Z = Float64[]; R = Float32[]; Tv = Float32[]; H2 = Float32[]; HD = Float32[]; V1 = Float32[]; V2 = Float32[]; V3 = Float32[]
             for sl in Array(lev.live)
@@ -902,7 +902,7 @@ function write_snapshot(tag)
     cs, r2s = _intgt_params()
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
-        gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); Dsc = Array(lev.Dsc); hl = 2.0^(-l)
+        (gi0, gfr) = BA.block_geometry_exact(lev); Dsc = Array(lev.Dsc); hl = 2.0^(-l)
         for ins in (true, false)
             r = BA.leaf_cell_densest(hier, l, N, cs, r2s, ins); r === nothing && continue
             ρ = r.rho; ρ / fb > (ins ? best.ρ : bestout.ρ) || continue
@@ -919,7 +919,7 @@ function write_snapshot(tag)
         id = BA.to_device(lev.be, Int32.(sel.idx), Int32)
         Dv = _gather(pool(hier, lev, :D), id); S1v = _gather(pool(hier, lev, :S1), id); S2v = _gather(pool(hier, lev, :S2), id); S3v = _gather(pool(hier, lev, :S3), id); Gev = _gather(pool(hier, lev, :Ge), id)
         s1 = _gather(pool(hier, lev, :sp1), id); s2 = _gather(pool(hier, lev, :sp2), id); s3 = NSP >= 3 ? _gather(pool(hier, lev, :sp3), id) : s2
-        Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
+        Dsc = Array(lev.Dsc); Gsc = Array(lev.Gsc); Ssc = Array(lev.Ssc); (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l); dx = BA.level_dx(hier, l)
         keep = Int[]; X = Float64[]; Y = Float64[]; Z = Float64[]
         for q in eachindex(sel.idx)               # exact host box test (cheap, sequential: same order)
             sl = sel.slot[q]; i = sel.i[q]; j = sel.j[q]; k = sel.k[q]; b0 = 3 * (sl - 1)

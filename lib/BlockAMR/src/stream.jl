@@ -676,7 +676,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         hm = nothing
         if hm_c
             proxy.levels[l + 1] = cl
-            hi0, hfr = _block_geometry_host(cl)
+            hi0, hfr, hfl = _block_geometry_host(cl)
             pk_, ps_ = _block_lookup_host(proxy, l)
             ents = Pair{Symbol,Vector}[]; scal = Dict{Symbol,Int}()
             for (nm, t) in ((:sib, h.I), (:pro, h.pro), (:proint, h.proint), (:res, h.res), (:X, h.X), (:E, h.E), (:S, h.S))
@@ -685,7 +685,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             push!(ents, :nbr => h.nb6, :cf => (isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c]),
                   :cfidx => (isempty(cfloc[c]) ? Int32[1] : cfloc[c]),
                   :Dsc => Float32.(hsc[1][s0:s1]), :Ssc => Float32.(hsc[2][s0:s1]), :Esc => Float32.(hsc[3][s0:s1]), :Gsc => Float32.(hsc[4][s0:s1]),
-                  :gi0 => hi0, :gfr => hfr, :pkey => pk_, :pslot => ps_)
+                  :gi0 => hi0, :gfr => hfr, :gfl => hfl, :pkey => pk_, :pslot => ps_)
             hm = _st_hm_pack(be, ents, scal)
             for (k, (T_, o_, len_)) in hm.idx
                 caps[k] = (T_, max(len_, get(caps, k, (T_, 0))[2]))
@@ -804,7 +804,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             a = vec[q]; vec[q] = ss.poison ? _st_poison!(similar(a)) : similar(a, 0); (ss.poison || (slim && key === :spo)) || finalize(a)
         end
     end
-    for k in (:sib, :sibf, :pro, :proint, :pkey, :pslot, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :res, :gi0, :gfr)    # W7: the chunk Levels own these
+    for k in (:sib, :sibf, :pro, :proint, :pkey, :pslot, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :res, :gi0, :gfr, :gfl)    # W7: the chunk Levels own these
         delete!(lev.tabs, k)
     end
     lev.tabs[:stream] = ss

@@ -19,24 +19,43 @@ function block_geometry(lev::Level)
     return lev.tabs[:gi0], lev.tabs[:gfr]
 end
 "Attach per-block device geometry (topgrid cell + fraction) to `lev.tabs`."
+# Block geometry.  `gi0` = top-grid cell of the block origin (Int32: < nbase), `gfr` = the fraction of the origin within that top cell, as a
+# DOUBLE-FLOAT pair (gfr + gfl, both Float32): the fraction has `l` significant bits (a multiple of 2^-l), which a single Float32 holds only for
+# l ≤ 24 + 3 (origins are multiples of B = 8) = 27; hi + lo hold 48 bits (exact to l ≤ 51).  Device kernels that sample the smooth top-grid potential
+# use gi0 + gfr (benign: φ_ext varies on top-cell scales); every consumer of a block POSITION (snapshots, densest-cell, core profiles, leaf selection)
+# must use `block_geometry_exact`, which is a Float64 built from the integer origin.
 function _block_geometry_host(lev::Level)
     hi0 = zeros(Int32, 3 * lev.cap)
     hfr = zeros(Float32, 3 * lev.cap)
+    hfl = zeros(Float32, 3 * lev.cap)
     l = lev.l
     for s in lev.live
         m = lev.meta[s]
         for d in 1:3
             hi0[3(Int(s)-1)+d] = Int32(m.origin[d] >> l)
-            hfr[3(Int(s)-1)+d] = Float32((m.origin[d] & ((UInt128(1) << l) - 1)) /
-                                         exp2(l))
+            fr = Float64(m.origin[d] & ((UInt128(1) << l) - 1)) / exp2(l)          # exact: ≤ l ≤ 53 significant bits
+            hi = Float32(fr)
+            hfr[3(Int(s)-1)+d] = hi
+            hfl[3(Int(s)-1)+d] = Float32(fr - Float64(hi))
         end
     end
-    return hi0, hfr
+    return hi0, hfr, hfl
+end
+"""
+    block_geometry_exact(lev) -> (gi0::Vector{Int32}, gfr::Vector{Float64})
+
+Host arrays (3 per slot): top-grid cell of each block origin and the EXACT fraction of the origin inside it (Float64 from the integer origin: exact to
+level 53).  `Float64(gi0) + gfr` is the block origin in top-grid cells, exact to level ≈ 45 (53 − log2(nbase)).
+"""
+function block_geometry_exact(lev::Level)
+    hi0, hfr, hfl = _block_geometry_host(lev)
+    return hi0, Float64.(hfr) .+ Float64.(hfl)
 end
 function sync_block_geometry!(lev::Level)
-    hi0, hfr = _block_geometry_host(lev)
+    hi0, hfr, hfl = _block_geometry_host(lev)
     lev.tabs[:gi0] = to_device(lev.be, hi0, Int32)
     lev.tabs[:gfr] = to_device(lev.be, hfr, Float32)
+    lev.tabs[:gfl] = to_device(lev.be, hfl, Float32)
     return nothing
 end
 

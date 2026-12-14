@@ -191,7 +191,7 @@ function _st_hm_bind!(cl, ch, hm, set, be)
     sib = tab(:sib); cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
     cl.tabs[:pro] = tab(:pro); cl.tabs[:proint] = tab(:proint); cl.tabs[:res] = tab(:res)
     cl.tabs[:cf] = arr(:cf)
-    cl.tabs[:gi0] = arr(:gi0); cl.tabs[:gfr] = arr(:gfr); cl.tabs[:pkey] = arr(:pkey); cl.tabs[:pslot] = arr(:pslot)
+    cl.tabs[:gi0] = arr(:gi0); cl.tabs[:gfr] = arr(:gfr); cl.tabs[:gfl] = arr(:gfl); cl.tabs[:pkey] = arr(:pkey); cl.tabs[:pslot] = arr(:pslot)
     cl.Dsc = arr(:Dsc); cl.Ssc = arr(:Ssc); cl.Esc = arr(:Esc); cl.Gsc = arr(:Gsc)
     if ch !== nothing
         ch.nbr = arr(:nbr); ch.ximp = tab(:X); ch.xexp = tab(:E); ch.xseed = tab(:S); ch.cfidx = arr(:cfidx)

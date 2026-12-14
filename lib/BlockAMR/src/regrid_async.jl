@@ -21,22 +21,7 @@
 # Thread safety: workers only READ the host topology (meta, live, tilemap, byorigin of the level and its parent); the
 # main task does not mutate topology until the next regrid, which first waits for every pending build.
 
-const _TABKEYS = (:sib, :sibf, :pro, :res, :gi0, :gfr, :pkey, :pslot, :proint, :dminj, :mgd, :mgd_host, :mg2, :covmask, :mgbk, :bsmg, :bsmg_host)
-
-"Host part of `sync_block_geometry!` (per-slot integer topgrid cell + fraction)."
-function _block_geometry_host(lev)
-    hi0 = zeros(Int32, 3 * lev.cap)
-    hfr = zeros(Float32, 3 * lev.cap)
-    l = lev.l
-    for s in lev.live
-        m = lev.meta[s]
-        for d in 1:3
-            hi0[3(Int(s)-1)+d] = Int32(m.origin[d] >> l)
-            hfr[3(Int(s)-1)+d] = Float32((m.origin[d] & ((UInt128(1) << l) - 1)) / exp2(l))
-        end
-    end
-    return hi0, hfr
-end
+const _TABKEYS = (:sib, :sibf, :pro, :res, :gi0, :gfr, :gfl, :pkey, :pslot, :proint, :dminj, :mgd, :mgd_host, :mg2, :covmask, :mgbk, :bsmg, :bsmg_host)
 
 # one task per independent build (the large fine levels' sibling / prolongation / MG-cluster builds are each ~0.3 s at
 # 20k blocks; a single task per level left the level-4 build exposed in the N1 benchmark)
@@ -102,6 +87,7 @@ function _ensure_tables!(hier::AMRHierarchy, l::Int)
     r.sibf === nothing || (lev.tabs[:sibf] = to_device_table(be, r.sibf))
     lev.tabs[:gi0] = to_device(be, r.geom[1], Int32)
     lev.tabs[:gfr] = to_device(be, r.geom[2], Float32)
+    lev.tabs[:gfl] = to_device(be, r.geom[3], Float32)
     if r.pro !== nothing
         lev.tabs[:pro] = to_device_table(be, r.pro)
         lev.tabs[:res] = to_device_table(be, r.res)

@@ -66,7 +66,7 @@ export set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, ti
 export set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
-export grav_kick_level!, sync_block_geometry!, block_geometry
+export grav_kick_level!, sync_block_geometry!, block_geometry, block_geometry_exact
 export enable_timers!, reset_timers!, timer_report
 export enable_instrumentation!, reset_instrumentation!, instrumentation, instrumentation_delta, instrumentation_report, profile_device
 export chem_level!

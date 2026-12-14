@@ -42,7 +42,7 @@ to the (few) selected cells), in the host loops' visiting order.  `i, j, k` are 
 """
 function leaf_cells_in_box(hier::AMRHierarchy, l::Int, c, hw::Real, Nn::Real; chunk::Int = 2048)
     lev = hier.levels[l + 1]; stride = lev.stride; live = lev.live
-    cm = reshape(_cov_mask!(hier, l), stride, :); (gi0d, gfrd) = block_geometry(lev); gi0 = Array(gi0d); gfr = Array(gfrd); hl = 2.0^(-l); P = _ls_interior(lev)
+    cm = reshape(_cov_mask!(hier, l), stride, :); (gi0, gfr) = block_geometry_exact(lev); hl = 2.0^(-l); P = _ls_interior(lev)
     w = Float64(hw) * (1 + 1e-9) + 1e-12
     out = (slot = Int[], i = Int[], j = Int[], k = Int[], idx = Int[])
     for a in 1:chunk:length(live)
@@ -67,7 +67,7 @@ function leaf_cell_densest(hier::AMRHierarchy, l::Int, Nn::Real, c, r2::Real, in
     lev = hier.levels[l + 1]; stride = lev.stride; live = lev.live
     cm = reshape(_cov_mask!(hier, l), stride, :); Dsc = Array(lev.Dsc)
     Dm = _isstreamed(lev) ? reshape(hostpool(hier, lev, :D), stride, :) : reshape(lev.D, stride, :)    # streamed: host store, chunks uploaded below
-    (gi0d, gfrd) = block_geometry(lev); gi0 = Array(gi0d); gfr = Array(gfrd); hl = 2.0^(-l); P = _ls_interior(lev)
+    (gi0, gfr) = block_geometry_exact(lev); hl = 2.0^(-l); P = _ls_interior(lev)
     best = nothing; bv = 0.0
     for a in 1:chunk:length(live)
         slots = live[a:min(a + chunk - 1, length(live))]
