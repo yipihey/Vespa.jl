@@ -453,10 +453,12 @@ function _level_grav_solve!(hier::AMRHierarchy, l::Int, selfgrav, dosolve::Bool,
     end
 end
 
+const AW_HOOK = Ref{Any}(nothing)      # M5 bisect hook: called as hook(hier, l, tag) at W-cycle level entries and gaszoom_step! phase points (diagnostics only)
 function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
                           φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2,
                           th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
     lev = hier.levels[l + 1]
+    AW_HOOK[] === nothing || AW_HOOK[](hier, l, :enter)
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
     l == 0 && gamma_eff_active() && hier.scheme !== :rk2 && error("per-cell gamma_eff (set_gamma_eff!) supports the RK2 scheme only")

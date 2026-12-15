@@ -832,3 +832,32 @@ end
     q = BA.stream_plan_levels(big, nsb; B = 8, ng = 3, nsp = 3, budget = 30GiB, fixed = 8GiB, chunk_blocks = 4096)
     @test length(q.levels) > 10 && 18 in q.levels                    # J1024-like: even the hottest levels exceed the card; the device-resident face buffers then dominate (fits = false)
 end
+
+# M5: restore_gas_restart_state! saves the level potentials before the accel recompute and puts them back afterwards; a STREAMED level keeps its φ in the pinned host store
+# (empty device pool), which the resident-only copy missed: the streamed levels kept the re-solved φ (1e-8 off the checkpoint at L29) and a streamed restart diverged from the resident one.
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: _save_level_phi / _restore_level_phi! put back the checkpoint φ on streamed AND resident levels [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            h = _st_hier(BE; nsp = 0)
+            BA.stream_level!(h, 2; chunk_blocks = 5, K = 2, nresident = 0)
+            phis = BA.stream_field(h, 2, :phi)
+            # a φ with structure (so a wrong slot / chunk mapping cannot pass)
+            BA.stream_map!(h, 2, Symbol[], Symbol[:phi]) do cl, s0
+                copyto!(cl.phi, Float32.(0.001 .* sin.(0.37 .* (collect(1:length(cl.phi)) .+ (s0 - 1) * h.levels[3].stride))))
+            end
+            copyto!(h.levels[2].phi, Float32.(0.002 .* cos.(0.11 .* collect(1:length(h.levels[2].phi)))))
+            ref_s = BA.stream_field(h, 2, :phi); ref_r = Array(h.levels[2].phi)
+            saved = BA._save_level_phi(h)
+            BA.stream_map!(h, 2, Symbol[], Symbol[:phi]) do cl, s0; fill!(cl.phi, 7.0f-3); end     # the "recompute" overwrites both
+            fill!(h.levels[2].phi, 5.0f-3)
+            @test BA.stream_field(h, 2, :phi) != ref_s && Array(h.levels[2].phi) != ref_r
+            BA._restore_level_phi!(h, saved)
+            @test BA.stream_field(h, 2, :phi) == ref_s       # fails without the streamed-level save/restore
+            @test Array(h.levels[2].phi) == ref_r
+        finally
+            BA.set_memory_mode!(:device)
+        end
+    end
+end

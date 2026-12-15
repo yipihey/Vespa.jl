@@ -1091,11 +1091,14 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
         (trig === nothing || get(ENV, "GAS_RGCASCADE", "1") == "0") || _regrid_cascade!(gs, trig, a, jc)       # GAS_RGCASCADE=0: pre-fix behaviour (diagnostic baseline)
         hz.acc_valid = false
+        AW_HOOK[] === nothing || AW_HOOK[](hier, -4, :R1_afterregrid)
         hybrid_compute_accel!(hz, a)
         trig === nothing || _regrid_done!(gs, trig)
+        AW_HOOK[] === nothing || AW_HOOK[](hier, -5, :R2_afterregrid_accel)
     end
     trig !== nothing && trig.verify && hz !== nothing && hz.policy !== nothing && _regrid_verify!(gs, trig, a)
     hz !== nothing && (hz.nstep += 1)
+    AW_HOOK[] === nothing || AW_HOOK[](hier, -6, :P_prekick)
     xe0 = gas_xe(gc, o)
     gs.drag && drag_snapshot!(hier)
     k = hz === nothing ? 0.0 : 1.5 * hz.spec.Ωm
@@ -1117,8 +1120,10 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         _gz_pdrift!(hz, gc.drift(a, a_next))
         _toc(hier.be, :gz_pkickdrift, 0, _tg)
     end
+    AW_HOOK[] === nothing || AW_HOOK[](hier, -1, :A_afterkickdrift)
     _gm_units!(gs, am)
     advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
+    AW_HOOK[] === nothing || AW_HOOK[](hier, -2, :B_afteradvance)
     outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(something(gs.chem, (;)), :itcap, 5000), dtfrac = get(something(gs.chem, (;)), :dtfrac, 0.1))
     if hz !== nothing
         _tg = _tic(hier.be)
@@ -1127,6 +1132,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         hybrid_compute_accel!(hz, a_next)
         ps_ === nothing || delete!(_PS_FK2, ps_)
         _toc(hier.be, :gz_accel2, 0, _tg); _tg = _tic(hier.be)
+        AW_HOOK[] === nothing || AW_HOOK[](hier, -3, :C_afteraccel2)
         if dyn === nothing
             _, _, _, gf2, _ = _frame(hz.spec, a_next)
             gas_kick_fused!(hier, kf2, ntuple(i -> kf2 * gf2[i] / hz.L, 3))
@@ -1260,6 +1266,32 @@ function gas_restart_state(gs::GasZoom)
             dyn = (d = get(_DYNFRAME, hz, nothing); d === nothing ? nothing : (; xd = copy(d.xd), pd = copy(d.pd), g = copy(d.g), xtab = copy(d.xtab), gx = copy(d.gx))))
 end
 """
+    _save_level_phi(hier) -> Vector
+
+The level potentials of `hier`: a copy of each resident level's φ pool and, for a STREAMED level (empty device `phi`), a copy of its host φ store (`stream_field`).
+`_restore_level_phi!` puts them back (streamed levels through `stream_map!`, which also re-exports the φ face buffers of the warm start).  Used by `restore_gas_restart_state!`: the
+accel recompute re-solves φ on every level, and the checkpoint's φ must come back on the streamed levels too (M5: they kept the re-solved φ, 1e-8 off the checkpoint, so a streamed restart
+diverged from the resident one from its first step).
+"""
+function _save_level_phi(hier::AMRHierarchy)
+    return [_isstreamed(l) && !isempty(l.live) ? stream_field(hier, l.l, :phi) : copy(l.phi) for l in hier.levels]
+end
+function _restore_level_phi!(hier::AMRHierarchy, saved)
+    for (l, ph) in zip(hier.levels, saved)
+        if _isstreamed(l)
+            isempty(l.live) && continue
+            st_ = l.stride
+            stream_map!(hier, l.l, Symbol[], Symbol[:phi]) do cl, s0
+                copyto!(cl.phi, 1, ph, (s0 - 1) * st_ + 1, cl.cap * st_)
+            end
+        else
+            length(l.phi) == length(ph) && copyto!(l.phi, ph)
+        end
+    end
+    return nothing
+end
+
+"""
     restore_gas_restart_state!(gs, st)
 
 Inverse of `gas_restart_state` (call AFTER `restore_checkpoint!` of the hierarchy).  Sets the particles, counters, clock and outside state, invalidates the force and re-evaluates it at `a` (which also
@@ -1302,11 +1334,11 @@ function restore_gas_restart_state!(gs::GasZoom, st)
     end
     hz.a = st.hz_a; hz.acc_valid = false
     exact = hasproperty(st, :acc) && st.acc !== nothing
-    lphi = exact ? [copy(l.phi) for l in hz.hier.levels] : nothing          # the checkpoint's level potentials (the recompute below overwrites them)
+    lphi = exact ? _save_level_phi(hz.hier) : nothing                       # the checkpoint's level potentials (the recompute below overwrites them)
     hybrid_compute_accel!(hz, st.hz_a)                                      # re-derives the frame, the deposits, the force fields ...
     if exact       # ... and then the carried state of the last step is put back: the particle accelerations, the top-grid and level potentials
         be = hz.hier.be
-        for (l, ph) in zip(hz.hier.levels, lphi); length(l.phi) == length(ph) && copyto!(l.phi, ph); end
+        _restore_level_phi!(hz.hier, lphi)
         copyto!(hz.φ, to_device(be, st.phitop, eltype(hz.φ)))
         hasproperty(st, :tops) && for (d, h) in zip((hz.g1, hz.g2, hz.g3, hz.rhoext, hz.rhos), st.tops); copyto!(d, to_device(be, h, eltype(d))); end
         ps2 = get(_PSTREAM, hz, nothing)

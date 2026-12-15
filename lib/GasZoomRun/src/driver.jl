@@ -723,7 +723,70 @@ if RESTART != ""
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
     say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
+# GAS_STEPHASH=3 (M5 bisect): per-level, per-field bit hashes of the ACTIVE cells of every live block (resident or streamed: `hostpool`), plus the pinned particle store.
+_bm_u(x::Float32) = UInt64(reinterpret(UInt32, x)); _bm_u(x::Float64) = reinterpret(UInt64, x); _bm_u(x::Float16) = UInt64(reinterpret(UInt16, x)); _bm_u(x::UInt16) = UInt64(x); _bm_u(x::Int64) = reinterpret(UInt64, x); _bm_u(x::UInt32) = UInt64(x); _bm_u(x::Int32) = UInt64(reinterpret(UInt32, x))
+@inline _bm_mix(z::UInt64) = (z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9; z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb; z ⊻ (z >> 31))
+function _bm_hash_active(a, live, lev)
+    B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nl = length(live)
+    acc = zeros(UInt64, nl)
+    Threads.@threads :static for i in 1:nl
+        base = (Int(live[i]) - 1) * st; h = UInt64(0)
+        @inbounds for k in 0:B-1, j in 0:B-1, ii in 0:B-1
+            c = ii + B * (j + B * k); h += _bm_mix(_bm_u(a[base + ((k + ng) * nd + (j + ng)) * nd + (ii + ng) + 1]) + UInt64(c + 1) * 0x9e3779b97f4a7c15)
+        end
+        acc[i] = h
+    end
+    return acc
+end
+function _bm_hash_vec(a, n)
+    nt = Threads.nthreads(); part = zeros(UInt64, nt); chunk = cld(n, nt)
+    Threads.@threads :static for t in 1:nt
+        h = UInt64(0); @inbounds for i in ((t - 1) * chunk + 1):min(n, t * chunk); h += _bm_mix(_bm_u(a[i]) + UInt64(i) * 0x9e3779b97f4a7c15); end
+        part[t] = h
+    end
+    return sum(part)
+end
+function stephash3(tag; light::Bool = false)
+    io = open(joinpath(out, "stephash3.txt"), "a")
+    fl = light ? (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :dm) : (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :dm, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo)
+    for lev in hier.levels
+        isempty(lev.live) && continue
+        live = Array(lev.live); keys_ = vcat(collect(fl), [Symbol("sp$q") for q in 1:lev.nsp], light ? Symbol[] : [Symbol("spo$q") for q in 1:lev.nsp], [Symbol("spr$q") for q in 1:lev.nsp])
+        dt_ = get(CFGENV, "GAS_STEPHASH3_DUMPTAG", "")
+        if !isempty(dt_) && occursin(dt_, tag) && lev.l <= 2
+            for k in (:D, :S1, :Ge, :Tau, :sp1, :sp2, :sp3, :spr1, :spr2, :spr3)
+                try; write(joinpath(out, "dump_$(tag)_L$(lev.l)_$(k).bin"), BA.hostpool(hier, lev, k)); catch e_; end
+            end
+            write(joinpath(out, "dump_$(tag)_L$(lev.l)_live.bin"), live)
+        end
+        println(io, tag, " L", lev.l, " nlive ", length(live), " live ", string(hash(live), base = 16))
+        println(io, tag, " L", lev.l, " cl ", string(reinterpret(UInt64, BA.phi_offset(lev)), base = 16), " ", BA.phi_off_state(lev)[2])
+        for k in keys_
+            try
+                a = BA.hostpool(hier, lev, k); isempty(a) && continue
+                ha = _bm_hash_active(a, live, lev)
+                println(io, tag, " L", lev.l, " ", k, " ", string(sum(ha), base = 16), " ", join((string(x % UInt32, base = 16) for x in ha[1:min(end, 0)]), ","))
+                if k === :phi
+                    st_ = lev.stride; B_ = lev.B; ng_ = lev.ng; nd_ = lev.nd; s1 = live[1]
+                    v0 = [Float64(a[(Int(s1) - 1) * st_ + ((ng_ + kk) * nd_ + (ng_ + jj)) * nd_ + (ng_ + ii) + 1]) for ii in 0:3, jj in 0:0, kk in 0:0]
+                    sm_ = sum(Float64(a[(Int(live[i]) - 1) * st_ + ((ng_ + kk) * nd_ + (ng_ + jj)) * nd_ + (ng_ + ii) + 1]) for i in 1:min(length(live), 64), ii in 0:B_-1, jj in 0:B_-1, kk in 0:B_-1)
+                    println(io, tag, " L", lev.l, " phiinfo block1 ", join(string.(v0), ","), " sum64blk ", sm_, " origin1 ", lev.meta[s1].origin, " slot1 ", s1)
+                end
+                get(CFGENV, "GAS_STEPHASH3_BLK", "0") == "1" && k === :phi && write(joinpath(out, "stephash3_$(tag)_L$(lev.l)_$(k).bin"), ha)
+            catch e_; println(io, tag, " L", lev.l, " ", k, " ERR ", sprint(showerror, e_)[1:min(end, 80)]); end
+        end
+    end
+    light && (close(io); return nothing)
+    ps = BA._PSTREAM[hz]; n = ps.main.n
+    println(io, tag, " PEND ", length(ps.pend))
+    for (k, v) in sort(collect(ps.main.host); by = x -> string(x[1]))
+        v isa AbstractVector && length(v) >= n && eltype(v) <: Union{Float32,Float64,Int32,Int64,UInt16,UInt32} && k !== :gst && (vo = BA._ps_host_orig(ps, k); println(io, tag, " P ", k, " ", string(_bm_hash_vec(vo, n), base = 16)))
+    end
+    println(io, tag, " ", join(("smax$(l.l)=$(BA.max_signal(l, hier.gamma))" for l in hier.levels if !isempty(l.live) && !BA._isstreamed(l)), " "))
+    close(io)
+end
 tmark("restore_checkpoint+restart_state")
+RESTART != "" && get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("restore"; light = true)
 RESTART != "" && BA.jeans_efix_code(gc, RS.a, hier.gamma) > 0 && try      # M3b: TFIX analytic nH threshold per level (printed for verification against the flagged cells)
     a_ = RS.a; efT_ = BA.jeans_efix_code(gc, a_, hier.gamma); jc_ = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a_); nHm_ = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 / a_)^3
     say(@sprintf("TFIX table: T_J = %s K, mu = %s, NJ = %g, a = %.6f (z = %.4f): nH_thr(l) = refine where nH > this", get(CFGENV, "GAS_JEANS_TFIX", "?"), get(CFGENV, "GAS_JEANS_MU", "1.22"), NJ, a_, 1 / a_ - 1))
@@ -786,6 +849,13 @@ let nrep_ = parse(Int, get(CFGENV, "GAS_ACCREP", "0"))
         for k_ in 1:nrep_
             BA.hybrid_compute_accel!(hz, a0); gsync(); g1_ = gacc_(); say("ACCREP hashes: ", hsh_())
             say(@sprintf("ACCREP %d: identical ax %d ay %d az %d of %d ; rel rms diff %.3e %.3e %.3e", k_, count(g0_[1] .== g1_[1]), count(g0_[2] .== g1_[2]), count(g0_[3] .== g1_[3]), length(ix_), (sqrt(sum(abs2, g0_[d] .- g1_[d]) / sum(abs2, g0_[d])) for d in 1:3)...))
+        end
+    end
+end
+let nmax_ = parse(Int, get(CFGENV, "GAS_AWHASH", "0")); cnt_ = Ref(0)
+    if nmax_ > 0 && get(CFGENV, "GAS_STEPHASH", "0") == "3"
+        BA.AW_HOOK[] = (h_, l_, tag_) -> begin
+            cnt_[] += 1; cnt_[] <= nmax_ && (l_ <= 0 || l_ <= 2 || cnt_[] <= 12) && stephash3("s$(step + 1).c$(cnt_[]).L$(l_).$(tag_)"; light = true)
         end
     end
 end
@@ -976,6 +1046,7 @@ RS !== nothing && hasproperty(RS, :rgmisc) && BA.regrid_misc_apply!(gs, RS.rgmis
 function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
 get(CFGENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step0")
+get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("step0"; light = true)
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow && !(isfile(STOPFILE) && (say("STOPFILE ", STOPFILE, " found: stopping with a checkpoint"); global WALLSTOP = true; true))
         tpre0 = time(); tlim0 = tdiag[1]; refresh_region!(); HOSTPROF && say(@sprintf("   HOSTPROF refresh_region! %.2f s", time() - tpre0))
@@ -1004,6 +1075,7 @@ try
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
         get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step$(step)")
+        get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("step$(step)")
         if NSYSW !== nothing      # GAS_NSYS=a:b: cudaProfilerApi capture window (run under `nsys profile --capture-range=cudaProfilerApi`); diagnostics only
             step == NSYSW[1] - 1 && CUDA.Profile.start()
             step == NSYSW[2] && CUDA.Profile.stop()
