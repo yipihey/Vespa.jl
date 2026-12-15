@@ -134,9 +134,11 @@ end
     end
     @info "collapse peak rho" ref_2to1 = p_ref frozen_n8 = out[:frozen] parent_first_n8 = out[:pf] parent_first_n9 = out[:pf9]
     @test abs(out[:pf] - p_ref) / p_ref < 0.1
-    # BAM_PHI_OFFSET=1 (M5 probe, nsweep = 25/100/400 with nsweep0 = 6·nsweep): the ratio |pf-ref|/|frozen-ref| is 0.95/0.97/1.00 at offset 0 but 1.16/1.25/1.20 at offset 1 -- NOT only the unconverged
-    # initial-guess dependence of the 25-sweep fixture: even at 400 sweeps the offset moves the parent-first peak by +1.5e-3 (3e-4 relative; 5.08692 -> 5.08840) while the frozen-parent peak is unchanged
-    # (5.08690).  The shift is of the size of the scheme error itself (|frozen-ref| = 7.7e-3), so the bound is loosened to 1.25 and the offset+parent-first difference stays an OPEN item (no Float64 φ reference exists).
+    # BAM_PHI_OFFSET=1 (M5/M6 probes, nsweep = 400/1600/6400 with nsweep0 = 6·nsweep): the offset is NOT a bug.  The parent-first peak is 5.086919 (offset 0) vs 5.088402 (offset 1) at 400 sweeps, but
+    # 5.088501 vs 5.088499 at 1600 and 5.0885015 vs 5.0884986 at 6400: converged, the two frames agree to 3e-6 (6e-7 relative, Float32 rounding); frozen-parent peaks agree too (5.088334 both).  The
+    # fixed-sweep Red-Black solve is not converged at 25-400 sweeps and its result depends on the initial guess, which differs between frames (offset 1: stored φ = 0 means c_l, the parent sample, a better guess
+    # than absolute 0 -> closer to the converged peak 5.0885).  The converged ratio |pf-ref|/|frozen-ref| is 1.052 in BOTH frames (> 1.05: the 1.05 bound at offset 0 passes only because 25 sweeps are unconverged),
+    # so the offset bound stays 1.25 (observed 1.16-1.25 at 25-400 sweeps).
     @test abs(out[:pf] - p_ref) <= (BA.phi_offset_on() ? 1.25 : 1.05) * abs(out[:frozen] - p_ref) + 1e-6
 end
 end # for BE
