@@ -56,7 +56,7 @@ import ChemistryKernels
 export backend, has_backend, device_zeros, to_device, to_host
 export BlockMeta, Level, AMRHierarchy
 export add_block!, remove_block!, init_base_level!, overlapping_blocks, check_nesting
-export build_sibling_jobs, build_prolong_jobs, build_restrict_jobs, RectJobTable
+export build_sibling_jobs, build_prolong_jobs, build_restrict_jobs, build_restrict_jobs_range, RectJobTable
 export fill_ghosts!, restrict_level!, blockview
 export stage_level!, max_signal, max_accel, hierarchy_rk2_step!, compute_dt, total_conserved
 export ctu_level!

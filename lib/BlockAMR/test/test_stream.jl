@@ -861,3 +861,34 @@ for BE in BACKENDS
         end
     end
 end
+
+# M5: the leaf-only chem coverage mask of a CHUNK of a streamed parent (stream.jl tabs[:chunk_s0]) ≡ that chunk's slice of the resident level's mask.  The whole-level restriction jobs
+# painted GLOBAL parent slot numbers into the chunk-local mask: chunks other than the first covered the wrong cells, so chem ran on covered cells and skipped leaf cells (and the
+# jobs of far-away parents wrote past the end of the mask); the streamed-vs-resident species residuals (σΔ carries) then diverged from the first chem call.
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream: chem coverage mask of a streamed PARENT's chunks ≡ resident mask slices [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            for (levels, chunk) in (([1], 3), ([1, 2], 4), ([1], 7))
+                href = _st_hier(BE; nsp = 0)
+                lrf = href.levels[2]; cmr = Array(BA._cov_mask!(href, 1)); @test any(!=(0x00), cmr)
+                h = _st_hier(BE; nsp = 0)
+                for l in levels; BA.stream_level!(h, l; chunk_blocks = chunk, K = 2, nresident = 0); end
+                ss = BA._stream(h.levels[2]); proxy = BA._st_proxy!(ss, h); nchunks = Ref(0)
+                for ch in ss.chunks
+                    cl = ch.cl; proxy.levels[2] = cl
+                    cmc = Array(BA._cov_mask!(proxy, 1)); st = lrf.stride
+                    for b in 1:ch.n
+                        @test cmc[(b - 1) * st + 1:b * st] == cmr[(ch.s0 + b - 2) * st + 1:(ch.s0 + b - 1) * st]
+                    end
+                    nchunks[] += 1
+                end
+                proxy.levels[2] = h.levels[2]
+                @test nchunks[] > 1
+            end
+        finally
+            BA.set_memory_mode!(:device)
+        end
+    end
+end

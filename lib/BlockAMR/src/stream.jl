@@ -568,7 +568,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     sets = share ? _slotpool_sets!(be, nset, setkeys, eltp, cmax * stride, cmax * B^3, pk, isO, pack, rk2, go) : [mkstream() for _ in 1:nset]
     shared = Dict{Symbol,Any}(:pack => pack, :rhs => device_zeros(be, Float32, (cmax * stride,)),
                               :mx => device_zeros(be, Float32, (cmax * B^3,)),
-                              :covmask => device_zeros(be, UInt8, (cmax * stride,)))
+                              :covmask => device_zeros(be, UInt8, (cmax * stride,)),
+                              :childref => Ref{Any}(nothing))          # the REAL child level (the executor's proxy hierarchy ends at this level): the chunks' chem coverage masks paint from it
     if nsp >= 2
         nbc = cmax * B^3
         shared[:chembuf] = (device_zeros(be, Float32, (nbc,)), device_zeros(be, Float32, (nbc,)),
@@ -719,6 +720,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
             cl.tabs[:cfreg] = shared[:cfreg]
             cl.tabs[:covmask] = shared[:covmask]
+            cl.tabs[:chunk_s0] = s0
+            cl.tabs[:chunk_child] = shared[:childref]
             haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
             push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), nothing, nothing, nothing, nothing, nothing,
                                   length(cfloc[c]), false, nothing, hm))
@@ -737,6 +740,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         cl.tabs[:cfreg] = shared[:cfreg]
         cl.tabs[:vb] = device_zeros(be, Float32, (3 * n,))
         cl.tabs[:covmask] = shared[:covmask]
+        cl.tabs[:chunk_s0] = s0
+        cl.tabs[:chunk_child] = shared[:childref]
         haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
         push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, h.nb6, Int32),
                               to_device_table(be, h.X), to_device_table(be, h.E),
@@ -844,6 +849,7 @@ end
 
 function _st_proxy!(ss::StreamLevel, hier::AMRHierarchy)
     p = ss.proxy
+    haskey(ss.shared, :childref) && (ss.shared[:childref][] = ss.l + 2 <= length(hier.levels) ? hier.levels[ss.l + 2] : nothing)
     p.λ = hier.λ; p.gamma = hier.gamma
     return p
 end

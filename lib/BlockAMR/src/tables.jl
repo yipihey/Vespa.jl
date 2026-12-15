@@ -282,6 +282,24 @@ end
 
 # ── fine→coarse restriction ──────────────────────────────────────────────────
 """
+    build_restrict_jobs_range(lev, plev, s0, n) -> RectJobTable
+
+`build_restrict_jobs` restricted to the children whose parent lies in the global slot range `s0 .. s0+n-1` (a CHUNK of a streamed parent level, `n` blocks), with the parent slot
+renumbered chunk-locally (`p - s0 + 1`): the coverage mask of a chunk Level is painted from these.
+"""
+function build_restrict_jobs_range(lev::Level, plev::Level, s0::Int, n::Int)
+    acc = _JobAcc(length(lev.live))
+    Bh = lev.B ÷ 2
+    for s in lev.live
+        m = lev.meta[s]; p = Int(m.parent)
+        (s0 <= p < s0 + n) || continue
+        doff = ntuple(d -> plev.ng + Int(m.offset[d]), 3)
+        _push_job!(acc, typeof(m.parent)(p - s0 + 1), s, doff, ntuple(_ -> lev.ng, 3), ntuple(_ -> Bh, 3))
+    end
+    return _finish(acc)
+end
+
+"""
     build_restrict_jobs(lev, plev) -> RectJobTable
 
 One job per live fine block: its whole active region restricted (2³ average)

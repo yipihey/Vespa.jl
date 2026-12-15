@@ -244,8 +244,10 @@ end
 # mask is painted from the CHILD level's :res (restriction-target) table.
 function _cov_mask!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
-    haschild = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
-    clev = haschild ? hier.levels[l + 2] : nothing
+    ischunk = haskey(lev.tabs, :chunk_s0)                 # a chunk of a streamed level: the executor's proxy hierarchy ends at the chunk's level, the child comes from the stream record
+    clev = ischunk ? lev.tabs[:chunk_child][] : (l + 2 <= length(hier.levels) ? hier.levels[l + 2] : nothing)
+    haschild = clev !== nothing && !isempty(clev.live)
+    haschild || (clev = nothing)
     # gaszoom-stream: a streamed (pool-less) child keeps no `:res` table that follows regrids, so the mask is keyed by the topology of both levels
     # (every table build bumps the epoch) and the restriction jobs of a streamed child are rebuilt from its metadata
     key = (_topo_epoch(lev), length(lev.live), haschild ? (_topo_epoch(clev), length(clev.live)) : (0, 0))
@@ -253,7 +255,10 @@ function _cov_mask!(hier::AMRHierarchy, l::Int)
     (cm !== nothing && (get(lev.tabs, :covmask_key, nothing) == key || (!haschild && !haskey(lev.tabs, :covmask_key)))) && return cm      # (a chunk Level of the executor carries its own shared mask)
     cm = device_zeros(lev.be, UInt8, (lev.cap * lev.stride,))
     if haschild
-        res = _isstreamed(clev) || _poolless(clev) ? to_device_table(lev.be, build_restrict_jobs(clev, lev)) : _tabt(clev, :res)
+        # a CHUNK of a streamed parent (tabs[:chunk_s0]): only the children whose parent lies in the chunk's global slot range, parent slots renumbered chunk-locally
+        # (the whole-level jobs painted global slot numbers into the chunk's mask: chem then ran on covered cells of some chunks and skipped leaf cells of others; M5)
+        res = haskey(lev.tabs, :chunk_s0) ? to_device_table(lev.be, build_restrict_jobs_range(clev, lev, lev.tabs[:chunk_s0]::Int, lev.cap)) :
+              _isstreamed(clev) || _poolless(clev) ? to_device_table(lev.be, build_restrict_jobs(clev, lev)) : _tabt(clev, :res)
         res.total > 0 &&
             _rect_paint_k!(lev.be)(cm, res.jobs, res.cellstart, Int32(res.njobs),
                                    Int32(lev.nd), Int32(lev.stride); ndrange = res.total)
