@@ -351,7 +351,7 @@ function _pf_stash!(lev::Level)
     st = get!(PFCACHE, (objectid(lev), :stash)) do
         (f = map(similar, gasfields(lev)), sp = [similar(a) for a in lev.sp])
     end
-    if length(st.f[1]) != length(lev.D) || length(st.sp) != length(lev.sp) || (!isempty(lev.sp) && length(st.sp[1]) != length(lev.sp[1]))
+    if length(st.f[1]) != length(lev.D) || typeof(st.f[1]) !== typeof(lev.D) || length(st.sp) != length(lev.sp) || (!isempty(lev.sp) && length(st.sp[1]) != length(lev.sp[1]))
         st = (f = map(similar, gasfields(lev)), sp = [similar(a) for a in lev.sp]); PFCACHE[(objectid(lev), :stash)] = st
     end
     for (d, a) in zip(st.f, gasfields(lev)); copyto!(d, a); end
@@ -378,9 +378,10 @@ function _pf_phi_ring!(lev::Level, θ0::Float32, θ1::Float32)
     p0 = get(PFCACHE, (objectid(lev), :phi0), nothing)
     p0 === nothing && return nothing
     p1 = lev.phi
+    typeof(p0) === typeof(p1) || return nothing                       # stale entry of a dead level object that shared this objectid (cpu/cuda in one process)
     bcs = ntuple(2) do i
         bc = get(PFCACHE, (objectid(lev), i), nothing)
-        (bc === nothing || length(bc) != length(p1)) && (bc = similar(p1); PFCACHE[(objectid(lev), i)] = bc)
+        (bc === nothing || length(bc) != length(p1) || typeof(bc) !== typeof(p1)) && (bc = similar(p1); PFCACHE[(objectid(lev), i)] = bc)
         θ = i == 1 ? θ0 : θ1
         @. bc = (1.0f0 - θ) * p0 + θ * p1
         bc
@@ -566,7 +567,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         pfst = _pf_stash!(lev)                                       # start-of-step state (after K1), for the children's ghost interpolation
         if selfgrav !== nothing && l >= 1
             p0 = get(PFCACHE, (objectid(lev), :phi0), nothing)
-            (p0 === nothing || length(p0) != length(lev.phi)) && (p0 = similar(lev.phi); PFCACHE[(objectid(lev), :phi0)] = p0)
+            (p0 === nothing || length(p0) != length(lev.phi) || typeof(p0) !== typeof(lev.phi)) && (p0 = similar(lev.phi); PFCACHE[(objectid(lev), :phi0)] = p0)
             copyto!(p0, lev.phi)
         else
             delete!(PFCACHE, (objectid(lev), :phi0))                             # level 0: φ is the fixed external top-grid field (ring constant)
