@@ -52,7 +52,7 @@ for BE in BACKENDS
     # φ accuracy on level 1 (interior; discretization + BC-interp limited)
     for (l, tol) in ((1, 0.02), (2, 0.02))
         lev = hier.levels[l + 1]
-        hp = Array(lev.phi); dx = BA.level_dx(hier, l)
+        hp = Array(lev.phi) .+ Float32(BA.phi_offset(lev)); dx = BA.level_dx(hier, l)      # BAM_PHI_OFFSET: the stored φ is relative to c_l
         worst = 0.0
         for s in lev.live
             m = lev.meta[s]; base = (Int(s)-1)*lev.stride
@@ -71,7 +71,7 @@ for BE in BACKENDS
     solve_gravity_level_mg!(hier, 2; source_coef = coef, ncycle = 6)
     for (l, tol) in ((1, 0.02), (2, 0.02))
         lev = hier.levels[l + 1]
-        hp = Array(lev.phi); dx = BA.level_dx(hier, l)
+        hp = Array(lev.phi) .+ Float32(BA.phi_offset(lev)); dx = BA.level_dx(hier, l)      # BAM_PHI_OFFSET: the stored φ is relative to c_l
         worst = 0.0
         for s in lev.live
             m = lev.meta[s]; base = (Int(s)-1)*lev.stride
@@ -95,7 +95,7 @@ for BE in BACKENDS
     end
     for (l, tol) in ((1, 0.03), (2, 0.03))
         lev = hier.levels[l + 1]
-        hp = Array(lev.phi); dx = BA.level_dx(hier, l)
+        hp = Array(lev.phi) .+ Float32(BA.phi_offset(lev)); dx = BA.level_dx(hier, l)      # BAM_PHI_OFFSET: the stored φ is relative to c_l
         worst = 0.0
         for s in lev.live
             m = lev.meta[s]; base = (Int(s)-1)*lev.stride
@@ -123,7 +123,7 @@ for BE in BACKENDS
         end
         for (l, tol) in ((1, 0.03), (2, 0.03))
             lev = hier.levels[l + 1]
-            hp = Array(lev.phi); dx = BA.level_dx(hier, l)
+            hp = Array(lev.phi) .+ Float32(BA.phi_offset(lev)); dx = BA.level_dx(hier, l)      # BAM_PHI_OFFSET: the stored φ is relative to c_l
             worst = 0.0
             for s in lev.live
                 m = lev.meta[s]; base = (Int(s)-1)*lev.stride
