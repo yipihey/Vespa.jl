@@ -60,7 +60,8 @@ say("particle store: LEAN=$(BA.LEAN[]) (BAM_PLEAN=$(get(CFGENV, "BAM_PLEAN", "un
 get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40: %.2f GiB used", (CUDA.total_memory() - CUDA.available_memory()) / 2^30))
 tmark("hier base level")
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
-pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")), dm_factor_cap = parse(Float64, get(CFGENV, "GAS_NREFCAP", "Inf")) / NREF,      # GAS_NREFCAP: cap of the per-level DM threshold in tier-0 particles/cell (default Inf = off)
+NREFP = parse(Float64, get(CFGENV, "GAS_NREFP", "0"))      # GAS_NREFP=N: DM refinement threshold = N real tier-0 particles per cell (unset/0: the NREF/NREFCAP/MASSEXP rule, bit-identical)
+pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")), dm_factor_cap = parse(Float64, get(CFGENV, "GAS_NREFCAP", "Inf")) / NREF, dm_pmass = NREFP > 0 ? fc * NREFP * (d_tier[1] / h_top)^3 : 0.0,      # GAS_NREFCAP: cap of the per-level DM threshold in tier-0 particles/cell (default Inf = off)
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(CFGENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
                             jeans_ncells = get(CFGENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb,
@@ -702,6 +703,10 @@ AUTOSTREAM && (SLEV = [-1])       # placeholder: replaced by the planner's level
 if !isempty(SLEV)
     BA.set_memory_mode!(:stream); BA.set_mgsolver!(:sparse)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
+end
+let pm_ = fc * (d_tier[1] / h_top)^3      # DM-criterion threshold per level in REAL tier-0 particles per cell (cell mass / (fc x tier-0 IC cell mass))
+    say(@sprintf("DM REFINE thresholds (%s): tier-0 IC cell = level %.2f, 1 real particle = %.3e level-0 cell masses (x fc)", NREFP > 0 ? "GAS_NREFP=$NREFP" : "NREF=$NREF cap=$(get(CFGENV, "GAS_NREFCAP", "Inf")) massexp=$(get(CFGENV, "GAS_MASSEXP", "0"))", log2(h_top / d_tier[1]), pm_ / fc))
+    for l_ in lstat:lmax; thr_ = NREFP > 0 ? pol.dm_pmass * 8.0^l_ : pol.dthresh * 8.0^l_ * BA.dm_mass_factor(pol, l_); say(@sprintf("   level %2d: density thr %.4e = %.4g real particles per cell", l_, thr_, thr_ * 8.0^(-l_) / pm_)); end
 end
 tmark("diagnostic setup (core_dev..jeans)")
 get(CFGENV, "GAS_STREAM_DEBUG", "0") == "1" && (BA.stream_debug!(true); say("stream_debug! ON"))

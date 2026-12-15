@@ -128,6 +128,9 @@ Base.@kwdef struct BlockRefinementPolicy
     # CAP of the DM / total-matter per-level threshold multiplier (`dm_mass_factor`): the threshold in tier-0 particle masses per cell is min(NREFCAP, NREF·2^(e (l-l0))) at l >= l0, i.e. the factor is capped at
     # NREFCAP/NREF.  Inf = no cap, bit-identical to the uncapped code (driver: GAS_NREFCAP).
     dm_factor_cap :: Float64 = Inf
+    # GAS_NREFP: DM / total-matter threshold as a mass per cell in REAL tier-0 particles: cell MASS threshold = dm_pmass (level-0-cell mass units), i.e. density threshold dm_pmass·8^l at every level
+    # where the DM term is evaluated (mass_exponent / cap not applied).  0 = off, bit-identical (the dthresh·8^l·dm_mass_factor rule).
+    dm_pmass :: Float64 = 0.0
 end
 
 """
@@ -348,7 +351,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
         # kept refined to must_refine_lmax and never de-refines (Enzo/RAMSES
         # must-refine).  At/above it, the adaptive overdensity threshold.
         thr = is_mustref ? Float32(pol.must_refine_thr) :
-              Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))  # 8 = RefineBy^ndim
+              (pol.dm_pmass > 0 && !additive) ? Float32(pol.dm_pmass * 8.0^l) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))  # 8 = RefineBy^ndim
         # additive mode: the gas criterion runs alongside the DM one; replace
         # mode (dm_thresh=0, historical): gas term disabled.
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32

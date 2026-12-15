@@ -27,7 +27,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     if usedm
         deposit_particles_level!(hier, l, dparts; mass_code = dmcode)
         dmmul = 1.0f0
-        thr = is_mustref ? Float32(pol.must_refine_thr) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))
+        thr = is_mustref ? Float32(pol.must_refine_thr) : (pol.dm_pmass > 0 && !additive) ? Float32(pol.dm_pmass * 8.0^l) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32
     else
         dmmul = 0.0f0; thr = Inf32; gthr = _gas_density_thr(pol, l, dparts)
