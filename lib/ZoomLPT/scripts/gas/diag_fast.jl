@@ -90,7 +90,7 @@ function dense_cells(hier, gc, a)      # == dense_cells_ref
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         _t0 = time(); Dsc = Array(lev.Dsc); slots = dense_slots(lev, Dsc); _dct[1] += time() - _t0; isempty(slots) && continue
         _t0 = time(); sc = sel_cells(hier, l, slots, BA._cov_mask!(hier, l), Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1))); _dct[2] += time() - _t0; _t0 = time()
-        Gsc = Array(lev.Gsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); vol = BA.level_dx(hier, l)^3
+        Gsc = Array(lev.Gsc); (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l); vol = BA.level_dx(hier, l)^3
         pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, false); _dct[3] += time() - _t0; _t0 = time()
         _append_dense!(nHv, Tv, mv, pr, JCONF > 0, nHm, fb, vol, Mu)
         _dct[4] += time() - _t0
@@ -98,8 +98,8 @@ function dense_cells(hier, gc, a)      # == dense_cells_ref
     return nHv, Tv, mv, nHm
 end
 
-function _diag_acc(pr, sc, jc::Bool, thr, fbb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, Nn)
-    ljmin = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
+function _diag_acc(pr, sc, jc::Bool, thr, fbb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, Nn, efT = 0.0)
+    ljmin = Inf; ljlive = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
     @inbounds for n in eachindex(sc.slot)
         s = sc.slot[n]; b0 = 3 * (s - 1); i = sc.i[n]; j = sc.j[n]; k = sc.k[n]; ρ = pr.ρ[n]
         if ρ > thr && jc && !pr.intg[n]
@@ -108,41 +108,42 @@ function _diag_acc(pr, sc, jc::Bool, thr, fbb, jcoef_a, dx, vol, cmo, cmm, l, gi
         elseif ρ > thr
             e = pr.e[n]; T = pr.T[n]; h2 = pr.h2[n]; hd = pr.hd[n]
             wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
-            ljmin = min(ljmin, sqrt(jcoef_a * e / ρ) / dx)
+            ljmin = min(ljmin, efT > 0 ? sqrt(jcoef_a * efT / ρ) / dx : sqrt(jcoef_a * e / ρ) / dx)      # the criterion's own value (lamJ(T_J)/dx under GAS_JEANS_TFIX)
+            ljlive = min(ljlive, sqrt(jcoef_a * e / ρ) / dx)
             ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = pr.xe[n]; hdmax = hd)
         end
     end
-    return ljmin, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax
+    return ljmin, ljlive, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax
 end
 function gas_diag(hier, gc, a)      # == gas_diag_ref
     cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
-    u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a)
+    u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a); efT = BA.jeans_efix_code(gc, a, hier.gamma)
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         dx = BA.level_dx(hier, l); vol = dx^3
         cmd = BA._cov_mask!(hier, l); Dsc = Array(lev.Dsc)
         nleaf, mass = leaf_sums(lev, cmd, Dsc, vol)
         slots = dense_slots(lev, Dsc)
-        gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l)
-        ljmin = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
+        (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l)
+        ljmin = Inf; ljlive = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         if !isempty(slots)
             Gsc = Array(lev.Gsc)
             sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1), BA.poolref(hier, lev, :sp2), NSP >= 3 ? BA.poolref(hier, lev, :sp3) : BA.poolref(hier, lev, :sp2)))
             pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, true)
             cmo = Float64[cmax_out[1], cmax_out[2], cmax_out[3], cmax_out[4], cmax_out[5]]; cmm = Float64[cm_out[1], cm_out[2]]
-            ljmin, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N)
+            ljmin, ljlive, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N, efT)
             cmax_out[1] = cmo[1]; cmax_out[2] = Int(cmo[2]); cmax_out[3] = cmo[3]; cmax_out[4] = cmo[4]; cmax_out[5] = cmo[5]; cm_out[1] = cmm[1]; cm_out[2] = cmm[2]
         end
         Mtot += mass
         push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
-                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin))
+                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive))
     end
     return Mtot, rows
 end
 
 "live slots (live order) of level l whose bounding box intersects the sphere (c, rmax) [box units, non-periodic as in the reference]"
 function sphere_slots(lev, l, c, rmax)
-    gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2]); hl = 2.0^(-l); out = Int32[]; w = lev.B * hl / N; sl = 1e-6 * hl / N
+    (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l); out = Int32[]; w = lev.B * hl / N; sl = 1e-6 * hl / N
     for s in lev.live
         b0 = 3 * (Int(s) - 1); d2 = 0.0
         for d in 1:3
@@ -177,7 +178,7 @@ function _sph_levels(hier, c, rmax, thr2)       # sums over all levels: (mg, cen
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         slots = sphere_slots(lev, l, c, rmax); isempty(slots) && continue
         csd = BA.to_device(be, Int32.(slots), Int32)
-        cm = gat_slots(lev, BA._cov_mask!(hier, l), csd); D = gat_slots(lev, BA.devpool(hier, lev, :D), csd); Dsc = Array(lev.Dsc); gi0 = Array(BA.block_geometry(lev)[1]); gfr = Array(BA.block_geometry(lev)[2])
+        cm = gat_slots(lev, BA._cov_mask!(hier, l), csd); D = gat_slots(lev, BA.devpool(hier, lev, :D), csd); Dsc = Array(lev.Dsc); (gi0, gfr) = BA.block_geometry_exact(lev)
         wsum = _sph_k!(mg, cen, thr2, cm, D, Dsc, slots, gi0, gfr, 2.0^(-l), lev.B, lev.ng, lev.nd, BA.level_dx(hier, l)^3, c[1], c[2], c[3], rmax^2, N, fb, wsum)
     end
     return mg, cen, wsum
