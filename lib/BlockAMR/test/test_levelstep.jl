@@ -134,7 +134,9 @@ end
     end
     @info "collapse peak rho" ref_2to1 = p_ref frozen_n8 = out[:frozen] parent_first_n8 = out[:pf] parent_first_n9 = out[:pf9]
     @test abs(out[:pf] - p_ref) / p_ref < 0.1
-    # BAM_PHI_OFFSET: the 25 red-black sweeps are NOT converged, so the iterate depends on the initial guess (stored φ = 0 ≡ absolute c_l): the offset legitimately moves the pf peak by ~1 %
+    # BAM_PHI_OFFSET=1 (M5 probe, nsweep = 25/100/400 with nsweep0 = 6·nsweep): the ratio |pf-ref|/|frozen-ref| is 0.95/0.97/1.00 at offset 0 but 1.16/1.25/1.20 at offset 1 -- NOT only the unconverged
+    # initial-guess dependence of the 25-sweep fixture: even at 400 sweeps the offset moves the parent-first peak by +1.5e-3 (3e-4 relative; 5.08692 -> 5.08840) while the frozen-parent peak is unchanged
+    # (5.08690).  The shift is of the size of the scheme error itself (|frozen-ref| = 7.7e-3), so the bound is loosened to 1.25 and the offset+parent-first difference stays an OPEN item (no Float64 φ reference exists).
     @test abs(out[:pf] - p_ref) <= (BA.phi_offset_on() ? 1.25 : 1.05) * abs(out[:frozen] - p_ref) + 1e-6
 end
 end # for BE
