@@ -24,7 +24,12 @@ const _PHI_OFFSET = Ref(-1)                       # -1: read BAM_PHI_OFFSET lazi
 phi_offset_on() = (_PHI_OFFSET[] < 0 && (_PHI_OFFSET[] = get(ENV, "BAM_PHI_OFFSET", "0") == "1" ? 1 : 0); _PHI_OFFSET[] == 1)
 set_phi_offset!(on::Bool) = (_PHI_OFFSET[] = on ? 1 : 0; nothing)
 
-_phioff(lev) = get!(() -> PhiOff(0.0, lev.l == 0), lev.tabs, :phioff)::PhiOff
+const _PHIOFF_LOCK = ReentrantLock()      # chunk passes run on several threads: the first touch of a level's record must not race on lev.tabs
+function _phioff(lev)
+    return lock(_PHIOFF_LOCK) do
+        get!(() -> PhiOff(0.0, lev.l == 0), lev.tabs, :phioff)::PhiOff
+    end
+end
 phi_offset(lev) = (r = _phioff(lev); r.c)
 "Frame of one level for a checkpoint: (c, set)."
 phi_off_state(lev) = (r = _phioff(lev); (r.c, r.set))
@@ -32,7 +37,7 @@ function phi_off_restore!(lev, c::Real, set::Bool)
     r = _phioff(lev); r.c = Float64(c); r.set = lev.l == 0 ? true : set; return nothing
 end
 # a sublevel (stream chunk / parent window) of `tmpl` shares its offset record
-_phi_share!(sub, tmpl) = (sub.tabs[:phioff] = _phioff(tmpl); sub)
+_phi_share!(sub, tmpl) = (sub.tabs[:phioff] = _phioff(tmpl); sub.tabs[:phisrc] = get(tmpl.tabs, :phisrc, tmpl); sub)
 
 "Float32 ring shift Δ_l = c_{l-1} − c_l (0 if either frame is unset: nothing was ever offset)."
 function _phi_delta(lev, plev)
@@ -107,17 +112,28 @@ end
 # parent's stored φ (Float64) at the centre of level l's first live block; 0 if it cannot be read (then c_l = c_{l-1}: plain behaviour)
 function _phi_parent_sample(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; plev = hier.levels[l]
+    lev = get(lev.tabs, :phisrc, lev); plev = get(plev.tabs, :phisrc, plev)      # a chunk / window sublevel (parent-first passes swap one into hier.levels): sample the REAL level, slots as registered
     (isempty(lev.live) || isempty(plev.live)) && return 0.0
-    s = lev.live[1]; m = lev.meta[s]; p = Int(m.parent)
+    # the sampled block must not depend on the slot order (a streamed level is Morton-compacted, a resident one is not): the live block with the smallest (z, y, x) origin
+    s = lev.live[1]; ko = (lev.meta[s].origin[3], lev.meta[s].origin[2], lev.meta[s].origin[1])
+    for q in lev.live
+        o = lev.meta[q].origin; k = (o[3], o[2], o[1])
+        k < ko && (s = q; ko = k)
+    end
+    m = lev.meta[s]; p = Int(m.parent)
     (1 <= p <= length(plev.meta)) || return 0.0
     pm = plev.meta[p]; B = lev.B; nd = lev.nd; ng = lev.ng
     c = ntuple(3) do d
         Int((Int128(m.origin[d]) + B ÷ 2) ÷ 2 - Int128(pm.origin[d])) + ng
     end
     all(x -> 0 <= x < nd, c) || return 0.0
-    idx = (p - 1) * lev.stride + (c[3] * nd + c[2]) * nd + c[1] + 1
+    packed = _isstreamed(plev) && _stream(plev).shared[:pack]::Bool
+    idx = packed ? (p - 1) * B^3 + ((c[3] - ng) * B + (c[2] - ng)) * B + (c[1] - ng) + 1 : (p - 1) * lev.stride + (c[3] * nd + c[2]) * nd + c[1] + 1
+    packed && !all(x -> ng <= x < ng + B, c) && return 0.0
     arr = if _isstreamed(plev)
-        get(_stream(plev).host, :phi, nothing)
+        let ssp = _stream(plev), rs = get(ssp.shared, :pfring_src, nothing)
+            rs === nothing ? get(ssp.host, :phi, nothing) : rs[2]      # during a parent-first child ring the host φ is the θ-interpolated stand-in: read the end-of-step φ, as the resident level does
+        end
     elseif isempty(plev.phi)
         nothing
     else
@@ -158,6 +174,11 @@ function phi_off_rebase!(hier::AMRHierarchy, l::Int)
             vw = view(cl.phi, 1:ch.n * lev.stride); vw .-= v
         end
         proxy.levels[l + 1] = lev
+        _st_sync!(ss.eng)
+        for b in ss.fb[:phi]                              # the cross-chunk φ face buffers hold the neighbours' φ in the OLD frame: the next warm solve imports them as ghosts
+            a = b isa HostFB ? b.host : b
+            a .-= v
+        end
     elseif !isempty(lev.phi)
         lev.phi .-= v
     else
