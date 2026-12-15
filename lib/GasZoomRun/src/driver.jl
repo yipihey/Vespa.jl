@@ -727,7 +727,7 @@ tmark("restore_checkpoint+restart_state")
 RESTART != "" && BA.jeans_efix_code(gc, RS.a, hier.gamma) > 0 && try      # M3b: TFIX analytic nH threshold per level (printed for verification against the flagged cells)
     a_ = RS.a; efT_ = BA.jeans_efix_code(gc, a_, hier.gamma); jc_ = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a_); nHm_ = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 / a_)^3
     say(@sprintf("TFIX table: T_J = %s K, mu = %s, NJ = %g, a = %.6f (z = %.4f): nH_thr(l) = refine where nH > this", get(CFGENV, "GAS_JEANS_TFIX", "?"), get(CFGENV, "GAS_JEANS_MU", "1.22"), NJ, a_, 1 / a_ - 1))
-    for l_ in 0:NDYN; say(@sprintf("TFIX table: level %2d dx = %.6e  nH_thr = %.4e cm^-3  (ref 46*4^(l-12)/(NJ/64)^2 = %.4e at z = 20.5)", l_, BA.level_dx(hier, l_), nHm_ * jc_ * efT_ / (NJ * BA.level_dx(hier, l_))^2, 46 * 4.0^(l_ - 12) / (NJ / 64)^2)); end
+    for l_ in 0:NDYN; say(@sprintf("TFIX table: level %2d dx = %.6e  nH_thr = %.4e cm^-3  (ref 46*4^(l-12)/(NJ/64)^2 = %.4e at z = 20.5)", l_, BA.level_dx(hier, l_), nHm_ * jc_ * efT_ / (NJ * BA.level_dx(hier, l_))^2 / fb, 46 * 4.0^(l_ - 12) / (NJ / 64)^2)); end
 catch e_; say("TFIX table failed: ", e_); end
 GBE === :cuda && get(CFGENV, "GAS_MEMREP", "0") == "1" && try
     say(@sprintf("MEMTRACE after restore, BEFORE reclaim: driver %.2f GiB in use; pool used %.2f cached %.2f GiB", gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
