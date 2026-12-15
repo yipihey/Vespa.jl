@@ -125,7 +125,7 @@ for BE in BACKENDS
         off, hoff = withenv("BAM_STREAM_HOSTMETA" => "0", "BAM_STREAM_HOSTFB" => "0") do
             _st_run(BE, :stream)
         end
-        @test all(k -> k === :ax || k === :vx || ref[k] == on[k] || _st_maxrel(Dict(k => ref[k]), Dict(k => on[k])) < 5e-6, keys(ref))   # particles: atomic order only
+        @test all(k -> ref[k] == on[k], keys(ref))                       # BAM_DEPINT: the Int64 deposit + owner-partial fold make streamed ≡ resident bitwise, particles included
         @test all(k -> on[k] == off[k], filter(k -> !(k in (:ax, :vx)), collect(keys(on))))                          # the two layouts: same bits
         # accounting on a larger fixture: the per-block device bytes of the streamed level drop below 2 KB
         bytes = Dict{Bool,Any}()

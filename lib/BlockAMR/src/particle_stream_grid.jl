@@ -448,10 +448,11 @@ function _stream_deposit_ps!(hier::AMRHierarchy, l::Int, sel::PSel)
         end
         _dm_fold!(proxy, l)
         _sx_export!(be, fbd, eltype(fbd) === Int64 ? _dmi_get(be, l, cl.cap * cl.stride) : cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
+        eltype(fbd) === Int64 && _sx_dmstash!(be, l, cl, get(ss.fb, :dmown, nothing), ch.xexp)
     end
     _DMI_KEEP[] -= 1
     _st_pass!(ss, Symbol[:dm], Symbol[:dm]; tag = :st_fold) do ch, cl
-        _sx_dmfold!(be, l, cl, fbd, ch.xexp)
+        _sx_dmfold!(be, l, cl, fbd, ch.xexp, get(ss.fb, :dmown, nothing))
     end
     _dmi_release!(be, l)
     proxy.levels[l + 1] = lev
