@@ -704,6 +704,7 @@ if !isempty(SLEV)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end
 tmark("diagnostic setup (core_dev..jeans)")
+get(CFGENV, "GAS_STREAM_DEBUG", "0") == "1" && (BA.stream_debug!(true); say("stream_debug! ON"))
 if RESTART != ""
     ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
             bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
@@ -1010,6 +1011,17 @@ try
         step % 4 == 0 && (tm0 = time(); global st = core_state(hz); tgt_c[] = st.c; tdiag[4] += time() - tm0)
         if step % DIAGN == 0 || step <= 3 || step == maxsteps || (nzd <= length(zdiag) && abs(a - 1 / (1 + zdiag[nzd])) < 1e-9 * a)
             BA.free_pf_cache!(); BA.device_reclaim!(be)     # the parent-first stash is dead between steps: the diagnostics' temporaries get the memory
+            get(CFGENV, "GAS_PHILOG", "0") == "1" && try      # M3b: stored-φ magnitude + frame offset per level
+                for lev_ in hier.levels
+                    isempty(lev_.live) && continue; arr_ = BA._isstreamed(lev_) ? get(BA._stream(lev_).host, :phi, nothing) : lev_.phi
+                    (arr_ === nothing || isempty(arr_)) && continue
+                    say(@sprintf("PHILOG step %d L%d: c_l = %.9g  max|phi_stored| = %.4e  (set=%s)", step, lev_.l, BA.phi_offset(lev_), Float64(maximum(abs, Array(arr_))), string(BA.phi_off_state(lev_)[2])))
+                end
+            catch e_; say("PHILOG failed: ", e_); end
+            get(CFGENV, "GAS_STREAMLOG", "0") == "1" && !isempty(SLEV) && try      # M3b: transfer counters, host RSS, device pool
+                ss_ = BA.stream_stats(hier); rss_ = parse(Int, split(only(filter(l -> startswith(l, "VmRSS"), readlines("/proc/self/status"))))[2]) / 2^20
+                say(@sprintf("STREAMLOG step %d: H2D %.2f GB D2H %.2f GB passes %d | host RSS %.1f GiB | device in use %.2f GiB pool used %.2f cached %.2f GiB", step, ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes, rss_, gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
+            catch e_; say("STREAMLOG failed: ", e_); end
             tmd = time(); ndiagp[] += 1; xdiag = (ndiagp[] % DIAGX == 1 || step <= 3 || step == maxsteps)
             ts0 = time(); bud = gas_budget(hier); z = 1 / a - 1; tsec[1] += time() - ts0
             ts0 = time(); Mg, rows = gas_diag(hier, gc, a); tsec[2] += time() - ts0; rm = argmax([r.ρmax for r in rows]); Lf = maximum(r.l for r in rows)
@@ -1095,7 +1107,7 @@ if get(CFGENV, "GAS_PDUMP", "") != ""
 end
 snap_flush()
 say("RGSTATS ", rg_report())
-isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say("STREAMREPORT re-streams: host stores reused ", BA._ST_RESTREAM[:reuse], ", migrated ", BA._ST_RESTREAM[:migrate]); say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
+isempty(SLEV) || try; io_ = IOBuffer(); BA._stream_report(io_, hier); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("STREAMREPORT", l_); end; ss_ = BA.stream_stats(hier); say("STREAMREPORT re-streams: host stores reused ", BA._ST_RESTREAM[:reuse], ", migrated ", BA._ST_RESTREAM[:migrate]); for l_ in hier.levels; BA._isstreamed(l_) || continue; w_ = BA.stream_w7_inventory(l_); bb_ = BA.stream_block_bytes(l_); say(@sprintf("STREAMREPORT W7 L%d: %s | block_bytes tabs %.3f chunks %.3f fb %.3f total %.3f GiB (%.1f B/block)", l_.l, string(w_), bb_.tabs / 2^30, bb_.chunks / 2^30, bb_.fb / 2^30, bb_.total / 2^30, bb_.per_block)); end; say(@sprintf("STREAMSTATS since start: H2D %.1f GB, D2H %.1f GB, %d passes", ss_.h2d / 1e9, ss_.d2h / 1e9, ss_.passes)); catch e_; say("STREAMREPORT failed: ", e_); end
 say(@sprintf("DONE: %d steps, a=%.6f z=%.3f, wall %.1f s, mean s/step %.3f (last 20: %.3f)", step, a, 1 / a - 1, time() - T00, mean(tl), mean(tl[max(1, end-19):end])))
 if TIMERS && length(tl) > 1
     nb = length(tl) - 1; tw = time() - TBENCH0 - TCK
