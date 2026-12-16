@@ -815,7 +815,8 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     for l in sort!(collect(keys(stold)))
         delete!(hier.levels[l + 1].tabs, :st_regrid)
         flip = fnews !== nothing && !(stold[l][1] isa StBorn) && (stold[l][1].shared[:haskids]::Bool) != (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live))
-        (changed[l + 1] || (l >= 1 && changed[l]) || flip) || continue
+        kidchg = _st_packparent_on() && l + 2 <= length(changed) && changed[l + 2]      # M11: the packed parent's F set follows its child's topology
+        (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
         (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, 0.0f0, :R)   # M10: news prolonged from a refreshed streamed parent
         _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip)
     end

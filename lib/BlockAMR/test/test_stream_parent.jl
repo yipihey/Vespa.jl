@@ -218,6 +218,33 @@ for BE in BACKENDS
     end
 end
 
+# M11: PACKED streamed parents (BAM_STREAM_PACKPARENT=1: B³ actives + the ghost-frame pool of the F blocks) ≡ unpacked streamed parents, bitwise,
+# under the residency-debug poison (a ghost cell outside the F frames that is read turns into a NaN)
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "M11 packed streamed parents ≡ unpacked (fresh parent ghosts, poison) [$BE]" begin
+        withenv("BAM_FRESH_PGHOST" => "1") do
+            for (kw, nsp, chem) in ((NamedTuple(), 0, nothing), ((; grav = false), 0, nothing))
+                for (levels, chunk, K, nres) in (([1], 3, 2, 1), ([1, 2], 3, 2, 1), ([1, 2], 5, 3, 0))
+                    ref = withenv(() -> _st_run(BE, :stream; parts = false, nsp, chem, levels, chunk, K, nres, debug = false, kw...)[1], "BAM_STREAM_PACKPARENT" => "0")
+                    str = withenv(() -> _st_run(BE, :stream; parts = false, nsp, chem, levels, chunk, K, nres, debug = true, kw...)[1], "BAM_STREAM_PACKPARENT" => "1")
+                    ok = all(k -> ref[k] == str[k], keys(ref))
+                    ok || @info "M11 packed parent" kw levels chunk _st_maxdiff(ref, str)
+                    @test ok
+                end
+            end
+            ch = (a_value = 1 / 21, density_units = 1e-24, length_units = 3.0e21, time_units = 3.0e15, mode = :analytic_u16)
+            withenv("BAM_TCMB_FLOOR" => "0") do
+                ref = withenv(() -> _st_run(BE, :stream; parts = false, nsp = 2, chem = ch, levels = [1, 2])[1], "BAM_STREAM_PACKPARENT" => "0")
+                str = withenv(() -> _st_run(BE, :stream; parts = false, nsp = 2, chem = ch, levels = [1, 2], debug = true)[1], "BAM_STREAM_PACKPARENT" => "1")
+                ok = all(k -> ref[k] == str[k], keys(ref))
+                ok || @info "M11 packed parent chem" _st_maxdiff(ref, str)
+                @test ok
+            end
+        end
+    end
+end
+
 # M8: byte inventory of the streamed machinery (host pools, chunk metadata, device tables)
 for BE in BACKENDS
     BE === :metal && continue
@@ -230,8 +257,16 @@ for BE in BACKENDS
             host(pfx) = sum(v[1] for (k, v) in acc if k == pfx || (endswith(pfx, "_") && occursin(pfx, k)); init = 0)
             nb1 = length(hier.levels[2].live); nb2 = length(hier.levels[3].live)
             # L1 is a parent (unpacked R + O twins, full frames), L2 a packed leaf: the parent's species pool alone is nsp x (2+2+4) B x stride per block
-            @test host("L1 host.pool.species") == nb1 * hier.levels[2].stride * 2 * (2 + 4 + 2)
-            @test host("L1 host.pool.D") == nb1 * hier.levels[2].stride * sizeof(Float32)
+            if BA._st_packparent_on()       # M11: packed parent (B³ actives, both twins) + the F ghost-frame pool
+                nF = BA._stream(hier.levels[2]).shared[:nF]
+                @test 0 < nF <= nb1
+                @test host("L1 host.pool.species") == nb1 * hier.levels[2].B^3 * 2 * (2 + 4 + 2)
+                @test host("L1 host.pool.D") == nb1 * hier.levels[2].B^3 * sizeof(Float32)
+                @test host("L1 host.pool.ghostF(M11)") == nF * hier.levels[2].stride * (12 * sizeof(Float32) + 2 * 2 * 2)
+            else
+                @test host("L1 host.pool.species") == nb1 * hier.levels[2].stride * 2 * (2 + 4 + 2)
+                @test host("L1 host.pool.D") == nb1 * hier.levels[2].stride * sizeof(Float32)
+            end
             @test host("L2 host.pool.D") == nb2 * hier.levels[3].B^3 * sizeof(Float32)      # packed leaf: B³ actives only
             @test sum(v[1] for (k, v) in acc if occursin("host.chunk.hm_blobs", k)) > 0
         finally

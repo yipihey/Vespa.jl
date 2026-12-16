@@ -127,7 +127,7 @@ function _phi_parent_sample(hier::AMRHierarchy, l::Int)
         Int((Int128(m.origin[d]) + B ÷ 2) ÷ 2 - Int128(pm.origin[d])) + ng
     end
     all(x -> 0 <= x < nd, c) || return 0.0
-    packed = _isstreamed(plev) && _stream(plev).shared[:pack]::Bool
+    packed = false      # M11: φ is never a packed class (frames incl. ghosts at every streamed level, packed parents too)
     idx = packed ? (p - 1) * B^3 + ((c[3] - ng) * B + (c[2] - ng)) * B + (c[1] - ng) + 1 : (p - 1) * lev.stride + (c[3] * nd + c[2]) * nd + c[1] + 1
     packed && !all(x -> ng <= x < ng + B, c) && return 0.0
     arr = if _isstreamed(plev)

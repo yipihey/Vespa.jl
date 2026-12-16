@@ -67,9 +67,11 @@ _st_wkeys(pss::StreamLevel) = vcat(pss.gravity_only ? Symbol[] : vcat(collect(_S
 function _st_win_buffers(pss::StreamLevel, nw::Int, lev::Level)
     T = eltype(lev.D)
     d = Dict{Symbol,Any}()
+    pack = pss.shared[:pack]::Bool
     for k in _st_wkeys(pss)
         ET = (k in _ST_GAS || k in _ST_GASO) ? T : startswith(String(k), "sp") ? UInt16 : Float32
         d[k] = device_zeros(lev.be, ET, (max(nw, 1) * lev.stride,))
+        (pack && _st_packed(k)) && (d[_pkk(k)] = device_zeros(lev.be, ET, (max(nw, 1) * lev.B^3,)))     # M11: staging of the packed actives
     end
     return d
 end
@@ -93,15 +95,45 @@ end
 function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride::Int, B::Int)
     pack = pss.shared[:pack]::Bool
     nbytes = 0
+    gmode = get(pss.shared, :gmode, false)::Bool
+    (pack && !gmode) && error("streamed parent level $(pss.l): packed pools cannot serve a window (configure parents before children)")
+    fidx = pss.shared[:fidx]::Vector{Int32}; hostg = pss.shared[:hostg]
+    B3 = B^3
+    fr = pack ? [_st_fruns(fidx, s0, n) for (s0, _, n) in win.runs] : nothing       # the F sub-runs of each window run (same for every class)
     for k in _st_wkeys(pss)
-        (pack && _st_packed(k)) && error("streamed parent level $(pss.l): packed pools cannot serve a window (configure parents before children)")
         h = pss.host[k]
+        if pack && _st_packed(k)
+            # M11: F frames (ghost cells exact) into the window frame, the packed actives into the staging buffer (`_st_win_unpack!` overlays them)
+            hg = get(hostg, k, nothing)
+            for (ir, (s0, w0, n)) in enumerate(win.runs)
+                if hg !== nothing
+                    for (b0, r0, len) in fr[ir]
+                        h2d!(wb[k], (w0 - 1 + b0) * stride + 1, hg, (r0 - 1) * stride + 1, len * stride)
+                        nbytes += len * stride * sizeof(eltype(hg))
+                    end
+                end
+                h2d!(wb[_pkk(k)], (w0 - 1) * B3 + 1, h, (s0 - 1) * B3 + 1, n * B3)
+                nbytes += n * B3 * sizeof(eltype(h))
+            end
+            continue
+        end
         for (s0, w0, n) in win.runs
             h2d!(wb[k], (w0 - 1) * stride + 1, h, (s0 - 1) * stride + 1, n * stride)
             nbytes += n * stride * sizeof(eltype(h))
         end
     end
     return nbytes
+end
+
+"M11: unpack the staged packed actives of a window over the F frames (compute stream, after the copies)."
+function _st_win_unpack!(pss::StreamLevel, win, wb::Dict{Symbol,Any})
+    pss.shared[:pack]::Bool || return nothing
+    wl = win.wl
+    for k in _st_wkeys(pss)
+        _st_packed(k) || continue
+        _st_pack!(wl.be, wb[_pkk(k)], wb[k], win.nw, wl.B, wl.ng, wl.nd, wl.stride; unpack = true)
+    end
+    return nothing
 end
 
 # ── a RESIDENT child of a streamed parent: one window, loaded on the parent's engine, swapped in for the child's work ──
@@ -122,6 +154,7 @@ function _st_resident_window!(hier::AMRHierarchy, l::Int)
     if w.ver[] != ver
         pss.poison && for a in values(w.wb); _st_poison!(a); end
         _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d_ordered!(pss.eng, d, doff, h, hoff, n), pss, w.win, w.wb, plev.stride, plev.B)
+        _st_win_unpack!(pss, w.win, w.wb)
         w.ver[] = ver
     end
     _st_bind_win!(w.win.wl, w.wb, pss)
