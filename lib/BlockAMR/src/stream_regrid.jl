@@ -13,6 +13,37 @@
 #      re-streamed parent), and the chunk machinery is rebuilt (`stream_level!(…; host_in)`, host table builds threaded);
 #   4. a resident level under a streamed parent gets its new blocks' data after the parent's re-stream (window).
 
+# ── M7: topology-keyed cache of the static sub-store deposits ─────────────────────────────────────────────────────────────
+# The must-refine levels' DM criterion deposits a FROZEN static selection (a sub-store whose positions and masses never change,
+# `_ps_trigger_deposits!`) into the streamed level: a function of the level's mesh alone, ~156 GB of PCIe per step at L29.  Its
+# host dm (the Int64 deposit makes it order independent, so the cached array is the very array a fresh deposit would produce) is
+# kept per (level, sub-store, classes) and put back by a memcpy while the mesh (epoch, block set, chunk layout) is unchanged.
+const _STATIC_DM = IdDict{Any,Dict{Any,Any}}()
+const _STATIC_DM_ON = Ref(get(ENV, "BAM_STATIC_DMCACHE", "1") == "1")
+const _STATIC_DM_STATS = Dict{Symbol,Int}(:hit => 0, :miss => 0)
+function _static_dm_deposit!(hier::AMRHierarchy, l::Int, dparts, dmcode)
+    lev = hier.levels[l + 1]
+    ok = _STATIC_DM_ON[] && _depint_on() && dparts isa PSel && dparts.st !== dparts.ps.main && _isstreamed(lev)
+    if !ok
+        deposit_particles_level!(hier, l, dparts; mass_code = dmcode)
+        return nothing
+    end
+    ss = _stream(lev); cache = get!(() -> Dict{Any,Any}(), _STATIC_DM, hier)
+    key = (l, objectid(dparts.st), dparts.pos, dparts.mass, dmcode)
+    topo = (_topo_epoch(lev), length(lev.live), ss.cb, ss.shared[:pack]::Bool, hash(Origin[lev.meta[s].origin for s in lev.live]))
+    e = get(cache, key, nothing)
+    if e !== nothing && e.topo == topo && length(e.dm) == length(ss.host[:dm])
+        _psg_tcopy!(ss.host[:dm], e.dm)
+        _STATIC_DM_STATS[:hit] += 1
+        return nothing
+    end
+    deposit_particles_level!(hier, l, dparts; mass_code = dmcode)
+    _st_sync!(ss.eng)
+    cache[key] = (; topo, dm = _psg_tcopy!(Vector{Float32}(undef, length(ss.host[:dm])), ss.host[:dm]))
+    _STATIC_DM_STATS[:miss] += 1
+    return nothing
+end
+
 # ── 1. chunk-wise criterion flags ─────────────────────────────────────────────────────────────────────────────────────
 function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
                             jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0, violations = nothing, predone::Bool = false)
@@ -25,7 +56,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     usedm = pol.dm_criterion && dparts !== nothing && l <= _plmax_default(hier)
     additive = usedm && pol.dm_thresh > 0
     if usedm
-        predone || deposit_particles_level!(hier, l, dparts; mass_code = dmcode)      # predone (M6): the batched sweep of `_ps_trigger_deposits!` already filled the host dm
+        predone || _static_dm_deposit!(hier, l, dparts, dmcode)      # predone (M6): the batched sweep of `_ps_trigger_deposits!` already filled the host dm
         dmmul = 1.0f0
         thr = is_mustref ? Float32(pol.must_refine_thr) : (pol.dm_pmass > 0 && !additive) ? Float32(pol.dm_pmass * 8.0^l) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32
