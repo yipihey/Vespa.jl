@@ -126,3 +126,44 @@ for BE in BACKENDS
         end
     end
 end
+
+# M7: the INCREMENTAL re-sort for a layout change (only the particles of the split old buckets are re-binned, inside their slot range) is
+# exactly the full stable counting sort, arrays and maps and counts, when nothing drifted since the old sort; the merged / split / unchanged
+# bucket cases are all in the layouts below
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "M7 incremental re-sort ≡ full counting sort on a layout change [$BE]" begin
+        function _incr_run(incr, lay2)
+            BA.set_overlap!(:s1)
+            hz = _pst_setup(BE)
+            hier = hz.hier; BA._ensure_all_tables!(hier)
+            enable_particle_stream!(hz; tile = 700, K = 2)
+            ps = BA._PSTREAM[hz]
+            g = BA._psg_get!(ps, hier)
+            n = ps.main.n; H = ps.main.host
+            g.Lk = 3; g.B = hier.B; g.N = Float32(hier.nbase[1] * 2^3)
+            ks = [BA._psg_key(H[:px][i], H[:py][i], H[:pz][i], g.N, Int32(g.B)) for i in 1:n]
+            sk = sort(ks); q(f) = sk[clamp(round(Int, f * n), 1, n)]
+            A = unique(UInt64[q(f) for f in range(0.05, 0.95, length = 24)])
+            Bn = lay2 === :split ? unique(sort(vcat(A, UInt64[q(f) for f in range(0.07, 0.93, length = 17)]))) :
+                 lay2 === :merge ? A[1:3:end] :
+                 unique(sort(vcat(A[1:2:end], UInt64[q(f) for f in range(0.11, 0.89, length = 9)])))
+            set!(b) = (g.bounds = b; g.bounds_d = BA.to_device(hier.be, b, UInt64))
+            set!(A); BA._psg_sort!(ps, ps.main, g)
+            BA._PSG_INCR[] = incr
+            set!(Bn); BA._psg_sort!(ps, ps.main, g)
+            BA._PSG_INCR[] = nothing
+            return (; H = Dict(k => copy(v) for (k, v) in H if v isa AbstractVector && length(v) >= n), ids = copy(g.ids), inv = copy(g.inv),
+                      cum = copy(g.sorts[ps.main].cum), cumd = Array(g.cum_d), incr = get(g.stats, :incr, 0.0), nb = length(Bn))
+        end
+        for lay2 in (:split, :merge, :mixed)
+            a = _incr_run(false, lay2); b = _incr_run(true, lay2)
+            @test b.incr >= 1 || lay2 === :split        # (a layout that splits most buckets falls back to the full sort)
+            @test a.cum == b.cum
+            @test a.cumd == b.cumd
+            @test a.ids == b.ids
+            @test a.inv == b.inv
+            @test all(k -> a.H[k] == b.H[k], keys(a.H))
+        end
+    end
+end

@@ -36,6 +36,7 @@ const _PSGHOST = IdDict{Any,Any}()         # PStream -> the softened tier groups
 mutable struct PSGSort
     bounds :: Vector{UInt64}               # the layout the store is sorted for (empty: unsorted)
     cum    :: Vector{Int}                  # cum[j + 1] = particles with bucket < j, j = 0 … m + 1
+    Lk     :: Int                          # M7: the key level of that layout (an incremental re-sort needs the same key space)
 end
 
 mutable struct PSGrid
@@ -60,6 +61,7 @@ mutable struct PSGrid
     dbuf   :: Any                          # tile-size UInt8 scratch (the gather's done mask)
     soft_in :: Bool                        # softened-tier particles inside a streamed level (sub-point gather through grid passes)
     stats  :: Dict{Symbol,Float64}
+    okeys  :: Vector{UInt64}               # M7: the overflow list is KEY-SORTED (block-lattice Morton key at Lk); the sorted keys (host), so a chunk reads only its sub-range
 end
 
 _psg(ps) = get(_PSGRID, ps, nothing)
@@ -136,10 +138,11 @@ function _psg_get!(ps::PStream, hier::AMRHierarchy)
     ovf = Dict{Symbol,Any}(:cnt => device_zeros(be, Int32, (1,)), :idx => device_zeros(be, Int32, (cap,)),
                            :done => device_zeros(be, UInt8, (cap,)), :gst => device_zeros(be, UInt32, (cap,)))
     for k in (:px, :py, :pz, :mass, :mtmp, :ax, :ay, :az); ovf[k] = device_zeros(be, Float32, (cap,)); end
+    ovf[:key] = device_zeros(be, UInt64, (cap,))
     haskey(ps.main.host, :gst) || (ps.main.host[:gst] = _st_host_alloc(be, UInt32, n))
     g = PSGrid(-1, hier.B, 0.0f0, UInt64[], nothing, Dict{Tuple{Int,Int},Tuple{Int,Int}}(), nothing, 0, IdDict{Any,PSGSort}(), nothing,
                nothing, nothing, ovf, cap, 0, false, Dict{Symbol,Any}(), UInt32(0), device_zeros(be, UInt8, (ps.tile,)), false,
-               Dict{Symbol,Float64}(:sorts => 0, :sort_s => 0, :sorted => 0, :ovf_max => 0, :refresh => 0))
+               Dict{Symbol,Float64}(:sorts => 0, :sort_s => 0, :sorted => 0, :ovf_max => 0, :refresh => 0), UInt64[])
     _PSGRID[ps] = g
     return g
 end
@@ -188,6 +191,67 @@ function _psg_dest!(dest::Vector{I}, bk::Vector{Int32}, start::Matrix{Int}, n::I
     return nothing
 end
 
+# M7: the bucket of every particle computed on the DEVICE (the host `_psg_buckets!` over 1.36e9 particles with 8 threads was ~8 s of every
+# sort): positions stream through the particle pass, the Int32 buckets come back into a temporary pinned class.  Same arithmetic as the host
+# (`_psg_key` + the number of bounds ≤ key), so the same buckets bit for bit.
+const _PSG_GPUBK_REF = Ref{Union{Nothing,Bool}}(nothing)
+_psg_gpubk_on() = (v = _PSG_GPUBK_REF[]; v === nothing ? get(ENV, "BAM_PSG_GPUBK", "1") == "1" : v)
+@kernel function _psg_bucket_k!(bk, @Const(px), @Const(py), @Const(pz), @Const(bnd), nbd::Int32, N::Float32, B::Int32)
+    p = @index(Global)
+    @inbounds bk[p] = _psg_ssl(bnd, nbd, _psg_key(px[p], py[p], pz[p], N, B))
+end
+const _PSG_BK = Ref{Any}(nothing)            # the pinned Int32 bucket buffer, kept between sorts (5.4 GB at L29)
+function _psg_buckets_gpu!(ps::PStream, st::PStore, g::PSGrid, n::Int)
+    (_PSG_BK[] === nothing || length(_PSG_BK[]) < n) && (_PSG_BK[] = nothing; GC.gc(false); _PSG_BK[] = _st_host_alloc(ps.be, Int32, n))
+    bk = _PSG_BK[]
+    st.host[:bk] = bk
+    try
+        _ps_pass!(ps, st, [:px, :py, :pz], [:bk]; tag = :psg_bucket) do t, r, k
+            _psg_bucket_k!(ps.be)(t[:bk], t[:px], t[:py], t[:pz], g.bounds_d, Int32(length(g.bounds)), g.N, Int32(g.B); ndrange = length(r))
+        end
+        _ps_sync!(ps)
+    finally
+        delete!(st.host, :bk)
+    end
+    return bk
+end
+function _psg_hist!(hist::Matrix{Int}, bk::Vector{Int32}, n::Int, nt::Int)
+    ch = cld(max(n, 1), nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch)
+        @inbounds for i in lo:hi; hist[Int(bk[i]) + 1, t] += 1; end
+    end
+    return nothing
+end
+# indices i with dest[i] ≠ i (threaded, ascending); `nothing` when more than `maxn`
+function _psg_moved(dest::Vector{<:Integer}, n::Int, nt::Int, maxn::Int)
+    ch = cld(max(n, 1), nt); cnt = zeros(Int, nt)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); c = 0
+        @inbounds for i in lo:hi; c += (dest[i] != i); end
+        cnt[t] = c
+    end
+    tot = sum(cnt); tot > maxn && return nothing, tot
+    off = cumsum(cnt) .- cnt; mv = Vector{Int}(undef, tot)
+    Threads.@threads :static for t in 1:nt
+        lo = (t - 1) * ch + 1; hi = min(n, t * ch); a = off[t]
+        @inbounds for i in lo:hi; dest[i] != i && (a += 1; mv[a] = i); end
+    end
+    return mv, tot
+end
+# sparse permute: only the moved slots `mv` (a permutation of the set), through a small temporary
+function _psg_permute_sparse!(st::PStore, dest::Vector{<:Integer}, mv::Vector{Int})
+    n = st.n; m = length(mv)
+    for k in collect(keys(st.host))
+        h = st.host[k]
+        (h isa VirtVec || length(h) < n) && continue
+        tmp = Vector{eltype(h)}(undef, m)
+        Threads.@threads :static for a in 1:m; @inbounds tmp[a] = h[mv[a]]; end
+        Threads.@threads :static for a in 1:m; @inbounds h[dest[mv[a]]] = tmp[a]; end
+    end
+    return nothing
+end
+
 """
 Permute every class of store `st` by `dest` (slot i → slot dest[i]).  With a pinned SPARE per class (`BAM_PSG_DBUF=1`,
 opt-in, memory x2: one extra pinned copy of the store) the scatter writes the spare and the two swap
@@ -217,6 +281,94 @@ function _psg_permute!(st::PStore, dest::Vector{<:Integer}; be = nothing)
     return nothing
 end
 
+const _PSG_INCR = Ref{Union{Nothing,Bool}}(nothing)         # nothing: follow BAM_PSG_INCR (read at RUN time: a const Ref initialised from ENV is baked into the precompile image)
+_psg_incr_on() = (v = _PSG_INCR[]; v === nothing ? get(ENV, "BAM_PSG_INCR", "1") == "1" : v)
+"""
+    _psg_resort_incr!(ps, st, g, old) -> nrebinned (or -1: not applicable, caller does the full counting sort)
+
+M7: the INCREMENTAL re-sort for a layout change.  The store is sorted by the OLD buckets (intervals of Morton-key space between the old
+bounds); the new bounds cut some old buckets into pieces (an old bucket with no new bound strictly inside lies wholly in one new bucket and
+needs no work: the bucket order is a refinement/merge of the old one).  Only the particles of those SPLIT old buckets are re-binned, by
+their current key, inside their own slot range (stable counting sort of the range, every class + the id maps).  A particle that drifted out
+of its old bucket (the store is only sorted as of the last full sort; the overflow list carries those) is clamped into the sub-buckets of
+the range it sits in: it stays misplaced for the new layout and the overflow list (recomputed afterwards) carries it, exactly as between
+two sorts.  The main store's overflow list is invalidated (`ovf_ok = false`: refreshed by the next consumer).
+"""
+function _psg_resort_incr!(ps::PStream, st::PStore, g::PSGrid, old::PSGSort)
+    ob = old.bounds; ocum = old.cum; nb = g.bounds; n = st.n
+    mo = length(ob); mn = length(nb)
+    nbk_o = mo + 1
+    # per old bucket b = 0 … mo: the new buckets [jlo, jhi] its key interval touches
+    jlo = Vector{Int}(undef, nbk_o); jhi = Vector{Int}(undef, nbk_o)
+    for b in 0:mo
+        lo = b == 0 ? UInt64(0) : ob[b]
+        jlo[b + 1] = searchsortedlast(nb, lo)
+        jhi[b + 1] = b == mo ? mn : searchsortedlast(nb, ob[b + 1] - UInt64(1))
+    end
+    split = [b for b in 0:mo if jhi[b + 1] > jlo[b + 1] && ocum[b + 2] > ocum[b + 1]]
+    nre = sum((ocum[b + 2] - ocum[b + 1] for b in split); init = 0)
+    get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSG incr: $(length(split)) split old buckets hold $nre of $n particles ($(round(100nre / n, digits = 1)) %)"
+    nre > (n * 17) ÷ 20 && return -1                      # nearly the whole store moves: the full counting sort is the simpler pass
+    st === ps.main && _ps_flush!(ps; positions = true)
+    H = st.host
+    bkg = _psg_gpubk_on() ? _psg_buckets_gpu!(ps, st, g, n) : nothing       # the new bucket of every particle from the device pass (1 s at L29)
+    I = g.ids === nothing ? (n < typemax(Int32) ? Int32 : Int64) : eltype(g.ids)
+    hostkeys = [k for k in collect(keys(H)) if !(H[k] isa VirtVec) && length(H[k]) >= n]
+    subcnt = Dict{Int,Vector{Int}}()
+    lk = ReentrantLock()
+    px = H[:px]; py = H[:py]; pz = H[:pz]; N = g.N; B = Int32(g.B)
+    order = sort(split; by = b -> -(ocum[b + 2] - ocum[b + 1]))       # biggest first (greedy scheduling)
+    Threads.@threads :greedy for b in order
+        r0 = ocum[b + 1]; L = ocum[b + 2] - r0
+        lo_ = jlo[b + 1]; hi_ = jhi[b + 1]; ns = hi_ - lo_ + 1
+        sid = Vector{Int32}(undef, L); cnt = zeros(Int, ns)
+        @inbounds for i in 1:L
+            q = r0 + i
+            j = bkg === nothing ? searchsortedlast(nb, _psg_key(px[q], py[q], pz[q], N, B)) : Int(bkg[q])
+            j = clamp(j, lo_, hi_) - lo_ + 1
+            sid[i] = Int32(j); cnt[j] += 1
+        end
+        pos = zeros(Int, ns); acc = 0
+        for j in 1:ns; pos[j] = acc; acc += cnt[j]; end
+        dst = Vector{Int32}(undef, L)
+        @inbounds for i in 1:L; j = sid[i]; pos[j] += 1; dst[i] = Int32(pos[j]); end
+        sid = nothing
+        for k in hostkeys
+            h = H[k]; tmp = Vector{eltype(h)}(undef, L)
+            @inbounds for i in 1:L; tmp[dst[i]] = h[r0 + i]; end
+            copyto!(h, r0 + 1, tmp, 1, L)
+        end
+        if st === ps.main
+            ids = g.ids; tmp = Vector{eltype(ids)}(undef, L)
+            @inbounds for i in 1:L; tmp[dst[i]] = ids[r0 + i]; end
+            copyto!(ids, r0 + 1, tmp, 1, L)
+            inv = g.inv
+            @inbounds for i in 1:L; inv[ids[r0 + i]] = I(r0 + i); end
+        end
+        lock(lk) do; subcnt[b] = cnt; end
+    end
+    # the new cumulative counts: cum[j + 1] = particles with new bucket < j
+    cum = zeros(Int, mn + 2)
+    for j in 1:mn
+        b = searchsortedlast(ob, nb[j])                  # old bucket holding the new bound
+        if b >= 1 && ob[b] == nb[j]
+            cum[j + 1] = ocum[b + 1]
+        else                                             # strictly inside old bucket b (split): the pieces below it
+            c = get(subcnt, b, nothing); lo_ = jlo[b + 1]            # (an EMPTY old bucket was not re-binned: nothing below the bound)
+            cum[j + 1] = ocum[b + 1] + (c === nothing ? 0 : sum(c[1:(j - lo_)]; init = 0))
+        end
+    end
+    cum[mn + 2] = n
+    if st === ps.main
+        g.cum_d = to_device(ps.be, Int64.(cum), Int64)
+        g.novf = 0; g.ovf_ok = false; empty!(g.ovfm)
+        nre > 0 && _psg_regroup!(ps, g)
+    end
+    g.sorts[st] = PSGSort(copy(nb), cum, g.Lk)
+    g.stats[:sorts] += 1; g.stats[:incr] = get(g.stats, :incr, 0.0) + 1; g.stats[:sorted] += nre
+    return nre
+end
+
 """
     _psg_sort!(ps, st, g)
 
@@ -227,10 +379,27 @@ overflow list.
 function _psg_sort!(ps::PStream, st::PStore, g::PSGrid)
     _ps_sync!(ps)
     t0 = time()
+    if _psg_incr_on()
+        old = get(g.sorts, st, nothing)
+        if old !== nothing && old.Lk == g.Lk && !isempty(old.bounds) && old.bounds != g.bounds && (st !== ps.main || g.ids !== nothing)     # (same bounds: an overflow re-sort — it must repair the stale order, the full counting sort)
+            nsplit = _psg_resort_incr!(ps, st, g, old)
+            if nsplit >= 0
+                get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSGSORT #$(Int(g.stats[:sorts])) INCR n=$(st.n) $(round(time() - t0, digits = 1)) s (re-binned $nsplit particles of split buckets, cap $(g.cap), ovf_max $(Int(g.stats[:ovf_max])))"
+                return nothing
+            end
+        end
+    end
     n = st.n; H = st.host; nt = Threads.nthreads()
     m = length(g.bounds); nbk = m + 1
-    bk = Vector{Int32}(undef, n); hist = zeros(Int, nbk, nt)
-    _psg_buckets!(bk, hist, H[:px], H[:py], H[:pz], g.bounds, g.N, Int32(g.B), n, nt)
+    hist = zeros(Int, nbk, nt); tb = time()
+    if _psg_gpubk_on()
+        bk = _psg_buckets_gpu!(ps, st, g, n)
+        _psg_hist!(hist, bk, n, nt)
+    else
+        bk = Vector{Int32}(undef, n)
+        _psg_buckets!(bk, hist, H[:px], H[:py], H[:pz], g.bounds, g.N, Int32(g.B), n, nt)
+    end
+    tb = time() - tb
     start = similar(hist); acc = 0
     cum = zeros(Int, m + 2)
     for b in 1:nbk
@@ -242,24 +411,36 @@ function _psg_sort!(ps::PStream, st::PStore, g::PSGrid)
     dest = Vector{I}(undef, n)
     _psg_dest!(dest, bk, start, n, nt)
     bk = nothing
-    ident = true
-    @inbounds for i in 1:n; dest[i] == i || (ident = false; break); end
-    ident || _psg_permute!(st, dest; be = ps.be)
+    # M7: a static store re-sorted for a layout change moves only the slots around the changed bucket bounds (the bucket order is a
+    # refinement / merge of the old one): permute just those (≤ n/8 of them), through a small temporary
+    mv, nmv = _psg_moved(dest, n, nt, (st === ps.main && g.ids === nothing) ? 0 : n ÷ 8)
+    ident = nmv == 0
+    tp = time()
+    ident || (mv === nothing ? _psg_permute!(st, dest; be = ps.be) : _psg_permute_sparse!(st, dest, mv))
+    tp = time() - tp
     if st === ps.main
         if !ident
-            old = g.ids === nothing ? I.(1:n) : g.ids
-            ids = Vector{I}(undef, n); _psg_scatter!(ids, old, dest, n)
-            inv = Vector{I}(undef, n)
-            Threads.@threads :static for s in 1:n; @inbounds inv[ids[s]] = I(s); end
-            g.ids = ids; g.inv = inv
+            if mv !== nothing && g.ids !== nothing
+                old = g.ids; m = length(mv); idv = Vector{I}(undef, m)
+                Threads.@threads :static for a in 1:m; @inbounds idv[a] = old[mv[a]]; end
+                Threads.@threads :static for a in 1:m; @inbounds old[dest[mv[a]]] = idv[a]; end
+                inv = g.inv
+                Threads.@threads :static for a in 1:m; s = dest[mv[a]]; @inbounds inv[old[s]] = I(s); end
+            else
+                old = g.ids === nothing ? I.(1:n) : g.ids
+                ids = Vector{I}(undef, n); _psg_scatter!(ids, old, dest, n)
+                inv = Vector{I}(undef, n)
+                Threads.@threads :static for s in 1:n; @inbounds inv[ids[s]] = I(s); end
+                g.ids = ids; g.inv = inv
+            end
         end
         g.cum_d = to_device(ps.be, Int64.(cum), Int64)
         g.novf = 0; g.ovf_ok = true; empty!(g.ovfm)
         ident || _psg_regroup!(ps, g)
     end
-    g.sorts[st] = PSGSort(copy(g.bounds), cum)
+    g.sorts[st] = PSGSort(copy(g.bounds), cum, g.Lk)
     g.stats[:sorts] += 1; g.stats[:sorted] += n; g.stats[:sort_s] += time() - t0
-    get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSGSORT #$(Int(g.stats[:sorts])) n=$n $(round(time() - t0, digits = 1)) s (cap $(g.cap), ovf_max $(Int(g.stats[:ovf_max])))"
+    get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSGSORT #$(Int(g.stats[:sorts])) n=$n $(round(time() - t0, digits = 1)) s (buckets $(round(tb, digits = 1)) s, permute $(round(tp, digits = 1)) s, moved $nmv, cap $(g.cap), ovf_max $(Int(g.stats[:ovf_max])))"
     return nothing
 end
 
@@ -381,8 +562,48 @@ function _psg_misplace_done!(ps::PStream, g::PSGrid, hier::AMRHierarchy)
         _ps_sync!(ps); _psg_sort!(ps, ps.main, g); _psg_check_soft!(ps, g, hier)
     else
         g.novf = c; g.ovf_ok = true
+        _psg_ovf_sort!(ps, g)
     end
     return nothing
+end
+@kernel function _psg_ovf_key_k!(key, @Const(px), @Const(py), @Const(pz), N::Float32, B::Int32)
+    i = @index(Global)
+    @inbounds key[i] = _psg_key(px[i], py[i], pz[i], N, B)
+end
+@kernel function _psg_ovf_perm_k!(dst, @Const(src), @Const(perm))
+    i = @index(Global)
+    @inbounds dst[i] = src[perm[i]]
+end
+"""
+M7: key-sort the overflow list (device `sortperm` of the block-lattice Morton keys, then the idx / position / mass arrays permuted), so that a chunk's
+sub-range of the list is found by two binary searches (`_psg_ovf_range`) instead of every chunk scanning the whole list (novf × chunks).
+"""
+function _psg_ovf_sort!(ps::PStream, g::PSGrid)
+    n = g.novf; o = g.ovf; be = ps.be
+    if n <= 1
+        g.okeys = n == 1 ? UInt64[_psg_key(Array(view(o[:px], 1:1))[1], Array(view(o[:py], 1:1))[1], Array(view(o[:pz], 1:1))[1], g.N, Int32(g.B))] : UInt64[]
+        return nothing
+    end
+    key = view(o[:key], 1:n)
+    _psg_ovf_key_k!(be)(key, view(o[:px], 1:n), view(o[:py], 1:n), view(o[:pz], 1:n), g.N, Int32(g.B); ndrange = n)
+    kc = copy(key)
+    perm = sortperm(kc)                                   # stable; device radix sort on CUDA
+    tmp = o[:mtmp]
+    for k in (:px, :py, :pz, :mass)
+        _psg_ovf_perm_k!(be)(view(tmp, 1:n), view(o[k], 1:n), perm; ndrange = n); copyto!(view(o[k], 1:n), 1, tmp, 1, n)
+    end
+    ti = similar(o[:idx], n)
+    _psg_ovf_perm_k!(be)(ti, view(o[:idx], 1:n), perm; ndrange = n); copyto!(view(o[:idx], 1:n), 1, ti, 1, n)
+    _psg_ovf_perm_k!(be)(key, kc, perm; ndrange = n)
+    g.okeys = Array(key)
+    finalize(kc); finalize(perm); finalize(ti)
+    return nothing
+end
+"The sub-range of the (key-sorted) overflow list that can fall in chunk `c` of streamed level `l`."
+function _psg_ovf_range(g::PSGrid, l::Int, c::Int)
+    g.novf == 0 && return 1:0
+    ilo, ihi = g.lay[(l, c)]
+    return searchsortedfirst(g.okeys, g.bounds[ilo]):(searchsortedfirst(g.okeys, g.bounds[ihi]) - 1)
 end
 "Recompute the overflow list from the host positions (after a flush that moved the particles outside pass A)."
 function _psg_refresh_ovf!(ps::PStream, g::PSGrid, hier::AMRHierarchy)
@@ -444,9 +665,12 @@ function _stream_deposit_ps!(hier::AMRHierarchy, l::Int, sel::PSel)
         if ovm !== nothing
             # an overflow particle whose home slot lies in THIS chunk's range was deposited by the range already (the buckets of
             # several streamed levels are finer than a coarse level's chunks): its overflow copy deposits zero mass here
-            mc = view(o[:mtmp], 1:no)
-            _psg_mask_k!(be)(mc, ovm, view(o[:idx], 1:no), Int32(first(rng)), Int32(last(rng)); ndrange = no)
-            _dm_deposit_views!(proxy, l, view(o[:px], 1:no), view(o[:py], 1:no), view(o[:pz], 1:no), mc)
+            orng = _psg_ovf_range(g, l, ch.c)                     # M7: only the key sub-range of the list that can fall in this chunk
+            if !isempty(orng)
+                mc = view(o[:mtmp], orng)
+                _psg_mask_k!(be)(mc, view(ovm, orng), view(o[:idx], orng), Int32(first(rng)), Int32(last(rng)); ndrange = length(orng))
+                _dm_deposit_views!(proxy, l, view(o[:px], orng), view(o[:py], orng), view(o[:pz], orng), mc)
+            end
         end
         _dm_fold!(proxy, l)
         _sx_export!(be, fbd, eltype(fbd) === Int64 ? _dmi_get(be, l, cl.cap * cl.stride) : cl.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
@@ -518,15 +742,17 @@ function _stream_gather_ps!(hier::AMRHierarchy, l::Int, ps::PStream, g::PSGrid; 
             end
             first_[] = false
         end
-        if no > 0
-            dn = view(o[:done], 1:no)
-            _psg_done_k!(be)(dn, view(o[:gst], 1:no), cur; ndrange = no)
-            fres && gather_accel_particles!(hier, (px = view(o[:px], 1:no), py = view(o[:py], 1:no), pz = view(o[:pz], 1:no)),
-                                            view(o[:ax], 1:no), view(o[:ay], 1:no), view(o[:az], 1:no); lmax_dm, order, done = dn,
+        orng = no > 0 ? _psg_ovf_range(g, l, ch.c) : (1:0)            # M7: only the key sub-range of the list that can fall in this chunk
+        if !isempty(orng)
+            nr = length(orng)
+            dn = view(o[:done], orng)
+            _psg_done_k!(be)(dn, view(o[:gst], orng), cur; ndrange = nr)
+            fres && gather_accel_particles!(hier, (px = view(o[:px], orng), py = view(o[:py], orng), pz = view(o[:pz], orng)),
+                                            view(o[:ax], orng), view(o[:ay], orng), view(o[:az], orng); lmax_dm, order, done = dn,
                                             skip_streamed = true, lmin = l + 1)
-            gk(be)(args(view(o[:ax], 1:no), view(o[:ay], 1:no), view(o[:az], 1:no), dn, view(o[:px], 1:no), view(o[:py], 1:no),
-                        view(o[:pz], 1:no))...; ndrange = no)
-            _psg_stamp_k!(be)(view(o[:gst], 1:no), dn, cur, true; ndrange = no)
+            gk(be)(args(view(o[:ax], orng), view(o[:ay], orng), view(o[:az], orng), dn, view(o[:px], orng), view(o[:py], orng),
+                        view(o[:pz], orng))...; ndrange = nr)
+            _psg_stamp_k!(be)(view(o[:gst], orng), dn, cur, true; ndrange = nr)
         end
     end
     ps.poison && _ps_check_poison(ps)
@@ -663,9 +889,11 @@ function _stream_deposit_ps_levels!(hier::AMRHierarchy, ls::Vector{Int}, sel::PS
         end
         if ovm !== nothing
             for c in ctxs
-                mc = view(o[:mtmp], 1:no)
-                _psg_mask_k!(be)(mc, ovm, view(o[:idx], 1:no), Int32(first(c.rng)), Int32(last(c.rng)); ndrange = no)
-                _dm_deposit_views!(hier, c.l, view(o[:px], 1:no), view(o[:py], 1:no), view(o[:pz], 1:no), mc; ctx = c)
+                orng = _psg_ovf_range(g, c.l, c.ch.c)
+                isempty(orng) && continue
+                mc = view(o[:mtmp], orng)
+                _psg_mask_k!(be)(mc, view(ovm, orng), view(o[:idx], orng), Int32(first(c.rng)), Int32(last(c.rng)); ndrange = length(orng))
+                _dm_deposit_views!(hier, c.l, view(o[:px], orng), view(o[:py], orng), view(o[:pz], orng), mc; ctx = c)
             end
         end
         for l in gls
@@ -756,14 +984,16 @@ function _stream_gather_ps_levels!(hier::AMRHierarchy, lgs::Vector{Int}, ps::PSt
         if no > 0
             for c in ctxs
                 l = c.l; lev, _, N, fac, fres = info[l]
-                dn = view(o[:done], 1:no)
-                _psg_done_k!(be)(dn, view(o[:gst], 1:no), cur; ndrange = no)
-                fres && gather_accel_particles!(hier, (px = view(o[:px], 1:no), py = view(o[:py], 1:no), pz = view(o[:pz], 1:no)),
-                                                view(o[:ax], 1:no), view(o[:ay], 1:no), view(o[:az], 1:no); lmax_dm, order, done = dn,
+                orng = _psg_ovf_range(g, l, c.ch.c); isempty(orng) && continue     # M7: the chunk's key sub-range of the list
+                nr = length(orng)
+                dn = view(o[:done], orng)
+                _psg_done_k!(be)(dn, view(o[:gst], orng), cur; ndrange = nr)
+                fres && gather_accel_particles!(hier, (px = view(o[:px], orng), py = view(o[:py], orng), pz = view(o[:pz], orng)),
+                                                view(o[:ax], orng), view(o[:ay], orng), view(o[:az], orng); lmax_dm, order, done = dn,
                                                 skip_streamed = true, lmin = l + 1)
-                gk(be)(view(o[:ax], 1:no), view(o[:ay], 1:no), view(o[:az], 1:no), dn, view(o[:px], 1:no), view(o[:py], 1:no),
-                       view(o[:pz], 1:no), c.phi, c.pkey, c.pslot, c.nkey, N, fac, Int32(hier.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = no)
-                _psg_stamp_k!(be)(view(o[:gst], 1:no), dn, cur, true; ndrange = no)
+                gk(be)(view(o[:ax], orng), view(o[:ay], orng), view(o[:az], orng), dn, view(o[:px], orng), view(o[:py], orng),
+                       view(o[:pz], orng), c.phi, c.pkey, c.pslot, c.nkey, N, fac, Int32(hier.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = nr)
+                _psg_stamp_k!(be)(view(o[:gst], orng), dn, cur, true; ndrange = nr)
             end
         end
         KA.synchronize(be)
