@@ -622,6 +622,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
     for l in keys(stold); hier.levels[l + 1].tabs[:st_regrid] = true; end     # S7: pool-less during the topology change
     resnews = Dict{Int,Vector{Origin}}()                                       # S7: resident levels under a streamed parent
+    fnews = (fresh_pghost() && isempty(stold) && !isempty(hier.levels[1].Do) && !defer_tables) ? Dict{Int,Vector{Origin}}() : nothing
     for lc in 1:Ltarget
         plev = hier.levels[lc]
         Pc = level_period(hier.nbase, lc)
@@ -755,7 +756,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                 stold[lc] = (sb_, Dict{Origin,Int32}(hier.levels[lc + 1].meta[s].origin => s for s in hier.levels[lc + 1].live))
             end
         end
-        nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only)
+        nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only, fnews)
         changed[lc + 1] = nch_ > 0; _rgstat !== nothing && (_rgstat[lc] = (nch_, length(hier.levels[lc + 1].live)))
         if !isempty(hier.levels[lc + 1].live)
             haskey(_LEV_BORN, lc) || (_LEV_BORN[lc] = Int(hier.nstep[1]))
@@ -804,6 +805,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             end
         end
     end
+    fnews !== nothing && !isempty(fnews) && _fresh_news!(hier, fnews; chain = true, θ = 0.0f0)
     # φ ring maintenance, coarse→fine (children prolong from refreshed parent
     # rings) — see refresh_phi_ghosts! for why this cannot wait for the solves.
     _toc(hier.be, :rg_tables, 0, _tt); _tt = _tic(hier.be)
@@ -954,7 +956,8 @@ function grow_level!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
             want[m.origin] = (m.parent, m.offset)
         end
     end
-    _rebuild_level!(hier, l + 1, want)
+    fnews = (fresh_pghost() && !_isstreamed(lev) && !_isstreamed(hier.levels[l + 1]) && !isempty(hier.levels[1].Do) && !any(_isstreamed, hier.levels)) ? Dict{Int,Vector{Origin}}() : nothing
+    _rebuild_level!(hier, l + 1, want; fnews)
     haskey(_LEV_BORN, l + 1) || (_LEV_BORN[l + 1] = Int(hier.nstep[1]))
     build_level_tables!(hier, l + 1)
     build_cf_register!(hier, l + 1)
@@ -962,13 +965,14 @@ function grow_level!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
         build_level_tables!(hier, l + 2)   # child tables reference the grown parent
         build_cf_register!(hier, l + 2)
     end
+    fnews !== nothing && !isempty(fnews) && _fresh_news!(hier, fnews; chain = false, θ = GHOST_TH[])
     refresh_phi_ghosts!(hier, l + 1)
     return nnew
 end
 
 "Rebuild one level's block set from its `want` footprint map; returns adds+frees."
 function _rebuild_level!(hier::AMRHierarchy, lc::Int,
-                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing, keep::Bool = false)
+                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing, keep::Bool = false, fnews = nothing)
     plev = hier.levels[lc]
     lev  = ensure_level!(hier, lc)
     # ADR-0009 S7: a streamed level — metadata + scales only; S8: also a level born pool-less under `defer_pools` (memory
@@ -1024,6 +1028,46 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
             for s in news; lev.meta[s].flags &= ~FLAG_NEW; end
             return nchg
         end
+        if fnews !== nothing                      # BAM_FRESH_PGHOST: prolong AFTER the tables exist, from a ghost-refreshed parent (_fresh_news!)
+            append!(get!(Vector{Origin}, fnews, lc), [lev.meta[s].origin for s in news])
+            for s in news; lev.meta[s].flags &= ~FLAG_NEW; end
+            return nchg
+        end
+        _prolong_news!(hier, lc, news)
+        return nchg
+    end
+    return nchg
+end
+
+"""
+BAM_FRESH_PGHOST=1 (default 0 = the historical behaviour, bit-identical): children read their PARENT's ghost cells (prolongation slope taps
+across a parent-block face) only after a normal ghost exchange of the parent (sibling copy + C/F prolongation + boundary conditions) at the
+current time level — instead of whatever stale values were carried through the R/O swap / stash.  An approved, deliberate change of the
+discrete solution (M9).
+"""
+fresh_pghost() = get(ENV, "BAM_FRESH_PGHOST", "0") == "1"
+const GHOST_TH = Ref(0.0f0)     # time level (θ of the level's own parent interval) at which grow_level! refreshes the parent's R ghosts
+
+# New blocks (by origin, per level) are prolonged coarse→fine AFTER the tables exist, each from a parent whose ghost shell was just refreshed.
+# `chain` (root regrid): refresh levels 0..lmax-1 coarse→fine; else (mid-W-cycle grow) only the direct parent: its own parent chain was refreshed
+# by the parent-first pre-children exchange.
+function _fresh_news!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}; chain::Bool, θ::Float32)
+    lmax = maximum(keys(fnews))
+    for j in (chain ? 0 : lmax - 1):lmax - 1
+        _isstreamed(hier.levels[j + 1]) && continue
+        fill_ghosts!(hier, j; θ = (chain ? 0.0f0 : θ), buf = :R)
+        if haskey(fnews, j + 1)
+            lev = hier.levels[j + 2]
+            _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])
+        end
+    end
+    return nothing
+end
+
+# Interior prolongation of the NEW blocks `news` of level `lc` from level lc-1 (gas R limited-linear with scales, species, φ seed).
+function _prolong_news!(hier::AMRHierarchy, lc::Int, news::Vector{Int32})
+    plev = hier.levels[lc]; lev = hier.levels[lc + 1]
+    if true
         tab = to_device_table(lev.be, build_prolong_jobs(lev, plev; interior = true,
                                                          only_slots = news))
         # BAM_EVAR=internal: new blocks get Tau REBUILT from prolonged Ge+KE
@@ -1056,5 +1100,5 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
             lev.meta[s].flags &= ~FLAG_NEW
         end
     end
-    return nchg
+    return nothing
 end

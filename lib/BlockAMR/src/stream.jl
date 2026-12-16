@@ -469,6 +469,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     1 <= l <= length(hier.levels) - 1 || error("stream_level!: level $l must be ≥ 1 and exist")
     lev = hier.levels[l + 1]; plev = hier.levels[l]
     _isstreamed(lev) && return _stream(lev)
+    fresh_pghost() && error("BAM_FRESH_PGHOST=1 is not implemented for streamed levels yet (M9 item 3: packed parents + ghost rebuild on upload); the resident path is complete")
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
     (haskids && _isstreamed(hier.levels[l + 2]) && host_in === nothing) &&
         error("stream_level!: level $(l+1) is already streamed — configure parents before children (S7)")

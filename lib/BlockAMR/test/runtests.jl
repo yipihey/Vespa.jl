@@ -22,6 +22,7 @@ const BACKENDS = (:cpu,
     include("test_regrid.jl")
     include("test_subcycle.jl")
     include("test_levelstep.jl")    # ADR-0009 S10: per-level adaptive time steps
+    include("test_fresh_pghost.jl")   # M9: BAM_FRESH_PGHOST
     include("test_ctu.jl")
     include("test_checkpoint.jl")
     include("test_f16.jl")

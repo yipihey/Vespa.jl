@@ -476,6 +476,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     g = GROWREGRID[]
     if g !== nothing
         _t = _tic(lev.be)
+        GHOST_TH[] = th[1]
         na = grow_level!(hier, l, g.pol; jeans_coef = g.jc, jeans_efix = g.ef,
                          on_newlevel = get(g, :dump, nothing))
         _toc(lev.be, :growregrid, l, _t)
@@ -515,6 +516,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         # out-of-core: keep THIS (parent) level resident while its children run —
         # they read its φ/gas for C/F ghost prolongation + Dirichlet gravity BCs.
         prefetch_level!(lev)
+        fresh_pghost() && !_isstreamed(lev) && fill_ghosts!(hier, l; θ = th[1], buf = :R)   # M9: children read this parent's FRESH ghosts
         # ADR-0009 S10: opt-in per-level steps (`set_levelstep!`): n children substeps of dt_l/n, λ_child = λ·(dx_l/dx_child)/n.
         # Off (or n == 2) ⇒ λ_child = λ exactly and the two calls below are the strict 2:1 W-cycle, bit for bit.
         run_children!(false)
@@ -630,6 +632,10 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
             _level_grav_solve!(hier, l, selfgrav, true, bcφ === nothing ? nothing : bcφ.b)
         end
         saved = _pf_arrange!(lev, pfst)
+        if fresh_pghost()        # M9: children read the parent's ghosts: refresh both arranged states (old in R at θ0, new in O at θ1) like a normal exchange
+            fill_ghosts!(hier, l; θ = th[1], buf = :R)
+            fill_ghosts!(hier, l; θ = th[2], buf = :O)
+        end
         try
             run_children!(true)
         finally
