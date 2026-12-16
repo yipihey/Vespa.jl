@@ -150,9 +150,9 @@ for BE in BACKENDS
                  unique(sort(vcat(A[1:2:end], UInt64[q(f) for f in range(0.11, 0.89, length = 9)])))
             set!(b) = (g.bounds = b; g.bounds_d = BA.to_device(hier.be, b, UInt64))
             set!(A); BA._psg_sort!(ps, ps.main, g)
-            BA._PSG_INCR[] = incr
+            BA._PSG_INCR[] = incr; BA._PSG_INCR_MAX[] = 1.0
             set!(Bn); BA._psg_sort!(ps, ps.main, g)
-            BA._PSG_INCR[] = nothing
+            BA._PSG_INCR[] = nothing; BA._PSG_INCR_MAX[] = 0.06
             return (; H = Dict(k => copy(v) for (k, v) in H if v isa AbstractVector && length(v) >= n), ids = copy(g.ids), inv = copy(g.inv),
                       cum = copy(g.sorts[ps.main].cum), cumd = Array(g.cum_d), incr = get(g.stats, :incr, 0.0), nb = length(Bn))
         end

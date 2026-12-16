@@ -281,6 +281,7 @@ function _psg_permute!(st::PStore, dest::Vector{<:Integer}; be = nothing)
     return nothing
 end
 
+const _PSG_INCR_MAX = Ref(parse(Float64, get(ENV, "BAM_PSG_INCR_MAX", "0.06")))    # share of the store the incremental re-sort may re-bin (test: 1.0)
 const _PSG_INCR = Ref{Union{Nothing,Bool}}(nothing)         # nothing: follow BAM_PSG_INCR (read at RUN time: a const Ref initialised from ENV is baked into the precompile image)
 _psg_incr_on() = (v = _PSG_INCR[]; v === nothing ? get(ENV, "BAM_PSG_INCR", "1") == "1" : v)
 """
@@ -308,7 +309,7 @@ function _psg_resort_incr!(ps::PStream, st::PStore, g::PSGrid, old::PSGSort)
     split = [b for b in 0:mo if jhi[b + 1] > jlo[b + 1] && ocum[b + 2] > ocum[b + 1]]
     nre = sum((ocum[b + 2] - ocum[b + 1] for b in split); init = 0)
     get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSG incr: $(length(split)) split old buckets hold $nre of $n particles ($(round(100nre / n, digits = 1)) %)"
-    nre > (n * 17) ÷ 20 && return -1                      # nearly the whole store moves: the full counting sort is the simpler pass
+    nre > Int(floor(n * _PSG_INCR_MAX[])) && return -1    # a large share of the store moves (L29: 9 split buckets of ~1e8 particles = 59 %: 464 s on 8 threads vs 34 s): the full counting sort is the faster pass
     st === ps.main && _ps_flush!(ps; positions = true)
     H = st.host
     bkg = _psg_gpubk_on() ? _psg_buckets_gpu!(ps, st, g, n) : nothing       # the new bucket of every particle from the device pass (1 s at L29)
