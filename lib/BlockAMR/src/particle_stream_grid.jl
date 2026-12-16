@@ -132,7 +132,7 @@ function _psg_get!(ps::PStream, hier::AMRHierarchy)
     any(k -> startswith(String(k), "selm_"), keys(get(_PSVIRT, ps, Dict{Symbol,Any}()))) &&
         error("S8 streamed grid levels need the legacy particle store (BAM_PLEAN=0): lean static selections use the main store's frozen positions")
     be = ps.be; n = ps.main.n
-    cap = parse(Int, get(ENV, "BAM_PSG_OVF", string(clamp(n ÷ 64, 1 << 12, 1 << 22))))
+    cap = parse(Int, get(ENV, "BAM_PSG_OVF", string(clamp(n ÷ 40, 1 << 12, 1 << 25))))
     ovf = Dict{Symbol,Any}(:cnt => device_zeros(be, Int32, (1,)), :idx => device_zeros(be, Int32, (cap,)),
                            :done => device_zeros(be, UInt8, (cap,)), :gst => device_zeros(be, UInt32, (cap,)))
     for k in (:px, :py, :pz, :mass, :mtmp, :ax, :ay, :az); ovf[k] = device_zeros(be, Float32, (cap,)); end
@@ -259,6 +259,7 @@ function _psg_sort!(ps::PStream, st::PStore, g::PSGrid)
     end
     g.sorts[st] = PSGSort(copy(g.bounds), cum)
     g.stats[:sorts] += 1; g.stats[:sorted] += n; g.stats[:sort_s] += time() - t0
+    get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSGSORT #$(Int(g.stats[:sorts])) n=$n $(round(time() - t0, digits = 1)) s (cap $(g.cap), ovf_max $(Int(g.stats[:ovf_max])))"
     return nothing
 end
 
@@ -374,6 +375,7 @@ function _psg_misplace_done!(ps::PStream, g::PSGrid, hier::AMRHierarchy)
     _hwa!(:psg_ovf, g.ovf[:cnt], 4)
     c = Int(Array(g.ovf[:cnt])[1])
     g.stats[:ovf_max] = max(g.stats[:ovf_max], c)
+    get(ENV, "BAM_PSGLOG", "0") == "1" && @info "PSGOVF count $c of cap $(g.cap)"
     empty!(g.ovfm)
     if c > g.cap
         _ps_sync!(ps); _psg_sort!(ps, ps.main, g); _psg_check_soft!(ps, g, hier)
