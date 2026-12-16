@@ -155,6 +155,19 @@ for BE in BACKENDS
             same(devr, str, "migrate L1+L2")
         end
     end
+    # M10: a streamed LEAF becomes a parent at a regrid (L2 born under a packed streamed L1 whose frames carry no ghosts): with
+    # BAM_FRESH_PGHOST=1 the re-stream unpacks it and the ghost exchange makes the children ≡ the device run
+    BlockAMR.fresh_pghost() && @testset "M10 streamed leaf -> parent at regrid ≡ device (fresh parent ghosts) [$BE]" begin
+        for scheme in (:ctu, :rk2), levels in ([1],)
+            ref = _sp_regrid_run(BE, :device; scheme, hk = (; s2 = 0))
+            @test ref[:live][end][3] > 0
+            str = _sp_regrid_run(BE, :stream; levels, scheme, hk = (; s2 = 0))
+            @test str[:live] == ref[:live]
+            ok = all(k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
+            ok || @info "M10 leaf->parent" scheme levels [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+            @test ok
+        end
+    end
     @testset "S7 regrid with streamed levels: gas + gravity W-cycle, topology changes, ≡ device [$BE]" begin
         ref = _sp_regrid_run(BE, :device)
         @test length(unique(ref[:live])) > 1                     # the topology does change

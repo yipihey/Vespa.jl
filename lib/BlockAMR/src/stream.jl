@@ -469,7 +469,6 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     1 <= l <= length(hier.levels) - 1 || error("stream_level!: level $l must be ≥ 1 and exist")
     lev = hier.levels[l + 1]; plev = hier.levels[l]
     _isstreamed(lev) && return _stream(lev)
-    fresh_pghost() && error("BAM_FRESH_PGHOST=1 is not implemented for streamed levels yet (M9 item 3: packed parents + ghost rebuild on upload); the resident path is complete")
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
     (haskids && _isstreamed(hier.levels[l + 2]) && host_in === nothing) &&
         error("stream_level!: level $(l+1) is already streamed — configure parents before children (S7)")
@@ -776,7 +775,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             for k in _ST_GAS; fb[k] = [mkfb(T, k)]; end
         end
         for q in 1:nsp; fb[_spk(q)] = [mkfb(UInt16, _spk(q))]; end
-        if rk2 && !go
+        if (rk2 || (haskids && fresh_pghost())) && !go
             for k in _ST_GASO; fb[k] = [mkfb(T, k)]; end
             for q in 1:nsp; fb[_spok(q)] = [mkfb(UInt16, _spok(q))]; end
         end
@@ -790,7 +789,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             for k in _ST_GAS; fb[k] = [device_zeros(be, T, (nxa,))]; end      # 2nd buffer only for gravity-free hydro
         end
         for q in 1:nsp; fb[_spk(q)] = [device_zeros(be, UInt16, (nxa,))]; end
-        if rk2 && !go                                                       # stage-1 output (O) ghosts for the stage-2 pass
+        if (rk2 || (haskids && fresh_pghost())) && !go                                                       # stage-1 output (O) ghosts for the stage-2 pass
             for k in _ST_GASO; fb[k] = [device_zeros(be, T, (nxa,))]; end
             for q in 1:nsp; fb[_spok(q)] = [device_zeros(be, UInt16, (nxa,))]; end
         end
@@ -1038,6 +1037,31 @@ function _st_export_all!(ss::StreamLevel, hier::AMRHierarchy)
         _sx_export!(cl.be, ss.fb[:phi][1], cl.phi, ch.xexp, cl.nd, cl.stride)
     end
     ss.smax_ok = false
+    return nothing
+end
+
+"""
+    _st_fresh_exchange!(ss, hier, l, θ, buf)
+
+M10 (BAM_FRESH_PGHOST=1): the streamed twin of `fill_ghosts!(hier, l; θ, buf)` on a parent level that stores unpacked frames: pass 1
+exports the cross-chunk rectangles of `buf`'s interiors into the face buffers, pass 2 runs the reference ghost fill per chunk (C/F
+prolongation through the grandparent window, sibling copy) + the cross-chunk import and stores the refreshed frames, so the children's
+windows (and a resident child) read the same ghost cells the resident path reads.
+"""
+function _st_fresh_exchange!(ss::StreamLevel, hier::AMRHierarchy, l::Int, θ::Real, buf::Symbol)
+    ss.gravity_only && return nothing
+    lev = hier.levels[l + 1]
+    proxy = _st_proxy!(ss, hier)
+    keys_ = buf === :R ? vcat(collect(_ST_GAS), _st_spkeys(ss)) : vcat(collect(_ST_GASO), [_spok(q) for q in 1:ss.nsp])
+    _st_pass!(ss, keys_, Symbol[]; tag = :st_fx_exp) do ch, cl
+        buf === :R ? _st_export_gas!(ss, ch, cl, keys_, 1) : _st_export_O!(ss, ch, cl)
+    end
+    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true) do ch, cl
+        proxy.levels[l + 1] = cl
+        fill_ghosts!(proxy, l; θ = Float32(θ), buf)
+        buf === :R ? _st_import_gas!(ss, ch, cl, lev) : _st_import_O!(ss, ch, cl, lev)
+    end
+    proxy.levels[l + 1] = lev
     return nothing
 end
 
@@ -1536,6 +1560,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     nc = haskids ? _child_nsub(hier, l, λ) : 2
     λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
     if haskids && !pf                                         # S7: fine first (the frozen parent is read through windows)
+        fresh_pghost() && _st_fresh_exchange!(ss, hier, l, th[1], :R)      # M10: children read this parent's FRESH ghosts
         # gaszoom-stream G2: ADR-0009 S10 per-level steps (fine-first): n child substeps of dt_l/n (n = 2 without `set_levelstep!`)
         for _ in 1:nc
             advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc)
@@ -1581,6 +1606,10 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     if pf
         ringed && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
         pgas && _st_pf_arrange!(ss)
+        if fresh_pghost() && pgas                              # M10: old state in R at θ0, new state in O at θ1, both with exchanged ghosts
+            _st_fresh_exchange!(ss, hier, l, th[1], :R)
+            _st_fresh_exchange!(ss, hier, l, th[2], :O)
+        end
         ringed && _st_ring_begin!(ss, p0)
         try
             for k in 1:nc

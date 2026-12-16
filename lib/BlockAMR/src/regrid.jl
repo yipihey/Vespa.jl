@@ -622,7 +622,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
     for l in keys(stold); hier.levels[l + 1].tabs[:st_regrid] = true; end     # S7: pool-less during the topology change
     resnews = Dict{Int,Vector{Origin}}()                                       # S7: resident levels under a streamed parent
-    fnews = (fresh_pghost() && isempty(stold) && !isempty(hier.levels[1].Do) && !defer_tables) ? Dict{Int,Vector{Origin}}() : nothing
+    fnews = (fresh_pghost() && !isempty(hier.levels[1].Do) && !defer_tables) ? Dict{Int,Vector{Origin}}() : nothing
     for lc in 1:Ltarget
         plev = hier.levels[lc]
         Pc = level_period(hier.nbase, lc)
@@ -805,7 +805,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             end
         end
     end
-    fnews !== nothing && !isempty(fnews) && _fresh_news!(hier, fnews; chain = true, θ = 0.0f0)
+    fnews !== nothing && (isempty(stold) ? (!isempty(fnews) && _fresh_news!(hier, fnews; chain = true, θ = 0.0f0)) : _fresh_news_prefix!(hier, fnews, minimum(keys(stold)) + 1))
     # φ ring maintenance, coarse→fine (children prolong from refreshed parent
     # rings) — see refresh_phi_ghosts! for why this cannot wait for the solves.
     _toc(hier.be, :rg_tables, 0, _tt); _tt = _tic(hier.be)
@@ -814,11 +814,16 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # their new blocks' data through the parent's window
     for l in sort!(collect(keys(stold)))
         delete!(hier.levels[l + 1].tabs, :st_regrid)
-        (changed[l + 1] || (l >= 1 && changed[l])) || continue
-        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1])
+        flip = fnews !== nothing && !(stold[l][1] isa StBorn) && (stold[l][1].shared[:haskids]::Bool) != (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live))
+        (changed[l + 1] || (l >= 1 && changed[l]) || flip) || continue
+        (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, 0.0f0, :R)   # M10: news prolonged from a refreshed streamed parent
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip)
     end
     isempty(stold) || device_reclaim!(hier.be)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
-    for (lc, orgs) in resnews; _st_resident_news!(hier, lc, orgs); end
+    for (lc, orgs) in resnews
+        (fnews !== nothing && lc >= 2 && _isstreamed(hier.levels[lc])) && _st_fresh_exchange!(_stream(hier.levels[lc]), hier, lc - 1, 0.0f0, :R)
+        _st_resident_news!(hier, lc, orgs)
+    end
     for l in 1:length(hier.levels)-1; phi_off_rebase!(hier, l); end      # per-level φ offsets (phi_offset.jl): re-centre, coarse → fine
     tPH = @elapsed for l in 0:length(hier.levels)-1
         defer && break
@@ -1056,6 +1061,22 @@ function _fresh_news!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}; chain
     for j in (chain ? 0 : lmax - 1):lmax - 1
         _isstreamed(hier.levels[j + 1]) && continue
         fill_ghosts!(hier, j; θ = (chain ? 0.0f0 : θ), buf = :R)
+        if haskey(fnews, j + 1)
+            lev = hier.levels[j + 2]
+            _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])
+        end
+    end
+    return nothing
+end
+
+# M10: root regrid with streamed levels: refresh the ghosts of every RESIDENT level above the first streamed one (coarse→fine, news of a resident
+# level prolonged right after its parent's exchange), so a streamed level's re-stream prolongs its news from a refreshed parent.
+function _fresh_news_prefix!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}, s::Int)     # s = Julia index of the first (re-)streamed level
+    for (lc, _) in fnews
+        lc >= s && error("BAM_FRESH_PGHOST: resident level $lc below the streamed level $(s - 1) gets regrid news (unsupported)")
+    end
+    for j in 0:(s - 2)
+        fill_ghosts!(hier, j; θ = 0.0f0, buf = :R)
         if haskey(fnews, j + 1)
             lev = hier.levels[j + 2]
             _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])
