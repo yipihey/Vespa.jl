@@ -788,6 +788,42 @@ function stephash3(tag; light::Bool = false)
     println(io, tag, " ", join(("smax$(l.l)=$(BA.max_signal(l, hier.gamma))" for l in hier.levels if !isempty(l.live) && !BA._isstreamed(l)), " "))
     close(io)
 end
+# GAS_FIELDCMP=<write|cmp>:<dir>:<step1,step2,..> (M9): at the listed steps write (or compare against a previous write) the ACTIVE cells of every live block, sorted by
+# block origin, PHYSICAL (stored x class scale) gas fields + phi + species; prints per-level / per-field relative L1 and Linf (normalised by the level's max |ref|) of cmp - ref.
+function fieldcmp(stp)
+    spec = split(get(CFGENV, "GAS_FIELDCMP", ""), ":"); length(spec) == 3 || return nothing
+    string(stp) in split(spec[3], ",") || return nothing
+    mode, dir = spec[1], spec[2]; mkpath(dir)
+    for lev in hier.levels
+        isempty(lev.live) && continue
+        live = Array(lev.live); ord = sortperm([lev.meta[s].origin for s in live]); live = live[ord]
+        B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nl = length(live)
+        sc = Dict(:D => :Dsc, :S1 => :Ssc, :S2 => :Ssc, :S3 => :Ssc, :Tau => :Esc, :Ge => :Gsc)
+        for k in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, [Symbol("sp$q") for q in 1:lev.nsp]...)
+            a = BA.hostpool(hier, lev, k); isempty(a) && continue
+            scl = haskey(sc, k) ? Float32.(Array(getfield(lev, sc[k]))) : nothing
+            v = Vector{Float32}(undef, nl * B^3)
+            Threads.@threads :static for i in 1:nl
+                base = (Int(live[i]) - 1) * st; f = scl === nothing ? 1.0f0 : scl[live[i]]
+                @inbounds for kk in 0:B-1, jj in 0:B-1, ii in 0:B-1
+                    v[(i - 1) * B^3 + (kk * B + jj) * B + ii + 1] = Float32(a[base + ((kk + ng) * nd + (jj + ng)) * nd + (ii + ng) + 1]) * f
+                end
+            end
+            fn = joinpath(dir, "fc_s$(stp)_L$(lev.l)_$(k).bin")
+            if mode == "write"
+                write(fn, v)
+            else
+                r = Vector{Float32}(undef, length(v)); read!(fn, r)
+                mx = maximum(abs, r); d1 = 0.0; dm = 0.0; s1 = 0.0
+                for i in eachindex(v); d = abs(Float64(v[i]) - Float64(r[i])); d1 += d; s1 += abs(Float64(r[i])); dm = max(dm, d); end
+                dmax_loc = 0.0; if k === :D; for i in eachindex(v); dmax_loc = max(dmax_loc, abs(Float64(v[i]) - Float64(r[i])) / max(abs(Float64(r[i])), 1e-30)); end; end
+                say(@sprintf("FIELDCMP step %d L%d %s nblk %d relL1 %.3e relLinf %.3e (max|ref| %.4e) locLinf %.3e", stp, lev.l, k, nl, d1 / max(s1, 1e-300), dm / max(mx, 1e-300), mx, dmax_loc))
+            end
+        end
+        say("FIELDCMP step ", stp, " L", lev.l, " ", mode, " done")
+    end
+    return nothing
+end
 tmark("restore_checkpoint+restart_state")
 RESTART != "" && get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("restore"; light = true)
 RESTART != "" && BA.jeans_efix_code(gc, RS.a, hier.gamma) > 0 && try      # M3b: TFIX analytic nH threshold per level (printed for verification against the flagged cells)
@@ -1080,6 +1116,7 @@ try
         global a = gs.a; global step += 1
         get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step$(step)")
         get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("step$(step)")
+        get(CFGENV, "GAS_FIELDCMP", "") != "" && try; fieldcmp(step); catch e_; say("FIELDCMP failed: ", sprint(showerror, e_, catch_backtrace())[1:min(end, 600)]); end
         if NSYSW !== nothing      # GAS_NSYS=a:b: cudaProfilerApi capture window (run under `nsys profile --capture-range=cudaProfilerApi`); diagnostics only
             step == NSYSW[1] - 1 && CUDA.Profile.start()
             step == NSYSW[2] && CUDA.Profile.stop()
