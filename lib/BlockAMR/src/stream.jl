@@ -96,7 +96,7 @@ function _st_fset(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; nb = length(lev.live)
     fidx = zeros(Int32, nb)
     if l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
-        kid = hier.levels[l + 2]; ng = lev.ng; B = lev.B; R = _ST_FRADIUS
+        kid = hier.levels[l + 2]; ng = lev.ng; B = lev.B; R = parse(Int, get(ENV, "BAM_STREAM_FRADIUS", string(_ST_FRADIUS)))
         mark = falses(nb)
         for interior in (false, true)
             J = build_prolong_jobs(kid, lev; interior)
@@ -114,6 +114,7 @@ function _st_fset(hier::AMRHierarchy, l::Int)
                 end
             end
         end
+        get(ENV, "BAM_STREAM_FALL", "0") == "1" && fill!(mark, true)          # diagnostic: every block keeps its ghost frame
         r = Int32(0)
         for s in 1:nb
             mark[s] && (r += Int32(1); fidx[s] = r)
@@ -286,6 +287,18 @@ const _ST_PACK = Ref(true)
         end
     end
 end
+# M11 diagnostic (BAM_STREAM_WINPOISON=1): the non-active cells of the window blocks that are NOT in the F set read as NaN (0xffff for u16) — a read of
+# a ghost cell that the packed parent did not store turns into a NaN in the child's data
+@kernel function _st_ghostpoison_k!(A, @Const(F), B::Int32, ng::Int32, nd::Int32, stride::Int32, pv)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b = t0 ÷ stride; c = t0 % stride
+    @inbounds if F[b + 1] == 0x00
+        i = c % nd; j = (c ÷ nd) % nd; k = c ÷ (nd * nd)
+        (i >= ng && i < ng + B && j >= ng && j < ng + B && k >= ng && k < ng + B) || (A[t] = pv)
+    end
+end
+_st_winpoison_on() = get(ENV, "BAM_STREAM_WINPOISON", "0") == "1"
 _st_pack!(be, P, A, nblk::Int, B, ng, nd, stride; unpack::Bool) =
     (nblk > 0 && _st_pack_k!(be)(P, A, Int32(B), Int32(ng), Int32(nd), Int32(stride), unpack; ndrange = nblk * B^3); nothing)
 
@@ -935,6 +948,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     # face buffers from the host state (the "previous phase" of the first pass)
     _st_export_all!(ss, hier)
     _st_sync!(ss.eng); KA.synchronize(be)
+    _st_ftrace(ss, "after stream_level!")
     _tpr("done")
     return ss
 end
@@ -1175,6 +1189,29 @@ function _st_fresh_exchange!(ss::StreamLevel, hier::AMRHierarchy, l::Int, θ::Re
         buf === :R ? _st_import_gas!(ss, ch, cl, lev) : _st_import_O!(ss, ch, cl, lev)
     end
     proxy.levels[l + 1] = lev
+    _st_ftrace(ss, "after exchange θ=$θ $buf")
+    return nothing
+end
+
+# M11 diagnostic (BAM_STREAM_FTRACE=1): how many F blocks of a packed parent hold an all-zero ghost frame (never refreshed) in the :D ghost pool
+function _st_ftrace(ss::StreamLevel, tag::AbstractString)
+    get(ENV, "BAM_STREAM_FTRACE", "0") == "1" || return nothing
+    get(ss.shared, :gmode, false)::Bool || return nothing
+    _st_sync!(ss.eng)
+    hg = get(ss.shared[:hostg], :D, nothing); hg === nothing && return nothing
+    lev = ss.shared[:lev]; B = lev.B; ng = lev.ng; nd = lev.nd; st = ss.stride
+    nF = ss.shared[:nF]::Int
+    nzero = 0
+    for r in 1:nF
+        o = (r - 1) * st; z = true
+        for k in 0:nd-1, j in 0:nd-1, i in 0:nd-1
+            (ng <= i < ng + B && ng <= j < ng + B && ng <= k < ng + B) && continue
+            hg[o + (k * nd + j) * nd + i + 1] != 0 && (z = false; break)
+            z || break
+        end
+        z && (nzero += 1)
+    end
+    println("FTRACE L$(ss.l) $tag: nF=$nF  F blocks with all-zero ghost frame (:D) = $nzero"); flush(stdout)
     return nothing
 end
 

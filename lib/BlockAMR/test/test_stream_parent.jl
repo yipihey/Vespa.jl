@@ -90,7 +90,7 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -104,7 +104,7 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
         for r in 1:nroot
             λ = compute_lambda!(hier)
             advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
-            r < nroot && regrid!(hier, pol)
+            r < nroot && regrid!(hier, pol; defer_tables = defer)
             push!(live, [length(l.live) for l in hier.levels])
         end
         out = Dict{Any,Any}(:live => live, :lam => compute_lambda!(hier))
@@ -235,6 +235,33 @@ for BE in BACKENDS
                     @test ok
                 end
             end
+        end
+    end
+end
+
+# M11: gas + defer_tables (HybridZoom's :asyncregrid): fresh news only with BAM_FRESH_NEWS=1 / BAM_STREAM_PACKPARENT=1; the packed parent needs them
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "M11 regrid with defer_tables: fresh news, packed parents ≡ device [$BE]" begin
+        withenv("BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "1") do
+            for scheme in (:ctu, :rk2)
+                hk = (; s1 = 32, s2 = 32, s3 = 32)
+                ref = withenv(() -> _sp_regrid_run(BE, :device; scheme, hk, lmax = 3, nroot = 4, defer = true), "BAM_STREAM_PACKPARENT" => "0")
+                for pp in ("0", "1")
+                    str = withenv(() -> _sp_regrid_run(BE, :stream; levels = [1, 2, 3], scheme, hk, lmax = 3, nroot = 4, defer = true), "BAM_STREAM_PACKPARENT" => pp)
+                    @test str[:live] == ref[:live]
+                    ok = all(k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
+                    ok || @info "M11 defer fresh news" scheme pp [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+                    @test ok
+                end
+            end
+        end
+        # PACKPARENT alone (no BAM_FRESH_NEWS) implies the fresh news
+        withenv("BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "0") do
+            hk = (; s1 = 32, s2 = 32, s3 = 32)
+            ref = withenv(() -> _sp_regrid_run(BE, :device; hk, lmax = 3, nroot = 4, defer = true), "BAM_FRESH_NEWS" => "1", "BAM_STREAM_PACKPARENT" => "0")
+            str = withenv(() -> _sp_regrid_run(BE, :stream; levels = [1, 2, 3], hk, lmax = 3, nroot = 4, defer = true), "BAM_STREAM_PACKPARENT" => "1")
+            @test all(k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
         end
     end
 end

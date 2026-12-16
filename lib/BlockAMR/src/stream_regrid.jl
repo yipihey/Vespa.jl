@@ -408,6 +408,7 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
     get(ENV, "BAM_EVAR", "total") == "internal" && error("re-stream: BAM_EVAR=internal is not supported")
     B = lev.B; st = lev.stride; nsp = lev.nsp
     phi_off_ensure!(hier, l)
+    pss === nothing || _st_ftrace(pss, "before news of L$l")
     nbat = parse(Int, get(ENV, "BAM_STNEWS_BATCH", "2048"))       # M7: 512 -> 2048 (a stream-born level of ~10^6 blocks is all news: 1450 window set-ups were the cost)
     for i0 in 1:nbat:length(news)
         sl = news[i0:min(i0 + nbat - 1, length(news))]; n = length(sl)

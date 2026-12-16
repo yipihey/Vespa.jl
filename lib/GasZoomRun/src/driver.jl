@@ -770,6 +770,9 @@ function stephash3(tag; light::Bool = false)
                 for k in (:D, :S1, :Tau, :Ge)
                     write(joinpath(out, "blk_$(tag)_L$(lev.l)_$(k).bin"), _bm_hash_active(BA.hostpool(hier, lev, k), live, lev))
                 end
+                get(CFGENV, "GAS_STEPHASH3_BLKFULL", "0") == "1" && for k in (:D, :Ge)
+                    write(joinpath(out, "blkfull_$(tag)_L$(lev.l)_$(k).bin"), BA.hostpool(hier, lev, k))
+                end
             catch e_; println(io, tag, " L", lev.l, " BLKDUMP ERR ", sprint(showerror, e_)[1:min(end, 80)]); end
         end
         println(io, tag, " L", lev.l, " nlive ", length(live), " live ", string(hash(live), base = 16))

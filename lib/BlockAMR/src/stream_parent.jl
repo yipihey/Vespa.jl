@@ -133,6 +133,15 @@ function _st_win_unpack!(pss::StreamLevel, win, wb::Dict{Symbol,Any})
         _st_packed(k) || continue
         _st_pack!(wl.be, wb[_pkk(k)], wb[k], win.nw, wl.B, wl.ng, wl.nd, wl.stride; unpack = true)
     end
+    if _st_winpoison_on()
+        fidx = pss.shared[:fidx]::Vector{Int32}
+        Fd = to_device(wl.be, UInt8[fidx[s] != 0 ? 0x01 : 0x00 for s in win.slots], UInt8)
+        for k in _st_wkeys(pss)
+            _st_isgk(k) || continue
+            a = wb[k]; pv = eltype(a) <: AbstractFloat ? eltype(a)(NaN) : typemax(eltype(a))
+            _st_ghostpoison_k!(wl.be)(a, Fd, Int32(wl.B), Int32(wl.ng), Int32(wl.nd), Int32(wl.stride), pv; ndrange = win.nw * wl.stride)
+        end
+    end
     return nothing
 end
 

@@ -622,7 +622,11 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
     for l in keys(stold); hier.levels[l + 1].tabs[:st_regrid] = true; end     # S7: pool-less during the topology change
     resnews = Dict{Int,Vector{Origin}}()                                       # S7: resident levels under a streamed parent
-    fnews = (fresh_pghost() && !isempty(hier.levels[1].Do) && !defer_tables) ? Dict{Int,Vector{Origin}}() : nothing
+    # M11: a gas run with `defer_tables` (HybridZoom, :asyncregrid default) never had fresh news (the tables are NOT deferred for gas): the new blocks read the parent's STORED ghost
+    # cells (the last fill).  A packed streamed parent keeps ghost frames only for the blocks its children read, so it needs fresh news (BAM_STREAM_PACKPARENT=1 implies
+    # them); BAM_FRESH_NEWS=1 gives the resident / unpacked paths the same semantics (the reference for the bitwise gate).
+    fnews = (fresh_pghost() && !isempty(hier.levels[1].Do) &&
+             (!defer_tables || get(ENV, "BAM_FRESH_NEWS", "0") == "1" || _st_packparent_on())) ? Dict{Int,Vector{Origin}}() : nothing
     for lc in 1:Ltarget
         plev = hier.levels[lc]
         Pc = level_period(hier.nbase, lc)
