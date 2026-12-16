@@ -800,6 +800,7 @@ GBE === :cuda && get(CFGENV, "GAS_MEMREP", "0") == "1" && try
     BA.device_reclaim!(be); CUDA.reclaim()
     say(@sprintf("MEMTRACE after restore, AFTER reclaim:  driver %.2f GiB in use; pool used %.2f cached %.2f GiB", gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
 catch e_; say("MEMTRACE reclaim probe failed: ", e_); end
+get(CFGENV, "GAS_INV", "0") == "1" && try; io_ = IOBuffer(); BA.stream_inventory(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("INV ", l_); end; catch e_; say("INV failed: ", sprint(showerror, e_)); end
 GBE === :cuda && say(@sprintf("MEMTRACE after setup/restore: %.2f GiB in use (CUDA.jl pool %s)", gmem(), isempty(SLEV) ? "device-resident" : "streamed levels " * join(SLEV, ",")))
 get(CFGENV, "GAS_MEMREP", "0") == "1" && try
     ex_ = Tuple{String,Any}[("hz (HybridZoom fields: particles, grids, masses)", hz), ("tier refinement closure", get(BA._TIERREF, hz, nothing)), ("hz particle stream", get(BA._PSTREAM, hz, nothing)),

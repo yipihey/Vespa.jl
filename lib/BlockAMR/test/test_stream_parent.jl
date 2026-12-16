@@ -204,3 +204,25 @@ for BE in BACKENDS
         end
     end
 end
+
+# M8: byte inventory of the streamed machinery (host pools, chunk metadata, device tables)
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "M8 stream_inventory counts the streamed machinery [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            hier = _st_hier(BE; nsp = 2)
+            for l in 1:2; BA.stream_level!(hier, l; chunk_blocks = 8, K = 2, nresident = 0); end
+            acc = BA.stream_inventory(hier; io = devnull)
+            host(pfx) = sum(v[1] for (k, v) in acc if k == pfx || (endswith(pfx, "_") && occursin(pfx, k)); init = 0)
+            nb1 = length(hier.levels[2].live); nb2 = length(hier.levels[3].live)
+            # L1 is a parent (unpacked R + O twins, full frames), L2 a packed leaf: the parent's species pool alone is nsp x (2+2+4) B x stride per block
+            @test host("L1 host.pool.species") == nb1 * hier.levels[2].stride * 2 * (2 + 4 + 2)
+            @test host("L1 host.pool.D") == nb1 * hier.levels[2].stride * sizeof(Float32)
+            @test host("L2 host.pool.D") == nb2 * hier.levels[3].B^3 * sizeof(Float32)      # packed leaf: B³ actives only
+            @test sum(v[1] for (k, v) in acc if occursin("host.chunk.hm_blobs", k)) > 0
+        finally
+            BA.set_memory_mode!(:device)
+        end
+    end
+end

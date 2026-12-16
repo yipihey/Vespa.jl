@@ -360,6 +360,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])
     end
     _stlog() && (println("RESTREAM L$l done: ", round(time() - _t0r; digits = 1), " s, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
+    (get(ENV, "BAM_STREAM_INV", "0") == "1" && l == findlast(_isstreamed, hier.levels) - 1) && (stream_inventory(hier); flush(stdout))      # M8
     return ss
 end
 

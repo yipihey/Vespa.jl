@@ -89,7 +89,7 @@ export zoommovie_hybrid_attach!, zoommovie_hybrid_detach!, zoommovie_hybrid_tap!
 export compact_pack, compact_unpack!, compact_roundtrip!, compact_bytes_per_particle
 export psort_particles!, enable_psort!, disable_psort!, psort!, psort_state
 export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, zoommovie_sync!, zoommovie_regrid!, zoommovie_read_index, zoommovie_replay, zoommovie_stream_error
-export memory_mode, set_memory_mode!, memory_report, slim_pools!, shrink_pools!, set_gamma_eff!, clear_gamma_eff!, set_gamma_eff_units!
+export memory_mode, set_memory_mode!, memory_report, stream_inventory, slim_pools!, shrink_pools!, set_gamma_eff!, clear_gamma_eff!, set_gamma_eff_units!
 export stream_predict, stream_predict_counts, stream_set_measured!, stream_autotune, calibrate_stream!, STREAM_CAL
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, defer_level!, set_stream_born!, clear_stream_born!, set_time_bins!, clear_time_bins!
@@ -219,6 +219,7 @@ include("stream_hostmeta.jl")  # W7: per-streamed-block metadata (chunk tables, 
 include("stream_model.jl")     # ADR-0009 S6: cost model, predicted-vs-measured line, auto-tuner
 include("stream_parent.jl")    # ADR-0009 S7: streamed parent levels (parent windows, restriction/reflux into a streamed parent)
 include("stream_regrid.jl")    # ADR-0009 S7: regrid with streamed levels (chunk-wise flags, re-stream with migrated pools)
+include("stream_inventory.jl")  # M8: host/device byte inventory of the streamed machinery
 include("particle_stream.jl")  # ADR-0009 S7: particles as a streamed class (pinned host SoA, O(tile) device residency)
 include("particle_diag.jl")    # l29: in-pass exact reductions (envelope / core state) on the streamed passes
 include("particle_lean.jl")    # l29-run: lean streamed store (virtual mass classes, predicate static selections)
