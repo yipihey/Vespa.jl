@@ -112,6 +112,103 @@ function _st_pk2frame!(dst, i, src, j, B, ng, nd, stride)
 end
 
 "Counters of `_st_restream!`: levels whose host stores were kept (:reuse) vs migrated block by block (:migrate)."
+# ── 0. stream-born levels (M7) ────────────────────────────────────────────────────────────────────────────────────────
+# A level the regrid creates (or grows) that the residency policy puts on the host is built POOL-LESS from the start
+# (`defer_level!` for an empty level, `_drop_pools!` after a host copy for a small resident one that outgrows the budget): the
+# topology change then runs exactly as for a streamed level (`:st_regrid`), and `_st_restream!` creates the pinned host pools
+# (migrating the old blocks by origin, prolonging the new ones from the parent) and the chunk machinery.  No dense device
+# pool is ever allocated for it.
+"The `ss_old` stand-in of a stream-born / migrated level: the chunking parameters and (migration) the host copy of the old pools."
+struct StBorn
+    cb::Int
+    K::Int
+    plan::Any
+    gravity_only::Bool
+    host::Dict{Symbol,Any}
+end
+mutable struct StreamBornCfg
+    budget::Float64            # device bytes the RESIDENT levels' pools may total (a level that would exceed it is born streamed)
+    chunk_blocks::Int
+    K::Int
+    forced::Set{Int}           # levels that are always streamed when (re)built (the planner's levels)
+    stats::Dict{Symbol,Int}
+end
+const STREAM_BORN = Ref{Union{Nothing,StreamBornCfg}}(nothing)
+"""
+    set_stream_born!(; budget, chunk_blocks, K = 3, forced = Int[])
+
+Enable stream-born levels for `regrid!` (memory mode `:stream`): a level that gets its first blocks, or whose rebuild would push the
+resident pools past `budget` bytes, is built pool-less and streamed instead of allocating a dense device pool.  `forced` levels are
+always streamed.  `clear_stream_born!()` disables it.
+"""
+set_stream_born!(; budget::Real, chunk_blocks::Int, K::Int = 3, forced = Int[]) =
+    (STREAM_BORN[] = StreamBornCfg(Float64(budget), chunk_blocks, K, Set{Int}(forced), Dict{Symbol,Int}(:born => 0, :migrated => 0)); nothing)
+clear_stream_born!() = (STREAM_BORN[] = nothing; nothing)
+
+"Device bytes per slot a level would need resident (gas R+O f16/T pools, species, φ, rhs, dm)."
+function _born_slot_bytes(lev::Level)
+    T = eltype(lev.D); go = isempty(lev.Do) && !haskey(lev.tabs, :deferred) || get(lev.tabs, :deferred, false) === true
+    return ((go ? 1 : 12) * sizeof(T) + lev.nsp * (3 * sizeof(UInt16) + sizeof(Float32)) + 3 * sizeof(Float32)) * lev.stride
+end
+"Should level `lc` (about to get `nwant` blocks, `nnew` of them new) be built streamed?"
+function _born_wants_stream(hier::AMRHierarchy, lc::Int, nwant::Int, nnew::Int)
+    cfg = STREAM_BORN[]
+    (cfg === nothing || memory_mode() !== :stream || lc < 1 || nnew == 0) && return false
+    hier.scheme in (:ctu, :rk2) || return false
+    lc + 1 <= length(hier.levels) || return (lc in cfg.forced) || nwant * _born_slot_bytes(hier.levels[1]) > cfg.budget
+    lev = hier.levels[lc + 1]
+    (_isstreamed(lev) || haskey(lev.tabs, :st_regrid)) && return false
+    # an existing level with streamed children cannot be migrated (parents are configured before children)
+    !isempty(lev.live) && lc + 2 <= length(hier.levels) && _isstreamed(hier.levels[lc + 2]) && return false
+    lc in cfg.forced && return true
+    other = 0.0
+    for (il, lv) in enumerate(hier.levels)
+        (il == lc + 1 || _isstreamed(lv) || haskey(lv.tabs, :deferred)) && continue
+        other += level_bytes(lv).total
+    end
+    return other + nwant * _born_slot_bytes(lev) > cfg.budget
+end
+
+"""
+Make level `lc` pool-less for the coming rebuild (see above); returns the `StBorn` stand-in for `_st_restream!`.
+"""
+function _born_prepare!(hier::AMRHierarchy, lc::Int)
+    cfg = STREAM_BORN[]::StreamBornCfg
+    if lc + 1 > length(hier.levels)
+        defer_pools(() -> ensure_level!(hier, lc))
+    end
+    lev = hier.levels[lc + 1]
+    host = Dict{Symbol,Any}()
+    if isempty(lev.live)
+        defer_level!(hier, lc) || error("stream-born: level $lc cannot be made pool-less")
+        go = lev.tabs[:deferred]::Bool
+        cfg.stats[:born] += 1
+    else                                                   # a resident level outgrowing the budget: its pools go to the host
+        go = isempty(lev.Do)
+        be = lev.be; st = lev.stride; nsl = Int(maximum(lev.live)); n_el = nsl * st; nsp = lev.nsp
+        T = eltype(lev.D)
+        slimO = _slim_is(lev)
+        keys_ = Symbol[_ST_GAS...; :phi; :dm]
+        slimO || append!(keys_, _ST_GASO)
+        for q in 1:nsp; push!(keys_, _spk(q), _sprk(q)); slimO || push!(keys_, _spok(q)); end
+        for k in keys_
+            src = _st_arr(lev, k)
+            length(src) >= n_el || continue
+            h = _st_host_alloc(be, eltype(src), n_el)
+            copyto!(h, 1, src, 1, n_el)
+            host[k] = h
+        end
+        _drop_pools!(lev)
+        lev.tabs[:deferred] = go
+        for k in (:chembuf, :chembufhd, :chembuf32); haskey(lev.tabs, k) && delete!(lev.tabs, k); end
+        for k in (:stash, :phi0, 1, 2); st_ = pop!(PFCACHE, (objectid(lev), k), nothing); st_ === nothing || _pf_free!(st_); end
+        cfg.stats[:migrated] += 1
+    end
+    lev.tabs[:st_regrid] = true
+    get(ENV, "GAS_STREAMLOG", "0") == "1" && println("STREAM BORN level $lc: ", isempty(host) ? "born pool-less" : "migrated to the host", " (live blocks before: ", length(lev.live), ")")
+    return StBorn(cfg.chunk_blocks, cfg.K, nothing, go, host)
+end
+
 const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 """
     _st_restream!(hier, l, oldmap, params)
@@ -119,21 +216,27 @@ const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
 old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
 """
-function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::Dict{Origin,Int32}; own::Bool = true)
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _tr = _tic(be)
-    _st_sync!(ss_old.eng)
-    nres = count(c -> c.resident, ss_old.chunks)
-    nres == 0 || error("re-stream: resident chunks are not supported across a regrid yet")
-    K = length(ss_old.sets); cb = ss_old.cb; plan = ss_old.plan
+    born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
+    if born
+        K = ss_old.K; cb = ss_old.cb; plan = ss_old.plan
+    else
+        _st_sync!(ss_old.eng)
+        nres = count(c -> c.resident, ss_old.chunks)
+        nres == 0 || error("re-stream: resident chunks are not supported across a regrid yet")
+        K = length(ss_old.sets); cb = ss_old.cb; plan = ss_old.plan
+    end
+    o_from_r = false
     pss = _isstreamed(plev) ? _stream(plev) : nothing
     delete!(lev.tabs, :stream)
     nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nsp = lev.nsp
-    go = ss_old.gravity_only
+    go = born ? ss_old.gravity_only : ss_old.gravity_only
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
     pack = _st_pack_rule(hier, l, go, haskids)
     pk(k) = pack && _st_packed(k)
-    pk_old = ss_old.shared[:pack]::Bool
+    pk_old = born ? false : ss_old.shared[:pack]::Bool
     hostkeys = Symbol[]
     go || append!(hostkeys, _ST_GAS)
     rk2 = hier.scheme === :rk2                                 # gaszoom-stream G1: O is a host store between the two RK2 passes
@@ -147,14 +250,14 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     host = Dict{Symbol,Any}()
     # gaszoom-stream: a level whose OWN topology did not change (only its parent's did) keeps its slots, so its pinned host stores are kept as they are
     # (no ~GB page-locked allocation + copy per regrid); only the chunk machinery / window tables are rebuilt
-    reuse = !own && pk_old == pack && nb == ss_old.nb && isempty(news) && all(src_of[i] == i for i in 1:nb) &&
+    reuse = !born && !own && pk_old == pack && nb == ss_old.nb && isempty(news) && all(src_of[i] == i for i in 1:nb) &&
             Set(keys(ss_old.host)) == Set(hostkeys) && !(get(lev.tabs, :st_compacted, false) === true)
     reuse && (host = ss_old.host)
     _ST_RESTREAM[reuse ? :reuse : :migrate] += 1
     for k in (reuse ? Symbol[] : hostkeys)
         bs = pk(k) ? B^3 : st
         h = _st_host_alloc(be, eltp(k), nb * bs)
-        old = get(ss_old.host, k, nothing)
+        old = get(ss_old.host, k, nothing)      # (born: the migrated device pools, or none)
         if old !== nothing
             pko = pk_old && _st_packed(k)
             Threads.@threads :static for i in 1:nb
@@ -175,9 +278,10 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     if pop!(lev.tabs, :st_compacted, false) === true
         for (k, ko) in zip(_ST_GAS, _ST_GASO); haskey(host, ko) && copyto!(host[ko], host[k]); end
         for q in 1:nsp; haskey(host, _spok(q)) && copyto!(host[_spok(q)], host[_spk(q)]); end
-        ss_old.shared[:o_from_r] = true
+        o_from_r = true
     end
     _toc(be, :rs_migrate, l, _tr); _tr = _tic(be)
+    if !born
     # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated.  The old face buffers, chunk tables and chunk Levels
     # were left to the GC: at the first regrid they coexisted with the new ones (a transient of the size of the whole machinery, ~2.5 GiB at C5: the 11 GiB OOM)
     KA.synchronize(be)
@@ -192,12 +296,13 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
     for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
     ss_old.host = Dict{Symbol,Any}()
+    end
     reuse || GC.gc(false)
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be)
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go)
     _toc(be, :rs_prolong, l, _tr); _tr = _tic(be)
-    if get(ss_old.shared, :o_from_r, false)                   # the news were prolonged into R before the device compaction's O := R
+    if o_from_r                   # the news were prolonged into R before the device compaction's O := R
         for (a, s) in enumerate(news), (k, ko) in zip(_ST_GAS, _ST_GASO)
             bs = pk(ko) ? B^3 : st                            # packed O (RK2 leaf) stores the B³ actives only
             haskey(host, ko) && copyto!(host[ko], (s - 1) * bs + 1, host[k], (s - 1) * bs + 1, bs)
@@ -211,7 +316,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old::StreamLevel, oldmap::
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
     ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host)
     _toc(be, :rs_stream_level, l, _tr)
-    for k in (:pfstash, :pfphi0, :pfring, :r0h)           # pinned scratch of the old level object: lengths are checked at use
+    born || for k in (:pfstash, :pfphi0, :pfring, :r0h)           # pinned scratch of the old level object: lengths are checked at use
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])
     end
     return ss
@@ -224,7 +329,7 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
     get(ENV, "BAM_EVAR", "total") == "internal" && error("re-stream: BAM_EVAR=internal is not supported")
     B = lev.B; st = lev.stride; nsp = lev.nsp
     phi_off_ensure!(hier, l)
-    nbat = 512
+    nbat = parse(Int, get(ENV, "BAM_STNEWS_BATCH", "2048"))       # M7: 512 -> 2048 (a stream-born level of ~10^6 blocks is all news: 1450 window set-ups were the cost)
     for i0 in 1:nbat:length(news)
         sl = news[i0:min(i0 + nbat - 1, length(news))]; n = length(sl)
         nl = _st_sublevel(lev, sl)

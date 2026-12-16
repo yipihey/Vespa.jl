@@ -746,6 +746,15 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         end
         _rgstat !== nothing && (_n_oct > 0 || length(want) > 0) && println("RGWANT L", lc, " nlive_before ", (lc + 1 <= length(hier.levels) ? length(hier.levels[lc + 1].live) : 0), " want_oct ", _n_oct, " want_after_T ", _n_T, " want_final ", length(want),
             " flagged_cells_parent ", (haskey(cnt, lc - 1) ? sum(cnt[lc - 1]) : 0))
+        if !isempty(want) && STREAM_BORN[] !== nothing && !haskey(stold, lc)       # M7: a level the policy puts on the host is built pool-less
+            lvc = lc + 1 <= length(hier.levels) ? hier.levels[lc + 1] : nothing
+            nnew_ = lvc === nothing ? length(want) : count(org -> !haskey(lvc.byorigin, org), keys(want))
+            nwant_ = grow_only && lvc !== nothing ? length(union(keys(want), Set(lvc.meta[s].origin for s in lvc.live))) : length(want)
+            if _born_wants_stream(hier, lc, nwant_, nnew_)
+                sb_ = _born_prepare!(hier, lc)
+                stold[lc] = (sb_, Dict{Origin,Int32}(hier.levels[lc + 1].meta[s].origin => s for s in hier.levels[lc + 1].live))
+            end
+        end
         nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only)
         changed[lc + 1] = nch_ > 0; _rgstat !== nothing && (_rgstat[lc] = (nch_, length(hier.levels[lc + 1].live)))
         if !isempty(hier.levels[lc + 1].live)

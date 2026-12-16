@@ -767,6 +767,18 @@ function defer_level!(hier::AMRHierarchy, l::Int)
     (isempty(lev.live) && !haskey(lev.tabs, :stream)) || return false
     haskey(lev.tabs, :deferred) && isempty(lev.phi) && return true
     go = isempty(lev.Do)
+    _drop_pools!(lev)
+    lev.tabs[:deferred] = go
+    return true
+end
+
+"""
+    _drop_pools!(lev)
+
+Free every device pool of `lev` (zero-length arrays stay: the level is pool-less, `defer_level!`).  Slim pools: the shared O
+twins are left alone, the level just leaves the shared set.  The block metadata, registries and tables are untouched.
+"""
+function _drop_pools!(lev::Level)
     slim = _slim_is(lev)                       # BAM_SLIM: the O twins are the backend-wide shared set — leave it (never finalize), drop this level from it
     if slim
         so = get(_SHARED_O, lev.be, nothing)
@@ -779,7 +791,6 @@ function defer_level!(hier::AMRHierarchy, l::Int)
         setfield!(lev, f, (slim && f in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo) ? zs : z)(getfield(lev, f)))
     end
     lev.sp = [z(a) for a in lev.sp]; lev.spo = [(slim ? zs : z)(a) for a in lev.spo]; lev.spr = [z(a) for a in lev.spr]
-    lev.tabs[:deferred] = go
-    return true
+    return nothing
 end
 

@@ -710,12 +710,15 @@ let pm_ = fc * (d_tier[1] / h_top)^3      # DM-criterion threshold per level in 
 end
 tmark("diagnostic setup (core_dev..jeans)")
 get(CFGENV, "GAS_STREAM_DEBUG", "0") == "1" && (BA.stream_debug!(true); say("stream_debug! ON"))
+(!AUTOSTREAM && !isempty(SLEV) && get(CFGENV, "GAS_STREAM_BORN", "1") == "1") && (BA.set_stream_born!(; budget = Inf, chunk_blocks = parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), forced = SLEV); say("STREAM BORN: on, forced levels ", string(SLEV)))
 if RESTART != ""
     ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
             bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
             pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), chunk_blocks = (get(CFGENV, "GAS_STREAM_CHUNK", "auto") == "auto" ? :auto : parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096"))), slim = BA.SLIM_POOLS[])
             say(@sprintf("STREAM PLAN (budget %.1f GiB, fixed %.1f GiB): stream levels %s, resident after %.1f GiB (fits %s), host ~%.1f GiB", bud_ / 2^30, fx_ / 2^30, string(pl_.levels), pl_.resident_bytes / 2^30, string(pl_.fits), pl_.host_bytes / 2^30))
             global SLEV = pl_.levels; say("STREAM PLAN chunk = ", pl_.chunk_blocks, " blocks")
+            # M7 stream-born levels: a level the regrid creates / grows is built pool-less on the host when the planner streams it (or when it would push the resident pools past the planner's residual budget)
+            get(CFGENV, "GAS_STREAM_BORN", "1") == "1" && (BA.set_stream_born!(; budget = max(bud_ - fx_, 0.0), chunk_blocks = pl_.chunk_blocks, K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), forced = pl_.levels); say("STREAM BORN: on, resident budget ", round(max(bud_ - fx_, 0.0) / 2^30; digits = 2), " GiB, forced levels ", string(pl_.levels)))
             Dict(l => (chunk_blocks = pl_.chunk_blocks, K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), nresident = 0) for l in pl_.levels)
         end) : isempty(SLEV) ? nothing :
         Dict(l => (chunk_blocks = parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(CFGENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))

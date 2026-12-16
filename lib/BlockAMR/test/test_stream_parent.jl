@@ -90,14 +90,15 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
-        hier = _st_hier(BE; scheme)
+        hier = _st_hier(BE; scheme, hk...)
         pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
         if mode === :stream
             for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K); end
+            born === nothing || BA.set_stream_born!(; chunk_blocks = chunk, K, born...)
         end
         live = Any[]
         for r in 1:nroot
@@ -107,9 +108,11 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
             push!(live, [length(l.live) for l in hier.levels])
         end
         out = Dict{Any,Any}(:live => live, :lam => compute_lambda!(hier))
+        stats = born === nothing ? nothing : copy(BA.STREAM_BORN[].stats)
         if mode === :stream
-            for l in reverse(levels); BA.stream_unconfigure!(hier, l); end
+            for l in reverse(1:length(hier.levels)-1); BA.is_streamed(hier, l) && BA.stream_unconfigure!(hier, l); end
         end
+        out[:born_stats] = stats
         # O twins compared on L1 only (a parent: kept and stored; a packed streamed leaf's O twins are scratch)
         for (il, lev) in enumerate(hier.levels), f in (il == 2 ? (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :Do, :S1o, :S2o, :S3o, :Tauo, :Geo) :
                                                                   (:D, :S1, :S2, :S3, :Tau, :Ge, :phi))
@@ -119,11 +122,39 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
         end
         return out
     finally
-        BA.set_memory_mode!(:device); BA.stream_debug!(false)
+        BA.clear_stream_born!(); BA.set_memory_mode!(:device); BA.stream_debug!(false)
     end
 end
 for BE in BACKENDS
     BE === :metal && continue
+    @testset "M7 stream-born levels (regrid builds / migrates levels pool-less) [$BE]" begin
+        for scheme in (:ctu, :rk2)
+            kref = scheme === :rk2 ? (k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo))) : (k -> k === :live || k === :born_stats)
+            same(ref, str, tag) = begin
+                @test str[:live] == ref[:live]
+                ok = all(k -> kref(k) || ref[k] == str[k], keys(ref))
+                ok || @info "M7 $tag" scheme [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+                @test ok
+            end
+            # (a) L2 EMPTY at the start, born at the first regrid under a streamed L1 (a leaf that becomes a parent: its packed host store has no ghost
+            #     frames, so the born blocks are compared with the streamed run that builds L2 resident, not with the device run): L2 born pool-less
+            ref = _sp_regrid_run(BE, :stream; levels = [1], scheme, hk = (; s2 = 0))
+            @test ref[:live][end][3] > 0
+            str = _sp_regrid_run(BE, :stream; levels = [1], scheme, hk = (; s2 = 0), born = (; budget = 0.0, forced = [2]))
+            @test str[:born_stats][:born] >= 1
+            same(ref, str, "born empty")
+            # (b) L1 streamed (a parent), L2 resident and small: outgrows the tiny budget at a regrid -> migrated to the host; ≡ the DEVICE run
+            devr = _sp_regrid_run(BE, :device; scheme, hk = (; s1 = 32, s2 = 16))
+            @test length(unique(devr[:live])) > 1
+            str = _sp_regrid_run(BE, :stream; levels = [1], scheme, hk = (; s1 = 32, s2 = 16), born = (; budget = 1.0e6))
+            @test str[:born_stats][:migrated] >= 1
+            same(devr, str, "migrate L2")
+            # (c) nothing streamed up front: the budget moves L1 and L2 to the host at the regrids (≡ device)
+            str = _sp_regrid_run(BE, :stream; levels = Int[], scheme, hk = (; s1 = 32, s2 = 16), born = (; budget = 1.0e6))
+            @test str[:born_stats][:migrated] >= 1
+            same(devr, str, "migrate L1+L2")
+        end
+    end
     @testset "S7 regrid with streamed levels: gas + gravity W-cycle, topology changes, ≡ device [$BE]" begin
         ref = _sp_regrid_run(BE, :device)
         @test length(unique(ref[:live])) > 1                     # the topology does change
