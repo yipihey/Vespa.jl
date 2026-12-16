@@ -19,11 +19,12 @@
 # host dm (the Int64 deposit makes it order independent, so the cached array is the very array a fresh deposit would produce) is
 # kept per (level, sub-store, classes) and put back by a memcpy while the mesh (epoch, block set, chunk layout) is unchanged.
 const _STATIC_DM = IdDict{Any,Dict{Any,Any}}()
-const _STATIC_DM_ON = Ref(get(ENV, "BAM_STATIC_DMCACHE", "1") == "1")
+const _STATIC_DM_REF = Ref{Union{Nothing,Bool}}(nothing)
+_static_dm_on() = (v = _STATIC_DM_REF[]; v === nothing ? get(ENV, "BAM_STATIC_DMCACHE", "1") == "1" : v)
 const _STATIC_DM_STATS = Dict{Symbol,Int}(:hit => 0, :miss => 0)
 function _static_dm_deposit!(hier::AMRHierarchy, l::Int, dparts, dmcode)
     lev = hier.levels[l + 1]
-    ok = _STATIC_DM_ON[] && _depint_on() && dparts isa PSel && dparts.st !== dparts.ps.main && _isstreamed(lev)
+    ok = _static_dm_on() && _depint_on() && dparts isa PSel && dparts.st !== dparts.ps.main && _isstreamed(lev)
     if !ok
         deposit_particles_level!(hier, l, dparts; mass_code = dmcode)
         return nothing
@@ -149,6 +150,9 @@ end
 # topology change then runs exactly as for a streamed level (`:st_regrid`), and `_st_restream!` creates the pinned host pools
 # (migrating the old blocks by origin, prolonging the new ones from the parent) and the chunk machinery.  No dense device
 # pool is ever allocated for it.
+"Resident set size of this process [GiB] (Linux)."
+_rss_gib() = try parse(Int, split(read("/proc/self/statm", String))[2]) * 4096 / 2.0^30 catch; NaN end
+_stlog() = get(ENV, "GAS_STREAMLOG", "0") == "1"
 "The `ss_old` stand-in of a stream-born / migrated level: the chunking parameters and (migration) the host copy of the old pools."
 struct StBorn
     cb::Int
@@ -236,7 +240,7 @@ function _born_prepare!(hier::AMRHierarchy, lc::Int)
         cfg.stats[:migrated] += 1
     end
     lev.tabs[:st_regrid] = true
-    get(ENV, "GAS_STREAMLOG", "0") == "1" && println("STREAM BORN level $lc: ", isempty(host) ? "born pool-less" : "migrated to the host", " (live blocks before: ", length(lev.live), ")")
+    _stlog() && (println("STREAM BORN level $lc: ", isempty(host) ? "born pool-less" : "migrated to the host", " (live blocks before: ", length(lev.live), ") RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     return StBorn(cfg.chunk_blocks, cfg.K, nothing, go, host)
 end
 
@@ -249,7 +253,7 @@ old slot of the pre-regrid store), prolong the new blocks from the parent, and r
 """
 function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
-    _tr = _tic(be)
+    _tr = _tic(be); _t0r = time(); _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
     if born
         K = ss_old.K; cb = ss_old.cb; plan = ss_old.plan
@@ -326,9 +330,14 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     ss_old.fbx === nothing || (for a in values(ss_old.fbx.rstage); finalize(a); end)
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
     for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
+    oldbytes = sum(sizeof, values(ss_old.host); init = 0)
     ss_old.host = Dict{Symbol,Any}()
     end
-    reuse || GC.gc(false)
+    born && (oldbytes = sum(sizeof, values(ss_old.host); init = 0); empty!(ss_old.host))
+    # M7: the old pinned host pools are garbage now; a young-generation collection does not return big promoted arrays, and a regrid that
+    # re-streams a dozen levels holds old + new of ALL of them (2 x the host pools: the NREFP = 8 restart peaked past 1.4 TB RSS) -> a full
+    # collection when the level is big (~1.4 s: cheap against the page-locked memory it returns)
+    reuse || (oldbytes > 4_000_000_000 ? GC.gc() : GC.gc(false))
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be)
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go)
@@ -350,6 +359,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     born || for k in (:pfstash, :pfphi0, :pfring, :r0h)           # pinned scratch of the old level object: lengths are checked at use
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])
     end
+    _stlog() && (println("RESTREAM L$l done: ", round(time() - _t0r; digits = 1), " s, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     return ss
 end
 

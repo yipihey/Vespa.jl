@@ -763,7 +763,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             delete!(_LEV_BORN, lc)
         end
     end
-    _rgstat !== nothing && println("RGSTAT changed(blocks changed/live) ", join(("L$(l):$(v[1])/$(v[2])" for (l, v) in sort!(collect(_rgstat)) if v[1] > 0), " "))
+    _rgstat !== nothing && (println("RGSTAT changed(blocks changed/live) ", join(("L$(l):$(v[1])/$(v[2])" for (l, v) in sort!(collect(_rgstat)) if v[1] > 0), " ")); flush(stdout))
     _toc(hier.be, :rg_rebuild, 0, _tt); _tt = _tic(hier.be)
     tRB = time() - _t1
     # Morton slot compaction of the churned levels, coarse→fine (parent remaps

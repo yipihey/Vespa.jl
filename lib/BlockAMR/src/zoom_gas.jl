@@ -1624,7 +1624,7 @@ function _regrid_cascade!(gs, trig::RegridTrigger, a, jc)
         nv = _criterion_violations(gs, trig.margin, a)
         (nv === nothing || nv == 0) && return it - 1
         nb0 = [length(l.live) for l in hier.levels]; sig0 = [hash(sort!(Origin[l.meta[s].origin for s in l.live])) for l in hier.levels]
-        haskey(ENV, "BAM_RGSTAT") && println("CASCADE round ", it, " step ", hz.nstep, " nviol ", nv, " blocks ", nb0)
+        haskey(ENV, "BAM_RGSTAT") && (println("CASCADE round ", it, " step ", hz.nstep, " nviol ", nv, " blocks ", nb0); flush(stdout))
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig.go, margin = trig.build_margin)
         nb1 = [length(l.live) for l in hier.levels]; sig1 = [hash(sort!(Origin[l.meta[s].origin for s in l.live])) for l in hier.levels]
         trig.reasons[:cascade] = get(trig.reasons, :cascade, 0) + 1
