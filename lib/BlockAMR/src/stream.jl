@@ -69,7 +69,7 @@ _st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d,
 parent's ghost frames.  S8: gravity-only levels too pack only when they can never have children (l = Lcap): a level
 streamed before its children exist (born, deep zooms) must serve their windows without a re-stream."
 _st_pack_rule(hier::AMRHierarchy, l::Int, go::Bool, haskids::Bool) =
-    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && (haskids ? _st_packparent_on() : l >= hier.Lcap)
+    _ST_PACK[] && get(ENV, "BAM_STREAM_PACK", "1") == "1" && (_st_packparent_on() || (!haskids && l >= hier.Lcap))     # M11: with PACKPARENT every streamed level packs (a leaf that gains children is re-streamed, `flip`)
 
 """
 M11 (BAM_STREAM_PACKPARENT=1, needs BAM_FRESH_PGHOST=1): a streamed PARENT level stores its classes PACKED (B³ actives per block, both twins) plus a

@@ -762,6 +762,16 @@ function stephash3(tag; light::Bool = false)
             end
             write(joinpath(out, "dump_$(tag)_L$(lev.l)_live.bin"), live)
         end
+        bt_ = get(CFGENV, "GAS_STEPHASH3_BLKTAG", "")      # M11 diagnostic: per-block gas hashes + block origins (+ the F set of a packed parent) of the listed levels at the matching tags
+        if !isempty(bt_) && occursin(bt_, tag) && lev.l in parse.(Int, split(get(CFGENV, "GAS_STEPHASH3_BLKL", "9,10"), ","))
+            try
+                write(joinpath(out, "blk_$(tag)_L$(lev.l)_origins.bin"), UInt128[o for s_ in live for o in lev.meta[s_].origin])
+                if BA._isstreamed(lev) && haskey(BA._stream(lev).shared, :fidx); write(joinpath(out, "blk_$(tag)_L$(lev.l)_fidx.bin"), BA._stream(lev).shared[:fidx]); end
+                for k in (:D, :S1, :Tau, :Ge)
+                    write(joinpath(out, "blk_$(tag)_L$(lev.l)_$(k).bin"), _bm_hash_active(BA.hostpool(hier, lev, k), live, lev))
+                end
+            catch e_; println(io, tag, " L", lev.l, " BLKDUMP ERR ", sprint(showerror, e_)[1:min(end, 80)]); end
+        end
         println(io, tag, " L", lev.l, " nlive ", length(live), " live ", string(hash(live), base = 16))
         println(io, tag, " L", lev.l, " cl ", string(reinterpret(UInt64, BA.phi_offset(lev)), base = 16), " ", BA.phi_off_state(lev)[2])
         for k in keys_

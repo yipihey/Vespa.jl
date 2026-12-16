@@ -6,11 +6,11 @@ const BA = BlockAMR
 using Random
 
 # 3-level W-cycle hierarchy, B = 8: L0 nbase³, L1 a centred cube of side s1 (L1 cells), L2 a centred cube of side s2
-function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, defer = false, scheme = :ctu)
-    hier = AMRHierarchy(; nbase = (nb, nb, nb), B, ng = 2, backend = BE, T, nsp, gamma = 5 / 3, cfl = 0.3, Lcap = 2,
+function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, s3 = 0, nsp = 0, T = Float32, B = 8, ng = 2, defer = false, scheme = :ctu)
+    hier = AMRHierarchy(; nbase = (nb, nb, nb), B, ng, backend = BE, T, nsp, gamma = 5 / 3, cfl = 0.3, Lcap = s3 > 0 ? 3 : 2,
                         scheme)
     init_base_level!(hier)
-    for (l, side) in ((1, s1), (2, s2))
+    for (l, side) in (s3 > 0 ? ((1, s1), (2, s2), (3, s3)) : ((1, s1), (2, s2)))
         plev = hier.levels[l]; Pp = Int(plev.P[1]); half = side ÷ 4
         lo = Pp ÷ 2 - half; hi = Pp ÷ 2 + half
         parents = [s for s in plev.live if all(d -> lo <= Int(plev.meta[s].origin[d]) < hi, 1:3)]
@@ -20,10 +20,10 @@ function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, nsp = 0, T = Float32, B = 8, de
         end
         BA.sync_live!(lev)
     end
-    for l in 0:2
+    for l in 0:(s3 > 0 ? 3 : 2)
         build_level_tables!(hier, l); l >= 1 && build_cf_register!(hier, l)
     end
-    for l in 1:2                                   # the executor streams Morton-compacted levels: do it in both runs
+    for l in 1:(s3 > 0 ? 3 : 2)                                   # the executor streams Morton-compacted levels: do it in both runs
         BA.compact_level!(hier, l) && (build_level_tables!(hier, l); build_cf_register!(hier, l))
     end
     # smooth IC: an off-centre over-density + a shear flow (crosses the C/F faces and the chunk faces)

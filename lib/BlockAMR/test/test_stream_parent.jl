@@ -90,12 +90,12 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2)
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
         hier = _st_hier(BE; scheme, hk...)
-        pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
+        pol = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax)
         if mode === :stream
             for l in levels; BA.stream_level!(hier, l; chunk_blocks = chunk, K); end
             born === nothing || BA.set_stream_born!(; chunk_blocks = chunk, K, born...)
@@ -214,6 +214,27 @@ for BE in BACKENDS
             d <= max(10sp, 1e-5) || @info "HZ regrid streamed" BE levels d sp ls l0
             @test d <= max(10sp, 1e-5)
             @test ls == l0
+        end
+    end
+end
+
+# M11: a 4-level chain of streamed levels (L1 parent of L2 parent of L3): the mid-chain level is parent AND child; regrid with news at L2 and L3
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "M11 4-level streamed chain, regrid ≡ device, packed parents ≡ unpacked [$BE]" begin
+        withenv("BAM_FRESH_PGHOST" => "1") do
+            for scheme in (:ctu, :rk2), levels in ([1, 2, 3], [1, 2])
+                ref = _sp_regrid_run(BE, :device; scheme, hk = (; s1 = 32, s2 = 32, s3 = 32), lmax = 3, nroot = 4)
+                @test length(unique(ref[:live])) > 1
+                for pp in ("0", "1")
+                    str = withenv(() -> _sp_regrid_run(BE, :stream; levels, scheme, hk = (; s1 = 32, s2 = 32, s3 = 32), lmax = 3, nroot = 4, debug = pp == "1"),
+                                  "BAM_STREAM_PACKPARENT" => pp)
+                    @test str[:live] == ref[:live]
+                    ok = all(k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
+                    ok || @info "M11 chain" scheme levels pp [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+                    @test ok
+                end
+            end
         end
     end
 end
