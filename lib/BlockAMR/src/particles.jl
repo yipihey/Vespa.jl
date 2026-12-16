@@ -457,8 +457,11 @@ function _dm_prepare!(hier::AMRHierarchy, l::Int)
     fill!(lev.dm, 0.0f0)
     return nothing
 end
-function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; mass_all = mass_r, lo = (nothing, nothing, nothing))
+# `ctx` (M6, batched streamed sweeps): an explicit chunk context (dm Int64 scratch, pkey, pslot, nkey) replacing the level's own
+# (the chunk Level's tables / the level scratch); the non-fine Int64 (BAM_DEPINT) path only
+function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; mass_all = mass_r, lo = (nothing, nothing, nothing), ctx = nothing)
     lev = hier.levels[l + 1]
+    ctx === nothing || (_isfine(hier, l) && error("batched particle sweep: fine levels unsupported"))
     if _isfine(hier, l)
         dmf = _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm
         cntf = length(pxr); cntf == 0 && return nothing
@@ -473,13 +476,15 @@ function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; m
                                Int32(hier.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride), _depint_S(); ndrange = cntf)
         return nothing
     end
-    eltype(lev.tabs[:pkey]) === Int64 || error("level $l uses a wide block key but is below BAM_PFINE ($(_pfine_l0(hier)))")
-    dmt = _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm       # accumulation target (Int64 fixed point or legacy Float32)
+    pkey_ = ctx === nothing ? lev.tabs[:pkey] : ctx.pkey
+    pslot_ = ctx === nothing ? lev.tabs[:pslot] : ctx.pslot
+    eltype(pkey_) === Int64 || error("level $l uses a wide block key but is below BAM_PFINE ($(_pfine_l0(hier)))")
+    dmt = ctx !== nothing ? ctx.dm : _depint_on() ? _dmi_get(lev.be, l, lev.cap * lev.stride) : lev.dm       # accumulation target (Int64 fixed point or legacy Float32)
     S = _depint_S()
     cnt = length(pxr)
     cnt == 0 && return nothing
     N = Float32(hier.nbase[1] * exp2(l))
-    nkey = Int32(length(lev.live))
+    nkey = ctx === nothing ? Int32(length(lev.live)) : ctx.nkey
     if mass_r isa AbstractVector                          # multi-mass DM (per particle)
         invdx3 = Float32(1.0 / level_dx(hier, l)^3)
         # BAM_PSPREAD=1: adaptive top-hat cloud for heavy particles (see
@@ -494,13 +499,13 @@ function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; m
         if DEPRUN[] > 1
             T = DEPRUN_T
             _pdeposit_mm_run_k!(lev.be, T)(dmt, pxr, pyr, pzr, mass_r,
-                                           lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
+                                           pkey_, pslot_, nkey, invdx3,
                                            invmb, N,
                                            Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
                                            Int32(lev.stride), Int32(cnt), S, Val(T), Val(15); ndrange = cld(cnt, T * 15) * T)
         else
             _pdeposit_mm_k!(lev.be)(dmt, pxr, pyr, pzr, mass_r,
-                                    lev.tabs[:pkey], lev.tabs[:pslot], nkey, invdx3,
+                                    pkey_, pslot_, nkey, invdx3,
                                     invmb, N,
                                     Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
                                     Int32(lev.stride), S; ndrange = cnt)
@@ -508,7 +513,7 @@ function _dm_deposit_views!(hier::AMRHierarchy, l::Int, pxr, pyr, pzr, mass_r; m
     else
         ρ1 = Float32(mass_r / level_dx(hier, l)^3)
         _pdeposit_k!(lev.be)(dmt, pxr, pyr, pzr,
-                             lev.tabs[:pkey], lev.tabs[:pslot], nkey, ρ1, N,
+                             pkey_, pslot_, nkey, ρ1, N,
                              Int32(hier.B), Int32(lev.ng), Int32(lev.nd),
                              Int32(lev.stride), S; ndrange = cnt)
     end

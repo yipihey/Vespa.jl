@@ -547,3 +547,226 @@ function particle_grid_stats(hz)
     g = _psg(ps); g === nothing && return nothing
     return (; Lk = g.Lk, buckets = length(g.bounds) + 1, cap = g.cap, novf = g.novf, sorted = g.ids !== nothing, g.stats...)
 end
+
+# ── M6: level-batched, loop-inverted sweeps ──────────────────────────────────────────────────────────────────────────
+# The per-level passes above stream the particle tiles of every chunk range of every level again: with ~12 nested streamed
+# levels all containing the particle-rich region that is ~30 full sweeps of the store per step (~1.9 TB of PCIe H2D).  Here the
+# chunks of SEVERAL levels form a GROUP (device budget `BAM_PSG_GROUPGB`, default 12 GiB): a setup grid pass copies each chunk's
+# lookup tables (+ the φ window for a gather, + a private zeroed Int64 dm scratch for a deposit) into lightweight chunk contexts,
+# the particle tiles of the union of the chunk ranges stream ONCE through the group (each tile deposits into / gathers from the
+# chunks whose range it overlaps: sub-views of the tile), and a finishing grid pass runs the unchanged fold / export / stash
+# (exactness kept: the Int64 deposits are order independent; a gather is per particle, fine → coarse inside every tile).
+const _PSG_BATCH = Ref(get(ENV, "BAM_PSG_BATCH", "1") == "1")
+_psg_budget() = parse(Float64, get(ENV, "BAM_PSG_GROUPGB", "12")) * 2.0^30
+
+mutable struct PSGCtx
+    l   :: Int
+    ch  :: StChunk
+    rng :: UnitRange{Int}
+    dm    :: Any            # private Int64 scratch (deposit)
+    phi   :: Any            # φ window of the chunk (gather)
+    pkey  :: Any
+    pslot :: Any
+    nkey  :: Int32
+end
+
+# the sorted, merged intervals of non-empty ranges
+function _psg_merge(rngs)
+    r = sort!(UnitRange{Int}[x for x in rngs if !isempty(x)]; by = first)
+    out = UnitRange{Int}[]
+    for x in r
+        if !isempty(out) && first(x) <= last(out[end]) + 1
+            out[end] = first(out[end]):max(last(out[end]), last(x))
+        else
+            push!(out, x)
+        end
+    end
+    return out
+end
+
+# greedy groups of consecutive items under a byte budget (every group holds at least one item)
+function _psg_groups(items, bytes::Function, budget::Float64)
+    groups = Vector{Any}[]; cur = Any[]; acc = 0.0
+    for it in items
+        b = bytes(it)
+        if !isempty(cur) && acc + b > budget
+            push!(groups, cur); cur = Any[]; acc = 0.0
+        end
+        push!(cur, it); acc += b
+    end
+    isempty(cur) || push!(groups, cur)
+    return groups
+end
+
+# a chunk's lookup tables as private device arrays (inside a grid pass: the chunk is bound)
+function _psg_ctx_tables!(c::PSGCtx, cl, be)
+    n = c.ch.n
+    pk = cl.tabs[:pkey]; ps_ = cl.tabs[:pslot]
+    c.pkey = device_zeros(be, eltype(pk), (n,)); copyto!(c.pkey, 1, pk, 1, n)
+    c.pslot = device_zeros(be, eltype(ps_), (n,)); copyto!(c.pslot, 1, ps_, 1, n)
+    c.nkey = Int32(n)
+    return c
+end
+function _psg_ctx_free!(ctxs)
+    for c in ctxs
+        for a in (c.dm, c.phi, c.pkey, c.pslot); a === nothing || finalize(a); end
+    end
+    return nothing
+end
+
+"True when the batched sweeps apply to the streamed levels `ls` of `hier` (Int64 deposit, no fine levels; spread clouds only with the run-constant ρ̄_dm set)."
+_psg_batch_ok(hier::AMRHierarchy, ls) = _PSG_BATCH[] && _depint_on() && length(ls) > 0 && (get(ENV, "BAM_PSPREAD", "0") != "1" || _RHODM[] != 0.0) &&
+                                         !any(l -> _isfine(hier, l), ls)
+
+"""
+    _stream_deposit_ps_levels!(hier, ls, sel)
+
+`_stream_deposit_ps!` for every streamed level in `ls` at once (see above): bitwise the same dm of every level.
+"""
+function _stream_deposit_ps_levels!(hier::AMRHierarchy, ls::Vector{Int}, sel::PSel)
+    ps = sel.ps; st = sel.st
+    main = st === ps.main
+    main && _ps_flush!(ps; positions = true)
+    g = _psg_ensure!(ps, st, hier)
+    main && !g.ovf_ok && _psg_refresh_ovf!(ps, g, hier)
+    p1, p2, p3 = sel.pos
+    ovm = (main && g.novf > 0) ? _psg_ovf_mass(ps, g, sel.mass) : nothing
+    no = g.novf; o = g.ovf
+    be = hier.levels[ls[1] + 1].be
+    info = Dict{Int,Any}(l => (hier.levels[l + 1], _stream(hier.levels[l + 1]), _st_proxy!(_stream(hier.levels[l + 1]), hier)) for l in ls)
+    items = [(l, ch) for l in ls for ch in info[l][2].chunks]
+    bytes(it) = (cl = it[2].cl; Float64(cl.cap * cl.stride * 8 + it[2].n * 12))
+    ctxof = IdDict{Any,PSGCtx}()
+    _DMI_KEEP[] += 1
+    for grp in _psg_groups(items, bytes, _psg_budget())
+        ctxs = PSGCtx[]
+        gls = unique([it[1] for it in grp])
+        for l in gls
+            sub = [it[2] for it in grp if it[1] == l]
+            lev, ss, _ = info[l]
+            _st_pass!(ss, Symbol[], Symbol[]; tag = :st_dep_setup, chunks = sub) do ch, cl
+                c = PSGCtx(l, ch, _psg_range(g, st, l, ch.c), device_zeros(be, Int64, (cl.cap * cl.stride,)), nothing, nothing, nothing, Int32(0))
+                _psg_ctx_tables!(c, cl, be)
+                ctxof[ch] = c; push!(ctxs, c)
+            end
+        end
+        for iv in _psg_merge([c.rng for c in ctxs])
+            _ps_pass!(ps, st, [p1, p2, p3, sel.mass], Symbol[]; tag = :ps_dep_batch, rng = iv) do t, r, k
+                for c in ctxs
+                    a = max(first(r), first(c.rng)); b = min(last(r), last(c.rng)); a > b && continue
+                    va = (a - first(r) + 1):(b - first(r) + 1)
+                    _dm_deposit_views!(hier, c.l, view(t[p1], va), view(t[p2], va), view(t[p3], va), view(t[sel.mass], va); ctx = c)
+                end
+            end
+        end
+        if ovm !== nothing
+            for c in ctxs
+                mc = view(o[:mtmp], 1:no)
+                _psg_mask_k!(be)(mc, ovm, view(o[:idx], 1:no), Int32(first(c.rng)), Int32(last(c.rng)); ndrange = no)
+                _dm_deposit_views!(hier, c.l, view(o[:px], 1:no), view(o[:py], 1:no), view(o[:pz], 1:no), mc; ctx = c)
+            end
+        end
+        for l in gls
+            sub = [it[2] for it in grp if it[1] == l]
+            lev, ss, proxy = info[l]; fbd = ss.fb[:dm]
+            _dmi_release!(be, l)
+            _st_pass!(ss, Symbol[], Symbol[:dm]; tag = :st_deposit_ps, chunks = sub) do ch, cl
+                c = ctxof[ch]
+                proxy.levels[l + 1] = cl
+                _DMI_ACTIVE[(be, l)] = c.dm                 # the chunk's own scratch plays the level scratch for the unchanged fold / export / stash
+                _dm_fold!(proxy, l)
+                _sx_export!(be, fbd, c.dm, ch.ximp, cl.nd, cl.stride; fromdst = true)
+                eltype(fbd) === Int64 && _sx_dmstash!(be, l, cl, get(ss.fb, :dmown, nothing), ch.xexp)
+                delete!(_DMI_ACTIVE, (be, l))
+            end
+        end
+        KA.synchronize(be)
+        _psg_ctx_free!(ctxs); empty!(ctxof)
+    end
+    _DMI_KEEP[] -= 1
+    for l in ls
+        lev, ss, proxy = info[l]; fbd = ss.fb[:dm]
+        _st_pass!(ss, Symbol[:dm], Symbol[:dm]; tag = :st_fold) do ch, cl
+            _sx_dmfold!(be, l, cl, fbd, ch.xexp, get(ss.fb, :dmown, nothing))
+        end
+        _dmi_release!(be, l)
+        proxy.levels[l + 1] = lev
+    end
+    ps.poison && _ps_check_poison(ps)
+    return nothing
+end
+
+"""
+    _stream_gather_ps_levels!(hier, lgs, ps, g; order, lmax_dm)
+
+`_stream_gather_ps!` for the streamed levels `lgs` (fine → coarse, the finest first) at once: the same per-particle sequence
+(resident levels finer than l, then level l's claim) inside every tile, so bitwise the same accelerations.
+"""
+function _stream_gather_ps_levels!(hier::AMRHierarchy, lgs::Vector{Int}, ps::PStream, g::PSGrid; order::Int = 2, lmax_dm::Int = 0)
+    st = ps.main; cur = g.stamp; be = hier.levels[lgs[1] + 1].be
+    o = g.ovf; no = g.novf
+    no > 0 && fill!(view(o[:gst], 1:no), UInt32(0))                         # the finest level: nothing claimed yet
+    gk = order == 4 ? _pgather4_k! : _pgather_k!
+    loads = Symbol[:px, :py, :pz, :ax, :ay, :az, :gst]; stores = Symbol[:ax, :ay, :az, :gst]
+    info = Dict{Int,Any}()
+    for l in lgs
+        lev = hier.levels[l + 1]; h = level_dx(hier, l)
+        fres = any(l2 -> l2 <= min(lmax_dm, _plmax_f32(hier)) && !isempty(hier.levels[l2 + 1].live) && !_isstreamed(hier.levels[l2 + 1]),
+                   l+1:length(hier.levels)-1)
+        info[l] = (lev, _stream(lev), Float32(hier.nbase[1] * exp2(l)), order == 4 ? Float32(1.0 / (12.0 * h)) : Float32(1.0 / (2.0 * h)), fres)
+    end
+    items = [(l, ch) for l in lgs for ch in info[l][2].chunks]
+    bytes(it) = (cl = it[2].cl; Float64(it[2].n * cl.stride * 4 + it[2].n * 12))
+    ctxof = IdDict{Any,PSGCtx}()
+    for grp in _psg_groups(items, bytes, _psg_budget())
+        ctxs = PSGCtx[]
+        gls = unique([it[1] for it in grp])
+        for l in gls
+            sub = [it[2] for it in grp if it[1] == l]
+            lev, ss, _ = info[l]
+            _st_pass!(ss, Symbol[:phi], Symbol[]; tag = :st_gather_setup, chunks = sub) do ch, cl
+                c = PSGCtx(l, ch, _psg_range(g, st, l, ch.c), nothing, device_zeros(be, Float32, (ch.n * cl.stride,)), nothing, nothing, Int32(0))
+                copyto!(c.phi, 1, cl.phi, 1, ch.n * cl.stride)
+                _psg_ctx_tables!(c, cl, be)
+                ctxof[ch] = c; push!(ctxs, c)
+            end
+        end
+        for iv in _psg_merge([c.rng for c in ctxs])
+            _ps_pass!(ps, st, loads, stores; tag = :ps_gather_batch, rng = iv) do t, r, k
+                for c in ctxs
+                    a = max(first(r), first(c.rng)); b = min(last(r), last(c.rng)); a > b && continue
+                    va = (a - first(r) + 1):(b - first(r) + 1)
+                    n = length(va); l = c.l; _, _, N, fac, fres = info[l]
+                    firstl = l == lgs[1]
+                    dn = view(g.dbuf, va)
+                    gstv = view(t[:gst], va)
+                    axv = view(t[:ax], va); ayv = view(t[:ay], va); azv = view(t[:az], va)
+                    pxv = view(t[:px], va); pyv = view(t[:py], va); pzv = view(t[:pz], va)
+                    firstl ? fill!(dn, UInt8(0)) : _psg_done_k!(be)(dn, gstv, cur; ndrange = n)
+                    fres && gather_accel_particles!(hier, (px = pxv, py = pyv, pz = pzv), axv, ayv, azv; lmax_dm,
+                                                    order, done = dn, skip_streamed = true, lmin = l + 1)
+                    gk(be)(axv, ayv, azv, dn, pxv, pyv, pzv, c.phi, c.pkey, c.pslot, c.nkey, N, fac,
+                           Int32(hier.B), Int32(info[l][1].ng), Int32(info[l][1].nd), Int32(info[l][1].stride); ndrange = n)
+                    _psg_stamp_k!(be)(gstv, dn, cur, !firstl; ndrange = n)
+                end
+            end
+        end
+        if no > 0
+            for c in ctxs
+                l = c.l; lev, _, N, fac, fres = info[l]
+                dn = view(o[:done], 1:no)
+                _psg_done_k!(be)(dn, view(o[:gst], 1:no), cur; ndrange = no)
+                fres && gather_accel_particles!(hier, (px = view(o[:px], 1:no), py = view(o[:py], 1:no), pz = view(o[:pz], 1:no)),
+                                                view(o[:ax], 1:no), view(o[:ay], 1:no), view(o[:az], 1:no); lmax_dm, order, done = dn,
+                                                skip_streamed = true, lmin = l + 1)
+                gk(be)(view(o[:ax], 1:no), view(o[:ay], 1:no), view(o[:az], 1:no), dn, view(o[:px], 1:no), view(o[:py], 1:no),
+                       view(o[:pz], 1:no), c.phi, c.pkey, c.pslot, c.nkey, N, fac, Int32(hier.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = no)
+                _psg_stamp_k!(be)(view(o[:gst], 1:no), dn, cur, true; ndrange = no)
+            end
+        end
+        KA.synchronize(be)
+        _psg_ctx_free!(ctxs); empty!(ctxof)
+    end
+    ps.poison && _ps_check_poison(ps)
+    return nothing
+end

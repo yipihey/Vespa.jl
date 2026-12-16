@@ -1478,16 +1478,19 @@ function _ps_trigger_deposits!(hier::AMRHierarchy, pol::BlockRefinementPolicy, k
     (_fuse_trigger() && parts isa PSel && get(kw, :conf_parts, nothing) === nothing) || return done
     ps = parts.ps; (ps.pb !== nothing && ps.pb.active) && return done
     sp_f = get(kw, :static_parts, nothing); cache = get!(() -> Dict{Any,Any}(), _TRIG_STATIC, hier)
-    adapt = Int[]
+    adapt = Int[]; sadapt = Int[]
     for l in 0:ltop
-        lev = hier.levels[l + 1]; isempty(lev.live) && continue; _isstreamed(lev) && continue
+        lev = hier.levels[l + 1]; isempty(lev.live) && continue
+        isstr = _isstreamed(lev)
         ismr = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
         sp = sp_f isa Function ? sp_f(l) : sp_f
         dparts = (ismr && sp !== nothing) ? sp : parts
         (pol.dm_criterion && dparts isa PSel && l <= _plmax_default(hier)) || continue
         if dparts.st === ps.main
             dparts === parts || (dparts.pos == parts.pos && dparts.mass == parts.mass) || continue
-            push!(adapt, l)
+            isstr ? push!(sadapt, l) : push!(adapt, l)      # M6: streamed levels deposit in one batched sweep (below)
+        elseif isstr
+            continue                                        # a streamed level with a static sub-store selection deposits chunk-wise in `_stream_criterion!`
         else
             key = (l, objectid(dparts.st), dparts.pos, dparts.mass); topo = _trig_topo(lev); n = lev.cap * lev.stride; e = get(cache, key, nothing)
             if e !== nothing && e.topo == topo
@@ -1499,6 +1502,15 @@ function _ps_trigger_deposits!(hier::AMRHierarchy, pol::BlockRefinementPolicy, k
             end
             push!(done, l)
         end
+    end
+    if !isempty(sadapt)
+        sel = PSel(ps, ps.main, parts.pos, parts.mass)
+        if _psg_batch_ok(hier, sadapt)
+            _stream_deposit_ps_levels!(hier, sadapt, sel)
+        else
+            for l in sadapt; _stream_deposit_ps!(hier, l, sel); end
+        end
+        union!(done, sadapt)
     end
     if !isempty(adapt)
         p1, p2, p3 = parts.pos
@@ -1520,7 +1532,7 @@ function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
         if _isstreamed(lev)                                  # gaszoom-stream G3: chunk-wise count, nothing is gathered
             cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
-            nvl = _stream_criterion!(hier, l, pol; kw..., violations = (cm, om, _octant_pattern(lev)))
+            nvl = _stream_criterion!(hier, l, pol; kw..., violations = (cm, om, _octant_pattern(lev)), predone = l in predone)
             nv += nvl
             nothing
             continue

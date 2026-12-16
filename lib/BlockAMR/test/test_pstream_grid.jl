@@ -62,6 +62,38 @@ for BE in BACKENDS
             ovf === nothing && @test rs.gs.ovf_max > 0          # particles did cross chunk buckets (handled by the list)
         end
     end
+    @testset "M6 level-batched particle sweeps ≡ per-level sweeps (bitwise) [$BE]" begin
+        for (levels, ovf) in (([1, 2], nothing), ([1, 2], 8), ([2], nothing))
+            local ra, rb
+            for (bt, setter) in ((true, :a), (false, :b))
+                BA._PSG_BATCH[] = bt
+                try
+                    r = _psg_run(BE, levels; ovf)
+                    setter === :a ? (ra = r) : (rb = r)
+                finally
+                    BA._PSG_BATCH[] = get(ENV, "BAM_PSG_BATCH", "1") == "1"
+                end
+            end
+            @test ra.x == rb.x && ra.p == rb.p && ra.ax == rb.ax && ra.ay == rb.ay
+            @test ra.live == rb.live
+        end
+        # adaptive top-hat clouds (BAM_PSPREAD=1, the gas driver's setting; run-constant rho_dm)
+        ENV["BAM_PSPREAD"] = "1"; rho0 = BA._RHODM[]; BA._RHODM[] = 1.0
+        try
+            BA._PSG_BATCH[] = true; ra = _psg_run(BE, [1, 2]); BA._PSG_BATCH[] = false; rb = _psg_run(BE, [1, 2])
+            @test ra.x == rb.x && ra.p == rb.p && ra.ax == rb.ax && ra.ay == rb.ay
+        finally
+            delete!(ENV, "BAM_PSPREAD"); BA._RHODM[] = rho0; BA._PSG_BATCH[] = get(ENV, "BAM_PSG_BATCH", "1") == "1"
+        end
+        # tiny group budget: several groups per sweep, still bitwise
+        ENV["BAM_PSG_GROUPGB"] = "1e-6"
+        try
+            BA._PSG_BATCH[] = true; ra = _psg_run(BE, [1, 2]); BA._PSG_BATCH[] = false; rb = _psg_run(BE, [1, 2])
+            @test ra.x == rb.x && ra.p == rb.p && ra.ax == rb.ax && ra.ay == rb.ay
+        finally
+            delete!(ENV, "BAM_PSG_GROUPGB"); BA._PSG_BATCH[] = get(ENV, "BAM_PSG_BATCH", "1") == "1"
+        end
+    end
     @testset "S8 streamed particles + streamed grid: tiers, time bins, lattice hole, static tier refinement, dynamic frame [$BE]" begin
         for cfg in ((tref = true, lathole = true), (tiers = true, bins = true, dyn = true))
             r0 = _psg_run(BE, Int[]; pstream = false, cfg...); r1 = _psg_run(BE, Int[]; pstream = false, cfg...)

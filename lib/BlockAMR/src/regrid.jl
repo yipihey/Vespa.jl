@@ -523,12 +523,12 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     octS = Dict{Int,Any}()
     # P20: the frozen static selections of ALL static levels are deposited in ONE pass over the particle store (the lean selections
     # share their classes: one H2D of fx,fy,fz,mcls,rtier instead of one per level); `_criterion_flags` then skips its own deposit
-    predone = Set{Int}()
+    predone = Set{Int}(); pd_streamed = Set{Int}()
     # Phase B: the adaptive levels' live-position deposits in ONE pass (and the static sub-store deposits from the topology cache), exactly as the regrid trigger does,
     # instead of one full pass over the particle store per level inside `_criterion_flags` (rg_flag was ~12 s per regrid at L29: ~13 levels x ~1 s of PCIe)
     if parts isa PSel && conf_parts === nothing && pol.dm_criterion
         pd_ = _ps_trigger_deposits!(hier, pol, (; parts, static_parts), ltop)
-        for l in pd_; haskey(stold, l) || push!(predone, l); end
+        for l in pd_; haskey(stold, l) ? push!(pd_streamed, l) : push!(predone, l); end
     end
     if static_parts isa Function && FUSE_STATIC[] && pol.dm_criterion && pol.must_refine_lmax > 0
         fl = Int[]; fs = Any[]
@@ -549,7 +549,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         if haskey(stold, l)
             conf_parts !== nothing && l >= pol.conf_lmin && l >= pol.must_refine_lmax && error("Lagrangian confinement (conf_lmin) is not supported on streamed grid levels (level $l)")
             cnt[l], octS[l] = _stream_criterion!(hier, l, pol; parts, mass_code, jeans_coef, jeans_efix, static_parts,
-                                                 static_mass_code)
+                                                 static_mass_code, predone = l in pd_streamed)
             continue
         end
         Fd[l], cnt[l] = _criterion_flags(hier, l, pol; parts, mass_code, jeans_coef,

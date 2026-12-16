@@ -15,7 +15,7 @@
 
 # ── 1. chunk-wise criterion flags ─────────────────────────────────────────────────────────────────────────────────────
 function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
-                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0, violations = nothing)
+                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0, violations = nothing, predone::Bool = false)
     lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
     is_mustref = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
     sp = static_parts isa Function ? static_parts(l) : static_parts
@@ -25,7 +25,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     usedm = pol.dm_criterion && dparts !== nothing && l <= _plmax_default(hier)
     additive = usedm && pol.dm_thresh > 0
     if usedm
-        deposit_particles_level!(hier, l, dparts; mass_code = dmcode)
+        predone || deposit_particles_level!(hier, l, dparts; mass_code = dmcode)      # predone (M6): the batched sweep of `_ps_trigger_deposits!` already filled the host dm
         dmmul = 1.0f0
         thr = is_mustref ? Float32(pol.must_refine_thr) : (pol.dm_pmass > 0 && !additive) ? Float32(pol.dm_pmass * 8.0^l) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32

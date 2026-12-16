@@ -862,7 +862,7 @@ One pipelined pass over the chunks of a streamed level: H2D the `loads` classes 
 `f(ch, cl)` (kernel launches only — no host synchronization) on the compute stream, D2H the `stores` classes back.
 Resident chunks are computed in place without transfers.
 """
-function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing, pwin::Bool = false)
+function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing, pwin::Bool = false, chunks = nothing)
     eng = ss.eng; K = length(ss.sets); st = ss.stride; pack = ss.shared[:pack]::Bool; fbx = ss.fbx
     lev_be = ss.chunks[1].cl.be
     _t = _tic(lev_be)
@@ -873,7 +873,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     h0_ = ss.stats[:h2d]; d0_ = ss.stats[:d2h]
     _st_pass_begin!(eng)
     k = 0
-    for ch in ss.chunks
+    for ch in (chunks === nothing ? ss.chunks : chunks)       # M6: `chunks` = a subset (batched particle sweeps)
         if ch.resident
             if wins !== nothing
                 wb = ss.shared[:wsets][end]

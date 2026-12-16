@@ -875,8 +875,12 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     if gmode
         _psg_misplace_done!(ps, gst, hier)
-        for l in dlev_s
-            _ts = _tic(be); _stream_deposit_ps!(hier, l, PSel(ps, ps.main, _PS_X, :mass)); _toc(be, :hz_sdeposit, l, _ts)
+        if _psg_batch_ok(hier, dlev_s)             # M6: one particle sweep per group of chunks of several levels
+            _ts = _tic(be); _stream_deposit_ps_levels!(hier, collect(Int, dlev_s), PSel(ps, ps.main, _PS_X, :mass)); _toc(be, :hz_sdeposit, dlev_s[1], _ts)
+        else
+            for l in dlev_s
+                _ts = _tic(be); _stream_deposit_ps!(hier, l, PSel(ps, ps.main, _PS_X, :mass)); _toc(be, :hz_sdeposit, l, _ts)
+            end
         end
     end
     Rev = NaN
@@ -982,8 +986,12 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
         if !isempty(lgs)
             lres = minimum(lgs) - 1
             gst.stamp += UInt32(1)
-            for (i, l) in enumerate(lgs)                # fine → coarse; each first gathers the resident levels finer than itself
-                _ts = _tic(be); _stream_gather_ps!(hier, l, ps, gst; first = i == 1, order, lmax_dm); _toc(be, :hz_sgather, l, _ts)
+            if _psg_batch_ok(hier, lgs)                 # M6: one particle sweep per group, per particle fine → coarse
+                _ts = _tic(be); _stream_gather_ps_levels!(hier, lgs, ps, gst; order, lmax_dm); _toc(be, :hz_sgather, lgs[1], _ts)
+            else
+                for (i, l) in enumerate(lgs)            # fine → coarse; each first gathers the resident levels finer than itself
+                    _ts = _tic(be); _stream_gather_ps!(hier, l, ps, gst; first = i == 1, order, lmax_dm); _toc(be, :hz_sgather, l, _ts)
+                end
             end
             loadsB = vcat(loadsB, [:ax, :ay, :az, :gst])
         end
