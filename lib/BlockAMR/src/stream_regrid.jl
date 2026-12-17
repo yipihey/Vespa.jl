@@ -253,7 +253,7 @@ old slot of the pre-regrid store), prolong the new blocks from the parent, and r
 """
 function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
-    _tr = _tic(be); _t0r = time(); _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
+    _tr = _tic(be); _t0r = time(); _tq = _t0r; _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
     if born
         K = ss_old.K; cb = ss_old.cb; plan = ss_old.plan
@@ -354,7 +354,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             for q in 1:nsp; haskey(hostg, _spok(q)) && copyto!(hostg[_spok(q)], hostg[_spk(q)]); end
         end
     end
-    _toc(be, :rs_migrate, l, _tr); _tr = _tic(be)
+    _toc(be, :rs_migrate, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_migrate L$l (reuse=$reuse)", _tq)
     if !born
     # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated.  The old face buffers, chunk tables and chunk Levels
     # were left to the GC: at the first regrid they coexisted with the new ones (a transient of the size of the whole machinery, ~2.5 GiB at C5: the 11 GiB OOM)
@@ -393,9 +393,9 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     # collection when the level is big (~1.4 s: cheap against the page-locked memory it returns)
     reuse || (oldbytes > 4_000_000_000 ? GC.gc() : GC.gc(false))
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
-    _toc(be, :rs_free, l, _tr); _tr = _tic(be)
+    _toc(be, :rs_free, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_free(+gc) L$l", _tq)
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go, hostg, fidx)
-    _toc(be, :rs_prolong, l, _tr); _tr = _tic(be)
+    _toc(be, :rs_prolong, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_prolong L$l ($(length(news)) news)", _tq)
     if o_from_r                   # the news were prolonged into R before the device compaction's O := R
         for (a, s) in enumerate(news), (k, ko) in zip(_ST_GAS, _ST_GASO)
             bs = pk(ko) ? B^3 : st                            # packed O (RK2 leaf) stores the B³ actives only
@@ -411,11 +411,11 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     go || build_cf_register!(hier, l)
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
     ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing)
-    _toc(be, :rs_stream_level, l, _tr)
+    _toc(be, :rs_stream_level, l, _tr); _tq = _rgp("  rs_stream_level(+cf register) L$l", _tq)
     born || for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)           # pinned scratch of the old level object: lengths are checked at use
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])
     end
-    _stlog() && (println("RESTREAM L$l done: ", round(time() - _t0r; digits = 1), " s, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
+    _stlog() && (println(Libc.strftime("[%H:%M:%S] ", time()), "RESTREAM L$l done: ", round(time() - _t0r; digits = 1), " s, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     (get(ENV, "BAM_STREAM_INV", "0") == "1" && l == findlast(_isstreamed, hier.levels) - 1) && (stream_inventory(hier); flush(stdout))      # M8
     return ss
 end

@@ -481,6 +481,8 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     return true
 end
 
+"M14: wall-clock phase profile of the regrid (BAM_RGPROF=1): `[HH:MM:SS] RGPROF <what> <seconds>`; returns the new time origin."
+_rgp(what, t0) = (haskey(ENV, "BAM_RGPROF") && (println(Libc.strftime("[%H:%M:%S] ", time()), "RGPROF ", what, " ", round(time() - t0; digits = 2)); flush(stdout)); time())
 const FUSE_STATIC = Ref(get(ENV, "P20_FUSE_STATIC", "1") != "0")      # P20: one fused pass for the static-level selection deposits
 const LAST_REGRID_CHANGED = Ref(true)                                   # P20: did the last regrid! change any block (a no-change regrid is a fixed point)
 """
@@ -516,6 +518,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     ltop = min(Ltarget - 1, length(hier.levels) - 1)   # deepest level that clusters
     _t0 = time()
     _tt = _tic(hier.be)
+    _tp = _rgp("start(prep)", _t0)
     # 1) criterion flags on device, levels 0..Ltarget−1 (the deepest level's
     #    flags have no children to force and are never consumed)
     Fd  = Dict{Int,Any}()
@@ -530,6 +533,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         pd_ = _ps_trigger_deposits!(hier, pol, (; parts, static_parts), ltop)
         for l in pd_; haskey(stold, l) ? push!(pd_streamed, l) : push!(predone, l); end
     end
+    _tp = _rgp("flag.deposits", _tp)
     if static_parts isa Function && FUSE_STATIC[] && pol.dm_criterion && pol.must_refine_lmax > 0
         fl = Int[]; fs = Any[]
         for l in 0:ltop
@@ -550,11 +554,13 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             conf_parts !== nothing && l >= pol.conf_lmin && l >= pol.must_refine_lmax && error("Lagrangian confinement (conf_lmin) is not supported on streamed grid levels (level $l)")
             cnt[l], octS[l] = _stream_criterion!(hier, l, pol; parts, mass_code, jeans_coef, jeans_efix, static_parts,
                                                  static_mass_code, predone = l in pd_streamed)
+            _tp = _rgp("flag.stream_criterion L$l ($(length(lev.live)) blk)", _tp)
             continue
         end
         Fd[l], cnt[l] = _criterion_flags(hier, l, pol; parts, mass_code, jeans_coef,
                                          jeans_efix, static_parts, static_mass_code, predone = l in predone, conf_parts, conf_mass)
     end
+    _tp = _rgp("flag.criterion(all levels)", _tp)
     # 2) tile cascade fine→coarse: T[lf] = forced level-lf child footprints as
     #    level-(lf−1)-cell tile origins (multiples of Bh; every block spans
     #    exactly one parent tile).  Pure tile arithmetic — no per-cell state —
@@ -583,6 +589,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         end
         isempty(tset) || (T[lf] = tset)
     end
+    _tp = _rgp("flag.tile_cascade", _tp)
     # 3) ghost-exchange + dilate the criterion flags, reduce to octant bits
     #    (8 per block) — captured with block ORIGINS so step 4 can revalidate
     #    parents after coarser levels rebuild.
@@ -618,6 +625,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # survives every regrid).
     _toc(hier.be, :rg_flag, 0, _tt); _tt = _tic(hier.be)
     tFLAG = time() - _t0; _t1 = time()
+    _tp = _rgp("flag.octants", _tp)
     _rgstat = haskey(ENV, "BAM_RGSTAT") ? Dict{Int,Tuple{Int,Int}}() : nothing
     changed = falses(Ltarget + 2)          # sized by TARGET (ensure_level! grows hier.levels)
     for l in keys(stold); hier.levels[l + 1].tabs[:st_regrid] = true; end     # S7: pool-less during the topology change
@@ -760,7 +768,9 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                 stold[lc] = (sb_, Dict{Origin,Int32}(hier.levels[lc + 1].meta[s].origin => s for s in hier.levels[lc + 1].live))
             end
         end
+        _tp = _rgp("rebuild.want L$lc", _tp)
         nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only, fnews)
+        _tp = _rgp("rebuild.rebuild_level L$lc (changed $nch_)", _tp)
         changed[lc + 1] = nch_ > 0; _rgstat !== nothing && (_rgstat[lc] = (nch_, length(hier.levels[lc + 1].live)))
         if !isempty(hier.levels[lc + 1].live)
             haskey(_LEV_BORN, lc) || (_LEV_BORN[lc] = Int(hier.nstep[1]))
@@ -771,6 +781,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     _rgstat !== nothing && (println("RGSTAT changed(blocks changed/live) ", join(("L$(l):$(v[1])/$(v[2])" for (l, v) in sort!(collect(_rgstat)) if v[1] > 0), " ")); flush(stdout))
     _toc(hier.be, :rg_rebuild, 0, _tt); _tt = _tic(hier.be)
     tRB = time() - _t1
+    _tp = time()
     # Morton slot compaction of the churned levels, coarse→fine (parent remaps
     # cascade), BEFORE the table rebuild — every table references slot ids, and
     # the changed-flag propagation below already re-dirties both l and l+1.
@@ -790,6 +801,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # a ~4.4 s tables phase at 100k blocks; regrid ~5-6× faster with it skipped).
     grav_only = isempty(hier.levels[1].Do)
     _toc(hier.be, :rg_compact, 0, _tt); _tt = _tic(hier.be)
+    _tp = _rgp("compact", _tp)
     # ADR-0009 S1 (:asyncregrid, gravity-only callers that opt in): the dirty levels' host builds go to CPU threads
     # and are installed lazily (regrid_async.jl); the regrid-time φ ring refresh is then superseded by the caller's
     # per-evaluation refresh + :parent seed (HybridZoom), so it is skipped.
@@ -809,9 +821,11 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             end
         end
     end
+    _tp = _rgp("tables(build_level_tables)", _tp)
     fnews !== nothing && (isempty(stold) ? (!isempty(fnews) && _fresh_news!(hier, fnews; chain = true, θ = 0.0f0)) : _fresh_news_prefix!(hier, fnews, minimum(keys(stold)) + 1))
     # φ ring maintenance, coarse→fine (children prolong from refreshed parent
     # rings) — see refresh_phi_ghosts! for why this cannot wait for the solves.
+    _tp = _rgp("fresh_news_prefix", _tp)
     _toc(hier.be, :rg_tables, 0, _tt); _tt = _tic(hier.be)
     # S7: re-stream coarse → fine the streamed levels whose topology or parent changed (their pinned pools migrate by
     # block origin, new blocks are prolonged from the parent); then the resident levels under a streamed parent get
@@ -822,13 +836,17 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         kidchg = _st_packparent_on() && l + 2 <= length(changed) && changed[l + 2]      # M11: the packed parent's F set follows its child's topology
         (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
         (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, 0.0f0, :R)   # M10: news prolonged from a refreshed streamed parent
+        _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
         _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip)
+        _tp = _rgp("restream L$l", _tp)
     end
-    isempty(stold) || device_reclaim!(hier.be)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
+    isempty(stold) || device_reclaim!(hier.be)
+    _tp = _rgp("device_reclaim", _tp)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
     for (lc, orgs) in resnews
         (fnews !== nothing && lc >= 2 && _isstreamed(hier.levels[lc])) && _st_fresh_exchange!(_stream(hier.levels[lc]), hier, lc - 1, 0.0f0, :R)
         _st_resident_news!(hier, lc, orgs)
     end
+    _tp = _rgp("resnews", _tp)
     for l in 1:length(hier.levels)-1; phi_off_rebase!(hier, l); end      # per-level φ offsets (phi_offset.jl): re-centre, coarse → fine
     tPH = @elapsed for l in 0:length(hier.levels)-1
         defer && break
@@ -840,6 +858,8 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         end
     end
     _toc(hier.be, :rg_phi, 0, _tt)
+    _tp = _rgp("phi_rebase+refresh", _tp)
+    _rgp("TOTAL regrid!", _t0)
     LAST_REGRID_CHANGED[] = any(changed)
     _prof && (println("  regrid phases: flag=$(round(tFLAG,digits=2)) rebuild=$(round(tRB,digits=2)) compact=$(round(tCP,digits=2)) tables=$(round(tTB,digits=2)) phi=$(round(tPH,digits=2)) s"); flush(stdout))
     return nothing
