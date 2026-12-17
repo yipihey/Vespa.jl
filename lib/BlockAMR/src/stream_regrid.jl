@@ -96,7 +96,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
             _sx_export!(cl.be, fbF, F, ch.xexp, cl.nd, cl.stride)
         else
             cm, om, octpat = violations
-            cms = view(cm, ((ch.s0 - 1) * cl.stride + 1):(ch.s1 * cl.stride))
+            cms = cm isa Function ? cm(ch, cl) : view(cm, ((ch.s0 - 1) * cl.stride + 1):(ch.s1 * cl.stride))      # M13: a chunk-wise provider (no level-wide mask)
             Oc = view(om, :, ch.s0:ch.s1)[octpat, :]
             _devreduce!(view(vcnt, ch.c:ch.c), (f, c, o) -> (f != 0x00 && c == 0x00 && o != 0x00) ? 1.0f0 : 0.0f0, +,
                         view(F, 1:(ch.n * cl.stride)), cms, vec(Oc))

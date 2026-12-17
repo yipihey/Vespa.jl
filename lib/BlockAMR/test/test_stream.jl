@@ -880,6 +880,25 @@ end
 # jobs of far-away parents wrote past the end of the mask); the streamed-vs-resident species residuals (σΔ carries) then diverged from the first chem call.
 for BE in BACKENDS
     BE === :metal && continue
+    @testset "stream: chunk-wise coverage mask provider (M13) ≡ level-wide mask slices [$BE]" begin
+        BA.set_memory_mode!(:stream)
+        try
+            for (levels, chunk) in (([1], 3), ([1, 2], 4), ([1], 7))
+                href = _st_hier(BE; nsp = 0)
+                lrf = href.levels[2]; cmr = Array(BA._cov_mask!(href, 1)); @test any(!=(0x00), cmr)
+                h = _st_hier(BE; nsp = 0)
+                for l in levels; BA.stream_level!(h, l; chunk_blocks = chunk, K = 2, nresident = 0); end
+                ss = BA._stream(h.levels[2]); prov = BA._cov_mask_chunks(h, 1); st = lrf.stride
+                for ch in ss.chunks
+                    cmc = Array(prov(ch, ch.cl))
+                    @test length(cmc) == ch.n * st
+                    @test cmc == cmr[(ch.s0 - 1) * st + 1:(ch.s0 - 1 + ch.n) * st]
+                end
+            end
+        finally
+            BA.set_memory_mode!(:device)
+        end
+    end
     @testset "stream: chem coverage mask of a streamed PARENT's chunks ≡ resident mask slices [$BE]" begin
         BA.set_memory_mode!(:stream)
         try

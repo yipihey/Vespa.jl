@@ -1524,6 +1524,35 @@ function _ps_trigger_deposits!(hier::AMRHierarchy, pol::BlockRefinementPolicy, k
     end
     return done
 end
+"""
+M13: the coverage mask of a STREAMED level as a chunk-wise provider `(ch, cl) -> view` (the level-wide mask `_cov_mask!` is `cap × stride` bytes per level, 1.7 GiB at
+1 M blocks, kept on the device for ever).  The mask of a chunk is painted from the restriction jobs of the children under it (the chunk branch of `_cov_mask!`), into one shared
+scratch; values identical to the corresponding slice of the level-wide mask.  `BAM_STREAM_COVCHUNK=0` restores the level-wide mask.
+"""
+function _cov_mask_chunks(hier::AMRHierarchy, l::Int)
+    get(ENV, "BAM_STREAM_COVCHUNK", "1") == "1" || return _cov_mask!(hier, l)
+    lev = hier.levels[l + 1]; be = lev.be; ss = _stream(lev)
+    clev = l + 2 <= length(hier.levels) ? hier.levels[l + 2] : nothing
+    haschild = clev !== nothing && !isempty(clev.live)
+    cb = ss.cb; byc = [Int[] for _ in ss.chunks]
+    haschild && for s in clev.live; push!(byc[(Int(clev.meta[s].parent) - 1) ÷ cb + 1], s); end
+    stride = lev.stride
+    return function (ch, cl)
+        n = ch.n * stride
+        cm = _st_gbuf!(be, :covmask, UInt8, n); fill!(view(cm, 1:n), 0x00)
+        kids = byc[ch.c]
+        if !isempty(kids)
+            Bh = clev.B ÷ 2; acc = _JobAcc(length(kids))
+            for s in kids
+                m = clev.meta[s]; p = Int(m.parent)
+                _push_job!(acc, typeof(m.parent)(p - ch.s0 + 1), s, ntuple(d -> lev.ng + Int(m.offset[d]), 3), ntuple(_ -> clev.ng, 3), ntuple(_ -> Bh, 3))
+            end
+            res = to_device_table(be, _finish(acc))
+            res.total > 0 && _rect_paint_k!(be)(cm, res.jobs, res.cellstart, Int32(res.njobs), Int32(lev.nd), Int32(lev.stride); ndrange = res.total)
+        end
+        return view(cm, 1:n)
+    end
+end
 function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::BlockRefinementPolicy, kw; report = nothing, only_level = nothing)
     ltop = min(min(pol.lmax, hier.Lcap) - 1, length(hier.levels) - 1)
     nv = 0
@@ -1531,7 +1560,7 @@ function _flag_violations(hier::AMRHierarchy, pol0::BlockRefinementPolicy, pol::
     for l in (only_level === nothing ? (0:ltop) : (only_level:only_level))
         lev = hier.levels[l + 1]; isempty(lev.live) && continue
         if _isstreamed(lev)                                  # gaszoom-stream G3: chunk-wise count, nothing is gathered
-            cm = _cov_mask!(hier, l); om = _zoom_octant_mask(hier, pol0, l)
+            cm = _cov_mask_chunks(hier, l); om = _zoom_octant_mask(hier, pol0, l)
             nvl = _stream_criterion!(hier, l, pol; kw..., violations = (cm, om, _octant_pattern(lev)), predone = l in predone)
             nv += nvl
             nothing
