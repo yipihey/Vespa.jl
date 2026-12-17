@@ -40,6 +40,8 @@ function _st_sublevel(tmpl::Level, slots::AbstractVector; parents = nothing)
     return wl
 end
 
+# M14: [windows built, total window blocks, total runs]
+const WIN_STATS = zeros(Float64, 3)
 "Parent window of a child unit `cl` (its meta's `parent` = global parent slots) against the parent level `plev`."
 function _st_window(cl::Level, plev::Level)
     S = Set{Int32}()
@@ -56,6 +58,7 @@ function _st_window(cl::Level, plev::Level)
         while j < length(slots) && slots[j + 1] == slots[j] + 1; j += 1; end
         push!(runs, (Int(slots[i]), i, j - i + 1)); i = j + 1
     end
+    WIN_STATS[1] += 1; WIN_STATS[2] += length(slots); WIN_STATS[3] += length(runs)
     return (; slots, wmap, runs, wl = _st_sublevel(plev, slots), nw = length(slots))
 end
 
@@ -92,7 +95,8 @@ end
 
 # H2D of the window runs from the parent's host store (`h2d!` = the engine copy to use); packed classes go through a
 # staging buffer and the unpack kernel (compute stream, after the copy)
-function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride::Int, B::Int)
+# M14: `keys` restricts the classes copied / unpacked (a pass that reads only the parent's φ must not move the other ~20 classes: the φ refresh moved 66 GB in 5.4 M calls per round-1 regrid)
+function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride::Int, B::Int; keys = nothing)
     pack = pss.shared[:pack]::Bool
     nbytes = 0
     gmode = get(pss.shared, :gmode, false)::Bool
@@ -100,7 +104,7 @@ function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride
     fidx = pss.shared[:fidx]::Vector{Int32}; hostg = pss.shared[:hostg]
     B3 = B^3
     fr = pack ? [_st_fruns(fidx, s0, n) for (s0, _, n) in win.runs] : nothing       # the F sub-runs of each window run (same for every class)
-    for k in _st_wkeys(pss)
+    for k in (keys === nothing ? _st_wkeys(pss) : keys)
         h = pss.host[k]
         if pack && _st_packed(k)
             # M11: F frames (ghost cells exact) into the window frame, the packed actives into the staging buffer (`_st_win_unpack!` overlays them)
@@ -126,10 +130,10 @@ function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride
 end
 
 "M11: unpack the staged packed actives of a window over the F frames (compute stream, after the copies)."
-function _st_win_unpack!(pss::StreamLevel, win, wb::Dict{Symbol,Any})
+function _st_win_unpack!(pss::StreamLevel, win, wb::Dict{Symbol,Any}; keys = nothing)
     pss.shared[:pack]::Bool || return nothing
     wl = win.wl
-    for k in _st_wkeys(pss)
+    for k in (keys === nothing ? _st_wkeys(pss) : keys)
         _st_packed(k) || continue
         _st_pack!(wl.be, wb[_pkk(k)], wb[k], win.nw, wl.B, wl.ng, wl.nd, wl.stride; unpack = true)
     end

@@ -482,11 +482,15 @@ function compact_level!(hier::AMRHierarchy, l::Int)
 end
 
 "M14: wall-clock phase profile of the regrid (BAM_RGPROF=1): `[HH:MM:SS] RGPROF <what> <seconds>`; returns the new time origin."
+# M14: [h2d call seconds, h2d bytes, d2h call seconds, d2h bytes, h2d calls, d2h calls] of the streamed transfers issued by the main thread (CUDA extension)
+const XFER_STATS = zeros(Float64, 6)
+const _RGP_X = zeros(Float64, 6)
+const _RGP_W = zeros(Float64, 3)
 const _RGP_GC = Ref(UInt64(0))
 function _rgp(what, t0)
     haskey(ENV, "BAM_RGPROF") || return time()
     g = Base.gc_num().total_time; dg = (g - _RGP_GC[]) / 1e9; _RGP_GC[] = g      # GC wall since the previous RGPROF line (all threads' stop-the-world time)
-    println(Libc.strftime("[%H:%M:%S] ", time()), "RGPROF ", what, " ", round(time() - t0; digits = 2), dg >= 0.5 ? "  (gc " * string(round(dg; digits = 1)) * " s)" : "")
+    println(Libc.strftime("[%H:%M:%S] ", time()), "RGPROF ", what, " ", round(time() - t0; digits = 2), dg >= 0.5 ? "  (gc " * string(round(dg; digits = 1)) * " s)" : "", let dx = XFER_STATS .- _RGP_X; copyto!(_RGP_X, XFER_STATS); dx[1] + dx[3] >= 0.5 ? "  (xfer h2d " * string(round(dx[1]; digits = 1)) * " s/" * string(round(dx[2] / 1e9; digits = 1)) * " GB, d2h " * string(round(dx[3]; digits = 1)) * " s/" * string(round(dx[4] / 1e9; digits = 1)) * " GB, calls " * string(Int(dx[5])) * "/" * string(Int(dx[6])) * ")" : "" end, let dw = WIN_STATS .- _RGP_W; copyto!(_RGP_W, WIN_STATS); dw[1] > 0 ? "  (windows " * string(Int(dw[1])) * " avg nw " * string(round(dw[2] / dw[1]; digits = 1)) * " avg runs " * string(round(dw[3] / dw[1]; digits = 1)) * ")" : "" end)
     flush(stdout)
     return time()
 end

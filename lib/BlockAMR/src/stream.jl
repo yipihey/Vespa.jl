@@ -86,6 +86,9 @@ _st_wait_other!(eng, o) = nothing
 _st_compute_wait_d2h!(eng) = nothing
 "Ordered H2D on the copy stream: after all earlier compute, and later compute waits for it (CPU: plain copy)."
 _st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
+"M14: one ordering event pair around a BATCH of `_st_h2d!` copies (the compute issued so far happens-before them, they happen-before the compute issued next) = the same order as `_st_h2d_ordered!` per copy, 2 events instead of 2 per copy"
+_st_ord_begin!(eng) = nothing
+_st_ord_end!(eng) = nothing
 
 "S7: pack the streamed classes (B³ actives only) unless the level is (or can become) a parent: children read their
 parent's ghost frames.  S8: gravity-only levels too pack only when they can never have children (l = Lcap): a level
@@ -998,7 +1001,7 @@ One pipelined pass over the chunks of a streamed level: H2D the `loads` classes 
 `f(ch, cl)` (kernel launches only — no host synchronization) on the compute stream, D2H the `stores` classes back.
 Resident chunks are computed in place without transfers.
 """
-function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing, pwin::Bool = false, chunks = nothing)
+function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h = nothing, pwin::Bool = false, chunks = nothing, winkeys = nothing)
     eng = ss.eng; K = length(ss.sets); st = ss.stride; pack = ss.shared[:pack]::Bool; fbx = ss.fbx
     gmode_ = get(ss.shared, :gmode, false)::Bool; hostg_ = get(ss.shared, :hostg, nothing); fidx_ = get(ss.shared, :fidx, Int32[])
     lev_be = ss.chunks[1].cl.be
@@ -1014,8 +1017,10 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
         if ch.resident
             if wins !== nothing
                 wb = ss.shared[:wsets][end]
-                _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d_ordered!(eng, d, doff, h, hoff, n), pss, wins[ch.c], wb, st, ch.cl.B)
-                _st_win_unpack!(pss, wins[ch.c], wb)
+                _st_ord_begin!(eng)
+                _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c], wb, st, ch.cl.B; keys = winkeys)
+                _st_ord_end!(eng)
+                _st_win_unpack!(pss, wins[ch.c], wb; keys = winkeys)
                 ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, wb, pss)
             end
             fbx === nothing || (fbx.cur_ch = ch; fbx.cur_set = fbx.rstage)
@@ -1053,18 +1058,18 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
             end
             if wins !== nothing
                 ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c],
-                                                ss.shared[:wsets][s], st, B)
+                                                ss.shared[:wsets][s], st, B; keys = winkeys)
             end
             _st_h2d_end!(eng, s)
         elseif wins !== nothing || hmeta
             _st_h2d_begin!(eng, s)
             hmeta && (ss.stats[:meta_h2d] = get(ss.stats, :meta_h2d, 0.0) + _st_hm_upload!(eng, ch.hm, set))
             wins === nothing || (ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss,
-                                                                 wins[ch.c], ss.shared[:wsets][s], st, B))
+                                                                 wins[ch.c], ss.shared[:wsets][s], st, B; keys = winkeys))
             _st_h2d_end!(eng, s)
         end
         _st_comp_begin!(eng, s, !isempty(loads) || wins !== nothing || hmeta)
-        wins === nothing || (ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, ss.shared[:wsets][s], pss); _st_win_unpack!(pss, wins[ch.c], ss.shared[:wsets][s]))
+        wins === nothing || (ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, ss.shared[:wsets][s], pss); _st_win_unpack!(pss, wins[ch.c], ss.shared[:wsets][s]; keys = winkeys))
         _st_bind!(cl, set, ss)
         hmeta && _st_hm_bind!(cl, ch, ch.hm, set, cl.be)
         fbx === nothing || (fbx.cur_ch = ch; fbx.cur_set = set)

@@ -355,6 +355,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         end
     end
     _toc(be, :rs_migrate, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_migrate L$l (reuse=$reuse)", _tq)
+    _tq = _rgp("  rs_free.0 (pre)", _tq)
     if !born
     # free the old machinery (device slot sets, face buffers, windows) before the new one is allocated.  The old face buffers, chunk tables and chunk Levels
     # were left to the GC: at the first regrid they coexisted with the new ones (a transient of the size of the whole machinery, ~2.5 GiB at C5: the 11 GiB OOM)
@@ -369,6 +370,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     ss_old.fbx === nothing || (for a in values(ss_old.fbx.rstage); finalize(a); end)
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
     for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
+    _tq = _rgp("  rs_free.1 (device machinery)", _tq)
     if !reuse                                                 # M12: pools of keys the new level does not have, the old face buffers / host metadata / stashes
         for (k, v) in ss_old.host; oldbytes += sizeof(v); _st_host_free!(be, v); end
         ss_old.host = Dict{Symbol,Any}()
@@ -376,9 +378,13 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             for (k, v) in ss_old.shared[:hostg]; oldbytes += sizeof(v); _st_host_free!(be, v); end
             ss_old.shared[:hostg] = Dict{Symbol,Any}()
         end
+        _tq = _rgp("  rs_free.2a (host pools/ghost pools)", _tq)
         for ch in ss_old.chunks; ch.hm === nothing || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
+        _tq = _rgp("  rs_free.2b (hm blobs)", _tq)
         for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
+        _tq = _rgp("  rs_free.2c (face buffers)", _tq)
         let c = pop!(ss_old.shared, :childcf, nothing); c === nothing || _st_cf_free!(be, c); end       # M13: pinned per-chunk C/F tables
+        _tq = _rgp("  rs_free.2d (childcf)", _tq)
         for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)            # between steps these are dead scratch: re-made on first use at the new size
             v = pop!(ss_old.shared, k, nothing); v === nothing || _st_host_free_tree!(be, v)
         end
@@ -423,6 +429,15 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     return ss
 end
 
+# M14: the parent classes the news prolongation reads: gas R (not the O twins), species R, φ -- not dm
+function _st_prolong_wkeys(pss, go::Bool, nsp::Int)
+    get(ENV, "BAM_ST_WINKEYS", "1") == "1" || return nothing
+    ks = Symbol[]
+    (go || pss.gravity_only) || append!(ks, _ST_GAS)
+    for q in 1:nsp; push!(ks, _spk(q)); end
+    push!(ks, :phi)
+    return ks
+end
 # the new blocks of a re-streamed level, in batches, prolonged on the device from the parent (resident, or a window of
 # the streamed parent) and written into the migrated host pools
 function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host, pk, pss, go::Bool, hostg = nothing, fidx = Int32[])
@@ -439,8 +454,11 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
         if pss !== nothing
             win = _st_window(nl, plev)
             wb = _st_win_buffers(pss, win.nw, plev)
-            _st_win_copy!((d, doff, h, hoff, m) -> _st_h2d_ordered!(pss.eng, d, doff, h, hoff, m), pss, win, wb, st, B)
-            _st_win_unpack!(pss, win, wb)
+            wk = _st_prolong_wkeys(pss, go, nsp)
+            _st_ord_begin!(pss.eng)
+            _st_win_copy!((d, doff, h, hoff, m) -> _st_h2d!(pss.eng, d, doff, h, hoff, m), pss, win, wb, st, B; keys = wk)
+            _st_ord_end!(pss.eng)
+            _st_win_unpack!(pss, win, wb; keys = wk)
             P = _st_bind_win!(win.wl, wb, pss)
         end
         tab = to_device_table(be, build_prolong_jobs(nl, P; interior = true))
@@ -498,12 +516,14 @@ end
 
 # refresh_phi_ghosts! on a streamed level (after a regrid): the ghost shell prolonged from the parent, then the full
 # sibling exchange — intra-chunk copies + the cross-chunk import of the neighbours' interiors (face buffer = current φ)
+# M14: the φ-ring refresh reads the parent's φ only (`_phi_ring!`); BAM_ST_WINKEYS=0 restores the full window copy
+_st_phikeys() = get(ENV, "BAM_ST_WINKEYS", "1") == "1" ? Symbol[:phi] : nothing
 function _stream_refresh_phi!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; ss = _stream(lev)
     l >= 1 || return nothing
     phi_off_ensure!(hier, l)
     proxy = _st_proxy!(ss, hier)
-    _st_pass!(ss, Symbol[:phi], Symbol[:phi]; tag = :st_refresh_phi, pwin = true) do ch, cl
+    _st_pass!(ss, Symbol[:phi], Symbol[:phi]; tag = :st_refresh_phi, pwin = true, winkeys = _st_phikeys()) do ch, cl
         p = proxy.levels[l]; pro = _tabt(cl, :pro)
         _phi_ring!(cl.be, cl.phi, p.phi, pro, cl.nd, cl.stride, _phi_delta(cl, p))
         _run_copy!(cl.be, _tabt(cl, :sib), cl.phi, cl.phi, cl.nd, cl.stride)

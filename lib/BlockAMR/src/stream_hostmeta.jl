@@ -143,8 +143,11 @@ _fb_ranges(x::FBX, kind::Symbol) =
 _fbstage(fb::HostFB, kind::Symbol) = fb.fbx.cur_set[_fbs_key(fb.tag, kind)]
 function _fbin(fb::HostFB, kind::Symbol)
     x = fb.fbx; stage = _fbstage(fb, kind)
-    for (ho, so, n) in _fb_ranges(x, kind)
-        n > 0 && _st_h2d_ordered!(x.eng, stage, so, fb.host, ho, n)
+    rs = _fb_ranges(x, kind)
+    if get(ENV, "BAM_ST_ORDBATCH", "1") == "1"            # M14: one ordering event pair around all ranges
+        any(r -> r[3] > 0, rs) && (_st_ord_begin!(x.eng); for (ho, so, n) in rs; n > 0 && _st_h2d!(x.eng, stage, so, fb.host, ho, n); end; _st_ord_end!(x.eng))
+    else
+        for (ho, so, n) in rs; n > 0 && _st_h2d_ordered!(x.eng, stage, so, fb.host, ho, n); end
     end
     return stage
 end
