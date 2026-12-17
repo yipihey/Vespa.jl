@@ -1653,11 +1653,13 @@ function _st_pf_stash!(ss::StreamLevel)
     st = get!(ss.shared, :pfstash) do
         Dict{Symbol,Any}()
     end
-    hg = get(ss.shared, :hostg, nothing)
-    for k in vcat(collect(_ST_GAS), _st_spkeys(ss)), (kk, h) in ((k, ss.host[k]), (Symbol(k, "_g"), hg === nothing ? nothing : get(hg, k, nothing)))
-        h === nothing && continue
-        a = get(st, kk, nothing)
-        (a === nothing || length(a) != length(h)) && (a === nothing || _st_host_free!(ss.chunks[1].cl.be, a); a = _st_host_alloc(ss.chunks[1].cl.be, eltype(h), length(h)); st[kk] = a)
+    # M12: the F ghost frames of a packed parent are NOT stashed: the parent-first exchanges (`_st_fresh_exchange!` at θ0 on R, θ1 on O, after the arrange)
+    # rebuild every frame the children read from the actives (the frames' old content is dead; fill_ghosts! writes them), so the stash of the start-state
+    # frames (~half of the F pool again, 35-50 KB per parent block) was dead weight.
+    for k in vcat(collect(_ST_GAS), _st_spkeys(ss))
+        h = ss.host[k]
+        a = get(st, k, nothing)
+        (a === nothing || length(a) != length(h)) && (a === nothing || _st_host_free!(ss.chunks[1].cl.be, a); a = _st_host_alloc(ss.chunks[1].cl.be, eltype(h), length(h)); st[k] = a)
         Threads.@threads :static for c in 1:Threads.nthreads()
             r = _st_thr_range(length(h), c, Threads.nthreads()); copyto!(a, first(r), h, first(r), length(r))
         end
@@ -1675,17 +1677,6 @@ function _st_pf_arrange!(ss::StreamLevel; reverse::Bool = false)
             e = ss.host[k]; j = ss.host[ko]; ss.host[ko] = e; ss.host[k] = st[k]; st[k] = j
         else
             e = ss.host[ko]; sv = ss.host[k]; j = st[k]; ss.host[k] = e; ss.host[ko] = j; st[k] = sv
-        end
-    end
-    hg = get(ss.shared, :hostg, nothing)                       # M11: the F ghost frames follow their arrays
-    if hg !== nothing && !isempty(hg)
-        for (k, ko) in pairs
-            kg = Symbol(k, "_g")
-            if !reverse
-                e = hg[k]; j = hg[ko]; hg[ko] = e; hg[k] = st[kg]; st[kg] = j
-            else
-                e = hg[ko]; sv = hg[k]; j = st[kg]; hg[k] = e; hg[ko] = j; st[kg] = sv
-            end
         end
     end
     ss.shared[:version] = ss.shared[:version]::Int + 1
