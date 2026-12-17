@@ -22,9 +22,23 @@ level `plev`: fine-block outer faces not covered by same-level siblings, grouped
 2×2 into coarse face cells, each targeted at the adjacent UNCOVERED coarse cell.
 """
 function build_cf_faces(lev::Level, plev::Level)
-    ent = Int32[]
+    live = lev.live; n = length(live); nt = Threads.nthreads()
+    if !_PARBUILD[] || nt <= 1 || n < _PARMIN[]
+        ent = Int32[]; _cf_faces_slots!(ent, lev, plev, live)
+        return length(ent) ÷ 16, ent
+    end
+    # M14: the per-block entries are independent (read-only lattice lookups): contiguous slices of the live list on the threads, concatenated in slice order = the serial entry order
+    nch = min(nt, 32, cld(n, max(_PARMIN[] ÷ 3, 1)))
+    parts = collect(Iterators.partition(live, cld(n, max(nch, 1))))
+    tasks = [Threads.@spawn begin; e = Int32[]; _cf_faces_slots!(e, lev, plev, p); e; end for p in parts]
+    ents = [fetch(t) for t in tasks]
+    ent = Vector{Int32}(undef, sum(length, ents)); o = 0
+    for e in ents; copyto!(ent, o + 1, e, 1, length(e)); o += length(e); end
+    return length(ent) ÷ 16, ent
+end
+function _cf_faces_slots!(ent::Vector{Int32}, lev::Level, plev::Level, slots)
     B = lev.B; ng = lev.ng
-    for s in lev.live
+    for s in slots
         m = lev.meta[s]
         for ax in 1:3, side in (Int32(-1), Int32(1))
             t1, t2 = ax == 1 ? (2, 3) : ax == 2 ? (1, 3) : (1, 2)
@@ -68,7 +82,7 @@ function build_cf_faces(lev::Level, plev::Level)
             end
         end
     end
-    return length(ent) ÷ 16, ent
+    return nothing
 end
 
 "Attach the C/F face registry + zeroed f32 register (6 lanes/entry) to `lev.tabs`."

@@ -482,7 +482,14 @@ function compact_level!(hier::AMRHierarchy, l::Int)
 end
 
 "M14: wall-clock phase profile of the regrid (BAM_RGPROF=1): `[HH:MM:SS] RGPROF <what> <seconds>`; returns the new time origin."
-_rgp(what, t0) = (haskey(ENV, "BAM_RGPROF") && (println(Libc.strftime("[%H:%M:%S] ", time()), "RGPROF ", what, " ", round(time() - t0; digits = 2)); flush(stdout)); time())
+const _RGP_GC = Ref(UInt64(0))
+function _rgp(what, t0)
+    haskey(ENV, "BAM_RGPROF") || return time()
+    g = Base.gc_num().total_time; dg = (g - _RGP_GC[]) / 1e9; _RGP_GC[] = g      # GC wall since the previous RGPROF line (all threads' stop-the-world time)
+    println(Libc.strftime("[%H:%M:%S] ", time()), "RGPROF ", what, " ", round(time() - t0; digits = 2), dg >= 0.5 ? "  (gc " * string(round(dg; digits = 1)) * " s)" : "")
+    flush(stdout)
+    return time()
+end
 const FUSE_STATIC = Ref(get(ENV, "P20_FUSE_STATIC", "1") != "0")      # P20: one fused pass for the static-level selection deposits
 const LAST_REGRID_CHANGED = Ref(true)                                   # P20: did the last regrid! change any block (a no-change regrid is a fixed point)
 """

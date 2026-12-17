@@ -705,6 +705,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     _tpr("slot sets")
     # ── global host tables → per-chunk partitions ──
     gsib = build_sibling_jobs(lev)
+    _tpr("sibling jobs")
     accI = [_JobAcc(0) for _ in 1:nch]; accX = [_JobAcc(0) for _ in 1:nch]; accE = [_JobAcc(0) for _ in 1:nch]
     nx = 0
     hostfb = _st_hostfb_on()
@@ -725,7 +726,9 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         end
     end
     hostfb && (nx = lay.nx)
-    ncf, ent = go ? (0, Int32[]) : build_cf_faces(lev, plev)     # S7: gravity-only levels have no C/F register
+    _tpr("job partition")
+    ncf, ent = go ? (0, Int32[]) : build_cf_faces(lev, plev)
+    _tpr("cf faces")     # S7: gravity-only levels have no C/F register
     W = 6 + nsp
     cfloc = [Int32[] for _ in 1:nch]; cfent = [Int32[] for _ in 1:nch]
     for i in 1:ncf

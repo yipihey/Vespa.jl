@@ -391,7 +391,9 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     # M7: the old pinned host pools are garbage now; a young-generation collection does not return big promoted arrays, and a regrid that
     # re-streams a dozen levels holds old + new of ALL of them (2 x the host pools: the NREFP = 8 restart peaked past 1.4 TB RSS) -> a full
     # collection when the level is big (~1.4 s: cheap against the page-locked memory it returns)
-    reuse || (oldbytes > 4_000_000_000 ? GC.gc() : GC.gc(false))
+    # M14: the big pinned pools are released EXPLICITLY above (`_st_host_free!`: unpin + free), so the full collection of the 1.5 TB heap per re-streamed level (193 s at L12) is dead
+    # weight: a young-generation collection finalizes the small garbage; `device_reclaim!` runs one full collection per regrid.  BAM_RS_FULLGC=1 restores the per-level full GC.
+    reuse || ((oldbytes > 4_000_000_000 && get(ENV, "BAM_RS_FULLGC", "0") == "1") ? GC.gc() : GC.gc(false))
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_free(+gc) L$l", _tq)
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go, hostg, fidx)
@@ -409,6 +411,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         end
     end
     go || build_cf_register!(hier, l)
+    _tq = _rgp("  rs_build_cf_register L$l", _tq)
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
     ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing)
     _toc(be, :rs_stream_level, l, _tr); _tq = _rgp("  rs_stream_level(+cf register) L$l", _tq)
@@ -457,7 +460,8 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
         KA.synchronize(be)
         for (k, d) in out
             hd = Array(d); h = host[k]
-            for (a, s) in enumerate(sl)
+            Threads.@threads :static for a in 1:n          # M14: disjoint block ranges (was a serial loop on the main thread)
+                s = sl[a]
                 if pk(k)
                     _st_frame2pk!(h, s, hd, a, B, lev.ng, lev.nd, st)
                     (hostg !== nothing && haskey(hostg, k) && fidx[s] != 0) && copyto!(hostg[k], (fidx[s] - 1) * st + 1, hd, (a - 1) * st + 1, st)

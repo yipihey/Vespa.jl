@@ -197,6 +197,11 @@ for BE in BACKENDS
             BA.set_parallel_builds!(true); BA._PARMIN[] = 6
             p1 = BA.build_sibling_jobs(lev); p2 = BA.build_sibling_face_jobs(lev); p3 = BA.build_prolong_jobs(lev, plev); p4 = BA.build_prolong_jobs(lev, plev; interior = true)
             @test same(s1, p1) && same(s2, p2) && same(s3, p3) && same(s4, p4) && s1.njobs > 0 && s3.njobs > 0
+            if l >= 1                                   # M14: the threaded C/F face registry is the serial one entry for entry
+                BA.set_parallel_builds!(false); n1, e1 = BA.build_cf_faces(lev, plev)
+                BA.set_parallel_builds!(true); BA._PARMIN[] = 6; n2, e2 = BA.build_cf_faces(lev, plev)
+                @test n1 == n2 && e1 == e2
+            end
         end
     finally
         BA._PARMIN[] = old; BA.set_parallel_builds!(true)

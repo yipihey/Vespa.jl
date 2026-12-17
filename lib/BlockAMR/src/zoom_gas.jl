@@ -1641,6 +1641,8 @@ function _regrid_due!(gs, trig::RegridTrigger, a)
     trig.reasons[reason] = get(trig.reasons, reason, 0) + 1
     return reason !== :none
 end
+# M14: (what, round) hook of the cascade for an external sampling profiler (the driver wrapper installs Profile when BAM_RGPROFILE=1)
+const RGPROFILE_HOOK = Ref{Any}(nothing)
 """
 Cascade closure.  One regrid refines a level only below the cells flagged on the mesh it STARTED from: a block it creates at level l+1 cannot be flagged (-> level l+2 children) before it exists, so the
 criteria can lag one level per regrid there (measured: 1-6 flagged cells in the freshly born L5 blocks, 5 of 50 early steps, zoom spheres NOT involved).  After every regrid the trigger's own check (margin) is
@@ -1651,13 +1653,15 @@ function _regrid_cascade!(gs, trig::RegridTrigger, a, jc)
     hz = gs.hz; hier = gs.hier
     for it in 1:max(hier.Lcap, 1)
         _tc = time()
+        RGPROFILE_HOOK[] === nothing || RGPROFILE_HOOK[](:start, it)
         nv = _criterion_violations(gs, trig.margin, a)
         _tc = _rgp("cascade round $it: _criterion_violations (nviol $nv)", _tc)
-        (nv === nothing || nv == 0) && return it - 1
+        (nv === nothing || nv == 0) && (RGPROFILE_HOOK[] === nothing || RGPROFILE_HOOK[](:stop, it); return it - 1)
         nb0 = [length(l.live) for l in hier.levels]; sig0 = [hash(sort!(Origin[l.meta[s].origin for s in l.live])) for l in hier.levels]
         haskey(ENV, "BAM_RGSTAT") && (println("CASCADE round ", it, " step ", hz.nstep, " nviol ", nv, " blocks ", nb0); flush(stdout))
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig.go, margin = trig.build_margin)
         _tc = _rgp("cascade round $it: _do_regrid! TOTAL", _tc)
+        RGPROFILE_HOOK[] === nothing || RGPROFILE_HOOK[](:stop, it)
         nb1 = [length(l.live) for l in hier.levels]; sig1 = [hash(sort!(Origin[l.meta[s].origin for s in l.live])) for l in hier.levels]
         trig.reasons[:cascade] = get(trig.reasons, :cascade, 0) + 1
         _rgp("cascade round $it: bookkeeping (sig hashes)", _tc)
