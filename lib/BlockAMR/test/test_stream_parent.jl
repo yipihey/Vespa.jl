@@ -322,3 +322,12 @@ for BE in BACKENDS
         end
     end
 end
+
+# M12: host pools are released explicitly (CPU: emptied, so a stale use of a freed pool fails loudly); containers (dict / HostFB vectors) are walked
+@testset "M12 _st_host_free! / _st_host_free_tree!" begin
+    a = zeros(Float32, 16); BA._st_host_free!(nothing, a); @test isempty(a)
+    d = Dict{Symbol,Any}(:x => ones(Float32, 4), :y => [zeros(UInt16, 3), zeros(UInt16, 2)])
+    keep = ones(Float32, 5)
+    BA._st_host_free_tree!(nothing, d); @test isempty(d[:x]) && all(isempty, d[:y])
+    BA._st_host_free_tree!(nothing, nothing); @test length(keep) == 5
+end

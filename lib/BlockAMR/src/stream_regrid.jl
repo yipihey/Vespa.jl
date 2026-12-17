@@ -294,6 +294,12 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     reuse && (host = ss_old.host)
     hostg = Dict{Symbol,Any}()
     _ST_RESTREAM[reuse ? :reuse : :migrate] += 1
+    # M12: ONE pass over the keys: the new pool (and its F ghost frames) is built from the old, then the old pool is released at once (unpin + free), so the
+    # peak is max(old, new) + one key instead of old + new (the NREFP = 8 regrid cascade hit the host wall at old 466 k + new 1.03 M blocks of one level)
+    ofidx = gmode_old ? ss_old.shared[:fidx]::Vector{Int32} : Int32[]
+    ohg = (gmode_old && !reuse) ? ss_old.shared[:hostg] : nothing
+    gnew = gmode && !reuse
+    oldbytes = 0
     for k in (reuse ? Symbol[] : hostkeys)
         bs = pk(k) ? B^3 : st
         h = _st_host_alloc(be, eltp(k), nb * bs)
@@ -313,14 +319,8 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             end
         end
         host[k] = h
-    end
-    if gmode && !reuse                                         # M11: the F ghost frames: survivors keep theirs (old F or old unpacked frames), the rest start at zero
-        ofidx = gmode_old ? ss_old.shared[:fidx]::Vector{Int32} : Int32[]
-        ohg = gmode_old ? ss_old.shared[:hostg] : nothing
-        for k in hostkeys
-            _st_isgk(k) || continue
+        if gnew && _st_isgk(k)                                 # M11: the F ghost frames: survivors keep theirs (old F or old unpacked frames), the rest start at zero
             hg = _st_host_alloc(be, eltp(k), nF * st)
-            old = get(ss_old.host, k, nothing)
             if old !== nothing
                 Threads.@threads :static for i in 1:nb
                     r = fidx[i]; j = src_of[i]
@@ -334,7 +334,14 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             end
             hostg[k] = hg
         end
-    elseif gmode
+        if old !== nothing                                     # the old pool (and its ghost frames) are dead now
+            oldbytes += sizeof(old); delete!(ss_old.host, k); _st_host_free!(be, old)
+        end
+        if ohg !== nothing && haskey(ohg, k)
+            og = pop!(ohg, k); oldbytes += sizeof(og); _st_host_free!(be, og)
+        end
+    end
+    if gmode && reuse
         hostg = ss_old.shared[:hostg]
     end
     # the device compaction makes O := R (regrid.jl, compact_level!): the same on the host for a compacted level
@@ -362,13 +369,24 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     ss_old.fbx === nothing || (for a in values(ss_old.fbx.rstage); finalize(a); end)
     _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
     for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end     # (the shared window buffers outlive the level)
-    oldbytes = sum(sizeof, values(ss_old.host); init = 0)
-    ss_old.host = Dict{Symbol,Any}()
-    if !reuse && get(ss_old.shared, :gmode, false)::Bool
-        oldbytes += sum(sizeof, values(ss_old.shared[:hostg]); init = 0); ss_old.shared[:hostg] = Dict{Symbol,Any}()
+    if !reuse                                                 # M12: pools of keys the new level does not have, the old face buffers / host metadata / stashes
+        for (k, v) in ss_old.host; oldbytes += sizeof(v); _st_host_free!(be, v); end
+        ss_old.host = Dict{Symbol,Any}()
+        if get(ss_old.shared, :gmode, false)::Bool
+            for (k, v) in ss_old.shared[:hostg]; oldbytes += sizeof(v); _st_host_free!(be, v); end
+            ss_old.shared[:hostg] = Dict{Symbol,Any}()
+        end
+        for ch in ss_old.chunks; ch.hm === nothing || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
+        for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
+        for k in (:pfstash, :pfphi0, :pfring, :r0h)            # between steps these are dead scratch: re-made on first use at the new size
+            v = pop!(ss_old.shared, k, nothing); v === nothing || _st_host_free_tree!(be, v)
+        end
     end
     end
-    born && (oldbytes = sum(sizeof, values(ss_old.host); init = 0); empty!(ss_old.host))
+    if born
+        for (k, v) in ss_old.host; oldbytes += sizeof(v); _st_host_free!(be, v); end
+        empty!(ss_old.host)
+    end
     # M7: the old pinned host pools are garbage now; a young-generation collection does not return big promoted arrays, and a regrid that
     # re-streams a dozen levels holds old + new of ALL of them (2 x the host pools: the NREFP = 8 restart peaked past 1.4 TB RSS) -> a full
     # collection when the level is big (~1.4 s: cheap against the page-locked memory it returns)

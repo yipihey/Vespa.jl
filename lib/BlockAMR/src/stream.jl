@@ -43,6 +43,28 @@ stream_debug!(on::Bool = true) = (_ST_DEBUG[] = on || get(ENV, "BAM_STREAM_DEBUG
 
 # ── backend hooks (CPU defaults: synchronous copies, no streams; the CUDA extension overrides) ──────────────────────
 _st_host_alloc(be, ::Type{T}, n::Integer) where {T} = zeros(T, n)
+"""
+    _st_host_free!(be, a)
+
+M12: release a host pool made by `_st_host_alloc` NOW (CUDA: unpin + free the malloc block; the array must never be touched again).
+CPU: empties the vector, so a stale use of a freed pool fails loudly in the tests.  Idempotent.  Used by the regrid re-stream to free the
+old level's pools key by key while the new ones are built (peak = max(old, new) + one key, not old + new).
+"""
+_st_host_free!(be, a::AbstractVector) = (a isa Vector && resize!(a, 0); nothing)
+_st_host_free!(be, a) = nothing
+"Free every host array of a (nested) container of pools / `HostFB`s (face buffers, host-meta blobs, stash dicts)."
+function _st_host_free_tree!(be, x)
+    if x isa AbstractVector && isbitstype(eltype(x))
+        _st_host_free!(be, x)
+    elseif x isa AbstractDict
+        for v in values(x); _st_host_free_tree!(be, v); end
+    elseif x isa Union{Tuple,AbstractVector}
+        for v in x; _st_host_free_tree!(be, v); end
+    elseif x isa HostFB
+        _st_host_free!(be, x.host)
+    end
+    return nothing
+end
 _st_engine(be, K::Int) = nothing
 _st_h2d!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
 _st_d2h!(eng, h, hoff::Int, d, doff::Int, n::Int) = (n > 0 && copyto!(h, hoff, d, doff, n); nothing)
@@ -1250,6 +1272,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     # stage A's D2H stream, brought back into q at the exit — one compact vector less on the device
     r0h = get(ss.shared, :r0h, nothing)
     if r0h === nothing || length(r0h) < n
+        r0h === nothing || _st_host_free!(be, r0h)
         r0h = _st_host_alloc(be, Float32, n); ss.shared[:r0h] = r0h
     end
     Sd = H.S.dev
@@ -1634,7 +1657,7 @@ function _st_pf_stash!(ss::StreamLevel)
     for k in vcat(collect(_ST_GAS), _st_spkeys(ss)), (kk, h) in ((k, ss.host[k]), (Symbol(k, "_g"), hg === nothing ? nothing : get(hg, k, nothing)))
         h === nothing && continue
         a = get(st, kk, nothing)
-        (a === nothing || length(a) != length(h)) && (a = _st_host_alloc(ss.chunks[1].cl.be, eltype(h), length(h)); st[kk] = a)
+        (a === nothing || length(a) != length(h)) && (a === nothing || _st_host_free!(ss.chunks[1].cl.be, a); a = _st_host_alloc(ss.chunks[1].cl.be, eltype(h), length(h)); st[kk] = a)
         Threads.@threads :static for c in 1:Threads.nthreads()
             r = _st_thr_range(length(h), c, Threads.nthreads()); copyto!(a, first(r), h, first(r), length(r))
         end
@@ -1672,7 +1695,7 @@ end
 function _st_ring_begin!(ss::StreamLevel, p0)
     p1 = ss.host[:phi]
     buf = get(ss.shared, :pfring, nothing)
-    (buf === nothing || length(buf) != length(p1)) && (buf = _st_host_alloc(ss.chunks[1].cl.be, eltype(p1), length(p1)); ss.shared[:pfring] = buf)
+    (buf === nothing || length(buf) != length(p1)) && (buf === nothing || _st_host_free!(ss.chunks[1].cl.be, buf); buf = _st_host_alloc(ss.chunks[1].cl.be, eltype(p1), length(p1)); ss.shared[:pfring] = buf)
     ss.shared[:pfring_src] = (p0, p1)
     ss.host[:phi] = buf
     ss.shared[:version] = ss.shared[:version]::Int + 1
@@ -1752,7 +1775,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     if ringed
         _st_sync!(ss.eng)
         p0 = get(ss.shared, :pfphi0, nothing)
-        (p0 === nothing || length(p0) != length(ss.host[:phi])) && (p0 = _st_host_alloc(lev.be, eltype(ss.host[:phi]), length(ss.host[:phi])); ss.shared[:pfphi0] = p0)
+        (p0 === nothing || length(p0) != length(ss.host[:phi])) && (p0 === nothing || _st_host_free!(lev.be, p0); p0 = _st_host_alloc(lev.be, eltype(ss.host[:phi]), length(ss.host[:phi])); ss.shared[:pfphi0] = p0)
         copyto!(p0, ss.host[:phi])
     end
     cdt = 0.0; chemk = nothing

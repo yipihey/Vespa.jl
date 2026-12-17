@@ -133,15 +133,40 @@ end
 # ── ADR-0009 S3: the pinned staging executor's engine (two copy streams + per-slot-set events; compute = task stream) ──
 # Host pools: allocated, FIRST-TOUCHED by the run's threads (so pages land on the NUMA node the run is bound to —
 # `numactl --cpunodebind=6 --preferred=6`, the GPU's node), then page-locked (cuMemHostRegister via CUDA.pin).
+# M12: the pools are malloc blocks (wrapped, not Julia-GC-owned) so a regrid can release the old level's pools EXACTLY when it has copied them
+# (`_st_host_free!`: unpin + free, immediately) instead of waiting for a full collection of a 1-2 TB heap; a finalizer on the wrapper frees any
+# pool that was dropped without an explicit free.  Pinning is `CUDA.__pin`/`__unpin` (the refcounted registry `CUDA.pin` uses) with our own finalizer,
+# so unpin always precedes free.
+const _HP_LOCK = ReentrantLock()
+const _HP_LIVE = Dict{Ptr{Cvoid},Any}()
+function _hp_free!(p::Ptr{Cvoid})
+    ctx = Base.@lock _HP_LOCK pop!(_HP_LIVE, p, nothing)
+    ctx === nothing && return nothing
+    try; CUDA.__unpin(p, ctx); catch; end
+    Libc.free(p)
+    return nothing
+end
 function BlockAMR._st_host_alloc(::CUDABackend, ::Type{T}, n::Integer) where {T}
-    a = Vector{T}(undef, max(Int(n), 1))
+    nn = max(Int(n), 1); bytes = nn * sizeof(T)
+    p = Libc.malloc(bytes)
+    p == C_NULL && throw(OutOfMemoryError())
+    a = unsafe_wrap(Array, Ptr{T}(p), nn; own = false)
     nt = Threads.nthreads(); ch = cld(length(a), nt)
     Threads.@threads :static for t in 1:nt
         lo = (t - 1) * ch + 1; hi = min(length(a), t * ch)
         lo <= hi && fill!(view(a, lo:hi), zero(T))
     end
-    CUDA.pin(a)
+    pc = Ptr{Cvoid}(p); ctx = CUDA.context()
+    CUDA.__pin(pc, bytes)
+    Base.@lock _HP_LOCK (_HP_LIVE[pc] = ctx)
+    finalizer(_ -> _hp_free!(pc), a)
     return a
+end
+function BlockAMR._st_host_free!(::CUDABackend, a::Vector)
+    isempty(a) && return nothing
+    live = Base.@lock _HP_LOCK haskey(_HP_LIVE, Ptr{Cvoid}(pointer(a)))
+    live && finalize(a)           # runs the one finalizer now (and disarms it: a later block at the same address is never freed by a stale finalizer)
+    return nothing
 end
 const _CuV{T} = Union{CuArray{T}, SubArray{T,1,<:CuArray{T}}}
 mutable struct StEngine
