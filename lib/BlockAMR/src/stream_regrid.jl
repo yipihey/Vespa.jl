@@ -411,7 +411,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
     ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing)
     _toc(be, :rs_stream_level, l, _tr)
-    born || for k in (:pfstash, :pfphi0, :pfring, :r0h)           # pinned scratch of the old level object: lengths are checked at use
+    born || for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)           # pinned scratch of the old level object: lengths are checked at use
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])
     end
     _stlog() && (println("RESTREAM L$l done: ", round(time() - _t0r; digits = 1), " s, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))

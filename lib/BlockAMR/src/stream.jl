@@ -1263,11 +1263,23 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     tolmode = mgeps > 0 || eps2 > 0.0f0 || εrel > 0.0f0
     maxit = tolmode ? parse(Int, get(ENV, "BAM_MGMAXCYC", "60")) : ncycle
     B = Int32(H.B); n = H.n0; ng = lev.ng; nd = lev.nd; st = lev.stride
-    nv = _bsmg_nvec(pr)
+    xparked = _bs_xpark(pr, n)
+    nv = _bsmg_nvec(pr, n, true)
     sc = _bs_scratch(be, n, nv)
-    x, r, zz = sc[1], sc[2], sc[3]
-    p, q = pr.kry ? (sc[4], sc[5]) : (zz, zz)
-    ze = pr.ca ? sc[nv] : zz
+    (; x, r, zz, p, q, ze) = _bsmg_vecs(sc, pr, xparked)
+    xh = xs = nothing
+    if xparked          # M13: x parked in pinned host memory (chunked cg_x through a staging buffer); uploaded into p at the exit
+        xh = get(ss.shared, :xh, nothing)
+        if xh === nothing || length(xh) < n
+            xh === nothing || _st_host_free!(be, xh)
+            xh = _st_host_alloc(be, Float32, n); ss.shared[:xh] = xh
+        end
+        xs = get(ss.shared, :xs, nothing)
+        if xs === nothing
+            xs = device_zeros(be, Float32, (min(n, parse(Int, get(ENV, "BAM_STREAM_MG_XCHUNK", string(2^25)))),)); ss.shared[:xs] = xs
+        end
+    end
+    restore_x!() = xparked ? (_bs_h2d_s!(be, p, 1, xh, 1, n); p) : x
     # the entry defect r0 (the guard's reference) is PARKED in pinned host memory: written back chunk by chunk by
     # stage A's D2H stream, brought back into q at the exit — one compact vector less on the device
     r0h = get(ss.shared, :r0h, nothing)
@@ -1310,7 +1322,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         _devreduce!(view(Ed, 4:4), abs2, +, q)
     end
     issue!(H.E)
-    fill!(x, 0.0f0)
+    xparked || fill!(x, 0.0f0)
     hist = _BSMG_HIST[]
     function iter!(it)
         if pr.kry
@@ -1320,7 +1332,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
             end
             _bs_lap0_k!(be)(q, p, H.nbr0, B; ndrange = n)
             _devreduce!(view(Sd, 2:2), _bs_dot, +, p, q)
-            _bs_cg_x_k!(be)(x, r, p, q, Sd; ndrange = n)
+            xparked ? _bs_cgx_parked!(be, xh, xs, r, p, q, Sd, n, it == 1) : _bs_cg_x_k!(be)(x, r, p, q, Sd; ndrange = n)
             z1 = _bsmg_v0!(be, H, zz, r, pr, ze)
             _devreduce!(view(Sd, 3:3), _bs_dot, +, r, z1)
             _bs_cg_p_k!(be)(p, z1, Sd; ndrange = n)
@@ -1349,7 +1361,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     if tolmode && ((mgeps > 0 && r0∞ <= tol) || (eps2 > 0.0f0 && r0_2 <= tol2))
         _BSMG_STATS[:entry] += 1
         hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
-        _st_mg_exit!(ss, hier, l, x, Sv, false; init, bc_phi, kick)
+        _st_mg_exit!(ss, hier, l, restore_x!(), Sv, false; init, bc_phi, kick)
         return r0∞
     end
     conv(ri, r2i) = (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0∞)
@@ -1375,6 +1387,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         it = maxit
     end
     _BSMG_STATS[:iters] += it
+    x = restore_x!()
     _st_h2d_ordered!(ss.eng, q, 1, r0h, 1, n)
     _bs_defect_xc_k!(be)(q, x, H.nbr0, B; ndrange = n)
     _devreduce!(view(Sv, 5:5), _absfin_inf, max, q; init = 0.0f0)

@@ -578,7 +578,44 @@ function _bsmg_params_stream(nu1::Int, nu2::Int)
     m == "stat1" && return merge(pr, (; kry = false, ca = false))
     error("BAM_STREAM_MG must be cg | stat | stat1")
 end
-_bsmg_nvec(pr) = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
+# M13: q (the CG operator image L p) aliases the V-cycle's output buffer ze (q is dead before the V-cycle writes ze and ze is dead before q is
+# rewritten: stream order), so CG needs x r z p [ze] = 4 + CA vectors, the stationary iteration x r z [ze] = 3 + CA.  Bitwise: no arithmetic changes.
+# XPARK (streamed levels, CG only): x lives in pinned host memory during the iterations (cg_x is elementwise: it is applied per chunk through a
+# small device staging buffer) and is uploaded once at the exit: one more compact vector less on the device.
+# BAM_STREAM_MG_XPARK = auto (n >= 2^28 compact cells) | 0 | 1
+function _bs_xpark(pr, n::Int)
+    pr.kry || return false
+    m = get(ENV, "BAM_STREAM_MG_XPARK", "auto")
+    m == "0" && return false
+    m == "1" && return true
+    return n >= 2^28
+end
+_bsmg_nvec(pr, n::Int = 0, stream::Bool = false) = (pr.kry ? 4 : 3) + (pr.ca ? 1 : 0) - ((stream && _bs_xpark(pr, n)) ? 1 : 0)
+"The named work vectors of one solve out of the shared scratch `sc` (x is `nothing` when parked): r zz [p] [ze] [x]."
+function _bsmg_vecs(sc, pr, park::Bool)
+    r = sc[1]; zz = sc[2]; i = 3
+    p = nothing
+    pr.kry && (p = sc[i]; i += 1)
+    ze = zz
+    pr.ca && (ze = sc[i]; i += 1)
+    x = park ? nothing : sc[i]
+    return (; x, r, zz, p = pr.kry ? p : zz, q = ze, ze)
+end
+"Stream-ordered (compute stream) host→device copy; the CUDA extension issues it async from pinned memory."
+_bs_h2d_s!(be, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d, doff, h, hoff, n); nothing)
+"Stream-ordered device→host copy."
+_bs_d2h_s!(be, h, hoff::Int, d, doff::Int, n::Int) = (n > 0 && copyto!(h, hoff, d, doff, n); nothing)
+"cg_x with the host-parked x: per chunk stage x (zero on the first iteration), x += αp, r −= αq on the chunk, write x back (stream-ordered)."
+function _bs_cgx_parked!(be, xh, xs, r, p, q, Sd, n::Int, first::Bool)
+    CH = length(xs)
+    for t0 in 1:CH:n
+        m = min(CH, n - t0 + 1); rng = t0:t0+m-1
+        first ? fill!(view(xs, 1:m), 0.0f0) : _bs_h2d_s!(be, xs, 1, xh, t0, m)
+        _bs_cg_x_k!(be)(view(xs, 1:m), view(r, rng), view(p, rng), view(q, rng), Sd; ndrange = m)
+        _bs_d2h_s!(be, xh, t0, xs, 1, m)
+    end
+    return nothing
+end
 
 # one symmetric V-cycle on coarse level k (≥ 1): e_k = V(r_k) from e_k = 0; returns the buffer holding e_k
 function _bsmg_vc!(be, H, k::Int, pr)
@@ -671,11 +708,9 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
     B = Int32(H.B); n = H.n0
     # CG: x r z p q (+ the CA ping-pong buffer); the stationary iteration needs only x r z (+CA) — q aliases z (q is used
     # only at entry and exit, z only inside the iterations)
-    nv = (pr.kry ? 5 : 3) + (pr.ca ? 1 : 0)
+    nv = _bsmg_nvec(pr)
     sc = _bs_scratch(be, n, nv)
-    x, r, zz = sc[1], sc[2], sc[3]
-    p, q = pr.kry ? (sc[4], sc[5]) : (zz, zz)
-    ze = pr.ca ? sc[nv] : zz
+    (; x, r, zz, p, q, ze) = _bsmg_vecs(sc, pr, false)
     Sd = H.S.dev
     _BSMG_STATS[:solves] += 1
     # entry defect + norms (one read, overlapped with the speculative first iteration)

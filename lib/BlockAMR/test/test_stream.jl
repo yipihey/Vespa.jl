@@ -235,6 +235,19 @@ for BE in BACKENDS
             end
         end
     end
+    @testset "stream: CG with the host-parked x (chunked cg_x) and private / shared coarse MG vectors ≡ device [$BE]" begin   # M13
+        withenv("BAM_BSMG_KRYLOV" => "1") do
+            ref, _ = _st_run(BE, :device; parts = false)
+            for (xp, sh) in (("1", "1"), ("1", "0"), ("0", "0"))
+                withenv("BAM_STREAM_MG_XPARK" => xp, "BAM_STREAM_MG_XCHUNK" => "37", "BAM_STREAM_MG_SHARED" => sh) do
+                    str, _ = _st_run(BE, :stream; parts = false)
+                    @test all(k -> ref[k] == str[k], keys(ref))
+                    str2, _ = _st_run(BE, :stream; parts = false, chunk = 5, K = 3, nres = 0)
+                    @test all(k -> ref[k] == str2[k], keys(ref))
+                end
+            end
+        end
+    end
     @testset "stream: DM deposit + gather W-cycle [$BE]" begin
         ref, _ = _st_run(BE, :device)
         ref2, _ = _st_run(BE, :device)
