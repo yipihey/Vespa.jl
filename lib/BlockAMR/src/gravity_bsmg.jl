@@ -511,29 +511,71 @@ end
 end
 
 # ── device hierarchy ──────────────────────────────────────────────────────────────────────────────────────────────────
-function _bsmg_device(lev, hc)
+# M13: the coarse work vectors (e, et, r) and Galerkin coefficients (D, wx, wy, wz) of the hierarchy's levels are 7 × 64 f32 per fine block (1.8 KB/block,
+# 2 GiB at 1 M blocks).  A SHARED hierarchy (streamed levels: one solve at a time) keeps only its topology tables; the vectors come from ONE
+# per-backend scratch, sized by the largest level, and the coefficients are recomputed (the same kernels on the same topology: bitwise) at each solve.
+const _BSMG_COARSE = Dict{Any,Vector{Any}}()
+"BAM_STREAM_MG_SHARED (default 1): streamed levels share the coarse MG vectors and recompute the Galerkin coefficients per solve."
+_bsmg_shared_on() = get(ENV, "BAM_STREAM_MG_SHARED", "1") == "1"
+function _bs_coarse_scratch(be, ns::Vector{Int}, et::Bool)
+    v = get!(() -> Any[], _BSMG_COARSE, be)
+    while length(v) < length(ns); push!(v, nothing); end
+    for (k, n) in enumerate(ns)
+        cur = v[k]
+        (cur !== nothing && cur.n >= n) && continue
+        cur = nothing; v[k] = nothing                 # free the old set before allocating the new one
+        z() = device_zeros(be, Float32, (n,))
+        v[k] = (; n, e = z(), et = et ? z() : nothing, r = z(), D = z(), wx = z(), wy = z(), wz = z())
+    end
+    return v
+end
+"Free the shared coarse MG scratch (re-made on the next solve)."
+release_bsmg_coarse!() = (empty!(_BSMG_COARSE); nothing)
+"Bind a SHARED hierarchy to the coarse scratch (and recompute its Galerkin coefficients); a private hierarchy is returned as is."
+function _bsmg_bind(be, H)
+    H.shared || return H
+    C = H.C; C3 = C^3
+    sc = _bs_coarse_scratch(be, [L.n * C3 for L in H.levs], C == 4 && !(be isa KA.CPU))
+    levs = Any[]
+    for (k, L) in enumerate(H.levs)
+        w = sc[k]; n = L.n * C3
+        push!(levs, (n = L.n, nbr = L.nbr, child = L.child, up = L.up, e = view(w.e, 1:n), et = w.et === nothing ? nothing : view(w.et, 1:n),
+                     r = view(w.r, 1:n), D = view(w.D, 1:n), wx = view(w.wx, 1:n), wy = view(w.wy, 1:n), wz = view(w.wz, 1:n)))
+    end
+    _bs_galerkin!(be, levs, H.nbr0, C)
+    return merge(H, (; levs))
+end
+function _bs_galerkin!(be, levs, nbr0, C::Int)
+    L1 = levs[1]; C3 = C^3
+    _bs_gal1_k!(be)(L1.D, L1.wx, L1.wy, L1.wz, nbr0, Int32(C); ndrange = L1.n * C3)
+    for k in 2:length(levs)
+        Lc = levs[k]; Lf = levs[k-1]
+        _bs_galc_k!(be)(Lc.D, Lc.wx, Lc.wy, Lc.wz, Lf.D, Lf.wx, Lf.wy, Lf.wz, Lc.child, Int32(C); ndrange = Lc.n * C3)
+    end
+    return nothing
+end
+function _bsmg_device(lev, hc; shared::Bool = false)
     be = lev.be; nb = hc.nb; B = hc.B; C = hc.C; C3 = C^3; n0 = nb * B^3
     z(n) = device_zeros(be, Float32, (n,))
     nbr0 = to_device(be, hc.nbr0, Int32)
     levs = Vector{Any}()
     for (k, L) in enumerate(hc.levels)
         n = L.n * C3
+        shared && (push!(levs, (n = L.n, nbr = to_device(be, L.nbr, Int32),
+                     child = k == 1 ? nbr0 : to_device(be, L.child, Int32),
+                     up = k == 1 ? nbr0 : to_device(be, L.up, Int32))); continue)
         push!(levs, (n = L.n, nbr = to_device(be, L.nbr, Int32),
                      child = k == 1 ? nbr0 : to_device(be, L.child, Int32),
                      up = k == 1 ? nbr0 : to_device(be, L.up, Int32),      # up of level k−1's blocks (k ≥ 2)
                      e = z(n), et = (C == 4 && !(be isa KA.CPU)) ? z(n) : nothing, r = z(n), D = z(n), wx = z(n), wy = z(n), wz = z(n)))
     end
     # Galerkin coefficients (topology-only; computed once per hierarchy)
+    shared || _bs_galerkin!(be, levs, nbr0, C)
     L1 = levs[1]
-    _bs_gal1_k!(be)(L1.D, L1.wx, L1.wy, L1.wz, nbr0, Int32(C); ndrange = L1.n * C3)
-    for k in 2:length(levs)
-        Lc = levs[k]; Lf = levs[k-1]
-        _bs_galc_k!(be)(Lc.D, Lc.wx, Lc.wy, Lc.wz, Lf.D, Lf.wx, Lf.wy, Lf.wz, Lc.child, Int32(C); ndrange = Lc.n * C3)
-    end
     S = LaggedRead(be, Float32, 16)                      # device scalars + their pinned twin
     E = LaggedRead(be, Float32, 8)                       # entry: r0∞, rhs∞, ‖rhs‖₂², ‖r0‖₂²
     R = (LaggedRead(be, Float32, 4), LaggedRead(be, Float32, 4))   # per-iteration convergence reads (ping-pong)
-    return (; nb, B, C, n0, nbr0, levs, S, E, R)
+    return (; nb, B, C, n0, nbr0, levs, S, E, R, shared)
 end
 
 # fine-level work vectors (compact nb·B³): ONE set per backend, shared by every level (levels are solved one at a time)

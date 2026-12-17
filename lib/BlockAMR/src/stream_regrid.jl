@@ -378,7 +378,8 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         end
         for ch in ss_old.chunks; ch.hm === nothing || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
         for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
-        for k in (:pfstash, :pfphi0, :pfring, :r0h)            # between steps these are dead scratch: re-made on first use at the new size
+        let c = pop!(ss_old.shared, :childcf, nothing); c === nothing || _st_cf_free!(be, c); end       # M13: pinned per-chunk C/F tables
+        for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)            # between steps these are dead scratch: re-made on first use at the new size
             v = pop!(ss_old.shared, k, nothing); v === nothing || _st_host_free_tree!(be, v)
         end
     end

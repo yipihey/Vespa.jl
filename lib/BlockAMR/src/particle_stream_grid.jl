@@ -786,7 +786,19 @@ end
 # chunks whose range it overlaps: sub-views of the tile), and a finishing grid pass runs the unchanged fold / export / stash
 # (exactness kept: the Int64 deposits are order independent; a gather is per particle, fine → coarse inside every tile).
 const _PSG_BATCH = Ref(get(ENV, "BAM_PSG_BATCH", "1") == "1")
-_psg_budget() = parse(Float64, get(ENV, "BAM_PSG_GROUPGB", "12")) * 2.0^30
+"Device headroom (bytes) under the memory limit right now; Inf where the backend has no limit (CPU).  The CUDA extension answers from the pool."
+_dev_headroom(be) = Inf
+"Release a device array now (no-op on the CPU; the CUDA extension frees it into the pool)."
+_dev_free!(a) = nothing
+"""
+M13: the group budget.  `BAM_PSG_GROUPGB` set -> that fixed budget; unset -> adaptive: min(12 GiB, headroom - `BAM_PSG_MARGINGB` (default 3 GiB) of what the pool can
+still hand out), at least 0.5 GiB (a group always holds one chunk at least).  The groups are built at each batched sweep, so the budget follows the state of the device.
+"""
+function _psg_budget(be)
+    haskey(ENV, "BAM_PSG_GROUPGB") && return parse(Float64, ENV["BAM_PSG_GROUPGB"]) * 2.0^30
+    h = _dev_headroom(be); mrg = parse(Float64, get(ENV, "BAM_PSG_MARGINGB", "3")) * 2.0^30
+    return clamp(h - mrg, 0.5 * 2.0^30, 12.0 * 2.0^30)
+end
 
 mutable struct PSGCtx
     l   :: Int
@@ -867,7 +879,7 @@ function _stream_deposit_ps_levels!(hier::AMRHierarchy, ls::Vector{Int}, sel::PS
     bytes(it) = (cl = it[2].cl; Float64(cl.cap * cl.stride * 8 + it[2].n * 12))
     ctxof = IdDict{Any,PSGCtx}()
     _DMI_KEEP[] += 1
-    for grp in _psg_groups(items, bytes, _psg_budget())
+    for grp in _psg_groups(items, bytes, _psg_budget(be))
         ctxs = PSGCtx[]
         gls = unique([it[1] for it in grp])
         for l in gls
@@ -949,7 +961,7 @@ function _stream_gather_ps_levels!(hier::AMRHierarchy, lgs::Vector{Int}, ps::PSt
     items = [(l, ch) for l in lgs for ch in info[l][2].chunks]
     bytes(it) = (cl = it[2].cl; Float64(it[2].n * cl.stride * 4 + it[2].n * 12))
     ctxof = IdDict{Any,PSGCtx}()
-    for grp in _psg_groups(items, bytes, _psg_budget())
+    for grp in _psg_groups(items, bytes, _psg_budget(be))
         ctxs = PSGCtx[]
         gls = unique([it[1] for it in grp])
         for l in gls

@@ -738,7 +738,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     _tpr("partition")
     hc = _bsmg_host(lev)
     hc === nothing && error("stream_level!: level $l is not B-aligned (block-sparse MG required under :stream)")
-    lev.tabs[:bsmg] = _bsmg_device(lev, hc)
+    lev.tabs[:bsmg] = _bsmg_device(lev, hc; shared = _bsmg_shared_on())
     # the shared fine MG work vectors, sized for this (largest) level NOW: growing them later from a smaller level's size
     # leaves the freed pieces fragmenting a nearly full device
     # S8: per vector index the largest level that uses it (streamed levels may run a leaner MG variant, BAM_STREAM_MG)
@@ -746,9 +746,14 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     let prr = _bsmg_params(2, 2), prs = _bsmg_params_stream(2, 2)
         local nbres = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if !(_isstreamed(lv) || il == l + 1)); init = 0)
         local nbstr = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if _isstreamed(lv) || il == l + 1); init = 0)
-        for (nn, nv_) in sort([(nbres, _bsmg_nvec(prr)), (nbstr, _bsmg_nvec(prs))]; rev = true)   # largest first: no regrowth
+        for (nn, nv_) in sort([(nbres, _bsmg_nvec(prr)), (nbstr, _bsmg_nvec(prs, nbstr * B^3, true))]; rev = true)   # largest first: no regrowth
             nn > 0 && _bs_scratch(be, nn * B^3, nv_)
         end
+    end
+    if lev.tabs[:bsmg].shared          # M13: pre-size the shared coarse MG scratch for the largest streamed level (no regrowth fragmentation)
+        local nbstr = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if _isstreamed(lv) || il == l + 1); init = 0)
+        local sc_ = max(1.0, nbstr / max(length(lev.live), 1)); local Hs = lev.tabs[:bsmg]
+        _bs_coarse_scratch(be, [ceil(Int, L.n * Hs.C^3 * sc_) for L in Hs.levs], Hs.C == 4 && !(be isa KA.CPU))
     end
     # proxy hierarchy: levels 0..l−1 are the real (resident) levels, level l is the chunk Level of the moment
     LT = typeof(lev)
@@ -1255,7 +1260,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     bc_phi = _st_bc(bc_phi)                              # parent-first: a streamed parent's φ ring is evaluated into its host φ first
     mgsolver() === :sparse || error("streamed level $l: the block-sparse MG solver is required (set_mgsolver!(:sparse))")
     init in (:warm, :parent) || error("streamed MG: init = :warm | :parent")
-    H = lev.tabs[:bsmg]
+    H = _bsmg_bind(be, lev.tabs[:bsmg])
     _BSMG_BE[] = be
     pr = _bsmg_params_stream(nu1, nu2)          # S8: BAM_STREAM_MG (default: the resident CG)
     eps2 = Float32(parse(Float64, get(ENV, "BAM_MGEPS2", "0")))
@@ -2076,7 +2081,7 @@ function stream_mem_audit(hier::AMRHierarchy, extra = ())
         push!(rows, ("level $(l - 1) pools+tabs", device_bytes_tree(lev, seen)))
     end
     for (name, x) in extra; push!(rows, (name, device_bytes_tree(x, seen))); end
-    push!(rows, ("global: MG scratch", device_bytes_tree(get(_BSMG_SCRATCH, hier.be, Any[]), seen)))
+    push!(rows, ("global: MG scratch", device_bytes_tree((get(_BSMG_SCRATCH, hier.be, Any[]), get(_BSMG_COARSE, hier.be, Any[])), seen)))
     push!(rows, ("global: shared scratch", device_bytes_tree(collect(values(_SHARED_SCRATCH)), seen)))
     push!(rows, ("global: shared slim O", device_bytes_tree(get(_SHARED_O, hier.be, nothing), seen)))
     push!(rows, ("global: slot pools", device_bytes_tree(collect(values(_SLOTPOOLS)), seen)))
@@ -2091,7 +2096,7 @@ Device bytes held OUTSIDE the per-level machinery: block-sparse MG work vectors,
 """
 function stream_global_inventory(be)
     seen = Base.IdSet{Any}()
-    mg = _st_devbytes(get(_BSMG_SCRATCH, be, Any[]), seen)
+    mg = _st_devbytes(get(_BSMG_SCRATCH, be, Any[]), seen) + _st_devbytes(get(_BSMG_COARSE, be, Any[]), seen)      # fine work vectors + (M13) shared coarse MG vectors
     sc = _st_devbytes(collect(values(_SHARED_SCRATCH)), seen)
     so = (o = get(_SHARED_O, be, nothing); o === nothing ? 0 : _st_devbytes((o.gas, o.sp), seen))
     pool = sum((_st_devbytes((p.sets, p.oshared), seen) for (k, p) in _SLOTPOOLS if k[1] === be); init = 0)

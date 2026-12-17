@@ -168,7 +168,23 @@ function BlockAMR._st_host_free!(::CUDABackend, a::Vector)
     live && finalize(a)           # runs the one finalizer now (and disarms it: a later block at the same address is never freed by a stale finalizer)
     return nothing
 end
+function BlockAMR._dev_headroom(::CUDABackend)
+    lim = CUDA.memory_limits().hard
+    cap = lim > 0 ? Float64(lim) : Float64(CUDA.total_memory())
+    return max(cap - Float64(CUDA.used_memory()), 0.0)
+end
 const _CuV{T} = Union{CuArray{T}, SubArray{T,1,<:CuArray{T}}}
+BlockAMR._dev_free!(a::CuArray) = (CUDA.unsafe_free!(a); nothing)
+function BlockAMR._bs_h2d_s!(::CUDABackend, d::_CuV{T}, doff::Int, h::Vector{T}, hoff::Int, n::Int) where {T}
+    n > 0 || return nothing
+    GC.@preserve d h unsafe_copyto!(pointer(d, doff), pointer(h, hoff), n; stream = CUDA.stream(), async = true)
+    return nothing
+end
+function BlockAMR._bs_d2h_s!(::CUDABackend, h::Vector{T}, hoff::Int, d::_CuV{T}, doff::Int, n::Int) where {T}
+    n > 0 || return nothing
+    GC.@preserve d h unsafe_copyto!(pointer(h, hoff), pointer(d, doff), n; stream = CUDA.stream(), async = true)
+    return nothing
+end
 mutable struct StEngine
     h2d  :: CuStream
     d2h  :: CuStream

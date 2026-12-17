@@ -196,13 +196,58 @@ function _st_with_parent!(f, hier::AMRHierarchy, l::Int)
     end
 end
 
+# ── M13: device-light parent-side tables ────────────────────────────────────────────────────────────────────────────────
+# The per-parent-chunk C/F tables (capture / reflux entries, ~144 B per register entry, ~4 GiB over the 3 M-block state) live in PINNED HOST
+# memory and are uploaded (stream-ordered on the compute stream, ~MB per chunk) into ONE shared staging array per table kind just before the
+# chunk's kernels; the children-mean buffer (rbuf) and the register staging (reg) are one global scratch each (sequential use), sized by the
+# largest level.  Same values, same kernels: bitwise.
+const _ST_GBUF = Dict{Any,Any}()
+"A global device scratch array (`key`) of at least `n` elements of type `T` (grown with the old one freed first)."
+function _st_gbuf!(be, key::Symbol, ::Type{T}, n::Int) where {T}
+    k = (be, key, T); a = get(_ST_GBUF, k, nothing)
+    (a !== nothing && length(a) >= n) && return a
+    if a !== nothing; delete!(_ST_GBUF, k); _dev_free!(a); end
+    a = device_zeros(be, T, (max(n, 1),)); _ST_GBUF[k] = a
+    return a
+end
+release_st_gbufs!() = (for a in values(_ST_GBUF); _dev_free!(a); end; empty!(_ST_GBUF); nothing)
+"Pinned-host copy of `v` (plain array on the CPU)."
+_st_pinned(be, v::AbstractVector{T}) where {T} = (h = _st_host_alloc(be, T, length(v)); copyto!(h, 1, v, 1, length(v)); h)
+"Upload the host table `h` into the shared staging array `key` (ordered with the compute stream); returns the staging array."
+function _st_up!(be, key::Symbol, h::AbstractVector{T}) where {T}
+    d = _st_gbuf!(be, key, T, length(h)); _bs_h2d_s!(be, d, 1, h, 1, length(h)); return d
+end
+_st_cap_dev(be, p) = (n = p.n, ent = _st_up!(be, :cap_ent, p.ent), idx = _st_up!(be, :cap_idx, p.idx))
+_st_rf_dev(be, r) = r === nothing ? nothing :
+    (ne = r.ne, ng = r.ng, g0 = r.g0, ent = _st_up!(be, :rf_ent, r.ent), idx = _st_up!(be, :rf_idx, r.idx),
+     perm = _st_up!(be, :rf_perm, r.perm), gs = _st_up!(be, :rf_gs, r.gs))
+"The cached child C/F tables with the shared register staging attached."
+_st_cf_bind(be, c) = merge(c, (; reg = _st_gbuf!(be, :cfreg, Float32, c.nmax * c.W)))
+function _st_cf_free!(be, c)
+    KA.synchronize(be)                       # in-flight uploads read these tables
+    for p in c.cap; _st_host_free!(be, p.ent); _st_host_free!(be, p.idx); end
+    for r in c.rf; r === nothing && continue; for k in (:ent, :idx, :perm, :gs); _st_host_free!(be, getfield(r, k)); end; end
+    return nothing
+end
+"Replace the level-wide device registry arrays :cf/:cfperm/:cfgs of `clev` by host arrays (frees the device copies); loud failure if a kernel ever reads them."
+function _st_cf_park!(clev, ent, perm, gs)
+    get(ENV, "BAM_STREAM_CFPARK", "1") == "1" || return nothing
+    for (k, v) in ((:cf, ent), (:cfperm, perm), (:cfgs, gs))
+        old = get(clev.tabs, k, nothing)
+        (old === nothing || old isa Array) && continue
+        clev.tabs[k] = v; _dev_free!(old)
+    end
+    return nothing
+end
+
 # ── the parent side: coarse capture, restriction and reflux per parent chunk ─────────────────────────────────────────
 # the children's C/F register entries partitioned by target (parent) chunk; built once per (child, parent) topology
 function _st_child_cf!(ss::StreamLevel, hier::AMRHierarchy)
     l = ss.l; clev = hier.levels[l + 2]; lev = hier.levels[l + 1]
     key = (_topo_epoch(clev), length(clev.live), get(clev.tabs, :cfn, 0))
     c = get(ss.shared, :childcf, nothing)
-    (c !== nothing && c.key == key) && return c
+    (c !== nothing && c.key == key) && return _st_cf_bind(lev.be, c)
+    old = c
     haskey(clev.tabs, :cf) || build_cf_register!(hier, l + 1)
     n = get(clev.tabs, :cfn, 0)::Int
     ent = n == 0 ? Int32[] : Array(clev.tabs[:cf])
@@ -233,23 +278,25 @@ function _st_child_cf!(ss::StreamLevel, hier::AMRHierarchy)
             v = ent[16(Int(e) - 1) + 1:16Int(e)]; v = copy(v); v[1] = Int32(Int(v[1]) - ss.chunks[k].s0 + 1); append!(et, v)
         end
         lgs = Int32[gs[g] - gs[g0] + 1 for g in g0:g1 + 1]
-        push!(rf, (ne = length(es), ng = g1 - g0 + 1, g0 = g0, ent = to_device(be, et, Int32), idx = to_device(be, es, Int32),
-                   perm = to_device(be, Int32.(1:length(es)), Int32), gs = to_device(be, lgs, Int32)))
+        push!(rf, (ne = length(es), ng = g1 - g0 + 1, g0 = g0, ent = _st_pinned(be, et), idx = _st_pinned(be, es),
+                   perm = _st_pinned(be, Int32.(1:length(es))), gs = _st_pinned(be, lgs)))
     end
     W = 6 + clev.nsp
     nmax = max(maximum(length, capE; init = 0), maximum(r -> r === nothing ? 0 : r.ne, rf; init = 0), 1)
-    c = (key, W, cap = [(n = length(capE[k]), ent = to_device(be, isempty(capT[k]) ? zeros(Int32, 16) : capT[k], Int32),
-                         idx = to_device(be, isempty(capE[k]) ? Int32[1] : capE[k], Int32)) for k in 1:nch],
-         rf, reg = device_zeros(be, Float32, (nmax * W,)))
+    c = (key, W, nmax, cap = [(n = length(capE[k]), ent = _st_pinned(be, isempty(capT[k]) ? zeros(Int32, 16) : capT[k]),
+                               idx = _st_pinned(be, isempty(capE[k]) ? Int32[1] : capE[k])) for k in 1:nch], rf)
+    old === nothing || _st_cf_free!(be, old)
     ss.shared[:childcf] = c
-    return c
+    # M13: the level-wide device copies of the registry (the per-chunk tables above are built from these host copies) are dead for a streamed parent
+    _isstreamed(clev) && _st_cf_park!(clev, ent, perm, gs)      # a RESIDENT child keeps them: its own capture/reflux kernels read them
+    return _st_cf_bind(be, c)
 end
 
 # stage C addition: the coarse fluxes of the parent chunk into the children's register (capture_coarse!, w = 1)
 function _st_capture_coarse!(ss::StreamLevel, hier::AMRHierarchy, ch::StChunk, cl, λ::Float32, γ::Float32)
     c = _st_child_cf!(ss, hier); p = c.cap[ch.c]
     p.n == 0 && return nothing
-    clev = hier.levels[ss.l + 2]; be = cl.be; W = Int32(c.W)
+    clev = hier.levels[ss.l + 2]; be = cl.be; W = Int32(c.W); p = _st_cap_dev(be, p)
     greg = _tabf(clev, :cfreg)
     _sx_regcopy_k!(be)(c.reg, greg, p.idx, W, true; ndrange = p.n * Int(W))
     _capture_coarse_ctu_k!(be)(c.reg, p.ent, gasfields(cl)..., cl.Dsc, cl.Ssc, cl.Esc, cl.Gsc, _vbtab(cl), 1.0f0, λ, γ,
@@ -262,7 +309,7 @@ end
 function _st_capture_coarse_rk2!(ss::StreamLevel, hier::AMRHierarchy, ch::StChunk, cl, buf::Symbol, w::Float32, γ::Float32)
     c = _st_child_cf!(ss, hier); p = c.cap[ch.c]
     p.n == 0 && return nothing
-    clev = hier.levels[ss.l + 2]; be = cl.be; W = Int32(c.W); NS = clev.nsp
+    clev = hier.levels[ss.l + 2]; be = cl.be; W = Int32(c.W); NS = clev.nsp; p = _st_cap_dev(be, p)
     greg = _tabf(clev, :cfreg)
     fc = buf === :R ? gasfields(cl) : gasfields_o(cl)
     sc = buf === :R ? ntuple(q -> cl.sp[q], NS) : ntuple(q -> cl.spo[q], NS)
@@ -342,7 +389,8 @@ end
 function _st_child_res!(ss::StreamLevel, hier::AMRHierarchy)
     l = ss.l; clev = hier.levels[l + 2]
     c = get(ss.shared, :childres, nothing)
-    (c !== nothing && c.key == (_topo_epoch(clev), length(clev.live))) && return c
+    nf_ = 6 + clev.nsp; nrb = max(length(clev.live), 1) * (clev.B ÷ 2)^3 * nf_
+    (c !== nothing && c.key == (_topo_epoch(clev), length(clev.live))) && return merge(c, (; rbuf = _st_gbuf!(clev.be, :rbuf, Float32, nrb)))
     be = clev.be; cb = ss.cb
     chunk_of(s) = (Int(s) - 1) ÷ cb + 1
     kidx = Dict{Int32,Int32}(s => Int32(i) for (i, s) in enumerate(clev.live))      # child slot → buffer index
@@ -356,9 +404,9 @@ function _st_child_res!(ss::StreamLevel, hier::AMRHierarchy)
                     poff = to_device(be, isempty(kids) ? Int32[0, 0, 0] : Int32[clev.meta[s].offset[d] for s in kids for d in 1:3], Int32)))
     end
     nf = 6 + clev.nsp
-    c = (key = (_topo_epoch(clev), length(clev.live)), per, nf, rbuf = device_zeros(be, Float32, (max(length(clev.live), 1) * (clev.B ÷ 2)^3 * nf,)))
+    c = (key = (_topo_epoch(clev), length(clev.live)), per, nf)
     ss.shared[:childres] = c
-    return c
+    return merge(c, (; rbuf = _st_gbuf!(be, :rbuf, Float32, nrb)))      # M13: the children-mean buffer is one global scratch (levels restrict one at a time)
 end
 
 # (a): the children's 2³ means into the buffer (child resident: one launch; streamed: one pass over its chunks)
@@ -410,7 +458,7 @@ function _stream_restrict_reflux!(hier::AMRHierarchy, l::Int, λc::Float32)
                               cl.Gsc, cr.rbuf, p.kid, p.pslot, p.poff, Int32(cr.nf), Int32(B), Int32(cl.ng), Int32(cl.nd),
                               Int32(cl.stride), gas, Val(NS); ndrange = p.n * (B ÷ 2)^3)
         end
-        r = cf.rf[ch.c]
+        r = _st_rf_dev(be, cf.rf[ch.c])
         if r !== nothing
             _sx_regcopy_k!(be)(cf.reg, greg, r.idx, W, true; ndrange = r.ne * Int(W))
             resv = NS > 0 ? view(cfres, ((r.g0 - 1) * NS + 1):((r.g0 - 1 + r.ng) * NS)) : cfres
