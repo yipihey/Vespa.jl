@@ -143,7 +143,7 @@ for BE in BACKENDS
                 BA.set_memory_mode!(:device)
             end
         end
-        @test bytes[true].per_block < 0.25 * bytes[false].per_block
+        @test bytes[true].per_block < (BA._seg_on() ? 0.33 : 0.25) * bytes[false].per_block      # (seg: segment headroom + more, smaller chunks)
         @test bytes[true].per_block < 4096                    # = MG hierarchy 1.8 KB + the level C/F register of this small cube; the moved classes are gone
         @test bytes[true].chunks + bytes[true].fb < 64 * 512        # ≲ vb + placeholders: no per-chunk job tables / face buffers left on the device
     end
@@ -360,8 +360,9 @@ for BE in BACKENDS
             h0 = _st_hier(BE)                                   # the same IC, resident (source of the fill)
             l2 = h0.levels[3]; st = l2.stride
             BA.stream_map!(h, 2, Symbol[], [:D, :S1, :S2, :S3, :Tau, :Ge]) do cl, s0
-                for f in (:D, :S1, :S2, :S3, :Tau, :Ge)
-                    copyto!(getfield(cl, f), 1, getfield(l2, f), (s0 - 1) * st + 1, cl.cap * st)
+                for f in (:D, :S1, :S2, :S3, :Tau, :Ge), b in cl.live        # (by block ORIGIN: a seg layout's chunks carry holes and their slots are not ranks)
+                    r = Int(l2.byorigin[cl.meta[b].origin])
+                    copyto!(getfield(cl, f), (b - 1) * st + 1, getfield(l2, f), (r - 1) * st + 1, st)
                 end
             end
             for _ in 1:2
@@ -705,7 +706,7 @@ for BE in BACKENDS
                     r < 3 && regrid!(hier, pol)
                     for l in 0:2
                         push!(out, length(BA.leaf_cells_in_box(hier, l, (0.5, 0.5, 0.5), 0.2, 32 * 2^l).idx))
-                        d = BA.leaf_cell_densest(hier, l, 32 * 2^l, (0.5, 0.5, 0.5), 0.05, true); push!(out, d === nothing ? -1 : d.slot)
+                        d = BA.leaf_cell_densest(hier, l, 32 * 2^l, (0.5, 0.5, 0.5), 0.05, true); push!(out, d === nothing ? -1 : Int(hash(hier.levels[l + 1].meta[d.slot].origin) % 1000003))      # (the block's ORIGIN, not its slot: a seg layout's slots are not ranks)
                     end
                 end
                 out
@@ -893,7 +894,9 @@ for BE in BACKENDS
                 for ch in ss.chunks
                     cmc = Array(prov(ch, ch.cl))
                     @test length(cmc) == ch.n * st
-                    @test cmc == cmr[(ch.s0 - 1) * st + 1:(ch.s0 - 1 + ch.n) * st]
+                    for b in ch.cl.live        # (by block origin: slots of a seg layout are not ranks)
+                        r = Int(lrf.byorigin[ch.cl.meta[b].origin]); @test cmc[(b - 1) * st + 1:b * st] == cmr[(r - 1) * st + 1:r * st]
+                    end
                 end
             end
         finally
@@ -912,8 +915,8 @@ for BE in BACKENDS
                 for ch in ss.chunks
                     cl = ch.cl; proxy.levels[2] = cl
                     cmc = Array(BA._cov_mask!(proxy, 1)); st = lrf.stride
-                    for b in 1:ch.n
-                        @test cmc[(b - 1) * st + 1:b * st] == cmr[(ch.s0 + b - 2) * st + 1:(ch.s0 + b - 1) * st]
+                    for b in cl.live
+                        r = Int(lrf.byorigin[cl.meta[b].origin]); @test cmc[(b - 1) * st + 1:b * st] == cmr[(r - 1) * st + 1:r * st]
                     end
                     nchunks[] += 1
                 end

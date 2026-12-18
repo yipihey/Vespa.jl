@@ -9,7 +9,7 @@
 # Pure host data structure (no device, no hierarchy): the allocator is property-tested alone (test_stream_layout.jl).
 const SEG_ON = Ref{Union{Nothing,Bool}}(nothing)
 _seg_on() = (v = SEG_ON[]; v === nothing ? get(ENV, "BAM_STREAM_SEG", "0") == "1" : v)
-_seg_cap_default() = parse(Int, get(ENV, "BAM_SEG_CAP", get(ENV, "GAS_STREAM_CHUNK", "1024")))
+_seg_cap_default() = parse(Int, get(ENV, "BAM_SEG_CAP", "1024"))
 _seg_fill_default() = parse(Float64, get(ENV, "BAM_SEG_FILL", "0.875"))
 
 mutable struct ChunkSeg
@@ -265,20 +265,21 @@ Give the (compacted, slot = Morton rank) level `l` its segment layout: block met
 move to the host slots of `seg_build`; the level's pools are NOT touched (the caller places the data: `stream_level!` copies rank r to slot
 `seg_ranks(L)[r]`).  A level that already has a layout keeps it (`lev.live` must follow its ranks).  The caller rebuilds the tables of l, l+1.
 """
-function seg_apply!(hier::AMRHierarchy, l::Int)
+function seg_apply!(hier::AMRHierarchy, l::Int; cap::Int = _seg_cap_default())
     lev = hier.levels[l + 1]; n = length(lev.live)
     L0 = get(lev.tabs, :seg, nothing)
     if L0 !== nothing
         seg_ranks(L0::SegLayout) == lev.live || error("seg_apply!: lev.live does not follow the segment layout")
         return L0::SegLayout, false
     end
-    lev.live == Int32.(1:n) || error("seg_apply!: the level must be Morton-compacted first")
+    order = sort(lev.live; by = s -> _morton(lev.meta[s], lev.B))
+    order == Int32.(1:n) || error("seg_apply!: the level must be Morton-compacted first")      # (slot r = rank r; `lev.live` itself may still list them unsorted)
     keys = UInt64[_morton(lev.meta[s], lev.B) for s in 1:n]
     spec = pop!(lev.tabs, :seg_spec, nothing)                   # a checkpoint's layout (restore): the exact chunks / slots of the saved run
     if spec !== nothing
         L = seg_import(spec, keys)
     else
-        L, _ = seg_build(keys, _seg_cap_default(), _seg_fill_default())
+        L, _ = seg_build(keys, cap, _seg_fill_default())
         _TEST_SEG[] === nothing || _TEST_SEG[](L)
     end
     seg_check(L)

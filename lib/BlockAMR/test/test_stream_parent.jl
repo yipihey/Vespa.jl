@@ -306,7 +306,7 @@ for BE in BACKENDS
             for l in 1:2; BA.stream_level!(hier, l; chunk_blocks = 8, K = 2, nresident = 0); end
             acc = BA.stream_inventory(hier; io = devnull)
             host(pfx) = sum(v[1] for (k, v) in acc if k == pfx || (endswith(pfx, "_") && occursin(pfx, k)); init = 0)
-            nb1 = length(hier.levels[2].live); nb2 = length(hier.levels[3].live)
+            nb1 = BA._nslot(hier.levels[2]); nb2 = BA._nslot(hier.levels[3])      # host slots (= live blocks on a compacted level; a seg layout adds segment headroom)
             # L1 is a parent (unpacked R + O twins, full frames), L2 a packed leaf: the parent's species pool alone is nsp x (2+2+4) B x stride per block
             if BA._st_packparent_on()       # M11: packed parent (B³ actives, both twins) + the F ghost-frame pool
                 nF = BA._stream(hier.levels[2]).shared[:nF]

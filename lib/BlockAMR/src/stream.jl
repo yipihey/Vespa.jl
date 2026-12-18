@@ -635,7 +635,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     seg_new = false
     chg = compact_level!(hier, l)                              # (a no-op on a level that already has its segment layout)
     if _seg_on() || haskey(lev.tabs, :seg)
-        seg, seg_new = seg_apply!(hier, l); chg |= seg_new
+        seg, seg_new = seg_apply!(hier, l; cap = haskey(ENV, "BAM_SEG_CAP") ? _seg_cap_default() : max(chunk_blocks, 1)); chg |= seg_new      # (segment capacity = the planned chunk size: the device slot sets stay as sized)
     end
     if chg
         build_level_tables!(hier, l); go_ || build_cf_register!(hier, l)
@@ -705,6 +705,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 :
               startswith(String(k), "sp") ? UInt16 : Float32)
     hb = sum(sizeof(eltp(k)) * hlen(k) for k in hostkeys) + (gmode ? sum(sizeof(eltp(k)) * nF * stride for k in hostkeys if _st_isgk(k); init = 0) : 0)
+    hb = hb * nb / max(nslot, 1)                              # (the safety limit counts live blocks: a seg layout's segment headroom (~14 %) is not charged)
     lim = parse(Float64, get(ENV, "BAM_STREAM_PINNED_GB", "400")) * 1e9
     hb <= lim || error("stream_level!: $(round(hb / 1e9; digits = 1)) GB of pinned host pools exceeds BAM_STREAM_PINNED_GB")
     if host_in !== nothing                                   # S7 restream: the migrated host pools
