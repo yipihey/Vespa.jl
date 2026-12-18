@@ -90,7 +90,7 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false, pre = nothing, aft = nothing)   # pre/aft: layout-a S0 test hooks (hier, round) around each regrid!; aft(hier, 0) after the build
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -101,10 +101,13 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
             born === nothing || BA.set_stream_born!(; chunk_blocks = chunk, K, born...)
         end
         live = Any[]
+        aft === nothing || aft(hier, 0)
         for r in 1:nroot
             λ = compute_lambda!(hier)
             advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+            pre === nothing || r < nroot && pre(hier, r)
             r < nroot && regrid!(hier, pol; defer_tables = defer)
+            aft === nothing || r < nroot && aft(hier, r)
             push!(live, [length(l.live) for l in hier.levels])
         end
         out = Dict{Any,Any}(:live => live, :lam => compute_lambda!(hier))

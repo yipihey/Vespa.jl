@@ -316,7 +316,7 @@ function _st_child_cf!(ss::StreamLevel, hier::AMRHierarchy)
     ent = n == 0 ? Int32[] : Array(clev.tabs[:cf])
     perm = n == 0 ? Int32[] : Array(clev.tabs[:cfperm]); gs = n == 0 ? Int32[1] : Array(clev.tabs[:cfgs])
     nch = length(ss.chunks); be = lev.be; cb = ss.cb
-    chunk_of(s) = (Int(s) - 1) ÷ cb + 1
+    s0s_ = [ch.s0 for ch in ss.chunks]; chunk_of(s) = searchsortedlast(s0s_, Int(s))      # (test hook _TEST_CUTS: chunks need not be cb-uniform)
     # capture: every entry, by its c_slot's chunk (entry order kept)
     capE = [Int32[] for _ in 1:nch]; capT = [Int32[] for _ in 1:nch]
     for i in 1:n
@@ -455,7 +455,7 @@ function _st_child_res!(ss::StreamLevel, hier::AMRHierarchy)
     nf_ = 6 + clev.nsp; nrb = max(length(clev.live), 1) * (clev.B ÷ 2)^3 * nf_
     (c !== nothing && c.key == (_topo_epoch(clev), length(clev.live))) && return merge(c, (; rbuf = _st_gbuf!(clev.be, :rbuf, Float32, nrb)))
     be = clev.be; cb = ss.cb
-    chunk_of(s) = (Int(s) - 1) ÷ cb + 1
+    s0s_ = [ch.s0 for ch in ss.chunks]; chunk_of(s) = searchsortedlast(s0s_, Int(s))      # (test hook _TEST_CUTS)
     kidx = Dict{Int32,Int32}(s => Int32(i) for (i, s) in enumerate(clev.live))      # child slot → buffer index
     byc = [Int32[] for _ in ss.chunks]
     for s in clev.live; push!(byc[chunk_of(clev.meta[s].parent)], s); end

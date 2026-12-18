@@ -57,4 +57,5 @@ const BACKENDS = (:cpu,
     include("test_deepgeom.jl")     # W-geometry: exact block geometry to level 30, prolongation/restriction/C-F hydro ≡ shallow, Float32 φ force error per level
     include("test_plmax.jl")        # BAM_PLMAX: configurable particle depth, Int128 keys, double-float fine levels
     include("test_nrefp.jl")        # GAS_NREFP: DM threshold in real tier-0 particles per cell (dm_pmass)
+    get(ENV, "BAM_LAYOUT_S0", "0") == "1" && (include("test_layout_s0.jl"); ls_testsets_A(:cpu); ls_testsets_B(:cpu); ls_testsets_C(:cpu); ls_testsets_D(:cpu); ls_testsets_E(:cpu))   # layout-a stage S0 (slow; see test_layout_s0.jl)
 end

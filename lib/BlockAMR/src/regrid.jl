@@ -377,6 +377,8 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     return flags, Array(count)
 end
 
+const _TEST_PHI_REFRESH_HOOK = Ref{Any}(nothing)      # TEST-ONLY (layout-a S0), see regrid!
+
 """
     compact_level!(hier, l) -> Bool
 
@@ -867,6 +869,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         else
             _st_with_parent!(() -> refresh_phi_ghosts!(hier, l), hier, l)
         end
+        _TEST_PHI_REFRESH_HOOK[] === nothing || _TEST_PHI_REFRESH_HOOK[](hier, l)       # TEST-ONLY (layout-a S0): dead-store probe of the φ ghost refresh
     end
     _toc(hier.be, :rg_phi, 0, _tt)
     _tp = _rgp("phi_rebase+refresh", _tp)

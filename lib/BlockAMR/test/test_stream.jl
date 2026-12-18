@@ -56,12 +56,13 @@ const _ST_SG = (coef = 2.0e-2, nsweep = 4, nsweep0 = 8, rho_mean = 1.0, use_dm =
                 nu2 = 2, nub = 20, mgeps = 1e-6)
 
 function _st_run(BE, mode; nroot = 2, grav = true, parts = true, chem = nothing, nsp = 0, chunk = 3, K = 2, nres = 1,
-                 debug = false, levels = [2], nfix = nothing, pf = false, slim = false, kw...)
+                 debug = false, levels = [2], nfix = nothing, pf = false, slim = false, post = nothing, kw...)   # post: layout-a S0 test hook (hier -> ...), run right after the hierarchy is built
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     BA.slim_pools!(slim)
     try
         hier = _st_hier(BE; nsp, kw...)
+        post === nothing || post(hier)
         rng = Xoshiro(7); NP = 4000
         dv(a) = BA.to_device(hier.be, a, Float32)
         P = (px = dv(0.4f0 .+ 0.2f0 .* rand(rng, Float32, NP)), py = dv(0.4f0 .+ 0.2f0 .* rand(rng, Float32, NP)),

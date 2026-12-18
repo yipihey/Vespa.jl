@@ -1535,7 +1535,8 @@ function _cov_mask_chunks(hier::AMRHierarchy, l::Int)
     clev = l + 2 <= length(hier.levels) ? hier.levels[l + 2] : nothing
     haschild = clev !== nothing && !isempty(clev.live)
     cb = ss.cb; byc = [Int[] for _ in ss.chunks]
-    haschild && for s in clev.live; push!(byc[(Int(clev.meta[s].parent) - 1) ÷ cb + 1], s); end
+    s0s_ = [ch.s0 for ch in ss.chunks]             # (test hook _TEST_CUTS: chunks need not be cb-uniform)
+    haschild && for s in clev.live; push!(byc[searchsortedlast(s0s_, Int(clev.meta[s].parent))], s); end
     stride = lev.stride
     return function (ch, cl)
         n = ch.n * stride

@@ -253,6 +253,9 @@ function _winpool_sets!(be, pss, nwmax::Int, plev, nset::Int)
     return vcat(pool.sets[1:nset], [pool.res])
 end
 
+# TEST-ONLY (layout-a S0): see stream_level!
+const _TEST_CUTS = Ref{Any}(nothing)
+
 mutable struct StreamLevel
     l        :: Int
     nb       :: Int
@@ -611,10 +614,15 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         mx == 0.0f0 || error("stream_level!: gravity_only level with nonzero D")
     end
     cb = clamp(chunk_blocks, 1, nb)
-    nch = cld(nb, cb)
-    chunk_of(s) = (Int(s) - 1) ÷ cb + 1
-    s0c(c) = (c - 1) * cb + 1; s1c(c) = min(c * cb, nb)
-    cmax = min(cb, nb)
+    # TEST-ONLY HOOK (layout-a stage S0, nj-layout): `_TEST_CUTS[] = nb -> Vector{Int}` of chunk start ranks (first = 1, strictly
+    # increasing, ≤ nb) replaces the uniform partition by an arbitrary one of variable chunk sizes.  `nothing` (default) = unchanged.
+    cuts_ = _TEST_CUTS[] === nothing ? nothing : Int[Int(x) for x in _TEST_CUTS[](nb)]
+    cuts_ === nothing || ((cuts_[1] == 1 && issorted(cuts_; lt = <=) && cuts_[end] <= nb) || error("_TEST_CUTS: invalid cuts $cuts_"))
+    nch = cuts_ === nothing ? cld(nb, cb) : length(cuts_)
+    chunk_of(s) = cuts_ === nothing ? (Int(s) - 1) ÷ cb + 1 : searchsortedlast(cuts_, Int(s))
+    s0c(c) = cuts_ === nothing ? (c - 1) * cb + 1 : cuts_[c]
+    s1c(c) = cuts_ === nothing ? min(c * cb, nb) : (c < nch ? cuts_[c + 1] - 1 : nb)
+    cmax = cuts_ === nothing ? min(cb, nb) : maximum(c -> s1c(c) - s0c(c) + 1, 1:nch)
     # ── host pools (pinned, first-touched by the run's threads) ──
     hostkeys = Symbol[]
     go || append!(hostkeys, _ST_GAS)
