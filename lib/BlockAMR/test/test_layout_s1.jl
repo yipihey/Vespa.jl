@@ -87,6 +87,19 @@ end
 function ls_testsets_S1_regrid(BE; envs = LS_ENVS)
     for (en, env) in pairs(envs)
         withenv(env...) do
+            @testset "S1[$en] seg: regrid chain with sigma-delta species (nsp=2): news / moves / recycled holes carry spr like resident" begin
+                hk = (; s1 = 32, s2 = 32, s3 = 32, nsp = 2)
+                for scheme in (:ctu, :rk2)
+                    ref = _sp_regrid_run(BE, :device; scheme, hk, lmax = 3, nroot = 5)
+                    @test any(k -> k isa Tuple && k[2] === :spr1 && any(v -> any(!=(0f0), v), values(ref[k])), keys(ref))     # the residuals are exercised
+                    for (seed, levels, cap, fill, mig) in ((31, [1, 2, 3], 8, 0.6, "0"), (32, [1, 2], 6, 0.9, "0"), (33, [1, 2, 3], 8, 0.6, "1"))
+                        withenv("BAM_SEG_FORCE_MIGRATE" => mig) do
+                            str = ls_withseg(seed; cap, fill) do; _sp_regrid_run(BE, :stream; levels, scheme, hk, lmax = 3, nroot = 5, debug = true); end
+                            @test ls_report("S1[$en] spr chain $scheme levels=$levels cap=$cap fill=$fill migrate=$mig", ref, str; skipO = true)
+                        end
+                    end
+                end
+            end
             @testset "S1[$en] seg: 4-level regrid chain (alloc/free/split/merge, in-place pools)" begin
                 hk = (; s1 = 32, s2 = 32, s3 = 32)
                 for scheme in (:ctu, :rk2)

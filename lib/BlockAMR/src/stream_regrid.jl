@@ -436,6 +436,14 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     reuse || ((oldbytes > 4_000_000_000 && get(ENV, "BAM_RS_FULLGC", "0") == "1") ? GC.gc() : GC.gc(false))
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_free(+gc) L$l", _tq)
+    # layout (a) fix: in-place pools keep stale contents in recycled holes; a new block starts from zero in every key the prolongation does not write
+    # (sigma-delta residuals spr, dm, the O twins) -- the from-scratch / SEG=0 path allocates new blocks zeroed
+    if inplace && !reuse && !isempty(news)
+        for k in hostkeys
+            h = host[k]; bs = pk(k) ? B^3 : st
+            for s in news; fill!(view(h, (s - 1) * bs + 1:s * bs), zero(eltype(h))); end
+        end
+    end
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go, hostg, fidx)
     _toc(be, :rs_prolong, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_prolong L$l ($(length(news)) news)", _tq)
     if o_from_r                   # the news were prolonged into R before the device compaction's O := R

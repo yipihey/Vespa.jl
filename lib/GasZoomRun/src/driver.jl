@@ -776,6 +776,7 @@ function stephash3(tag; light::Bool = false)
             catch e_; println(io, tag, " L", lev.l, " BLKDUMP ERR ", sprint(showerror, e_)[1:min(end, 80)]); end
         end
         println(io, tag, " L", lev.l, " nlive ", length(live), " live ", string(hash(live), base = 16))
+        println(io, tag, " L", lev.l, " olive ", string(hash(sort!([UInt128(x) for s_ in live for x in lev.meta[s_].origin])), base = 16))     # layout-a: slot-independent live set (block origins)
         println(io, tag, " L", lev.l, " cl ", string(reinterpret(UInt64, BA.phi_offset(lev)), base = 16), " ", BA.phi_off_state(lev)[2])
         for k in keys_
             try

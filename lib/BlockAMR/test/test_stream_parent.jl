@@ -123,6 +123,11 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
             out[(il - 1, f)] = Dict(lev.meta[s].origin => Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]
                                     for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1] for s in lev.live)
         end
+        for (il, lev) in enumerate(hier.levels), q in 1:lev.nsp, (f, vec) in ((:sp, lev.sp), (:spr, lev.spr))     # species + sigma-delta residuals by block origin
+            a = Array(vec[q])
+            out[(il - 1, Symbol(f, q))] = Dict(lev.meta[s].origin => Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]
+                                    for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1] for s in lev.live)
+        end
         return out
     finally
         BA.clear_stream_born!(); BA.set_memory_mode!(:device); BA.stream_debug!(false)

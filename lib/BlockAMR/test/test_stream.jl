@@ -45,8 +45,18 @@ function _st_hier(BE; nb = 32, s1 = 32, s2 = 32, s3 = 0, nsp = 0, T = Float32, B
             end
         end
         copyto!(lev.D, hd); copyto!(lev.S1, hs); copyto!(lev.S2, hs2); copyto!(lev.Tau, ht); copyto!(lev.Ge, hg)
-        for q in 1:nsp
-            fill!(lev.sp[q], BA.ChemistryKernels.encode_log2sp(q == 1 ? 1.0f-4 : 1.0f-6))
+        if nsp > 0                                      # species follow the density bump (non-uniform: the sigma-delta residuals spr become non-zero)
+            hsp = [Array(lev.sp[q]) for q in 1:nsp]
+            for s in lev.live
+                m = lev.meta[s]; base = (Int(s) - 1) * lev.stride
+                for k in 0:B-1, j in 0:B-1, i in 0:B-1
+                    x = (Float64(m.origin[1]) + i + 0.5) / N; y = (Float64(m.origin[2]) + j + 0.5) / N; z = (Float64(m.origin[3]) + k + 0.5) / N
+                    idx = base + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + (i + lev.ng) + 1
+                    f = 1 + 0.7 * sin(2π * x) * cos(2π * y) + 0.3 * sin(6π * z)
+                    for q in 1:nsp; hsp[q][idx] = BA.ChemistryKernels.encode_log2sp(Float32((q == 1 ? 1.0e-4 : 1.0e-6) * f)); end
+                end
+            end
+            for q in 1:nsp; copyto!(lev.sp[q], hsp[q]); end
         end
     end
     return hier
