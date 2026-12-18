@@ -457,3 +457,17 @@ function ext_footprint_check(hz::HybridZoom)
     Rv = Float64(hz.spec.hole.rl) * hz.L
     return (; R_union = Ru, R_valid = Rv, ratio = Ru / Rv)
 end
+
+
+"""
+    park_fine_idx!(hz)
+
+M15: with streamed particles nothing reads `hz.fine_idx` on the device (the envelope diagnostics use its identity and `Array(hz.fine_idx)`), but the constructor keeps the 4.8 GiB device index (1.29e9 tier-0
+particles at L29).  Move it to the host (same values; idempotent) and free the device copy.
+"""
+function park_fine_idx!(hz)
+    fi = hz.fine_idx
+    (fi === nothing || fi isa Array || !haskey(_PSTREAM, hz)) && return hz
+    hz.fine_idx = Array(fi); _dev_free!(fi)
+    return hz
+end

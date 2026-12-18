@@ -103,6 +103,7 @@ hz = HybridZoom(hier, spec, it; x_rel = ic.xrel, p_rel = ic.prel, V = Vp, a0 = a
                 mg = (ncycle = parse(Int, get(CFGENV, "GAS_MGNCYC", "12")), mgeps = parse(Float64, get(CFGENV, "GAS_MGEPS", "1e-5"))), fine_idx = BA.to_device(be, Int32.(tier0), Int32), compensated = true, pstream = PSOPT, ldm = min(lmax, BA.particle_lmax(hier), parse(Int, get(CFGENV, "GAS_LDM", "99"))))   # GAS_LDM: DM force smoothing = cap the raw particle deposit at this level (deeper levels inject the parent dm); default 99 = off (unchanged)   # levels deeper than the 21-bit particle-key bound (17 at 112/B8) inject the parent dm instead of a raw deposit (n1j: cap 18)
 tmark("HybridZoom constructed")
 BA.set_tiers!(hz, mtier; block = ic.V .^ (1 / 3), drive = mtier .== 0)
+PSOPT !== nothing && BA.park_fine_idx!(hz)      # M15: the tier-0 index lives on the host with streamed particles (4.8 GiB of the device pool at L29)
 tmark("set_tiers")
 RIM = MASKM === nothing ? nothing : ZoomLPT.make_rim_trim(MASKM, ic.x_c0, L, tier_h5.r_out; Lbox = (hasproperty(ic, :origin) && ic.origin !== nothing ? ic.origin.boxlength : 16384.0))
 tmark("rim trim")
@@ -1093,6 +1094,7 @@ function write_ckpt(name = "ckpt.jls")
     BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), rgtrig = BA.regrid_trigger_snapshot(gs), rgmisc = BA.regrid_misc_snapshot(gs), hf = (on = hf_on[], lna0 = hf_lna0[], cum = hf_cum[]), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
     say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
 end
+PSOPT !== nothing && BA.park_fine_idx!(hz)      # (idempotent: also after a restart)
 # M15: GAS_CKPT_AFTER_REGRID=N: write ckpt_postregrid<k>_s<step>.jls right after each of the first N regrids (complete cascade, before the step's kicks).  The 3.4 M-block NREFP=8 state costs ~2 h to build: later tests restart from it.
 let nck = parse(Int, get(CFGENV, "GAS_CKPT_AFTER_REGRID", "0")), done = Ref(0)
     nck > 0 && (BA.RG_DONE_HOOK[] = () -> if done[] < nck
