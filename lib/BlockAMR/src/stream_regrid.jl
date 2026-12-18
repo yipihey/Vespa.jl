@@ -456,7 +456,7 @@ function _st_prolong_news!(hier::AMRHierarchy, l::Int, news::Vector{Int32}, host
             wb = _st_win_buffers(pss, win.nw, plev)
             wk = _st_prolong_wkeys(pss, go, nsp)
             _st_ord_begin!(pss.eng)
-            _st_win_copy!((d, doff, h, hoff, m) -> _st_h2d!(pss.eng, d, doff, h, hoff, m), pss, win, wb, st, B; keys = wk)
+            _st_win_copy!((d, doff, h, hoff, m) -> _st_h2d!(pss.eng, d, doff, h, hoff, m), pss, win, wb, st, B; keys = wk, stg = (pss.eng, 0))
             _st_ord_end!(pss.eng)
             _st_win_unpack!(pss, win, wb; keys = wk)
             P = _st_bind_win!(win.wl, wb, pss)

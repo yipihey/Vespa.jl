@@ -194,11 +194,12 @@ mutable struct StEngine
     used :: Vector{Bool}
     last :: CuEvent               # the last D2H of the previous pass (host pools coherent for the next H2D)
     haslast :: Bool
+    stage :: Dict{Any,Any}        # M14: pinned gather vectors per (slot, class, kind) + device staging arrays per eltype (staged window copies)
 end
 _ev() = CuEvent(CUDA.EVENT_DISABLE_TIMING)
 BlockAMR._st_engine(::CUDABackend, K::Int) =
     StEngine(CuStream(), CuStream(), [_ev() for _ in 1:K], [_ev() for _ in 1:K], [_ev() for _ in 1:K], fill(false, K),
-             _ev(), false)
+             _ev(), false, Dict{Any,Any}())
 function BlockAMR._st_pass_begin!(e::StEngine)
     e.haslast && CUDA.wait(e.last, e.h2d)
     ev = _ev(); CUDA.record(ev, CUDA.stream())      # copies see every earlier compute (e.g. the resident parent)
@@ -263,6 +264,39 @@ function BlockAMR._st_ord_begin!(e::StEngine)
 end
 function BlockAMR._st_ord_end!(e::StEngine)
     ev2 = _ev(); CUDA.record(ev2, e.h2d); CUDA.wait(ev2, CUDA.stream())
+    return nothing
+end
+# ── M14: staged window copies ──
+BlockAMR._st_stage_ok(::StEngine) = true
+BlockAMR._st_stage_wait!(e::StEngine, slot::Int) = (slot > 0 && slot <= length(e.evh) && CUDA.synchronize(e.evh[slot]); nothing)       # the previous H2D out of this slot's staging vectors is done
+function BlockAMR._st_stage_vec!(e::StEngine, slot::Int, key, ::Type{T}, n::Int) where {T}
+    k = (slot, key, T); v = get(e.stage, k, nothing)
+    if v === nothing || length(v) < n
+        v === nothing || BlockAMR._st_host_free!(CUDABackend(), v)
+        v = BlockAMR._st_host_alloc(CUDABackend(), T, max(n, 1) + (n >> 2)); e.stage[k] = v
+    end
+    return v
+end
+function BlockAMR._st_stage_dev!(e::StEngine, ::Type{T}, n::Int) where {T}
+    k = (:dev, T); a = get(e.stage, k, nothing)
+    if a === nothing || length(a) < n
+        CUDA.synchronize(e.h2d)                          # the old array may still be read by queued copies / scatters
+        a = CUDA.zeros(T, max(n, 1) + (n >> 2)); CUDA.synchronize(); e.stage[k] = a
+    end
+    return a
+end
+function _st_scatter_cuda!(dst, src, pos, stride::Int32, n::Int32)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if i <= n
+        j = (i - Int32(1)) ÷ stride + Int32(1)
+        c = (i - Int32(1)) % stride + Int32(1)
+        @inbounds dst[Int(pos[j]) * Int(stride) + Int(c)] = src[i]
+    end
+    return nothing
+end
+function BlockAMR._st_scatter_frames!(e::StEngine, dst, src, pos, nrows::Int, stride::Int)
+    n = nrows * stride
+    @cuda threads = 256 blocks = cld(n, 256) stream = e.h2d _st_scatter_cuda!(dst, src, pos, Int32(stride), Int32(n))
     return nothing
 end
 BlockAMR._st_compute_wait_d2h!(e::StEngine) = (e.haslast && CUDA.wait(e.last, CUDA.stream()); nothing)

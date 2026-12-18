@@ -89,6 +89,12 @@ _st_h2d_ordered!(eng, d, doff::Int, h, hoff::Int, n::Int) = (n > 0 && copyto!(d,
 "M14: one ordering event pair around a BATCH of `_st_h2d!` copies (the compute issued so far happens-before them, they happen-before the compute issued next) = the same order as `_st_h2d_ordered!` per copy, 2 events instead of 2 per copy"
 _st_ord_begin!(eng) = nothing
 _st_ord_end!(eng) = nothing
+# M14: staged window copies (CUDA extension): a pinned gather buffer per (slot, class, kind), a device staging array and a scatter kernel on the H2D stream
+_st_stage_ok(eng) = false
+function _st_stage_vec! end
+function _st_stage_dev! end
+function _st_scatter_frames! end
+_st_stage_wait!(eng, slot::Int) = nothing
 
 "S7: pack the streamed classes (B³ actives only) unless the level is (or can become) a parent: children read their
 parent's ghost frames.  S8: gravity-only levels too pack only when they can never have children (l = Lcap): a level
@@ -1058,14 +1064,14 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
             end
             if wins !== nothing
                 ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c],
-                                                ss.shared[:wsets][s], st, B; keys = winkeys)
+                                                ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s))
             end
             _st_h2d_end!(eng, s)
         elseif wins !== nothing || hmeta
             _st_h2d_begin!(eng, s)
             hmeta && (ss.stats[:meta_h2d] = get(ss.stats, :meta_h2d, 0.0) + _st_hm_upload!(eng, ch.hm, set))
             wins === nothing || (ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss,
-                                                                 wins[ch.c], ss.shared[:wsets][s], st, B; keys = winkeys))
+                                                                 wins[ch.c], ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s)))
             _st_h2d_end!(eng, s)
         end
         _st_comp_begin!(eng, s, !isempty(loads) || wins !== nothing || hmeta)

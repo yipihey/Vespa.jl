@@ -93,10 +93,66 @@ function _st_bind_win!(wl, wb::Dict{Symbol,Any}, pss::StreamLevel)
     return wl
 end
 
+# M14: the staged window copy.  The window is ~70-250 parent blocks in ~40-110 runs (1.8 blocks per run): the per-run x per-class copies were 18 M cuMemcpyHtoDAsync calls (94 s of the
+# main thread) in one regrid round.  Here each class is GATHERED (threads, host memcpy) into a pinned staging vector in window order and moved by ONE copy; the F ghost frames of a packed
+# parent (compact rows of `hostg`, scattered over the window) go through a device staging array + a scatter kernel on the H2D stream.  Same bytes land at the same window positions
+# (a pure copy), so the window is bit-identical; BAM_ST_WINSTAGE=0 restores the per-run copies.
+function _st_win_copy_staged!(eng, slot::Int, pss::StreamLevel, win, wb, stride::Int, B::Int, ks, fr, pack::Bool)
+    B3 = B^3; nw = win.nw; nbytes = 0
+    hostg = pss.shared[:hostg]
+    _st_stage_wait!(eng, slot)
+    # F blocks of the window: (stage row ranges, host rows) -- the same for every class
+    pieces = Tuple{Int,Int,Int}[]; fpos = Int32[]; nF = 0                      # (first stage row, hostg row, count)
+    if pack
+        for (ir, (s0, w0, n)) in enumerate(win.runs), (b0, r0, len) in fr[ir]
+            push!(pieces, (nF + 1, r0, len)); for t in 0:len-1; push!(fpos, Int32(w0 - 1 + b0 + t)); end
+            nF += len
+        end
+    end
+    jobs = Tuple{Symbol,Symbol,Any,Vector}[]                                  # (class, kind, host source, stage vector)
+    for k in ks
+        h = pss.host[k]
+        if pack && _st_packed(k)
+            hg = get(hostg, k, nothing)
+            (hg !== nothing && nF > 0) && push!(jobs, (k, :frm, hg, _st_stage_vec!(eng, slot, (k, :frm), eltype(hg), nF * stride)))
+            push!(jobs, (k, :act, h, _st_stage_vec!(eng, slot, (k, :act), eltype(h), nw * B3)))
+        else
+            push!(jobs, (k, :pln, h, _st_stage_vec!(eng, slot, (k, :pln), eltype(h), nw * stride)))
+        end
+    end
+    posv = nF > 0 ? _st_stage_vec!(eng, slot, (:pos, :pos), Int32, nF) : Int32[]
+    nF > 0 && copyto!(posv, 1, fpos, 1, nF)
+    Threads.@threads :static for ji in eachindex(jobs)
+        k, kind, src, v = jobs[ji]
+        if kind === :frm
+            for (j0, r0, len) in pieces; copyto!(v, (j0 - 1) * stride + 1, src, (r0 - 1) * stride + 1, len * stride); end
+        elseif kind === :act
+            for (s0, w0, n) in win.runs; copyto!(v, (w0 - 1) * B3 + 1, src, (s0 - 1) * B3 + 1, n * B3); end
+        else
+            for (s0, w0, n) in win.runs; copyto!(v, (w0 - 1) * stride + 1, src, (s0 - 1) * stride + 1, n * stride); end
+        end
+    end
+    posd = nothing
+    for (k, kind, src, v) in jobs
+        if kind === :frm
+            posd === nothing && (posd = _st_stage_dev!(eng, Int32, nF); _st_h2d!(eng, posd, 1, posv, 1, nF))
+            dev = _st_stage_dev!(eng, eltype(v), nF * stride)
+            _st_h2d!(eng, dev, 1, v, 1, nF * stride)
+            _st_scatter_frames!(eng, wb[k], dev, posd, nF, stride)
+            nbytes += nF * stride * sizeof(eltype(v))
+        elseif kind === :act
+            _st_h2d!(eng, wb[_pkk(k)], 1, v, 1, nw * B3); nbytes += nw * B3 * sizeof(eltype(v))
+        else
+            _st_h2d!(eng, wb[k], 1, v, 1, nw * stride); nbytes += nw * stride * sizeof(eltype(v))
+        end
+    end
+    return nbytes
+end
+
 # H2D of the window runs from the parent's host store (`h2d!` = the engine copy to use); packed classes go through a
 # staging buffer and the unpack kernel (compute stream, after the copy)
 # M14: `keys` restricts the classes copied / unpacked (a pass that reads only the parent's φ must not move the other ~20 classes: the φ refresh moved 66 GB in 5.4 M calls per round-1 regrid)
-function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride::Int, B::Int; keys = nothing)
+function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride::Int, B::Int; keys = nothing, stg = nothing)
     pack = pss.shared[:pack]::Bool
     nbytes = 0
     gmode = get(pss.shared, :gmode, false)::Bool
@@ -104,7 +160,10 @@ function _st_win_copy!(h2d!, pss::StreamLevel, win, wb::Dict{Symbol,Any}, stride
     fidx = pss.shared[:fidx]::Vector{Int32}; hostg = pss.shared[:hostg]
     B3 = B^3
     fr = pack ? [_st_fruns(fidx, s0, n) for (s0, _, n) in win.runs] : nothing       # the F sub-runs of each window run (same for every class)
-    for k in (keys === nothing ? _st_wkeys(pss) : keys)
+    ks = keys === nothing ? _st_wkeys(pss) : keys
+    (stg !== nothing && _st_stage_ok(stg[1]) && get(ENV, "BAM_ST_WINSTAGE", "1") == "1") &&
+        return _st_win_copy_staged!(stg[1], stg[2], pss, win, wb, stride, B, ks, fr, pack)
+    for k in ks
         h = pss.host[k]
         if pack && _st_packed(k)
             # M11: F frames (ghost cells exact) into the window frame, the packed actives into the staging buffer (`_st_win_unpack!` overlays them)
