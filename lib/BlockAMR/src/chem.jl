@@ -253,6 +253,27 @@ function _cov_mask!(hier::AMRHierarchy, l::Int)
     key = (_topo_epoch(lev), length(lev.live), haschild ? (_topo_epoch(clev), length(clev.live)) : (0, 0))
     cm = get(lev.tabs, :covmask, nothing)
     (cm !== nothing && (get(lev.tabs, :covmask_key, nothing) == key || (!haschild && !haskey(lev.tabs, :covmask_key)))) && return cm      # (a chunk Level of the executor carries its own shared mask)
+    # M15: a chunk of a streamed level paints into the executor's ONE shared mask buffer (`lev.tabs[:covmask]`, cmax x stride bytes) instead of allocating a private cap x stride array per chunk
+    # (20 k chunk Levels held 5.8 GiB of masks at the 3.4 M-block state, M15_S5 audit).  The painted bytes are cached on the HOST per chunk (keyed by the topology) and uploaded stream-ordered
+    # into the shared buffer on each use: same bytes as before.  BAM_STREAM_COVSHARE=0 restores the private device masks.
+    nbytes = lev.cap * lev.stride
+    if ischunk && haschild && cm !== nothing && length(cm) >= nbytes && get(ENV, "BAM_STREAM_COVSHARE", "1") == "1"
+        hc = get(lev.tabs, :covmask_host, nothing)
+        if hc !== nothing && get(lev.tabs, :covmask_hkey, nothing) == key && length(hc) == nbytes
+            _bs_h2d_s!(lev.be, cm, 1, hc, 1, nbytes)
+            return cm
+        end
+        fill!(view(cm, 1:nbytes), 0x00)
+        res = to_device_table(lev.be, build_restrict_jobs_range(clev, lev, lev.tabs[:chunk_s0]::Int, lev.cap))
+        res.total > 0 &&
+            _rect_paint_k!(lev.be)(cm, res.jobs, res.cellstart, Int32(res.njobs),
+                                   Int32(lev.nd), Int32(lev.stride); ndrange = res.total)
+        hc = Vector{UInt8}(undef, nbytes)
+        _bs_d2h_s!(lev.be, hc, 1, cm, 1, nbytes)
+        KernelAbstractions.synchronize(lev.be)          # the host cache must hold the painted bytes before anything else touches it
+        lev.tabs[:covmask_host] = hc; lev.tabs[:covmask_hkey] = key
+        return cm
+    end
     cm = device_zeros(lev.be, UInt8, (lev.cap * lev.stride,))
     if haschild
         # a CHUNK of a streamed parent (tabs[:chunk_s0]): only the children whose parent lies in the chunk's global slot range, parent slots renumbered chunk-locally

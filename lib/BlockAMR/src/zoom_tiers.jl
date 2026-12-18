@@ -58,7 +58,8 @@ function set_tiers!(hz::HybridZoom, tier::AbstractVector{<:Integer}; block = not
     else
         fi = drive isa AbstractVector{Bool} ? findall(drive) : collect(Int.(drive))
     end
-    isempty(fi) || (hz.fine_idx = to_device(be, Int32.(_slots_of(hz, fi)), Int32))
+    # M15: with streamed particles nothing reads fine_idx on the device (only identity + `Array(hz.fine_idx)` of the envelope diagnostics): keep it on the host (4.8 GiB of the 40 GiB pool at L29)
+    isempty(fi) || (hz.fine_idx = haskey(_PSTREAM, hz) ? Int32.(_slots_of(hz, fi)) : to_device(be, Int32.(_slots_of(hz, fi)), Int32))
     groups = TierGroup[]; ns_of_tier = Dict{Int,Int}()
     mass_main = copy(hz.mass)
     nsoft = 0

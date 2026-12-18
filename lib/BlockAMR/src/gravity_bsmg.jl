@@ -581,11 +581,13 @@ end
 # fine-level work vectors (compact nb·B³): ONE set per backend, shared by every level (levels are solved one at a time)
 # and grown to the largest level — x, r, z, p, q (+ the communication-avoiding smoother's ping-pong buffer)
 const _BSMG_SCRATCH = Dict{Any,Vector{Any}}()
-function _bs_scratch(be, n::Int, k::Int)
+function _bs_scratch(be, n::Int, k::Int; exact::Bool = false)
     v = get!(() -> Any[], _BSMG_SCRATCH, be)
     for i in 1:k
         if i > length(v) || length(v[i]) < n
-            a = device_zeros(be, Float32, (max(n, i <= length(v) ? cld(5 * length(v[i]), 4) : n),))
+            # M15 (exact = streamed levels): size the vector exactly (the 1.25x growth cost 1.2 GiB at 1.2 M blocks) and return the old one to the pool first (no dead copy waits for a GC)
+            i <= length(v) && exact && (_dev_free!(v[i]); v[i] = nothing)
+            a = device_zeros(be, Float32, (max(n, (i <= length(v) && !exact) ? cld(5 * length(v[i]), 4) : n),))
             i > length(v) ? push!(v, a) : (v[i] = a)
         end
     end

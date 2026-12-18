@@ -759,7 +759,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         local nbres = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if !(_isstreamed(lv) || il == l + 1)); init = 0)
         local nbstr = maximum((length(lv.live) for (il, lv) in enumerate(hier.levels) if _isstreamed(lv) || il == l + 1); init = 0)
         for (nn, nv_) in sort([(nbres, _bsmg_nvec(prr)), (nbstr, _bsmg_nvec(prs, nbstr * B^3, true))]; rev = true)   # largest first: no regrowth
-            nn > 0 && _bs_scratch(be, nn * B^3, nv_)
+            nn > 0 && _bs_scratch(be, nn * B^3, nv_; exact = true)
         end
     end
     if lev.tabs[:bsmg].shared          # M13: pre-size the shared coarse MG scratch for the largest streamed level (no regrowth fragmentation)
@@ -1284,7 +1284,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     B = Int32(H.B); n = H.n0; ng = lev.ng; nd = lev.nd; st = lev.stride
     xparked = _bs_xpark(pr, n)
     nv = _bsmg_nvec(pr, n, true)
-    sc = _bs_scratch(be, n, nv)
+    sc = _bs_scratch(be, n, nv; exact = true)
     (; x, r, zz, p, q, ze) = _bsmg_vecs(sc, pr, xparked)
     xh = xs = nothing
     if xparked          # M13: x parked in pinned host memory (chunked cg_x through a staging buffer); uploaded into p at the exit
