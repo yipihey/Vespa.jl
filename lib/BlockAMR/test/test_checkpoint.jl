@@ -56,6 +56,27 @@ for BE in BACKENDS
 end
 end # for BE
 
+# M15: chunked checkpoint file (header + one object per level + extra) reads back as the SAME state as the monolithic file
+for BE in BACKENDS
+@testset "chunked checkpoint file == monolithic [$BE]" begin
+    prof = sedov(2.0 / 128, 1.0, 1e-5)
+    h = _ctu_center_refined(; backend = BE, nsp = 2, scheme = :ctu); set_ic!(h, 0, prof); set_ic!(h, 1, prof)
+    c1 = BA.ChemistryKernels.encode_log2sp(1.0f-4); c2 = BA.ChemistryKernels.encode_log2sp(3.0f-6)
+    _set_uniform_sp!(h, 0, c1, c2); _set_uniform_sp!(h, 1, c1, c2)
+    for _ in 1:2; advance_hierarchy!(h); end
+    f1 = tempname() * ".jls"; f2 = tempname() * ".jls"
+    withenv("BAM_CKPT_CHUNKED" => "0") do; save_checkpoint(f1, h; extra = (mark = 5, v = [3.0])); end
+    withenv("BAM_CKPT_CHUNKED" => "1") do; save_checkpoint(f2, h; extra = (mark = 5, v = [3.0])); end
+    a = BA._ckpt_read(f1); b = BA._ckpt_read(f2)
+    @test keys(a) == keys(b) || Set(keys(a)) == Set(keys(b))
+    @test a.extra == b.extra && a.nstep == b.nstep && length(a.levels) == length(b.levels)
+    @test all(isequal(la, lb) for (la, lb) in zip(a.levels, b.levels))
+    h2, ex = load_checkpoint(f2; backend = BE)
+    @test ex.mark == 5 && h2.nstep == h.nstep
+    rm(f1; force = true); rm(f2; force = true)
+end
+end # for BE (chunked)
+
 # restore_checkpoint!: resume INTO an existing hierarchy that has only its base level (the two-fluid driver builds everything else normally, then resumes) ≡ continuous run, bit-identical
 for BE in BACKENDS
 @testset "restore_checkpoint! into a fresh base-level hierarchy [$BE]" begin

@@ -16,6 +16,17 @@ import Serialization
 function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
     levels = Vector{Any}()
     for l in 0:length(hier.levels)-1
+        push!(levels, _ckpt_level(hier, l))
+    end
+    return merge(_ckpt_header(hier), (; levels, extra))
+end
+_ckpt_header(hier::AMRHierarchy) = (; nbase = hier.nbase, B = hier.B, ng = hier.ng, box = hier.box,
+            Lcap = hier.Lcap, gamma = hier.gamma, cfl = hier.cfl,
+            scheme = hier.scheme, T = eltype(hier.levels[1].D),
+            nsp = hier.levels[1].nsp, nstep = copy(hier.nstep))
+"One level of the host snapshot (the per-level body of `checkpoint_state`; M15: callable alone so a chunked save holds one level's compact copy at a time)."
+function _ckpt_level(hier::AMRHierarchy, l::Int)
+    begin
         lev = hier.levels[l + 1]
         nl = length(lev.live)
         T = eltype(lev.D); B = lev.B; ng = lev.ng; nd = lev.nd
@@ -64,16 +75,12 @@ function checkpoint_state(hier::AMRHierarchy; extra = NamedTuple())
             gcol(h) = (a = Array{eltype(h)}(undef, lev.stride, nl); Threads.@threads for i in eachindex(live); @inbounds copyto!(view(a, :, i), 1, h, (Int(live[i]) - 1) * lev.stride + 1, lev.stride); end; a)
             full = (; f = ntuple(i -> gcol(hostf[i]), 6), sp = [gcol(h) for h in hsp], phi = gcol(hphi))
         end
-        push!(levels, (; origins, parents = pidx, offsets, full, phioff = phi_off_state(lev),
+        return (; origins, parents = pidx, offsets, full, phioff = phi_off_state(lev),
                        D = gf[1], S1 = gf[2], S2 = gf[3], S3 = gf[4],
                        Tau = gf[5], Ge = gf[6], sp = fsp, spr = fspr, phi = fphi,
                        Dsc = Array(lev.Dsc)[li], Ssc = Array(lev.Ssc)[li],
-                       Esc = Array(lev.Esc)[li], Gsc = Array(lev.Gsc)[li]))
+                       Esc = Array(lev.Esc)[li], Gsc = Array(lev.Gsc)[li])
     end
-    return (; nbase = hier.nbase, B = hier.B, ng = hier.ng, box = hier.box,
-            Lcap = hier.Lcap, gamma = hier.gamma, cfl = hier.cfl,
-            scheme = hier.scheme, T = eltype(hier.levels[1].D),
-            nsp = hier.levels[1].nsp, nstep = copy(hier.nstep), levels, extra)
 end
 
 """
@@ -86,9 +93,32 @@ function save_checkpoint(path::AbstractString, hier::AMRHierarchy;
                          extra = NamedTuple())
     _ensure_all_tables!(hier)
     tmp = path * ".tmp"
-    Serialization.serialize(tmp, checkpoint_state(hier; extra))
+    if get(ENV, "BAM_CKPT_CHUNKED", "0") == "1"
+        # M15: chunked file = header, then ONE serialized object per level, then `extra`; each level's compact host copy is written and dropped before the next is built
+        # (the monolithic `checkpoint_state` copy of a 3.4 M-block state added ~160 GB of host RSS).  `_ckpt_read` reassembles the same NamedTuple.
+        open(tmp, "w") do io
+            nl = length(hier.levels)
+            Serialization.serialize(io, merge(_ckpt_header(hier), (; chunked_levels = nl)))
+            for l in 0:nl-1
+                Serialization.serialize(io, _ckpt_level(hier, l)); GC.gc(false)
+            end
+            Serialization.serialize(io, extra)
+        end
+    else
+        Serialization.serialize(tmp, checkpoint_state(hier; extra))
+    end
     mv(tmp, path; force = true)                # crash-safe: never a torn file
     return nothing
+end
+"Read a checkpoint file written by `save_checkpoint` (monolithic or chunked) as the `checkpoint_state` NamedTuple."
+function _ckpt_read(path::AbstractString)
+    open(path, "r") do io
+        h = Serialization.deserialize(io)
+        hasproperty(h, :chunked_levels) || return h
+        levels = Any[Serialization.deserialize(io) for _ in 1:h.chunked_levels]
+        extra = Serialization.deserialize(io)
+        return merge(Base.structdiff(h, NamedTuple{(:chunked_levels,)}), (; levels, extra))
+    end
 end
 
 """
@@ -105,7 +135,7 @@ function load_checkpoint(path::AbstractString; backend::Symbol = :cpu,
     _t() = time()
     dbg && (@info "load: deserialize start"; flush(stderr))
     t0 = _t()
-    ck = Serialization.deserialize(path)
+    ck = _ckpt_read(path)
     dbg && (@printf("load: deserialized in %.1fs\n", _t()-t0); flush(stdout))
     # T override: widen an f16 checkpoint into an f32 hierarchy (the per-cell host
     # scatter converts on assignment).  Restored scales stay valid (stored=phys/scale).
@@ -126,7 +156,7 @@ Restore a checkpoint INTO an existing hierarchy that holds only its base level (
 replace level 0's contents and the refined levels are re-added.  Lets a driver build all its other state (particles, tables, gravity, policy) normally and then resume.  Returns the `extra` NamedTuple.
 """
 function restore_checkpoint!(hier::AMRHierarchy, src; stream = nothing)
-    ck = src isa AbstractString ? Serialization.deserialize(src) : src
+    ck = src isa AbstractString ? _ckpt_read(src) : src
     (hier.nbase == ck.nbase && hier.B == ck.B && hier.ng == ck.ng && eltype(hier.levels[1].D) == ck.T && hier.levels[1].nsp == ck.nsp) || error("restore_checkpoint!: hierarchy geometry/type differs from the checkpoint")
     length(hier.levels) == 1 || error("restore_checkpoint!: hierarchy already has refined levels")
     _restore_levels!(hier, ck, false; stream)
