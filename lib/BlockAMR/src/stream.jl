@@ -1162,7 +1162,37 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     lev.tabs[:stream] = ss
     shared[:lev] = lev
     # face buffers from the host state (the "previous phase" of the first pass)
-    _st_export_all!(ss, hier)
+    if incr && prev.oldfb !== nothing
+        # S2: a kept chunk's exports are the old ones (same cells, same table): moved to its new host range; only the rebuilt chunks are exported
+        keys_ = vcat(_st_gaskeys(ss), _st_spkeys(ss), [:phi])
+        for c in 1:nch
+            isreuse[c] || continue
+            rn = fbx.expr[c]; ro = prev.oexpr[segid[c]]
+            length(rn) == length(ro) || error("incr fb: export range of kept chunk $c changed ($(length(ro)) -> $(length(rn)))")
+            isempty(rn) && continue
+            for k in keys_
+                (haskey(fb, k) && haskey(prev.oldfb, k)) || continue
+                copyto!(fb[k][1].host, first(rn), prev.oldfb[k][1].host, first(ro), length(rn))
+            end
+        end
+        for v in values(prev.oldfb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
+        _st_export_all!(ss, hier; chunks = StChunk[chunks[c] for c in 1:nch if !isreuse[c]])
+        if incr_check
+            _st_sync!(ss.eng); KA.synchronize(be)
+            snap_ = Dict{Symbol,Vector}(k => copy(fb[k][1].host) for k in keys_ if haskey(fb, k))
+            _st_export_all!(ss, hier)
+            _st_sync!(ss.eng); KA.synchronize(be)
+            for k in keys(snap_)
+                if snap_[k] != fb[k][1].host
+                    d = findall(snap_[k] .!= fb[k][1].host)
+                    inr = count(i -> any(c -> isreuse[c] && i in fbx.expr[c], 1:nch), d)
+                    error("incr check: face buffer $k after the incremental export differs from the full export: $(length(d)) of $(length(d) == 0 ? 0 : length(snap_[k])) cells ($inr in kept ranges), first $(d[1:min(3,end)]) inc=$(snap_[k][d[1:min(3,end)]]) full=$(fb[k][1].host[d[1:min(3,end)]])")
+                end
+            end
+        end
+    else
+        _st_export_all!(ss, hier)
+    end
     _st_sync!(ss.eng); KA.synchronize(be)
     _st_ftrace(ss, "after stream_level!")
     _tpr("done")
@@ -1383,9 +1413,9 @@ end
 
 _st_level(ss::StreamLevel, hier::AMRHierarchy) = hier.levels[ss.l + 1]
 
-function _st_export_all!(ss::StreamLevel, hier::AMRHierarchy)
+function _st_export_all!(ss::StreamLevel, hier::AMRHierarchy; chunks = nothing)
     gk = vcat(_st_gaskeys(ss), _st_spkeys(ss))
-    _st_pass!(ss, vcat(gk, [:phi]), Symbol[]; tag = :st_export) do ch, cl
+    _st_pass!(ss, vcat(gk, [:phi]), Symbol[]; tag = :st_export, chunks) do ch, cl
         _st_export_gas!(ss, ch, cl, gk, 1)
         _sx_export!(cl.be, ss.fb[:phi][1], cl.phi, ch.xexp, cl.nd, cl.stride)
     end
