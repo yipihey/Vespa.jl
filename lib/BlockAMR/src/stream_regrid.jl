@@ -251,7 +251,7 @@ const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
 old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
 """
-function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true)
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true, pchanged::Bool = true)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _tr = _tic(be); _t0r = time(); _tq = _t0r; _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
@@ -264,6 +264,9 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         K = length(ss_old.sets); cb = ss_old.cb; plan = ss_old.plan
     end
     o_from_r = false
+    go0 = born ? ss_old.gravity_only : ss_old.gravity_only
+    iplan = _st_incr_plan(hier, l, ss_old, pchanged, go0)            # layout (a) S2: chunks that keep their tables
+    keepch = iplan === nothing ? Base.IdSet{Any}() : Base.IdSet{Any}(sn.ch for sn in values(iplan.reuse))
     pss = _isstreamed(plev) ? _stream(plev) : nothing
     delete!(lev.tabs, :stream)
     nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nsp = lev.nsp
@@ -391,6 +394,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     KA.synchronize(be)
     get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end     # (a shared pool outlives its levels)
     for ch in ss_old.chunks
+        ch in keepch && continue                              # S2: a kept chunk's machinery lives on
         if ch.hm !== nothing                                  # W7: the metadata is host-resident (the slot sets' mt_* arrays are freed with the sets)
             _st_free_dev!(ch.cl.tabs[:vb]); continue
         end
@@ -408,7 +412,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             ss_old.shared[:hostg] = Dict{Symbol,Any}()
         end
         _tq = _rgp("  rs_free.2a (host pools/ghost pools)", _tq)
-        for ch in ss_old.chunks; ch.hm === nothing || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
+        for ch in ss_old.chunks; (ch.hm === nothing || ch in keepch) || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
         _tq = _rgp("  rs_free.2b (hm blobs)", _tq)
         for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
         _tq = _rgp("  rs_free.2c (face buffers)", _tq)
@@ -448,7 +452,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     go || build_cf_register!(hier, l)
     _tq = _rgp("  rs_build_cf_register L$l", _tq)
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
-    ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing)
+    ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing, prev = iplan)
     _toc(be, :rs_stream_level, l, _tr); _tq = _rgp("  rs_stream_level(+cf register) L$l", _tq)
     born || for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)           # pinned scratch of the old level object: lengths are checked at use
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])

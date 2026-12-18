@@ -612,7 +612,7 @@ The level is Morton-compacted first (`compact_level!`, pure data movement).  Bin
 (`numactl --cpunodebind=6 --preferred=6`, as for StreamFFT): the pinned pools are first-touched by the run's threads.
 """
 function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3, nresident::Int = 0, plan = nothing,
-                       host_in = nothing, gin = nothing)
+                       host_in = nothing, gin = nothing, prev = nothing)
     memory_mode() === :stream || error("stream_level!: set_memory_mode!(:stream) first")
     1 <= l <= length(hier.levels) - 1 || error("stream_level!: level $l must be ≥ 1 and exist")
     lev = hier.levels[l + 1]; plev = hier.levels[l]
@@ -800,38 +800,63 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     _tpr("slot sets")
     # ── global host tables → per-chunk partitions ──
-    gsib = build_sibling_jobs(lev)
-    _tpr("sibling jobs")
-    accI = [_JobAcc(0) for _ in 1:nch]; accX = [_JobAcc(0) for _ in 1:nch]; accE = [_JobAcc(0) for _ in 1:nch]
-    nx = 0
+    incr = prev !== nothing && seg !== nothing && _st_hostmeta_on() && _st_hostfb_on() && nres == 0
+    incr_check = incr && _st_incr_check_on()
     hostfb = _st_hostfb_on()
-    lay = hostfb ? _st_fb_layout(gsib, chunk_of, nch) : nothing      # W7: pair-major host face-buffer layout
-    for j in 1:gsib.njobs
-        b = (j - 1) * _JOB; J = gsib.jobs
-        dst = J[b+1]; src = J[b+2]
-        doff = (J[b+3], J[b+4], J[b+5]); soff = (J[b+6], J[b+7], J[b+8]); ext = (J[b+9], J[b+10], J[b+11])
-        cd = chunk_of(dst); cs = chunk_of(src)
-        if cd == cs
-            _push_job!(accI[cd], dst - s0c(cd) + 1, src - s0c(cd) + 1, doff, soff, ext)
-        else
-            recX = hostfb ? (Int32(lay.ioff[j]), dst, src) : (Int32(nx), dst, src)
-            recE = hostfb ? (Int32(lay.eoff[j]), dst, src) : recX
-            _push_job!(accX[cd], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, recX)
-            accX[cd].jobs[(accX[cd].n - 1) * _JOB + 15] = Int32(rank_of(src))      # field 15: the SOURCE block's rank = its index in the compact MG vector (φ import)
-            _push_job!(accE[cs], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, recE)
-            nx += prod(Int.(ext))
+    function old_partition()
+        accI = [_JobAcc(0) for _ in 1:nch]; accX = [_JobAcc(0) for _ in 1:nch]; accE = [_JobAcc(0) for _ in 1:nch]
+        nx = 0
+        gsib = build_sibling_jobs(lev)
+        _tpr("sibling jobs")
+        lay = hostfb ? _st_fb_layout(gsib, chunk_of, nch) : nothing      # W7: pair-major host face-buffer layout
+        for j in 1:gsib.njobs
+            b = (j - 1) * _JOB; J = gsib.jobs
+            dst = J[b+1]; src = J[b+2]
+            doff = (J[b+3], J[b+4], J[b+5]); soff = (J[b+6], J[b+7], J[b+8]); ext = (J[b+9], J[b+10], J[b+11])
+            cd = chunk_of(dst); cs = chunk_of(src)
+            if cd == cs
+                _push_job!(accI[cd], dst - s0c(cd) + 1, src - s0c(cd) + 1, doff, soff, ext)
+            else
+                recX = hostfb ? (Int32(lay.ioff[j]), dst, src) : (Int32(nx), dst, src)
+                recE = hostfb ? (Int32(lay.eoff[j]), dst, src) : recX
+                _push_job!(accX[cd], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, recX)
+                accX[cd].jobs[(accX[cd].n - 1) * _JOB + 15] = Int32(rank_of(src))      # field 15: the SOURCE block's rank = its index in the compact MG vector (φ import)
+                _push_job!(accE[cs], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, recE)
+                nx += prod(Int.(ext))
+            end
         end
+        hostfb && (nx = lay.nx)
+        _tpr("job partition")
+        ncf, ent = go ? (0, Int32[]) : build_cf_faces(lev, plev)
+        _tpr("cf faces")     # S7: gravity-only levels have no C/F register
+        cfloc = [Int32[] for _ in 1:nch]; cfent = [Int32[] for _ in 1:nch]
+        for i in 1:ncf
+            e = ent[16(i-1)+1:16i]; fs = e[7]; c = chunk_of(fs)
+            e = copy(e); e[7] = Int32(fs - s0c(c) + 1)
+            append!(cfent[c], e); push!(cfloc[c], Int32(i))
+        end
+        return (; accI, accX, accE, nx, lay, ncf, cfloc, cfent)
     end
-    hostfb && (nx = lay.nx)
-    _tpr("job partition")
-    ncf, ent = go ? (0, Int32[]) : build_cf_faces(lev, plev)
-    _tpr("cf faces")     # S7: gravity-only levels have no C/F register
     W = 6 + nsp
-    cfloc = [Int32[] for _ in 1:nch]; cfent = [Int32[] for _ in 1:nch]
-    for i in 1:ncf
-        e = ent[16(i-1)+1:16i]; fs = e[7]; c = chunk_of(fs)
-        e = copy(e); e[7] = Int32(fs - s0c(c) + 1)
-        append!(cfent[c], e); push!(cfloc[c], Int32(i))
+    isreuse = fill(false, nch); segid = Int32[]; reuse_ = nothing
+    ref = nothing; plen_idx = nothing
+    if incr
+        reuse_ = prev.reuse
+        segid = Int32[c.seg for c in sck]
+        isreuse = Bool[haskey(reuse_, segid[c]) for c in 1:nch]
+        _tp0i = time()
+        inc = _incr_partition(lev, plev, nch, segid, isreuse, reuse_, sc_s0, sc_lv, sc_of, slot2rank, go)
+        _tpr("incr partition")
+        accI, accX, accE, nx, lay, ncf, cfloc, cfent = inc.accI, inc.accX, inc.accE, inc.nx, inc.lay, inc.ncf, inc.cfloc, inc.cfent
+        plen_idx = inc.plen
+        if incr_check
+            ref = old_partition()
+            _incr_check_partition!(ref, inc, reuse_, segid, isreuse, nch, go)
+        end
+    else
+        pt = old_partition()
+        accI, accX, accE, nx, lay, ncf, cfloc, cfent = pt.accI, pt.accX, pt.accE, pt.nx, pt.lay, pt.ncf, pt.cfloc, pt.cfent
+        (seg !== nothing && _st_incr_on() && _st_hostmeta_on() && _st_hostfb_on() && nres == 0) && (plen_idx = [_incr_plen_acc(accX[c], sc_of) for c in 1:nch])
     end
     shared[:cfreg] = device_zeros(be, Float32, (max(maximum(length, cfloc) * W, 1),))
     # block-sparse MG hierarchy of the whole level (resident) + its host face table
@@ -868,7 +893,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     # threads, chunk by chunk (the tables are the serial ones entry for entry); the device uploads and the chunk Levels
     # follow on the calling task (workers never touch the device).  Streamed parents (windows) keep the serial loop.
     zI = similar(lev.live_d, 0)
-    function chunk_host(c, win)
+    function chunk_host(c, win, aI = accI, aX = accX, aE = accE)
         s0 = s0c(c); s1 = s1c(c); n = s1 - s0 + 1
         lvv = liv(c) === nothing ? Int32.(1:n) : liv(c)                  # chunk-local live slots (rank order); holes are everything else
         nl = length(lvv); roff = roffc(c)
@@ -889,7 +914,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             g = hc.nbr0[6(roff + bl - 1) + f]
             nb6[6(bl-1)+f] = (g != 0 && roff < g <= roff + nl) ? Int32(g - roff) : Int32(0)
         end
-        X = _finish(accX[c])
+        X = _finish(aX[c])
         # :parent seed at the cross ghost cells (the neighbour's seeded interior value: same parent cell, same kernel)
         accS = _JobAcc(X.njobs); ovb = Int32[]
         for j in 1:X.njobs
@@ -898,20 +923,23 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             rlo = ntuple(a -> dlo[a] + X.jobs[b+2+a], 3)
             _emit_prolong!(accS, d, rlo, (Int(X.jobs[b+9]), Int(X.jobs[b+10]), Int(X.jobs[b+11])), dlo, PL, ovb)
         end
-        return (; s0, s1, n, nl, roff, lvv, meta, hl, pro, proint, res, nb6, X, S = _finish(accS), I = _finish(accI[c]), E = _finish(accE[c]))
+        return (; s0, s1, n, nl, roff, lvv, meta, hl, pro, proint, res, nb6, X, S = _finish(accS), I = _finish(aI[c]), E = _finish(aE[c]))
     end
     hosts = Vector{Any}(undef, nch)
     if pstr
         for c in 1:nch                                         # S7: the parent window of this chunk (window-local parents)
             s0 = s0c(c); s1 = s1c(c)
             lvg = liv(c) === nothing ? collect(Int32, s0:s1) : Int32[Int32(s0 - 1) + ls for ls in liv(c)]
+            if isreuse[c]
+                push!(wins, reuse_[segid[c]].win); hosts[c] = nothing; continue
+            end
             win = _st_window(_st_sublevel(lev, lvg), plev)
             push!(wins, win)
             hosts[c] = chunk_host(c, win)
         end
     else
         Threads.@threads :dynamic for c in 1:nch
-            hosts[c] = chunk_host(c, nothing)
+            isreuse[c] ? (hosts[c] = nothing) : (hosts[c] = chunk_host(c, nothing))
         end
     end
     _tpr("chunk host")
@@ -920,8 +948,39 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         shared[:live_id] = to_device(be, Int32.(1:cmax), Int32)
         nullset = Dict{Symbol,Any}()
     end
+    function mk_ents(h, cl, c, cfe, cfl)
+        s0 = h.s0; s1 = h.s1
+        proxy.levels[l + 1] = cl
+        hi0, hfr, hfl = _block_geometry_host(cl)
+        pk_, ps_ = _block_lookup_host(proxy, l)
+        ents = Pair{Symbol,Vector}[]; scal = Dict{Symbol,Int}()
+        for (nm, t) in ((:sib, h.I), (:pro, h.pro), (:proint, h.proint), (:res, h.res), (:X, h.X), (:E, h.E), (:S, h.S))
+            _st_hm_tab!(ents, scal, nm, t)
+        end
+        push!(ents, :nbr => h.nb6, :cf => (isempty(cfe) ? zeros(Int32, 16) : cfe),
+              :cfidx => (isempty(cfl) ? Int32[1] : cfl),
+              :Dsc => Float32.(hsc[1][s0:s1]), :Ssc => Float32.(hsc[2][s0:s1]), :Esc => Float32.(hsc[3][s0:s1]), :Gsc => Float32.(hsc[4][s0:s1]),
+              :gi0 => hi0, :gfr => hfr, :gfl => hfl, :pkey => pk_, :pslot => ps_)
+        return ents, scal
+    end
+    cfbase = zeros(Int, nch)                                          # global register index base of each chunk
+    let r = 0; for c in 1:nch; cfbase[c] = r; r += length(cfloc[c]); end; end
     caps = Dict{Symbol,Tuple{DataType,Int}}()
     for c in 1:nch
+        if isreuse[c]                                                    # S2: the chunk keeps its machinery (tables of an unchanged neighbourhood)
+            sn = reuse_[segid[c]]; oc = sn.ch; cl = oc.cl; hm = oc.hm
+            s0 = s0c(c); s1 = s1c(c); lvv = liv(c); nl = length(lvv); roff = roffc(c)
+            oc.c = c; oc.roff = roff; oc.nl = nl; oc.sfirst = s0 + Int(lvv[1]) - 1; oc.slast = s0 + Int(lvv[end]) - 1
+            oc.rng = (roff * B^3 + 1):((roff + nl) * B^3)
+            _st_incr_patch!(sn, lev, hsc, slot2rank, cfbase[c])
+            for (k, (T_, o_, len_)) in hm.idx; caps[k] = (T_, max(len_, get(caps, k, (T_, 0))[2])); end
+            _phi_share!(cl, lev)
+            lvv == Int32.(1:oc.n) && (cl.live_d = shared[:live_id])
+            cl.tabs[:cfreg] = shared[:cfreg]; cl.tabs[:covmask] = shared[:covmask]; cl.tabs[:chunk_child] = shared[:childref]
+            haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
+            push!(chunks, oc)
+            continue
+        end
         h = hosts[c]; hosts[c] = nothing
         s0 = h.s0; s1 = h.s1; n = h.n; meta = h.meta; nl = h.nl; roff = h.roff; lvv = h.lvv
         hm_c = hostmeta && c > nres
@@ -935,17 +994,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         _phi_share!(cl, lev)
         hm = nothing
         if hm_c
-            proxy.levels[l + 1] = cl
-            hi0, hfr, hfl = _block_geometry_host(cl)
-            pk_, ps_ = _block_lookup_host(proxy, l)
-            ents = Pair{Symbol,Vector}[]; scal = Dict{Symbol,Int}()
-            for (nm, t) in ((:sib, h.I), (:pro, h.pro), (:proint, h.proint), (:res, h.res), (:X, h.X), (:E, h.E), (:S, h.S))
-                _st_hm_tab!(ents, scal, nm, t)
-            end
-            push!(ents, :nbr => h.nb6, :cf => (isempty(cfent[c]) ? zeros(Int32, 16) : cfent[c]),
-                  :cfidx => (isempty(cfloc[c]) ? Int32[1] : cfloc[c]),
-                  :Dsc => Float32.(hsc[1][s0:s1]), :Ssc => Float32.(hsc[2][s0:s1]), :Esc => Float32.(hsc[3][s0:s1]), :Gsc => Float32.(hsc[4][s0:s1]),
-                  :gi0 => hi0, :gfr => hfr, :gfl => hfl, :pkey => pk_, :pslot => ps_)
+            ents, scal = mk_ents(h, cl, c, cfent[c], cfloc[c])
             hm = _st_hm_pack(be, ents, scal)
             for (k, (T_, o_, len_)) in hm.idx
                 caps[k] = (T_, max(len_, get(caps, k, (T_, 0))[2]))
@@ -991,6 +1040,41 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         for ch in chunks; ch.hm === nothing || _st_hm_bind!(ch.cl, nothing, ch.hm, nullset, be); end
     end
     _tpr("chunk levels")
+    if incr_check
+        for c in 1:nch
+            lvg = Int32[Int32(s0c(c) - 1) + ls for ls in liv(c)]
+            win = pstr ? _st_window(_st_sublevel(lev, lvg), plev) : nothing
+            h = chunk_host(c, win, ref.accI, ref.accX, ref.accE)
+            ch = chunks[c]
+            ch.c == c && ch.s0 == h.s0 && ch.n == h.n && ch.nl == h.nl && ch.roff == h.roff || error("incr check: chunk $c header")
+            ch.cl.live == h.lvv || error("incr check: chunk $c live")
+            all(ls -> ch.cl.meta[ls].origin == h.meta[ls].origin && ch.cl.meta[ls].parent == h.meta[ls].parent && ch.cl.meta[ls].offset == h.meta[ls].offset && ch.cl.meta[ls].flags == h.meta[ls].flags, h.lvv) || error("incr check: chunk $c meta")
+            pstr && (win.slots == wins[c].slots && win.runs == wins[c].runs && win.nw == wins[c].nw || error("incr check: chunk $c window"))
+            ents, scal = mk_ents(h, ch.cl, c, ref.cfent[c], ref.cfloc[c])
+            hm = ch.hm
+            for (k, v) in ents
+                (T_, o_, len_) = hm.idx[k]
+                (len_ == length(v) && hm.blobs[T_][o_:o_+len_-1] == v) || error("incr check: chunk $c table $k differs from the from-scratch build (reused=$(isreuse[c]))")
+            end
+            hm.scal == scal || error("incr check: chunk $c scalars")
+        end
+        _stlog() && println("INCR check L$l: $nch chunks equal to from-scratch ($(count(isreuse)) reused)")
+    end
+    if seg !== nothing && plen_idx !== nothing
+        snaps = Dict{Int32,IncrSnap}()
+        for c in 1:nch
+            g = Int32(sck[c].seg)
+            if incr && isreuse[c]
+                snaps[g] = reuse_[g]
+            else
+                pl_ = Dict{Int32,Int}(Int32(sck[cs].seg) => len for (cs, len) in plen_idx[c])
+                snaps[g] = _st_incr_snap(lev, g, s0c(c), s1c(c), liv(c), chunks[c], pstr ? wins[c] : nothing, pl_, length(cfloc[c]))
+            end
+        end
+        shared[:incr] = snaps
+        INCR_STATS[:reused] += count(isreuse); INCR_STATS[:built] += nch - count(isreuse); INCR_STATS[:levels] += 1
+        _stlog() && println("INCR L$l: chunks ", nch, " reused ", count(isreuse))
+    end
     proxy.levels[l + 1] = lev
     shared[:rk2] = rk2; shared[:slotpool] = share; shared[:nslot] = nslot
     shared[:slotchunk] = seg === nothing ? nothing : sc_of

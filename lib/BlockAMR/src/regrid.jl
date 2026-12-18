@@ -512,6 +512,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false,
                  conf_parts = nothing, conf_mass = 0.0)
+    _INCR_EPOCH[] += 1                     # layout (a) S2: stamps the per-level changed-origin sets of this regrid
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
     if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a regrid
         free_pf_cache!()
@@ -851,7 +852,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
         (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, 0.0f0, :R)   # M10: news prolonged from a refreshed streamed parent
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
-        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip)
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l])
         _tp = _rgp("restream L$l", _tp)
     end
     isempty(stold) || device_reclaim!(hier.be)
