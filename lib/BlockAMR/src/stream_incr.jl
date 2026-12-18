@@ -15,7 +15,7 @@
 # compares it entry for entry with what the incremental build produced.
 
 _st_incr_on() = get(ENV, "BAM_STREAM_INCR", "0") == "1"
-_st_incr_fb_on() = get(ENV, "BAM_STREAM_INCR_FB", "1") == "1"
+_st_incr_fb_on() = get(ENV, "BAM_STREAM_INCR_FB", "0") == "1"      # OFF: the old fb content of a kept chunk is NOT the current export (energy differs by ~0.2 %, see s2/STATUS.md)
 _st_incr_check_on() = get(ENV, "BAM_SEG_INCR_CHECK", "0") == "1"
 const _INCR_EPOCH = Ref(0)                                  # bumped at every regrid! (stamps the changed-origin sets of the levels)
 const INCR_STATS = Dict{Symbol,Float64}(:reused => 0, :built => 0, :full => 0, :levels => 0)
