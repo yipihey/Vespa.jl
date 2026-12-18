@@ -1093,6 +1093,13 @@ function write_ckpt(name = "ckpt.jls")
     BA.save_checkpoint(fn, hier; extra = (; a, step, z = 1 / a - 1, upos = up, vel = vv, V = Vp, gas_a = gs.a, rs = BA.gas_restart_state(gs), rgtrig = BA.regrid_trigger_snapshot(gs), rgmisc = BA.regrid_misc_snapshot(gs), hf = (on = hf_on[], lna0 = hf_lna0[], cum = hf_cum[]), st, rhomax_now, rho_ff = rho_ff_now[], bud0, M0, dstd0 = isdefined(@__MODULE__, :dstd0) ? dstd0 : NaN, snapdone = copy(snapdone), region = jreg[]))
     say(@sprintf("CHECKPOINT step %d z=%.4f -> %s (%.1f MB)", step, 1 / a - 1, fn, filesize(fn) / 1e6)); tlastck[] = time()
 end
+# M15: GAS_CKPT_AFTER_REGRID=N: write ckpt_postregrid<k>_s<step>.jls right after each of the first N regrids (complete cascade, before the step's kicks).  The 3.4 M-block NREFP=8 state costs ~2 h to build: later tests restart from it.
+let nck = parse(Int, get(CFGENV, "GAS_CKPT_AFTER_REGRID", "0")), done = Ref(0)
+    nck > 0 && (BA.RG_DONE_HOOK[] = () -> if done[] < nck
+        done[] += 1; tg1 = time(); GC.gc(true); say(@sprintf("POSTREGRID pre-checkpoint full GC %.1f s", time() - tg1)); tck0 = time(); write_ckpt(@sprintf("ckpt_postregrid%d_s%d.jls", done[], step)); global TCK += time() - tck0
+        say(@sprintf("POSTREGRID checkpoint %d written in %.0f s", done[], time() - tck0)); tg0 = time(); GC.gc(true); say(@sprintf("POSTREGRID full GC %.1f s", time() - tg0))
+    end)
+end
 get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(CFGENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(CFGENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(CFGENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(CFGENV, "GAS_RGMAXINT", "16")), verify = get(CFGENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(CFGENV, "GAS_RGFULL", "1")), backoff = get(CFGENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
 RS !== nothing && hasproperty(RS, :rgtrig) && BA.regrid_trigger_apply!(gs, RS.rgtrig) && say("RESTART: regrid trigger state restored")
 RS !== nothing && hasproperty(RS, :rgmisc) && BA.regrid_misc_apply!(gs, RS.rgmisc) && say("RESTART: level birth registry and regrid streak restored")
@@ -1124,7 +1131,7 @@ try
         tdiag[6] += time() - tpre0 - (tdiag[1] - tlim0)
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
-        ts = time(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!)", step + 1, dt))
+        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
         get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step$(step)")

@@ -1091,9 +1091,11 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
         (trig === nothing || get(ENV, "GAS_RGCASCADE", "1") == "0") || _regrid_cascade!(gs, trig, a, jc)       # GAS_RGCASCADE=0: pre-fix behaviour (diagnostic baseline)
         hz.acc_valid = false
+        trig === nothing || _regrid_done!(gs, trig)                       # (M15: before the accel; it only records trig.last / dref)
+        RG_DONE_HOOK[] === nothing || RG_DONE_HOOK[]()                    # M15: driver hook (GAS_CKPT_AFTER_REGRID: write a restartable checkpoint of the regridded state; the accel of the new mesh needs +75 GB host RSS)
         AW_HOOK[] === nothing || AW_HOOK[](hier, -4, :R1_afterregrid)
+        _host_gc_if_low!("before the accel of the new mesh")
         hybrid_compute_accel!(hz, a)
-        trig === nothing || _regrid_done!(gs, trig)
         AW_HOOK[] === nothing || AW_HOOK[](hier, -5, :R2_afterregrid_accel)
     end
     trig !== nothing && trig.verify && hz !== nothing && hz.policy !== nothing && _regrid_verify!(gs, trig, a)
@@ -1643,6 +1645,25 @@ function _regrid_due!(gs, trig::RegridTrigger, a)
 end
 # M14: (what, round) hook of the cascade for an external sampling profiler (the driver wrapper installs Profile when BAM_RGPROFILE=1)
 const RGPROFILE_HOOK = Ref{Any}(nothing)
+# M15: host garbage guard.  Julia's collector triggers on allocation volume scaled by the live heap, so with a ~1.5 TB heap hundreds of GB of dead arrays can sit uncollected; CUDA.jl's maybe_collect used to
+# run young collections often enough to hide that, and it is switched off for streamed runs (GAS_CUDA_GC_EARLY).  At the heavy host points (cascade round start, before the accel of a new mesh)
+# run ONE full collection when MemAvailable is below BAM_HOSTGC_GIB (default 320 GiB; 0 = never).  Returns true when it collected.
+function _host_avail_gib()
+    try
+        for l in eachline("/proc/meminfo"); startswith(l, "MemAvailable:") && return parse(Int, split(l)[2]) / 2^20; end
+    catch; end
+    return Inf
+end
+function _host_gc_if_low!(what::AbstractString = "")
+    thr = parse(Float64, get(ENV, "BAM_HOSTGC_GIB", "320"))
+    thr > 0 || return false
+    av = _host_avail_gib(); av < thr || return false
+    t0 = time(); GC.gc(true); av2 = _host_avail_gib()
+    @printf("   HOSTGC %s: MemAvailable %.0f -> %.0f GiB (full GC %.1f s)\n", what, av, av2, time() - t0); flush(stdout)
+    return true
+end
+# M15: called (no arguments) after a complete regrid (cascade + trigger bookkeeping), before the step's kicks; the driver uses it to checkpoint the first regridded state
+const RG_DONE_HOOK = Ref{Any}(nothing)
 """
 Cascade closure.  One regrid refines a level only below the cells flagged on the mesh it STARTED from: a block it creates at level l+1 cannot be flagged (-> level l+2 children) before it exists, so the
 criteria can lag one level per regrid there (measured: 1-6 flagged cells in the freshly born L5 blocks, 5 of 50 early steps, zoom spheres NOT involved).  After every regrid the trigger's own check (margin) is
@@ -1653,6 +1674,7 @@ function _regrid_cascade!(gs, trig::RegridTrigger, a, jc)
     hz = gs.hz; hier = gs.hier
     for it in 1:max(hier.Lcap, 1)
         _tc = time()
+        _host_gc_if_low!("cascade round $it")
         RGPROFILE_HOOK[] === nothing || RGPROFILE_HOOK[](:start, it)
         nv = _criterion_violations(gs, trig.margin, a)
         _tc = _rgp("cascade round $it: _criterion_violations (nviol $nv)", _tc)
