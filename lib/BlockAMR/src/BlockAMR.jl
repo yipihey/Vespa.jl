@@ -95,6 +95,7 @@ export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sy
        stream_stats, stream_reset_stats!, is_streamed, stream_map!, defer_pools, defer_level!, set_stream_born!, clear_stream_born!, set_time_bins!, clear_time_bins!
 export set_particle_bins!, clear_particle_bins!, particle_bins, particle_bins_report
 export enable_particle_stream!, is_particle_streamed, particle_grid_stats, particle_stream_stats, particle_stream_tag_stats, particle_stream_reset_stats!, hz_nparticles
+export live_memory_report
 export set_overlap!, set_overlap_managed!, overlap_mode, hybrid_check!, invalidate_mass_cache!
 export prefetch_level!, advise_level_host!, advise_all_host!, evict_level!, evict_gas_pools!,
        prefetch_grav!, evict_grav!, set_stream_grav!
@@ -227,6 +228,7 @@ include("particle_bins.jl")    # ADR-0009 S9: hierarchical (block) particle time
 include("levelstep_census.jl") # ADR-0009 S10: per-level time-step census (measurement)
 include("particle_stream_grid.jl") # ADR-0009 S8: streamed particles + streamed grid levels (host bucket sort, chunk ranges, overflow)
 include("memaudit.jl")         # opt-in device-memory inventory of a live object graph
+include("memory_report.jl")    # per-root-step memory report from the live structures (GAS_MEMREPORT)
 include("precompile_fixture.jl")   # B3: synthetic CPU HybridZoom fixture (also tools/snoop_cpu.jl)
 include("precompile_workload.jl")  # B3: PrecompileTools workload (CPU: host-side driver stack into the pkgimage; no ENV read, no GPU)
 
