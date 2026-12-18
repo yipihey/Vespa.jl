@@ -395,6 +395,7 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
     n = length(lev.live)
     n == 0 && return false
+    haskey(lev.tabs, :seg) && return false             # layout (a) S1: a segmented level keeps its slots (the layout owns the order)
     _tc = _tic(lev.be)
     order = sort(lev.live; by = s -> _morton(lev.meta[s], lev.B))
     order == Int32.(1:n) && return false           # already dense + Morton
@@ -1045,11 +1046,18 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
         need = length(lev.live) + max(nnew, length(lev.freelist))
         need > lev.cap && reserve!(lev, need)
     end
-    news = Int32[]
+    news = Int32[]; norgs = Origin[]
     for (org, (p, off)) in want
         haskey(lev.byorigin, org) && continue
-        push!(news, add_block!(hier, lc, p, Int.(off); sync = false))
+        push!(news, add_block!(hier, lc, p, Int.(off); sync = false)); push!(norgs, org)
         nchg += 1
+    end
+    if haskey(lev.tabs, :seg)          # layout (a) S1: rebalance / apply the block moves, live = the layout's rank order; news follow their moves
+        L_ = lev.tabs[:seg]::SegLayout
+        (nchg > 0 && get(ENV, "BAM_SEG_REBALANCE", "1") == "1") && seg_rebalance!(L_)
+        mv_ = seg_flush!(hier, lc)
+        isempty(mv_) || (for i in eachindex(news); news[i] = lev.byorigin[norgs[i]]; end)      # (a later split / merge may have moved a new block)
+        (nchg > 0 && haskey(lev.tabs, :st_regrid)) && (lev.tabs[:st_compacted] = true)      # the re-stream applies O := R (as after the Morton compaction)
     end
     (nremoved > 0 || !isempty(news)) && sync_live!(lev)   # single device upload
     if !isempty(news)

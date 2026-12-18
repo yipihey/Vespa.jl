@@ -124,7 +124,7 @@ The F set of the streamed parent level `l`: blocks whose GHOST cells a child may
 and interior) whose source rectangle (+ the stencil reach) reaches the block's ghost frame.  `fidx[s]` = rank of block `s` in the ghost pool (0 = not in F).
 """
 function _st_fset(hier::AMRHierarchy, l::Int)
-    lev = hier.levels[l + 1]; nb = length(lev.live)
+    lev = hier.levels[l + 1]; nb = _nslot(lev)                # (slot space: holes of a seg level have no F row)
     fidx = zeros(Int32, nb)
     if l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
         kid = hier.levels[l + 2]; ng = lev.ng; B = lev.B; R = parse(Int, get(ENV, "BAM_STREAM_FRADIUS", string(_ST_FRADIUS)))
@@ -154,6 +154,28 @@ function _st_fset(hier::AMRHierarchy, l::Int)
     return fidx, Int(maximum(fidx; init = Int32(0)))
 end
 "Maximal runs of consecutive F blocks inside the slot range s0:s0+n-1: (first block index within the range − 1, first rank, length)."
+# (rank0, slot0, len) runs of consecutive ranks that sit at consecutive host slots
+function _st_rank_runs(rank2slot::AbstractVector{Int32})
+    runs = Tuple{Int,Int,Int}[]; n = length(rank2slot); r = 1
+    while r <= n
+        j = r
+        while j < n && rank2slot[j + 1] == rank2slot[j] + Int32(1); j += 1; end
+        push!(runs, (r, Int(rank2slot[r]), j - r + 1)); r = j + 1
+    end
+    return runs
+end
+# F-frame runs in RANK space: (rank0 [0-based], first F row, len) of consecutive ranks whose F rows are consecutive
+function _st_frank_runs(fidx::Vector{Int32}, rank2slot::AbstractVector{Int32})
+    runs = Tuple{Int,Int,Int}[]; n = length(rank2slot); r = 1
+    while r <= n
+        row = fidx[rank2slot[r]]
+        if row == 0; r += 1; continue; end
+        j = r
+        while j < n && fidx[rank2slot[j + 1]] == fidx[rank2slot[j]] + 1; j += 1; end
+        push!(runs, (r - 1, Int(row), j - r + 1)); r = j + 1
+    end
+    return runs
+end
 function _st_fruns(fidx::Vector{Int32}, s0::Int, n::Int)
     runs = Tuple{Int,Int,Int}[]
     i = 0
@@ -187,7 +209,16 @@ mutable struct StChunk
     resident :: Bool              # S4: kept on the device (dedicated slot set, never transferred)
     set    :: Any                 # dedicated slot set when resident
     hm     :: Any                 # W7: host-resident metadata of a non-resident chunk (pinned blobs; uploaded into the slot set's `mt_*` arrays per pass), else nothing
+    # layout (a) S1: a chunk is the host slot range s0:s1 (`n` slots incl. holes); its `nl` live blocks sit at the chunk-local slots `cl.live`, the
+    # rank offset `roff` places them in the compact (MG) vectors, `sfirst`/`slast` are the global slots of its first/last block in rank order.
+    # Compacted level (default): nl = n, roff = s0 - 1, sfirst = s0, slast = s1.
+    nl     :: Int
+    roff   :: Int
+    sfirst :: Int
+    slast  :: Int
 end
+StChunk(c, s0, s1, n, cl, rng, nbr, ximp, xexp, xseed, cfidx, ncf, resident, set, hm) =
+    StChunk(c, s0, s1, n, cl, rng, nbr, ximp, xexp, xseed, cfidx, ncf, resident, set, hm, n, s0 - 1, s0, s1)
 
 # gaszoom-stream: ONE pool of K slot sets (+ one transfer engine) per backend, shared by every streamed level (BAM_STREAM_SHARE=1).  The sets of the
 # level machinery cost K x chunk x stride x ~80 B per LEVEL (0.6 GiB at chunk 1024, K = 3); passes of different levels never overlap on the device
@@ -258,7 +289,7 @@ const _TEST_CUTS = Ref{Any}(nothing)
 
 mutable struct StreamLevel
     l        :: Int
-    nb       :: Int
+    nb       :: Int               # live blocks
     cb       :: Int               # blocks per chunk (the last may be shorter)
     stride   :: Int
     nsp      :: Int
@@ -419,7 +450,7 @@ end
         v = usefb ? fb[jobs[b+12] + r0 + Int32(1)] : A[idx]
         if apply && S[iflag] != 0.0f0
             si = jobs[b+6] + ri - ng; sj = jobs[b+7] + rj - ng; sk = jobs[b+8] + rk - ng
-            v += x[(jobs[b+14] - Int32(1)) * B * B * B + (sk * B + sj) * B + si + Int32(1)]
+            v += x[(jobs[b+15] - Int32(1)) * B * B * B + (sk * B + sj) * B + si + Int32(1)]
         end
         A[idx] = v
     end
@@ -600,7 +631,13 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     go_ = get(lev.tabs, :deferred, isempty(lev.Do))::Bool
     _tp0 = time(); _stp = get(ENV, "BAM_STPROF", "0") == "1"
     _tpr(tag) = _stp && (println("  stream_level! L$l ", rpad(tag, 14), round(time() - _tp0; digits = 2), " s"); flush(stdout))
-    if compact_level!(hier, l)
+    seg = nothing                                              # layout (a) S1 (BAM_STREAM_SEG=1): segmented, hole-carrying, slot-stable host layout
+    seg_new = false
+    chg = compact_level!(hier, l)                              # (a no-op on a level that already has its segment layout)
+    if _seg_on() || haskey(lev.tabs, :seg)
+        seg, seg_new = seg_apply!(hier, l); chg |= seg_new
+    end
+    if chg
         build_level_tables!(hier, l); go_ || build_cf_register!(hier, l)
         (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)) &&         # S7: the children's parent slots moved
             (build_level_tables!(hier, l + 1); go_ || build_cf_register!(hier, l + 1))
@@ -614,15 +651,36 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         mx == 0.0f0 || error("stream_level!: gravity_only level with nonzero D")
     end
     cb = clamp(chunk_blocks, 1, nb)
+    (seg !== nothing && _TEST_CUTS[] !== nothing) && error("stream_level!: _TEST_CUTS is not combined with the segment layout")
     # TEST-ONLY HOOK (layout-a stage S0, nj-layout): `_TEST_CUTS[] = nb -> Vector{Int}` of chunk start ranks (first = 1, strictly
     # increasing, ≤ nb) replaces the uniform partition by an arbitrary one of variable chunk sizes.  `nothing` (default) = unchanged.
     cuts_ = _TEST_CUTS[] === nothing ? nothing : Int[Int(x) for x in _TEST_CUTS[](nb)]
     cuts_ === nothing || ((cuts_[1] == 1 && issorted(cuts_; lt = <=) && cuts_[end] <= nb) || error("_TEST_CUTS: invalid cuts $cuts_"))
     nch = cuts_ === nothing ? cld(nb, cb) : length(cuts_)
-    chunk_of(s) = cuts_ === nothing ? (Int(s) - 1) ÷ cb + 1 : searchsortedlast(cuts_, Int(s))
-    s0c(c) = cuts_ === nothing ? (c - 1) * cb + 1 : cuts_[c]
-    s1c(c) = cuts_ === nothing ? min(c * cb, nb) : (c < nch ? cuts_[c + 1] - 1 : nb)
-    cmax = cuts_ === nothing ? min(cb, nb) : maximum(c -> s1c(c) - s0c(c) + 1, 1:nch)
+    nslot = seg === nothing ? nb : seg_nslot(seg)                  # host slots (= live blocks on a compacted level)
+    # per-chunk host slot range, chunk-local live slots (nothing = identity) and rank offset; `chunk_of` maps a host slot to its chunk
+    if seg === nothing
+        sc_s0 = Int[cuts_ === nothing ? (c - 1) * cb + 1 : cuts_[c] for c in 1:nch]
+        sc_s1 = Int[cuts_ === nothing ? min(c * cb, nb) : (c < nch ? cuts_[c + 1] - 1 : nb) for c in 1:nch]
+        sc_lv = Vector{Union{Nothing,Vector{Int32}}}(nothing, nch)
+        sc_ro = sc_s0 .- 1
+        sc_of = Int32[]; slot2rank = Int32[]                       # (compacted level: arithmetic, rank = slot)
+    else                                                           # seg: chunks = the non-empty segments in key order (= rank order)
+        ne = [i for (i, c) in enumerate(seg.chunks) if !isempty(c.live)]
+        sck = seg.chunks[ne]; nch = length(sck)
+        sc_s0 = Int[_seg_base(seg, c) + 1 for c in sck]
+        sc_s1 = Int[_seg_base(seg, c) + Int(maximum(c.live)) for c in sck]   # trailing holes are not transferred
+        sc_ro = seg_roff(seg)[ne]
+        sc_lv = Union{Nothing,Vector{Int32}}[copy(c.live) for c in sck]
+        sc_of = zeros(Int32, nslot)
+        for (i, c) in enumerate(sck), ls in c.live; sc_of[_seg_base(seg, c) + ls] = Int32(i); end
+        slot2rank = zeros(Int32, nslot)                            # host slot -> global rank (the compact MG vector index)
+        for (i, c) in enumerate(sck), (j, ls) in enumerate(c.live); slot2rank[_seg_base(seg, c) + ls] = Int32(sc_ro[i] + j); end
+    end
+    rank_of(s) = seg === nothing ? s : Int(slot2rank[s])
+    chunk_of(s) = seg !== nothing ? Int(sc_of[s]) : cuts_ === nothing ? (Int(s) - 1) ÷ cb + 1 : searchsortedlast(cuts_, Int(s))
+    s0c(c) = sc_s0[c]; s1c(c) = sc_s1[c]; liv(c) = sc_lv[c]; roffc(c) = sc_ro[c]
+    cmax = maximum(c -> sc_s1[c] - sc_s0[c] + 1, 1:nch)
     # ── host pools (pinned, first-touched by the run's threads) ──
     hostkeys = Symbol[]
     go || append!(hostkeys, _ST_GAS)
@@ -634,15 +692,33 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     gmode = pack && haskids                                   # M11: packed parent + ghost-frame pool of the F blocks
     okeep = rk2 || gmode                                      # O twins cross passes (stored): own slot arrays
     fidx, nF = gmode ? (gin === nothing ? _st_fset(hier, l) : (gin.fidx, gin.nF)) : (Int32[], 0)
-    n_el = nb * stride; n_pk = nb * B^3
+    if seg_new && gin !== nothing && gmode                    # host_in / gin were built for the rank-dense (compacted) slots: F rows follow their blocks to the seg slots
+        f2 = zeros(Int32, nslot); r2s = seg_ranks(seg); for r in eachindex(r2s); f2[r2s[r]] = fidx[r]; end
+        fidx = f2
+    end
+    n_el = nslot * stride; n_pk = nslot * B^3                 # host pool lengths (slot space)
+    n_elr = nb * stride                                       # a dense (rank-indexed) source: the level's own pools of a compacted level
     hlen(k) = pk(k) ? n_pk : n_el
     host = Dict{Symbol,Any}(); hostg = Dict{Symbol,Any}()
+    rank2slot = seg === nothing ? Int32.(1:nb) : seg_ranks(seg)         # dense rank -> host slot of the level's own (compacted) pools
+    rank_runs = _st_rank_runs(rank2slot)
     eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 :
               startswith(String(k), "sp") ? UInt16 : Float32)
     hb = sum(sizeof(eltp(k)) * hlen(k) for k in hostkeys) + (gmode ? sum(sizeof(eltp(k)) * nF * stride for k in hostkeys if _st_isgk(k); init = 0) : 0)
     lim = parse(Float64, get(ENV, "BAM_STREAM_PINNED_GB", "400")) * 1e9
     hb <= lim || error("stream_level!: $(round(hb / 1e9; digits = 1)) GB of pinned host pools exceeds BAM_STREAM_PINNED_GB")
-    host_in === nothing || (for k in hostkeys; host[k] = host_in[k]; end)     # S7 restream: the migrated host pools
+    if host_in !== nothing                                   # S7 restream: the migrated host pools
+        if seg_new                                           # ... built rank-dense (stream-born level): scatter them to the seg slots
+            for k in hostkeys
+                bs = pk(k) ? B^3 : stride
+                h = _st_host_alloc(be, eltp(k), nslot * bs); fill!(h, zero(eltp(k)))
+                for (r0, s0r, len) in rank_runs; copyto!(h, (s0r - 1) * bs + 1, host_in[k], (r0 - 1) * bs + 1, len * bs); end
+                _st_host_free!(be, host_in[k]); host[k] = h
+            end
+        else
+            for k in hostkeys; host[k] = host_in[k]; end
+        end
+    end
     if gmode
         if gin !== nothing
             for k in hostkeys; _st_isgk(k) && (hostg[k] = gin.hostg[k]); end
@@ -652,8 +728,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
                 hg = _st_host_alloc(be, eltp(k), nF * stride)
                 src = host_in === nothing ? _st_arr(lev, k) : nothing
                 slimO = _slim_is(lev) && (k in _ST_GASO || startswith(String(k), "spo"))
-                if src !== nothing && length(src) >= n_el && !slimO
-                    for (b0, r0, len) in _st_fruns(fidx, 1, nb)
+                if src !== nothing && length(src) >= n_elr && !slimO
+                    for (b0, r0, len) in _st_frank_runs(fidx, rank2slot)
                         copyto!(hg, (r0 - 1) * stride + 1, src, b0 * stride + 1, len * stride)
                     end
                 end
@@ -665,13 +741,15 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         src = _st_arr(lev, k)
         h = _st_host_alloc(be, eltp(k), hlen(k))
         slimO = _slim_is(lev) && (k in _ST_GASO || startswith(String(k), "spo"))      # BAM_SLIM: the O twins are the shared scratch (dead data): the host store starts zero
-        if length(src) >= n_el && !slimO
+        seg === nothing || fill!(h, zero(eltp(k)))                                     # seg: holes start at zero (a test poisons them)
+        if length(src) >= n_elr && !slimO
             if pk(k)
-                tmp = device_zeros(be, eltp(k), (n_pk,))
+                tmp = device_zeros(be, eltp(k), (nb * B^3,))
                 _st_pack!(be, tmp, src, nb, B, ng, nd, stride; unpack = false)
-                copyto!(h, 1, tmp, 1, n_pk); finalize(tmp)
+                for (r0, s0r, len) in rank_runs; copyto!(h, (s0r - 1) * B^3 + 1, tmp, (r0 - 1) * B^3 + 1, len * B^3); end
+                finalize(tmp)
             else
-                copyto!(h, 1, src, 1, n_el)
+                for (r0, s0r, len) in rank_runs; copyto!(h, (s0r - 1) * stride + 1, src, (r0 - 1) * stride + 1, len * stride); end
             end
         end
         host[k] = h
@@ -738,6 +816,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             recX = hostfb ? (Int32(lay.ioff[j]), dst, src) : (Int32(nx), dst, src)
             recE = hostfb ? (Int32(lay.eoff[j]), dst, src) : recX
             _push_job!(accX[cd], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, recX)
+            accX[cd].jobs[(accX[cd].n - 1) * _JOB + 15] = Int32(rank_of(src))      # field 15: the SOURCE block's rank = its index in the compact MG vector (φ import)
             _push_job!(accE[cs], dst - s0c(cd) + 1, src - s0c(cs) + 1, doff, soff, ext, recE)
             nx += prod(Int.(ext))
         end
@@ -790,22 +869,24 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     zI = similar(lev.live_d, 0)
     function chunk_host(c, win)
         s0 = s0c(c); s1 = s1c(c); n = s1 - s0 + 1
+        lvv = liv(c) === nothing ? Int32.(1:n) : liv(c)                  # chunk-local live slots (rank order); holes are everything else
+        nl = length(lvv); roff = roffc(c)
         meta = [BlockMeta(m.origin, m.parent, m.offset, m.flags) for m in lev.meta[s0:s1]]
-        win === nothing || (meta = [BlockMeta(m.origin, win.wmap[m.parent], m.offset, m.flags) for m in meta])
+        win === nothing || (for ls in lvv; m = meta[ls]; meta[ls] = BlockMeta(m.origin, win.wmap[m.parent], m.offset, m.flags); end)
         PL = win === nothing ? plev : win.wl
-        hl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+        hl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, copy(lvv), Int32[],
                 Dict{Origin,Vector{Int32}}(), Dict{Origin,Int32}(),
                 zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
                 [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp],
                 [similar(lev.phi, Float32, 0) for _ in 1:nsp], zF, zF, zF, zF, zF, zF, zF, zI, Dict{Symbol,Any}())
-        for s in Int32(1):Int32(n); _register!(hl, s); end
+        for s in lvv; _register!(hl, s); end
         _phi_share!(hl, lev)
         pro = build_prolong_jobs(hl, PL); proint = build_prolong_jobs(hl, PL; interior = true)
         res = win === nothing ? build_restrict_jobs(hl, plev) : RectJobTable()
-        nb6 = zeros(Int32, 6n)
-        for bl in 1:n, f in 1:6
-            g = hc.nbr0[6(s0 + bl - 2) + f]
-            nb6[6(bl-1)+f] = (g != 0 && s0 <= g <= s1) ? Int32(g - s0 + 1) : Int32(0)
+        nb6 = zeros(Int32, 6nl)                                          # compact (rank) neighbour table: positions within the chunk's live list
+        for bl in 1:nl, f in 1:6
+            g = hc.nbr0[6(roff + bl - 1) + f]
+            nb6[6(bl-1)+f] = (g != 0 && roff < g <= roff + nl) ? Int32(g - roff) : Int32(0)
         end
         X = _finish(accX[c])
         # :parent seed at the cross ghost cells (the neighbour's seeded interior value: same parent cell, same kernel)
@@ -816,13 +897,14 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             rlo = ntuple(a -> dlo[a] + X.jobs[b+2+a], 3)
             _emit_prolong!(accS, d, rlo, (Int(X.jobs[b+9]), Int(X.jobs[b+10]), Int(X.jobs[b+11])), dlo, PL, ovb)
         end
-        return (; s0, s1, n, meta, hl, pro, proint, res, nb6, X, S = _finish(accS), I = _finish(accI[c]), E = _finish(accE[c]))
+        return (; s0, s1, n, nl, roff, lvv, meta, hl, pro, proint, res, nb6, X, S = _finish(accS), I = _finish(accI[c]), E = _finish(accE[c]))
     end
     hosts = Vector{Any}(undef, nch)
     if pstr
         for c in 1:nch                                         # S7: the parent window of this chunk (window-local parents)
             s0 = s0c(c); s1 = s1c(c)
-            win = _st_window(_st_sublevel(lev, collect(Int32, s0:s1)), plev)
+            lvg = liv(c) === nothing ? collect(Int32, s0:s1) : Int32[Int32(s0 - 1) + ls for ls in liv(c)]
+            win = _st_window(_st_sublevel(lev, lvg), plev)
             push!(wins, win)
             hosts[c] = chunk_host(c, win)
         end
@@ -840,14 +922,15 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     caps = Dict{Symbol,Tuple{DataType,Int}}()
     for c in 1:nch
         h = hosts[c]; hosts[c] = nothing
-        s0 = h.s0; s1 = h.s1; n = h.n; meta = h.meta
+        s0 = h.s0; s1 = h.s1; n = h.n; meta = h.meta; nl = h.nl; roff = h.roff; lvv = h.lvv
         hm_c = hostmeta && c > nres
+        ident = lvv == Int32.(1:n)                                       # dense chunk: the shared identity live list serves
         sc(i) = to_device(be, hsc[i][s0:s1], Float32)
-        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, Int32.(1:n), Int32[],
+        cl = LT(l, B, ng, nd, stride, lev.P, lev.th, n, nsp, be, meta, copy(lvv), Int32[],
                 h.hl.tilemap, h.hl.byorigin,
                 zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT, zT,
                 [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, UInt16, 0) for _ in 1:nsp], [similar(lev.phi, Float32, 0) for _ in 1:nsp],
-                hm_c ? zF : sc(1), hm_c ? zF : sc(2), hm_c ? zF : sc(3), hm_c ? zF : sc(4), zF, zF, zF, hm_c ? shared[:live_id] : to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
+                hm_c ? zF : sc(1), hm_c ? zF : sc(2), hm_c ? zF : sc(3), hm_c ? zF : sc(4), zF, zF, zF, (hm_c && ident) ? shared[:live_id] : to_device(be, lvv, Int32), Dict{Symbol,Any}())
         _phi_share!(cl, lev)
         hm = nothing
         if hm_c
@@ -874,8 +957,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             cl.tabs[:chunk_s0] = s0
             cl.tabs[:chunk_child] = shared[:childref]
             haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
-            push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), nothing, nothing, nothing, nothing, nothing,
-                                  length(cfloc[c]), false, nothing, hm))
+            push!(chunks, StChunk(c, s0, s1, n, cl, (roff * B^3 + 1):((roff + nl) * B^3), nothing, nothing, nothing, nothing, nothing,
+                                  length(cfloc[c]), false, nothing, hm, nl, roff, s0 + Int(lvv[1]) - 1, s0 + Int(lvv[end]) - 1))
             continue
         end
         sib = to_device_table(be, h.I)
@@ -894,11 +977,11 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
         cl.tabs[:chunk_s0] = s0
         cl.tabs[:chunk_child] = shared[:childref]
         haskey(shared, :chembuf) && (cl.tabs[:chembuf] = shared[:chembuf]; cl.tabs[:chembuf32] = shared[:chembuf32])
-        push!(chunks, StChunk(c, s0, s1, n, cl, ((s0 - 1) * B^3 + 1):(s1 * B^3), to_device(be, h.nb6, Int32),
+        push!(chunks, StChunk(c, s0, s1, n, cl, (roff * B^3 + 1):((roff + nl) * B^3), to_device(be, h.nb6, Int32),
                               to_device_table(be, h.X), to_device_table(be, h.E),
                               to_device_table(be, h.S),
                               to_device(be, isempty(cfloc[c]) ? Int32[1] : cfloc[c], Int32), length(cfloc[c]),
-                              c <= nres, c <= nres ? mkset() : nothing, nothing))
+                              c <= nres, c <= nres ? mkset() : nothing, nothing, nl, roff, s0 + Int(lvv[1]) - 1, s0 + Int(lvv[end]) - 1))
     end
     if hostmeta
         _st_meta_alloc!(be, share ? _SLOTPOOLS[_slotpool_key(be, pack, okeep, go)].eng : nothing, sets, caps)
@@ -908,7 +991,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     _tpr("chunk levels")
     proxy.levels[l + 1] = lev
-    shared[:rk2] = rk2; shared[:slotpool] = share
+    shared[:rk2] = rk2; shared[:slotpool] = share; shared[:nslot] = nslot
+    shared[:slotchunk] = seg === nothing ? nothing : sc_of
     shared[:gmode] = gmode; shared[:hostg] = hostg; shared[:fidx] = fidx; shared[:nF] = nF
     shared[:version] = 0; shared[:pss] = pss; shared[:pwin] = wins; shared[:haskids] = haskids
     if pstr                                                    # window buffers: one set per slot set + one for resident chunks
@@ -978,13 +1062,13 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     for k in vcat(collect(_ST_GAS), collect(_ST_GASO), [:phi, :rhs, :dm])
         a = k === :dm ? lev.dm : getfield(lev, k)
         length(a) == 0 && continue
-        na = ss.poison ? _st_poison!(similar(a)) : similar(a, 0)
+        na = ss.poison ? _st_poison!(similar(a, seg === nothing ? length(a) : lev.cap * lev.stride)) : similar(a, 0)      # (seg: the poisoned stand-ins follow lev.cap)
         k === :dm ? (lev.dm = na) : setfield!(lev, k, na)
         (ss.poison || (slim && k in _ST_GASO)) || finalize(a)
     end
     for q in 1:nsp
         for (vec, key) in ((lev.sp, :sp), (lev.spo, :spo), (lev.spr, :spr))
-            a = vec[q]; vec[q] = ss.poison ? _st_poison!(similar(a)) : similar(a, 0); (ss.poison || (slim && key === :spo)) || finalize(a)
+            a = vec[q]; vec[q] = ss.poison ? _st_poison!(similar(a, seg === nothing ? length(a) : lev.cap * lev.stride)) : similar(a, 0); (ss.poison || (slim && key === :spo)) || finalize(a)
         end
     end
     for k in (:sib, :sibf, :pro, :proint, :pkey, :pslot, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :res, :gi0, :gfr, :gfl)    # W7: the chunk Levels own these
@@ -998,6 +1082,14 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     _st_ftrace(ss, "after stream_level!")
     _tpr("done")
     return ss
+end
+
+# slot -> chunk index of a streamed level (a compacted level: the searchsortedlast over the chunk starts; seg: the slot map, 0 = hole)
+function _st_chunk_of(ss::StreamLevel)
+    sc = get(ss.shared, :slotchunk, nothing)
+    sc === nothing || return s -> Int(sc[s])
+    s0s_ = [ch.s0 for ch in ss.chunks]
+    return s -> searchsortedlast(s0s_, Int(s))
 end
 
 function _st_proxy!(ss::StreamLevel, hier::AMRHierarchy)
@@ -1333,7 +1425,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         else
             _sx_import!(be, cl.phi, ss.fb[:phi][1], ch.ximp, nd, st)
         end
-        nn = ch.n * Int(B)^3
+        nn = ch.nl * Int(B)^3                              # compact (rank) cells of the chunk's live blocks
         _bs_defect_k!(be)(view(r, ch.rng), cl.phi, cl.rhs, cl.live_d, ch.nbr, B, Int32(ng), Int32(nd), Int32(st);
                           ndrange = nn)
         _bs_rhscopy_k!(be)(view(q, ch.rng), cl.rhs, cl.live_d, B, Int32(ng), Int32(nd), Int32(st); ndrange = nn)
@@ -1450,7 +1542,7 @@ function _st_mg_exit!(ss::StreamLevel, hier::AMRHierarchy, l::Int, x, Sv, apply:
         _phi_ring!(be, cl.phi, bcφ, pro, nd, st, Δφ)
         init === :parent && _phi_seed!(be, _tabt(cl, :proint), cl.phi, bcφ, nd, st, Δφ)
         apply && _bs_apply_k!(be)(cl.phi, view(x, ch.rng), cl.live_d, Sv, Int32(9), B, Int32(ng), Int32(nd), Int32(st);
-                                  ndrange = ch.n * Int(B)^3)
+                                  ndrange = ch.nl * Int(B)^3)
         _run_copy!(be, _tabt(cl, :sib), cl.phi, cl.phi, nd, st)
         init === :parent && _phi_seed!(be, ch.xseed, cl.phi, bcφ, nd, st, Δφ)
         X = ch.ximp
@@ -1579,7 +1671,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
 end
 
 function _st_maxsig!(ss::StreamLevel, ch::StChunk, cl, γ::Float32)
-    nn = ch.n * cl.B^3
+    nn = ch.nl * cl.B^3
     out = view(ss.shared[:mx], 1:nn)
     _max_signal_k!(cl.be)(out, cl.D, cl.S1, cl.S2, cl.S3, cl.Ge, cl.live_d, cl.Dsc, cl.Ssc, cl.Gsc, γ, Int32(cl.B),
                           Int32(cl.ng), Int32(cl.nd), Int32(cl.stride), _gm_dummy(cl.be), Val(false); ndrange = nn)
@@ -1669,7 +1761,7 @@ function _stream_gather!(hier::AMRHierarchy, l::Int, parts, ax, ay, az, done; or
             isempty(r) && continue
             (order == 4 ? _pgather4_k! : _pgather_k!)(cl.be)(view(ax, r), view(ay, r), view(az, r), view(done, r),
                 view(parts.px, r), view(parts.py, r), view(parts.pz, r), cl.phi, cl.tabs[:pkey], cl.tabs[:pslot],
-                Int32(ch.n), N, fac, Int32(hier.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = length(r))
+                Int32(ch.nl), N, fac, Int32(hier.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = length(r))
         end
     end
     return nothing
@@ -1861,17 +1953,18 @@ function stream_unconfigure!(hier::AMRHierarchy, l::Int)
     stream_sync!(hier)
     st = ss.stride; n_el = lev.cap * st
     pack = ss.shared[:pack]::Bool; B = lev.B
+    nsl = ss.shared[:nslot]::Int                                  # host slots (seg: includes holes)
     function fromhost!(a, k)
         h = ss.host[k]
         if pack && _st_packed(k)
             hg = get(get(ss.shared, :hostg, Dict{Symbol,Any}()), k, nothing)
-            hg === nothing || for (b0, r0, len) in _st_fruns(ss.shared[:fidx]::Vector{Int32}, 1, ss.nb)     # M11: the F frames first, the actives over them
+            hg === nothing || for (b0, r0, len) in _st_fruns(ss.shared[:fidx]::Vector{Int32}, 1, nsl)     # M11: the F frames first, the actives over them
                 copyto!(a, b0 * st + 1, hg, (r0 - 1) * st + 1, len * st)
             end
-            tmp = device_zeros(be, eltype(a), (ss.nb * B^3,)); copyto!(tmp, 1, h, 1, ss.nb * B^3)
-            _st_pack!(be, tmp, a, ss.nb, B, lev.ng, lev.nd, st; unpack = true); finalize(tmp)
+            tmp = device_zeros(be, eltype(a), (nsl * B^3,)); copyto!(tmp, 1, h, 1, nsl * B^3)
+            _st_pack!(be, tmp, a, nsl, B, lev.ng, lev.nd, st; unpack = true); finalize(tmp)
         else
-            copyto!(a, 1, h, 1, ss.nb * st)
+            copyto!(a, 1, h, 1, nsl * st)
         end
         return a
     end
@@ -1903,6 +1996,10 @@ function stream_unconfigure!(hier::AMRHierarchy, l::Int)
     end
     KA.synchronize(be)
     delete!(lev.tabs, :stream); delete!(lev.tabs, :bsmg); delete!(lev.tabs, :deferred)
+    if haskey(lev.tabs, :seg)                              # layout (a): the level is resident again with holes: they become the free list
+        delete!(lev.tabs, :seg)
+        lv = Set(lev.live); lev.freelist = Int32[s for s in Int32(lev.cap):-1:Int32(1) if !(s in lv)]
+    end
     build_level_tables!(hier, l)
     return nothing
 end
@@ -1952,7 +2049,7 @@ function hostpool(hier::AMRHierarchy, lev::Level, k::Symbol)
     _isstreamed(lev) || return Array(_st_arr(lev, k))
     ss = _stream(lev); h = stream_field(hier, lev.l, k)
     (ss.shared[:pack]::Bool && _st_packed(k)) || return h
-    nb = ss.nb; B = lev.B; out = zeros(eltype(h), nb * ss.stride)
+    nb = ss.shared[:nslot]::Int; B = lev.B; out = zeros(eltype(h), nb * ss.stride)       # (slot space: a seg level carries holes)
     Threads.@threads :static for i in 1:nb
         _st_pk2frame!(out, i, h, i, B, lev.ng, lev.nd, ss.stride)
     end

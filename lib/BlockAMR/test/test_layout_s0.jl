@@ -177,6 +177,7 @@ function ls_report(tag, ref, str; kw...)
     if !isempty(bad)
         info = Any[]
         for k in bad
+            (k isa Tuple && k[2] === :neq) && (push!(info, (k, ref[k[1]], str[k[1]])); continue)      # :live (per-round block counts) differ
             k isa Tuple || (push!(info, (k, :nontuple)); continue)
             r = ref[k]; s = str[k]
             if r isa AbstractDict

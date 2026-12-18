@@ -352,7 +352,7 @@ function gas_reset_field!(hier::AMRHierarchy, rfrac::Real, Dt, S1t, S2t, S3t)
                 orgd = to_device(cl.be, org, Int32); fc = gasfields(cl); Nc = cl.P
                 _gasreset_field_k!(cl.be)(fc[1], fc[2], fc[3], fc[4], fc[5], fc[6], cl.sp[1], cl.sp[2], usehd ? cl.sp[3] : cl.sp[1], Dt, S1t, S2t, S3t, cl.live_d, orgd,
                                           cl.Dsc, cl.Ssc, cl.Esc, cl.Gsc, bc.v, bc.sp, Int32(Nc[1]), Int32(Nc[2]), Int32(Nc[3]), Int32(N0), Int32(l - 1), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride),
-                                          Float32(rfrac^2), usehd; ndrange = ch.n * cl.nd^3)
+                                          Float32(rfrac^2), usehd; ndrange = ch.nl * cl.nd^3)
                 _st_export_gas!(ss, ch, cl, gk, 1)
             end
             ss.smax_ok = false
@@ -706,7 +706,7 @@ function gas_uniform_kick!(hier::AMRHierarchy, g)
             ss = _stream(lev)
             _st_pass!(ss, Symbol[:D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_ukick) do ch, cl
                 _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
-                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.nl * cl.B^3)
                 _st_export_gas!(ss, ch, cl, _ST_KICK, 1)
             end
             ss.smax_ok = false
@@ -735,7 +735,7 @@ function gas_kick_fused!(hier::AMRHierarchy, kfac::Real, g)
                 proxy.levels[l + 1] = cl
                 grav_kick_level_pool!(proxy, l, kfac)
                 _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
-                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                                        Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.nl * cl.B^3)
                 _st_export_gas!(ss, ch, cl, _ST_KICK, 1)
             end
             proxy.levels[l + 1] = lev; ss.smax_ok = false
@@ -1535,8 +1535,8 @@ function _cov_mask_chunks(hier::AMRHierarchy, l::Int)
     clev = l + 2 <= length(hier.levels) ? hier.levels[l + 2] : nothing
     haschild = clev !== nothing && !isempty(clev.live)
     cb = ss.cb; byc = [Int[] for _ in ss.chunks]
-    s0s_ = [ch.s0 for ch in ss.chunks]             # (test hook _TEST_CUTS: chunks need not be cb-uniform)
-    haschild && for s in clev.live; push!(byc[searchsortedlast(s0s_, Int(clev.meta[s].parent))], s); end
+    chunk_of = _st_chunk_of(ss)
+    haschild && for s in clev.live; push!(byc[chunk_of(clev.meta[s].parent)], s); end
     stride = lev.stride
     return function (ch, cl)
         n = ch.n * stride

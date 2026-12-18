@@ -214,6 +214,7 @@ include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("leaf_select.jl")      # device-side ordered leaf-cell selection (snapshot writers)
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
+include("stream_layout.jl")    # layout (a) S1: segmented slot-stable host layout (BAM_STREAM_SEG=1)
 include("stream.jl")           # ADR-0009 S3/S4: pinned staging executor (memory mode :stream) + residency policy
 include("stream_hostmeta.jl")  # W7: per-streamed-block metadata (chunk tables, face buffers) in pinned host memory
 include("stream_model.jl")     # ADR-0009 S6: cost model, predicted-vs-measured line, auto-tuner

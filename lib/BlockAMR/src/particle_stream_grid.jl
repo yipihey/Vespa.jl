@@ -101,7 +101,7 @@ function _psg_layout!(g::PSGrid, hier::AMRHierarchy)
         lev = hier.levels[l + 1]; ss = _stream(lev); sh = Lk - l
         bk(o) = _morton3(UInt64(o[1] ÷ UInt128(B)) << sh, UInt64(o[2] ÷ UInt128(B)) << sh, UInt64(o[3] ÷ UInt128(B)) << sh)
         for ch in ss.chunks
-            klo = bk(lev.meta[ch.s0].origin); khi = bk(lev.meta[ch.s1].origin) + (UInt64(1) << (3 * sh))
+            klo = bk(lev.meta[ch.sfirst].origin); khi = bk(lev.meta[ch.slast].origin) + (UInt64(1) << (3 * sh))
             push!(ent, (l, ch.c, klo, khi))
         end
     end
@@ -730,7 +730,7 @@ function _stream_gather_ps!(hier::AMRHierarchy, l::Int, ps::PStream, g::PSGrid; 
                l+1:length(hier.levels)-1)
     _st_pass!(ss, Symbol[:phi], Symbol[]; tag = :st_gather_ps) do ch, cl
         rng = _psg_range(g, st, l, ch.c)
-        args(ax, ay, az, dn, px, py, pz) = (ax, ay, az, dn, px, py, pz, cl.phi, cl.tabs[:pkey], cl.tabs[:pslot], Int32(ch.n), N, fac,
+        args(ax, ay, az, dn, px, py, pz) = (ax, ay, az, dn, px, py, pz, cl.phi, cl.tabs[:pkey], cl.tabs[:pslot], Int32(ch.nl), N, fac,
                                             Int32(hier.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride))
         if !isempty(rng)
             _ps_pass!(ps, st, loads, stores; tag = :ps_gather_chunk, rng, nested = true, wait_last = first_[]) do t, r, k
@@ -841,7 +841,7 @@ end
 
 # a chunk's lookup tables as private device arrays (inside a grid pass: the chunk is bound)
 function _psg_ctx_tables!(c::PSGCtx, cl, be)
-    n = c.ch.n
+    n = c.ch.nl                                           # pkey/pslot hold the live blocks (rank-sorted keys)
     pk = cl.tabs[:pkey]; ps_ = cl.tabs[:pslot]
     c.pkey = device_zeros(be, eltype(pk), (n,)); copyto!(c.pkey, 1, pk, 1, n)
     c.pslot = device_zeros(be, eltype(ps_), (n,)); copyto!(c.pslot, 1, ps_, 1, n)

@@ -35,7 +35,12 @@ function _st_sublevel(tmpl::Level, slots::AbstractVector; parents = nothing)
             [similar(tmpl.phi, UInt16, 0) for _ in 1:nsp], [similar(tmpl.phi, UInt16, 0) for _ in 1:nsp],
             [similar(tmpl.phi, Float32, 0) for _ in 1:nsp],
             sc(1), sc(2), sc(3), sc(4), zF, zF, zF, to_device(be, Int32.(1:n), Int32), Dict{Symbol,Any}())
-    for s in Int32(1):Int32(n); _register!(wl, s); end
+    if haskey(tmpl.tabs, :seg)            # layout (a): the tile registry of a window lists its blocks in RANK order, as the compacted parent does (slot order there)
+        s2r = _seg_slot2rank(tmpl)
+        for i in sortperm(Int32[s2r[Int(s)] for s in slots]); _register!(wl, Int32(i)); end
+    else
+        for s in Int32(1):Int32(n); _register!(wl, s); end
+    end
     _phi_share!(wl, tmpl)
     return wl
 end
@@ -316,7 +321,7 @@ function _st_child_cf!(ss::StreamLevel, hier::AMRHierarchy)
     ent = n == 0 ? Int32[] : Array(clev.tabs[:cf])
     perm = n == 0 ? Int32[] : Array(clev.tabs[:cfperm]); gs = n == 0 ? Int32[1] : Array(clev.tabs[:cfgs])
     nch = length(ss.chunks); be = lev.be; cb = ss.cb
-    s0s_ = [ch.s0 for ch in ss.chunks]; chunk_of(s) = searchsortedlast(s0s_, Int(s))      # (test hook _TEST_CUTS: chunks need not be cb-uniform)
+    chunk_of = _st_chunk_of(ss)
     # capture: every entry, by its c_slot's chunk (entry order kept)
     capE = [Int32[] for _ in 1:nch]; capT = [Int32[] for _ in 1:nch]
     for i in 1:n
@@ -455,7 +460,7 @@ function _st_child_res!(ss::StreamLevel, hier::AMRHierarchy)
     nf_ = 6 + clev.nsp; nrb = max(length(clev.live), 1) * (clev.B ÷ 2)^3 * nf_
     (c !== nothing && c.key == (_topo_epoch(clev), length(clev.live))) && return merge(c, (; rbuf = _st_gbuf!(clev.be, :rbuf, Float32, nrb)))
     be = clev.be; cb = ss.cb
-    s0s_ = [ch.s0 for ch in ss.chunks]; chunk_of(s) = searchsortedlast(s0s_, Int(s))      # (test hook _TEST_CUTS)
+    chunk_of = _st_chunk_of(ss)
     kidx = Dict{Int32,Int32}(s => Int32(i) for (i, s) in enumerate(clev.live))      # child slot → buffer index
     byc = [Int32[] for _ in ss.chunks]
     for s in clev.live; push!(byc[chunk_of(clev.meta[s].parent)], s); end
@@ -483,7 +488,7 @@ function _st_fill_rbuf!(hier::AMRHierarchy, l::Int, cr)
     if _isstreamed(clev)
         css = _stream(clev)
         _st_pass!(css, vcat(_st_gaskeys(css), _st_spkeys(css)), Symbol[]; tag = :st_rbuf) do ch, cl
-            run(cl, ch.s0 - 1, ch.n)                       # compacted: buffer index = global slot
+            run(cl, ch.roff, ch.nl)                        # buffer index = the block's rank (compacted level: its slot)
         end
     else
         # the buffer index of a resident child is its position in `live` (= the kernel's block index)
@@ -553,7 +558,7 @@ function _stream_dm_from_parent!(hier::AMRHierarchy, l::Int)
             inj = (to_device(cl.be, par, Int32), to_device(cl.be, off, Int32)); cl.tabs[:dminj] = inj
         end
         _dm_inject_k!(cl.be)(cl.dm, p.dm, cl.live_d, inj[1], inj[2], Int32(cl.B), Int32(cl.ng), Int32(cl.nd),
-                             Int32(cl.stride); ndrange = ch.n * cl.B^3)
+                             Int32(cl.stride); ndrange = ch.nl * cl.B^3)
     end
     return nothing
 end
