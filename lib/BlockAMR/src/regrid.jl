@@ -377,6 +377,8 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     return flags, Array(count)
 end
 
+const _TEST_PHI_REFRESH_HOOK = Ref{Any}(nothing)      # TEST-ONLY (layout-a S0), see regrid!
+
 """
     compact_level!(hier, l) -> Bool
 
@@ -393,6 +395,7 @@ function compact_level!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
     n = length(lev.live)
     n == 0 && return false
+    haskey(lev.tabs, :seg) && return false             # layout (a) S1: a segmented level keeps its slots (the layout owns the order)
     _tc = _tic(lev.be)
     order = sort(lev.live; by = s -> _morton(lev.meta[s], lev.B))
     order == Int32.(1:n) && return false           # already dense + Morton
@@ -509,6 +512,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false,
                  conf_parts = nothing, conf_mass = 0.0)
+    _INCR_EPOCH[] += 1                     # layout (a) S2: stamps the per-level changed-origin sets of this regrid
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
     if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a regrid
         free_pf_cache!()
@@ -848,7 +852,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
         (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, 0.0f0, :R)   # M10: news prolonged from a refreshed streamed parent
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
-        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip)
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l])
         _tp = _rgp("restream L$l", _tp)
     end
     isempty(stold) || device_reclaim!(hier.be)
@@ -867,6 +871,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         else
             _st_with_parent!(() -> refresh_phi_ghosts!(hier, l), hier, l)
         end
+        _TEST_PHI_REFRESH_HOOK[] === nothing || _TEST_PHI_REFRESH_HOOK[](hier, l)       # TEST-ONLY (layout-a S0): dead-store probe of the φ ghost refresh
     end
     _toc(hier.be, :rg_phi, 0, _tt)
     _tp = _rgp("phi_rebase+refresh", _tp)
@@ -1042,11 +1047,18 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
         need = length(lev.live) + max(nnew, length(lev.freelist))
         need > lev.cap && reserve!(lev, need)
     end
-    news = Int32[]
+    news = Int32[]; norgs = Origin[]
     for (org, (p, off)) in want
         haskey(lev.byorigin, org) && continue
-        push!(news, add_block!(hier, lc, p, Int.(off); sync = false))
+        push!(news, add_block!(hier, lc, p, Int.(off); sync = false)); push!(norgs, org)
         nchg += 1
+    end
+    if haskey(lev.tabs, :seg)          # layout (a) S1: rebalance / apply the block moves, live = the layout's rank order; news follow their moves
+        L_ = lev.tabs[:seg]::SegLayout
+        (nchg > 0 && get(ENV, "BAM_SEG_REBALANCE", "1") == "1") && seg_rebalance!(L_)
+        mv_ = seg_flush!(hier, lc)
+        isempty(mv_) || (for i in eachindex(news); news[i] = lev.byorigin[norgs[i]]; end)      # (a later split / merge may have moved a new block)
+        (nchg > 0 && haskey(lev.tabs, :st_regrid)) && (lev.tabs[:st_compacted] = true)      # the re-stream applies O := R (as after the Morton compaction)
     end
     (nremoved > 0 || !isempty(news)) && sync_live!(lev)   # single device upload
     if !isempty(news)

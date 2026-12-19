@@ -69,8 +69,8 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
     jdx2 = usejeans ? Float32((pol.jeans_ncells * level_dx(hier, l))^2) : 0.0f0
     jmask = usejeans ? _jeans_block_mask(hier, l) : nothing      # set_jeans_region!: per-slot enable (compacted level: slot = position)
     jfloor, jef, jfloor2 = _jeans_terms(pol, jeans_efix)
-    nb = ss.nb; B = lev.B
-    cnt_g = device_zeros(be, Int32, (nb,)); oct_g = device_zeros(be, UInt8, (8 * nb,))
+    nb = ss.nb; B = lev.B; nslot = ss.shared[:nslot]::Int          # nb live blocks (rank space: octants), nslot host slots (slot space: counts)
+    cnt_g = device_zeros(be, Int32, (nslot,)); oct_g = device_zeros(be, UInt8, (8 * nb,))
     fbF = ss.fbx === nothing ? device_zeros(be, UInt8, (max(ss.nx, 1),)) : _st_hfb_new!(ss, UInt8, :flag)
     loads = Symbol[]
     ss.gravity_only || push!(loads, :D)
@@ -82,7 +82,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         gearr = usejeans ? cl.Ge : cl.D; escarr = usejeans ? cl.Gsc : cl.Dsc
         _flag_k!(cl.be)(F, cnt, cl.D, dmarr, cl.live_d, cl.Dsc, gearr, escarr, thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor,
                         jef, jfloor2, usejeans ? view(jmask, ch.s0:ch.s1) : device_ones(cl.be, UInt8, (ch.n,)), Int32(B), Int32(cl.ng), Int32(cl.nd),
-                        Int32(cl.stride); ndrange = ch.n * B^3)
+                        Int32(cl.stride); ndrange = ch.nl * B^3)
         return F, cnt
     end
     # gaszoom-stream G3: `violations = (cm, om, octpat)` turns this into the regrid TRIGGER check — the number of flagged LEAF cells whose
@@ -112,14 +112,14 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         _sx_import!(cl.be, F, fbF, ch.ximp, cl.nd, cl.stride)
         G = device_zeros(cl.be, UInt8, (ch.n * cl.stride,))
         _dilate_flags_k!(cl.be)(G, F, cl.live_d, Int32(pol.nbuf), Int32(B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride);
-                                ndrange = ch.n * B^3)
-        _octant_any_k!(cl.be)(view(oct_g, (8 * (ch.s0 - 1) + 1):(8 * ch.s1)), G, cl.live_d, Int32(B), Int32(cl.ng),
-                              Int32(cl.nd), Int32(cl.stride); ndrange = 8 * ch.n)
+                                ndrange = ch.nl * B^3)
+        _octant_any_k!(cl.be)(view(oct_g, (8 * ch.roff + 1):(8 * (ch.roff + ch.nl))), G, cl.live_d, Int32(B), Int32(cl.ng),
+                              Int32(cl.nd), Int32(cl.stride); ndrange = 8 * ch.nl)
     end
     _st_sync!(ss.eng)
     _hwa!(:rg_flagcount, cnt_g, 4 * nb)
     hc = Array(cnt_g); ho = Array(oct_g)
-    cnt = zeros(Int32, lev.cap); cnt[1:nb] .= hc
+    cnt = zeros(Int32, lev.cap); cnt[1:nslot] .= hc
     bits = zeros(UInt8, nb)
     for bi in 1:nb, oo in 0:7
         ho[8 * (bi - 1) + oo + 1] != 0 && (bits[bi] |= UInt8(1) << oo)
@@ -251,7 +251,7 @@ const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
 old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
 """
-function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true)
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true, pchanged::Bool = true)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _tr = _tic(be); _t0r = time(); _tq = _t0r; _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
@@ -264,6 +264,10 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         K = length(ss_old.sets); cb = ss_old.cb; plan = ss_old.plan
     end
     o_from_r = false
+    go0 = born ? ss_old.gravity_only : ss_old.gravity_only
+    iplan = _st_incr_plan(hier, l, ss_old, pchanged, go0)            # layout (a) S2: chunks that keep their tables
+    keepfb = iplan !== nothing && !isempty(iplan.reuse) && _st_incr_fb_on()
+    keepch = iplan === nothing ? Base.IdSet{Any}() : Base.IdSet{Any}(sn.ch for sn in values(iplan.reuse))
     pss = _isstreamed(plev) ? _stream(plev) : nothing
     delete!(lev.tabs, :stream)
     nb = length(lev.live); B = lev.B; ng = lev.ng; nd = lev.nd; st = lev.stride; nsp = lev.nsp
@@ -283,12 +287,15 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     push!(hostkeys, :phi, :dm)
     T = eltype(lev.D)
     eltp(k) = k in _ST_GAS || k in _ST_GASO ? T : (startswith(String(k), "spr") ? Float32 : startswith(String(k), "sp") ? UInt16 : Float32)
-    src_of = [get(oldmap, lev.meta[s].origin, Int32(0)) for s in lev.live]       # new slot i ← old slot (0 = new block)
-    news = Int32[Int32(i) for i in 1:nb if src_of[i] == 0]
+    seg = get(lev.tabs, :seg, nothing)                         # layout (a) S1: slot space = the segments (holes included); else slot space = 1:nb
+    nslot = seg === nothing ? nb : seg_nslot(seg)
+    src_of = zeros(Int32, nslot)                               # new slot s ← old slot (0 = new block / hole)
+    for s in lev.live; src_of[s] = get(oldmap, lev.meta[s].origin, Int32(0)); end
+    news = Int32[s for s in lev.live if src_of[s] == 0]
     host = Dict{Symbol,Any}()
     # gaszoom-stream: a level whose OWN topology did not change (only its parent's did) keeps its slots, so its pinned host stores are kept as they are
     # (no ~GB page-locked allocation + copy per regrid); only the chunk machinery / window tables are rebuilt
-    reuse = !born && !own && pk_old == pack && nb == ss_old.nb && isempty(news) && all(src_of[i] == i for i in 1:nb) &&
+    reuse = !born && !own && pk_old == pack && nb == ss_old.nb && nslot == get(ss_old.shared, :nslot, nb) && isempty(news) && all(src_of[s] == s for s in lev.live) &&
             Set(keys(ss_old.host)) == Set(hostkeys) && !(get(lev.tabs, :st_compacted, false) === true) &&
             gmode == gmode_old && (!gmode || fidx == ss_old.shared[:fidx])
     reuse && (host = ss_old.host)
@@ -300,29 +307,39 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     ohg = (gmode_old && !reuse) ? ss_old.shared[:hostg] : nothing
     gnew = gmode && !reuse
     oldbytes = 0
+    # layout (a) S1: a segmented level whose pools keep their format keeps its pinned arrays IN PLACE (survivors never move; only blocks the layout
+    # relocated -- split / merge / compaction -- are copied, through a scratch); the arrays grow (copy once, with headroom) only when the layout
+    # added segments.  BAM_SEG_FORCE_MIGRATE=1 forces the generic block-by-block migration (test of both paths).
+    inplace = seg !== nothing && !born && !reuse && pk_old == pack && Set(keys(ss_old.host)) == Set(hostkeys) &&
+              get(ENV, "BAM_SEG_FORCE_MIGRATE", "0") != "1"
+    movedS = inplace ? Int[s for s in lev.live if src_of[s] != 0 && src_of[s] != s] : Int[]
     for k in (reuse ? Symbol[] : hostkeys)
         bs = pk(k) ? B^3 : st
-        h = _st_host_alloc(be, eltp(k), nb * bs)
         old = get(ss_old.host, k, nothing)      # (born: the migrated device pools, or none)
-        if old !== nothing
-            pko = pk_old && _st_packed(k)
-            Threads.@threads :static for i in 1:nb
-                j = src_of[i]
-                j == 0 && continue
-                if pko == pk(k)
-                    _st_copy_block!(h, i, old, j, bs)
-                elseif pko                                   # packed → frame (ghosts zero; only dm can change format)
-                    _st_pk2frame!(h, i, old, j, B, ng, nd, st)
-                else
-                    _st_frame2pk!(h, i, old, j, B, ng, nd, st)
+        h = nothing
+        if !inplace
+            h = _st_host_alloc(be, eltp(k), nslot * bs)
+            seg === nothing || fill!(h, zero(eltp(k)))
+            if old !== nothing
+                pko = pk_old && _st_packed(k)
+                Threads.@threads :static for i in 1:nslot
+                    j = src_of[i]
+                    j == 0 && continue
+                    if pko == pk(k)
+                        _st_copy_block!(h, i, old, j, bs)
+                    elseif pko                                   # packed → frame (ghosts zero; only dm can change format)
+                        _st_pk2frame!(h, i, old, j, B, ng, nd, st)
+                    else
+                        _st_frame2pk!(h, i, old, j, B, ng, nd, st)
+                    end
                 end
             end
+            host[k] = h
         end
-        host[k] = h
         if gnew && _st_isgk(k)                                 # M11: the F ghost frames: survivors keep theirs (old F or old unpacked frames), the rest start at zero
             hg = _st_host_alloc(be, eltp(k), nF * st)
             if old !== nothing
-                Threads.@threads :static for i in 1:nb
+                Threads.@threads :static for i in 1:nslot
                     r = fidx[i]; j = src_of[i]
                     (r == 0 || j == 0) && continue
                     if ohg !== nothing
@@ -334,7 +351,23 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             end
             hostg[k] = hg
         end
-        if old !== nothing                                     # the old pool (and its ghost frames) are dead now
+        if inplace                                             # (after the ghost-frame rows were copied from the OLD blocks)
+            need = nslot * bs
+            if length(old) >= need
+                h = old
+            else
+                h = _st_host_alloc(be, eltp(k), ceil(Int, nslot * 1.0625) * bs)
+                fill!(h, zero(eltp(k))); copyto!(h, 1, old, 1, length(old))
+            end
+            if !isempty(movedS)
+                tmp = Vector{eltp(k)}(undef, length(movedS) * bs)
+                for (a, i) in enumerate(movedS); copyto!(tmp, (a - 1) * bs + 1, old, (Int(src_of[i]) - 1) * bs + 1, bs); end
+                for (a, i) in enumerate(movedS); copyto!(h, (i - 1) * bs + 1, tmp, (a - 1) * bs + 1, bs); end
+            end
+            host[k] = h
+            if h !== old; oldbytes += sizeof(old); _st_host_free!(be, old); end
+            delete!(ss_old.host, k)
+        elseif old !== nothing                                 # the old pool (and its ghost frames) are dead now
             oldbytes += sizeof(old); delete!(ss_old.host, k); _st_host_free!(be, old)
         end
         if ohg !== nothing && haskey(ohg, k)
@@ -362,6 +395,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     KA.synchronize(be)
     get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end     # (a shared pool outlives its levels)
     for ch in ss_old.chunks
+        ch in keepch && continue                              # S2: a kept chunk's machinery lives on
         if ch.hm !== nothing                                  # W7: the metadata is host-resident (the slot sets' mt_* arrays are freed with the sets)
             _st_free_dev!(ch.cl.tabs[:vb]); continue
         end
@@ -379,9 +413,9 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             ss_old.shared[:hostg] = Dict{Symbol,Any}()
         end
         _tq = _rgp("  rs_free.2a (host pools/ghost pools)", _tq)
-        for ch in ss_old.chunks; ch.hm === nothing || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
+        for ch in ss_old.chunks; (ch.hm === nothing || ch in keepch) || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
         _tq = _rgp("  rs_free.2b (hm blobs)", _tq)
-        for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
+        keepfb || (for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end)
         _tq = _rgp("  rs_free.2c (face buffers)", _tq)
         let c = pop!(ss_old.shared, :childcf, nothing); c === nothing || _st_cf_free!(be, c); end       # M13: pinned per-chunk C/F tables
         _tq = _rgp("  rs_free.2d (childcf)", _tq)
@@ -402,6 +436,14 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     reuse || ((oldbytes > 4_000_000_000 && get(ENV, "BAM_RS_FULLGC", "0") == "1") ? GC.gc() : GC.gc(false))
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_free(+gc) L$l", _tq)
+    # layout (a) fix: in-place pools keep stale contents in recycled holes; a new block starts from zero in every key the prolongation does not write
+    # (sigma-delta residuals spr, dm, the O twins) -- the from-scratch / SEG=0 path allocates new blocks zeroed
+    if inplace && !reuse && !isempty(news)
+        for k in hostkeys
+            h = host[k]; bs = pk(k) ? B^3 : st
+            for s in news; fill!(view(h, (s - 1) * bs + 1:s * bs), zero(eltype(h))); end
+        end
+    end
     isempty(news) || _st_prolong_news!(hier, l, news, host, pk, pss, go, hostg, fidx)
     _toc(be, :rs_prolong, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_prolong L$l ($(length(news)) news)", _tq)
     if o_from_r                   # the news were prolonged into R before the device compaction's O := R
@@ -419,7 +461,8 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     go || build_cf_register!(hier, l)
     _tq = _rgp("  rs_build_cf_register L$l", _tq)
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
-    ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing)
+    ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing,
+                      prev = iplan === nothing ? nothing : (; iplan.reuse, iplan.nbuild, iplan.oexpr, oldfb = keepfb ? ss_old.fb : nothing))
     _toc(be, :rs_stream_level, l, _tr); _tq = _rgp("  rs_stream_level(+cf register) L$l", _tq)
     born || for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)           # pinned scratch of the old level object: lengths are checked at use
         haskey(ss_old.shared, k) && (ss.shared[k] = ss_old.shared[k])

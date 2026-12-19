@@ -491,7 +491,7 @@ function add_block!(hier::AMRHierarchy, l::Int, parent_slot::Integer,
     off = ntuple(d -> Int16(offset[d]), 3)
     org = child_origin(pm.origin, off, lev.P)
     haskey(lev.byorigin, org) && error("block at origin $org already exists on level $l")
-    s = alloc_slot!(lev)
+    s = haskey(lev.tabs, :seg) ? seg_alloc_slot!(lev, org) : alloc_slot!(lev)      # layout (a) S1: a segmented level allocates inside its Morton chunk
     lev.meta[s] = BlockMeta(org, Int32(parent_slot), off, FLAG_ALIVE | FLAG_NEW)
     push!(lev.live, s); _register!(lev, s); sync && sync_live!(lev)
     return s
@@ -507,9 +507,11 @@ function remove_block!(hier::AMRHierarchy, l::Int, slot::Integer;
     s = Int32(slot)
     @assert isalive(lev.meta[s])
     _unregister!(lev, s)
+    haskey(lev.tabs, :seg) && seg_free_slot!(lev, s)          # layout (a) S1: the hole goes back to its chunk (never to `freelist`)
     lev.meta[s].flags = 0x00
     defer_live || deleteat!(lev.live, findall(==(s), lev.live))
-    push!(lev.freelist, s); sync && sync_live!(lev)
+    haskey(lev.tabs, :seg) || push!(lev.freelist, s)
+    sync && sync_live!(lev)
     return nothing
 end
 

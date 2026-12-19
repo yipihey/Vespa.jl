@@ -90,7 +90,7 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false)
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false, pre = nothing, aft = nothing)   # pre/aft: layout-a S0 test hooks (hier, round) around each regrid!; aft(hier, 0) after the build
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -101,10 +101,13 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
             born === nothing || BA.set_stream_born!(; chunk_blocks = chunk, K, born...)
         end
         live = Any[]
+        aft === nothing || aft(hier, 0)
         for r in 1:nroot
             λ = compute_lambda!(hier)
             advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
+            pre === nothing || r < nroot && pre(hier, r)
             r < nroot && regrid!(hier, pol; defer_tables = defer)
+            aft === nothing || r < nroot && aft(hier, r)
             push!(live, [length(l.live) for l in hier.levels])
         end
         out = Dict{Any,Any}(:live => live, :lam => compute_lambda!(hier))
@@ -118,6 +121,11 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
                                                                   (:D, :S1, :S2, :S3, :Tau, :Ge, :phi))
             a = Array(getfield(lev, f))
             out[(il - 1, f)] = Dict(lev.meta[s].origin => Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]
+                                    for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1] for s in lev.live)
+        end
+        for (il, lev) in enumerate(hier.levels), q in 1:lev.nsp, (f, vec) in ((:sp, lev.sp), (:spr, lev.spr))     # species + sigma-delta residuals by block origin
+            a = Array(vec[q])
+            out[(il - 1, Symbol(f, q))] = Dict(lev.meta[s].origin => Float32[a[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]
                                     for k in 0:lev.B-1 for j in 0:lev.B-1 for i in 0:lev.B-1] for s in lev.live)
         end
         return out
@@ -303,7 +311,7 @@ for BE in BACKENDS
             for l in 1:2; BA.stream_level!(hier, l; chunk_blocks = 8, K = 2, nresident = 0); end
             acc = BA.stream_inventory(hier; io = devnull)
             host(pfx) = sum(v[1] for (k, v) in acc if k == pfx || (endswith(pfx, "_") && occursin(pfx, k)); init = 0)
-            nb1 = length(hier.levels[2].live); nb2 = length(hier.levels[3].live)
+            nb1 = BA._nslot(hier.levels[2]); nb2 = BA._nslot(hier.levels[3])      # host slots (= live blocks on a compacted level; a seg layout adds segment headroom)
             # L1 is a parent (unpacked R + O twins, full frames), L2 a packed leaf: the parent's species pool alone is nsp x (2+2+4) B x stride per block
             if BA._st_packparent_on()       # M11: packed parent (B³ actives, both twins) + the F ghost-frame pool
                 nF = BA._stream(hier.levels[2]).shared[:nF]

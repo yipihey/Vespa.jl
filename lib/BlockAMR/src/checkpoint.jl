@@ -79,7 +79,8 @@ function _ckpt_level(hier::AMRHierarchy, l::Int)
                        D = gf[1], S1 = gf[2], S2 = gf[3], S3 = gf[4],
                        Tau = gf[5], Ge = gf[6], sp = fsp, spr = fspr, phi = fphi,
                        Dsc = Array(lev.Dsc)[li], Ssc = Array(lev.Ssc)[li],
-                       Esc = Array(lev.Esc)[li], Gsc = Array(lev.Gsc)[li])
+                       Esc = Array(lev.Esc)[li], Gsc = Array(lev.Gsc)[li],
+                       seglayout = haskey(lev.tabs, :seg) ? seg_export(lev.tabs[:seg]::SegLayout) : nothing)
     end
 end
 
@@ -277,6 +278,7 @@ function _restore_levels!(hier::AMRHierarchy, ck, dbg::Bool; stream = nothing)
     end
     for l in sl                                  # parents first: a streamed child's windows read the filled parent
         sp_ = stream[l]
+        (_seg_on() && hasproperty(ck.levels[l + 1], :seglayout) && ck.levels[l + 1].seglayout !== nothing) && (hier.levels[l + 1].tabs[:seg_spec] = ck.levels[l + 1].seglayout)     # layout (a): restore the exact segments
         stream_level!(hier, l; chunk_blocks = sp_.chunk_blocks, K = get(sp_, :K, 3), nresident = get(sp_, :nresident, 0))
         _restore_stream_fill!(hier, l, ck.levels[l + 1])
         dbg && (@printf("load: streamed L%d (%d blocks) in %.1fs\n", l, length(hier.levels[l + 1].live), _t()-tb); flush(stdout); tb = _t())
@@ -301,7 +303,7 @@ function _restore_stream_fill!(hier::AMRHierarchy, l::Int, ckl)
         hs = [zeros(UInt16, n * st) for _ in 1:nsp]
         hp = zeros(Float32, n * st)
         hr = hasspr ? [zeros(Float32, n * st) for _ in 1:nsp] : nothing
-        for b in 1:n
+        for b in cl.live                                # (layout (a): a chunk may carry holes; its live blocks sit at cl.live)
             i = byo[lev.meta[s0 + b - 1].origin]
             base = (b - 1) * st; q = 0
             for k in 1:B, j in 1:B, ii in 1:B
