@@ -61,7 +61,9 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         dmmul = 1.0f0
         thr = is_mustref ? Float32(pol.must_refine_thr) : (pol.dm_pmass > 0 && !additive) ? Float32(pol.dm_pmass * 8.0^l) : Float32((additive ? pol.dm_thresh : pol.dthresh) * 8.0^l * dm_mass_factor(pol, l))
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32
+        tthr = (is_mustref || additive || pol.dm_pmass_in <= 0) ? nothing : _nrefp_block_thr(hier, l, pol.dm_pmass_in * 8.0^l, thr)      # halo-local NREFP (off unless set_nrefp_region!)
     else
+        tthr = nothing
         dmmul = 0.0f0; thr = Inf32; gthr = _gas_density_thr(pol, l, dparts)
     end
     usejeans = pol.jeans_ncells > 0 && jeans_coef > 0 && !ss.gravity_only
@@ -81,7 +83,8 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         dmarr = usedm ? cl.dm : cl.D
         gearr = usejeans ? cl.Ge : cl.D; escarr = usejeans ? cl.Gsc : cl.Dsc
         _flag_k!(cl.be)(F, cnt, cl.D, dmarr, cl.live_d, cl.Dsc, gearr, escarr, thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor,
-                        jef, jfloor2, usejeans ? view(jmask, ch.s0:ch.s1) : device_ones(cl.be, UInt8, (ch.n,)), Int32(B), Int32(cl.ng), Int32(cl.nd),
+                        jef, jfloor2, usejeans ? view(jmask, ch.s0:ch.s1) : device_ones(cl.be, UInt8, (ch.n,)),
+                        tthr === nothing ? device_ones(cl.be, Float32, (1,)) : view(tthr, ch.s0:ch.s1), Int32(tthr === nothing ? 0 : 1), Int32(B), Int32(cl.ng), Int32(cl.nd),
                         Int32(cl.stride); ndrange = ch.nl * B^3)
         return F, cnt
     end

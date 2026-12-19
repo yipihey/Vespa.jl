@@ -131,6 +131,10 @@ Base.@kwdef struct BlockRefinementPolicy
     # GAS_NREFP: DM / total-matter threshold as a mass per cell in REAL tier-0 particles: cell MASS threshold = dm_pmass (level-0-cell mass units), i.e. density threshold dm_pmass·8^l at every level
     # where the DM term is evaluated (mass_exponent / cap not applied).  0 = off, bit-identical (the dthresh·8^l·dm_mass_factor rule).
     dm_pmass :: Float64 = 0.0
+    # GAS_NREFP_REGION: HALO-LOCAL NREFP.  Same units as `dm_pmass` (cell mass in level-0-cell masses, density threshold dm_pmass_in·8^l), but applied only inside the sphere set by
+    # `set_nrefp_region!(hier; center, radius, buffer)` (per block, smooth log-interpolated ramp over `buffer`); everywhere else the dthresh·8^l·dm_mass_factor rule is untouched.
+    # Inside, the threshold is min(NREFP rule, outside rule), so the region never refines LESS than the baseline.  0 = off (bit-identical).
+    dm_pmass_in :: Float64 = 0.0
 end
 
 """
@@ -178,7 +182,7 @@ end
                           @Const(Ge), @Const(Gsc), thresh::Float32, gthresh::Float32,
                           dmmul::Float32, gmul::Float32,
                           jcoef::Float32, jdx2::Float32, jfloor::Float32, efix::Float32,
-                          jfloor2::Float32, @Const(jon),
+                          jfloor2::Float32, @Const(jon), @Const(tthr), usereg::Int32,
                           B::Int32, ng::Int32, nd::Int32, stride::Int32)
     t = @index(Global)
     t0 = Int32(t) - Int32(1)
@@ -195,7 +199,7 @@ end
         # disable the gas term.
         ρg = Float32(D[idx]) * Dsc[slot]
         dens = gmul * ρg + dmmul * Float32(dm[idx])
-        f = (ρg > gthresh) | (dens > thresh)
+        f = (ρg > gthresh) | (dens > (usereg != Int32(0) ? tthr[slot] : thresh))
         # THREE-TERM criterion (the fs14 lesson: replacing live-T Jeans with a
         # high-floor cold-T term removed ALL virial-era Jeans refinement — the
         # density ladders top out at L4-L5 on a minihalo, ~65k× overdensity
@@ -280,6 +284,44 @@ function in_jeans_region(hier::AMRHierarchy, x, y, z)
     for (v, c) in zip((x, y, z), rg.center); δ = abs(v - c); δ = min(δ, 1 - δ); d2 += δ * δ; end
     return d2 <= rg.radius^2
 end
+
+# ── halo-local NREFP region (GAS_NREFP_REGION) ─────────────────────────────────────────────────────────────────────────────────────────────────────
+# Per hierarchy: sphere (box units, periodic) around the target halo.  The DM threshold of a block is  thr_out^(1-w)·thr_in^w  with w = 1 inside `radius`, 0 beyond `radius + buffer`,
+# w = (1 + cos(π (r-radius)/buffer))/2 between (r = distance from the centre to the NEAREST point of the block, so a block touching the sphere is fully inside; coarse blocks are conservative).
+# The same sphere at every level => the finer thresholds are nested inside the coarser ones.
+const _NREFP_REGION = IdDict{Any,NamedTuple}()
+const _NREFP_STATS = Dict{Int,NTuple{3,Int}}()          # level => (blocks fully inside, in the buffer, outside) at the last evaluation
+function set_nrefp_region!(hier::AMRHierarchy; center, radius::Real, buffer::Real = 0.5 * radius)
+    _NREFP_REGION[hier] = (; center = NTuple{3,Float64}(center), radius = Float64(radius), buffer = max(Float64(buffer), 0.0)); return hier
+end
+clear_nrefp_region!(hier::AMRHierarchy) = (delete!(_NREFP_REGION, hier); hier)
+nrefp_region(hier::AMRHierarchy) = get(_NREFP_REGION, hier, nothing)
+"Block weight w in [0,1] of the halo-local NREFP ramp for a block at level-`l` cell origin `o` (box units, nearest-point distance)."
+function _nrefp_weight(rg, o, B, P)
+    d2 = 0.0
+    for d in 1:3
+        c = (o[d] + B / 2) / P[d]; δ = abs(c - rg.center[d]); δ = min(δ, 1 - δ); δ = max(δ - B / (2 * P[d]), 0.0); d2 += δ * δ
+    end
+    r = sqrt(d2)
+    r <= rg.radius && return 1.0
+    (rg.buffer <= 0 || r >= rg.radius + rg.buffer) && return 0.0
+    return 0.5 * (1 + cos(pi * (r - rg.radius) / rg.buffer))
+end
+"Device Float32 per slot: absolute DM density threshold of each block of level `l` (nothing when no region / no inside rule). `thr_in`, `thr_out`: the two level thresholds."
+function _nrefp_block_thr(hier::AMRHierarchy, l::Int, thr_in::Real, thr_out::Real)
+    rg = nrefp_region(hier); (rg === nothing || !(thr_in > 0)) && return nothing
+    lev = hier.levels[l + 1]; ti = min(Float64(thr_in), Float64(thr_out)); to = Float64(thr_out)
+    h = fill(Float32(to), lev.cap); P = ntuple(d -> hier.nbase[d] * 2^l, 3); nin = 0; nbf = 0; nout = 0
+    lti = log(ti); lto = log(to)
+    for s in lev.live
+        w = _nrefp_weight(rg, lev.meta[s].origin, lev.B, P)
+        if w >= 1.0; h[s] = Float32(ti); nin += 1
+        elseif w <= 0.0; nout += 1
+        else h[s] = Float32(exp((1 - w) * lto + w * lti)); nbf += 1; end
+    end
+    _NREFP_STATS[l] = (nin, nbf, nout)
+    return to_device(lev.be, h, Float32)
+end
 "Device UInt8 per slot (1 = gas Jeans refinement allowed) for level `l`."
 function _jeans_block_mask(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; rg = jeans_region(hier)
@@ -355,7 +397,9 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
         # additive mode: the gas criterion runs alongside the DM one; replace
         # mode (dm_thresh=0, historical): gas term disabled.
         gthr = additive ? Float32(pol.dthresh * pol.lfac^l) : Inf32
+        tthr = (is_mustref || additive || pol.dm_pmass_in <= 0) ? nothing : _nrefp_block_thr(hier, l, pol.dm_pmass_in * 8.0^l, thr)      # halo-local NREFP (off unless set_nrefp_region!)
     else
+        tthr = nothing
         dmarr = lev.D; dmmul = 0.0f0                                 # gas-only (dummy)
         thr = Inf32
         gthr = _gas_density_thr(pol, l, dparts)
@@ -371,6 +415,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
     _flag_k!(lev.be)(flags, count, lev.D, dmarr, lev.live_d, lev.Dsc, gearr, escarr,
                      thr, gthr, dmmul, Float32(pol.dm_gas_weight), jcoef, jdx2, jfloor, jef,
                      jfloor2, usejeans ? _jeans_block_mask(hier, l) : device_ones(lev.be, UInt8, (lev.cap,)),
+                     tthr === nothing ? device_ones(lev.be, Float32, (1,)) : tthr, Int32(tthr === nothing ? 0 : 1),
                      Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                      ndrange = length(lev.live) * lev.B^3)
     _hwa!(:rg_flagcount, count, 4 * length(count))

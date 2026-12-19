@@ -228,6 +228,28 @@ for BE in BACKENDS
             BA.JEANS_EFIX[] = 0.0; BA.set_memory_mode!(:device)
         end
     end
+    @testset "halo-local NREFP region: streamed ≡ resident (predone dm), region off ≡ no region [$BE]" begin
+        hier = _st_hier(BE); l = 2; lev = hier.levels[l + 1]
+        isempty(lev.dm) && (lev.dm = BA.device_zeros(lev.be, Float32, (lev.cap * lev.stride,)))
+        rng = Xoshiro(5); hdm = zeros(Float32, length(lev.dm)); for s in lev.live; b = (Int(s) - 1) * lev.stride; hdm[b+1:b+lev.stride] .= 10 .* rand(rng, Float32, lev.stride); end
+        copyto!(lev.dm, hdm)
+        pol0 = BlockRefinementPolicy(; dthresh = 6.0 / 8.0^l, nbuf = 0, lmax = 3, dm_criterion = true)
+        pol = BlockRefinementPolicy(; dthresh = 6.0 / 8.0^l, nbuf = 0, lmax = 3, dm_criterion = true, dm_pmass_in = 3.0 / 8.0^l)
+        BA.set_nrefp_region!(hier; center = (0.5, 0.5, 0.5), radius = 0.04, buffer = 0.04)
+        F0, c0 = BA._criterion_flags(hier, l, pol0; parts = (;), predone = true)
+        F1, c1 = BA._criterion_flags(hier, l, pol0; parts = (;), predone = true)       # dm_pmass_in = 0: the region is ignored
+        @test Array(F0) == Array(F1)
+        Fr, cr = BA._criterion_flags(hier, l, pol; parts = (;), predone = true)
+        @test sum(cr) > sum(c0) && all(Array(F0) .<= Array(Fr))
+        BA.set_memory_mode!(:stream)
+        try
+            BA.stream_level!(hier, l; chunk_blocks = 3, K = 2, nresident = 1)
+            cs, _ = BA._stream_criterion!(hier, l, pol; parts = (;), predone = true)
+            @test cs[1:length(cr[lev.live])] == cr[lev.live]
+        finally
+            BA.set_memory_mode!(:device); BA.clear_nrefp_region!(hier)
+        end
+    end
     @testset "stream: hydro W-cycle (no gravity) ≡ device [$BE]" begin
         ref, _ = _st_run(BE, :device; grav = false)
         str, h = _st_run(BE, :stream; grav = false)

@@ -61,7 +61,12 @@ get(CFGENV, "GAS_MEMTRACE", "0") == "1" && say(@sprintf("MEMTRACE before line 40
 tmark("hier base level")
 it = BA.isolated_topgrid(be, NB, 1 / NB); ENV["BAM_PSPREAD"] = "1"; BA._RHODM[] = 1.0
 NREFP = parse(Float64, get(CFGENV, "GAS_NREFP", "0"))      # GAS_NREFP=N: DM refinement threshold = N real tier-0 particles per cell (unset/0: the NREF/NREFCAP/MASSEXP rule, bit-identical)
-pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")), dm_factor_cap = parse(Float64, get(CFGENV, "GAS_NREFCAP", "Inf")) / NREF, dm_pmass = NREFP > 0 ? fc * NREFP * (d_tier[1] / h_top)^3 : 0.0,      # GAS_NREFCAP: cap of the per-level DM threshold in tier-0 particles/cell (default Inf = off)
+# M16 HALO-LOCAL NREFP: GAS_NREFP_R200=<n> (radius in R200m) or GAS_NREFP_RPC=<pc proper> (or GAS_NREFP_REGION=1 with either) restricts the NREFP rule to a sphere about the target core (tgt_c, refreshed every regrid);
+# outside it the GAS_NREF/NREFCAP/MASSEXP rule.  R200m = GAS_R200M_PC proper pc at z = GAS_R200M_Z (default 170 pc at z = 21; fixed comoving).  GAS_NREFP_BUF = ramp width as a fraction of the radius (default 0.5).  Unset: bit-identical.
+NREFP_R200 = parse(Float64, get(CFGENV, "GAS_NREFP_R200", "0")); NREFP_RPC = parse(Float64, get(CFGENV, "GAS_NREFP_RPC", "0")); NREFP_BUF = parse(Float64, get(CFGENV, "GAS_NREFP_BUF", "0.5"))
+NREFP_REGION = NREFP > 0 && (NREFP_R200 > 0 || NREFP_RPC > 0)
+R200M_PC = parse(Float64, get(CFGENV, "GAS_R200M_PC", "170")); R200M_Z = parse(Float64, get(CFGENV, "GAS_R200M_Z", "21"))
+pol = BlockRefinementPolicy(; dthresh = fc * NREF / 8.0^lstat, nbuf = NBUF, every = parse(Int, get(CFGENV, "GAS_REGRID", "4")), lmax, dm_criterion = true, must_refine_lmax = lstat, must_refine_thr = 0.5 * fc, dm_gas_weight = parse(Float64, get(CFGENV, "GAS_DMGAS", "0")), mass_exponent = parse(Float64, get(CFGENV, "GAS_MASSEXP", "0")), dm_factor_cap = parse(Float64, get(CFGENV, "GAS_NREFCAP", "Inf")) / NREF, dm_pmass = (NREFP > 0 && !NREFP_REGION) ? fc * NREFP * (d_tier[1] / h_top)^3 : 0.0, dm_pmass_in = NREFP_REGION ? fc * NREFP * (d_tier[1] / h_top)^3 : 0.0,      # GAS_NREFCAP: cap of the per-level DM threshold in tier-0 particles/cell (default Inf = off)
                             zoom_center = (0.5, 0.5, 0.5), zoom_lmin = 1,
                             zoom_r = parse(Float64, get(CFGENV, "GAS_ZOOMR", string(spec.hole.rl - sqrt(3) / 2 * BBLK / (2 * NB) - 1e-3))),   # level-1 block CORNERS must stay inside the Phi_ext validity radius hole.rl (ADR-0008 P9c); matters for B = 16
                             jeans_ncells = get(CFGENV, "GAS_NOJEANS", "0") == "1" ? 0.0 : NJ, jeans_rho_floor = JFL * fb,
@@ -178,6 +183,14 @@ tgt_c = Ref((0.5, 0.5, 0.5))
 function intgt(x, y, z)
     TGTR > 0 || return inreg(x, y, z)
     c = tgt_c[]; (x - c[1])^2 + (y - c[2])^2 + (z - c[3])^2 <= (TGTR * RL / L)^2
+end
+# M16: the halo-local NREFP sphere follows the target core (tgt_c) at every regrid; `acur` = scale factor of the regrid that follows
+function refresh_nrefp!(acur)
+    NREFP_REGION || return nothing
+    Rpc = NREFP_RPC > 0 ? NREFP_RPC : NREFP_R200 * R200M_PC * (1 + R200M_Z) * acur       # R200m is a fixed comoving length; proper pc at `acur`
+    Rbox = (NREFP_RPC > 0 ? NREFP_RPC : NREFP_R200 * R200M_PC * (1 + R200M_Z) * acur) / acur * hlittle / (L * 1e6)
+    c = tgt_c[]; BA.set_nrefp_region!(hier; center = c, radius = Rbox, buffer = NREFP_BUF * Rbox)
+    return (; Rpc, Rbox, c)
 end
 Dg = fill(fb, N^3); VX = fill(vb0[1], N^3); VY = fill(vb0[2], N^3); VZ = fill(vb0[3], N^3)
 icinfo = nothing
@@ -706,8 +719,8 @@ if !isempty(SLEV)
     PSOPT !== nothing && BA.LEAN[] && error("GAS_STREAM + GAS_PSTREAM: streamed grid levels with streamed particles need the legacy particle store (BAM_PLEAN=0; 160-177 B/particle) -- the lean store (G6) is not available there yet")
 end
 let pm_ = fc * (d_tier[1] / h_top)^3      # DM-criterion threshold per level in REAL tier-0 particles per cell (cell mass / (fc x tier-0 IC cell mass))
-    say(@sprintf("DM REFINE thresholds (%s): tier-0 IC cell = level %.2f, 1 real particle = %.3e level-0 cell masses (x fc)", NREFP > 0 ? "GAS_NREFP=$NREFP" : "NREF=$NREF cap=$(get(CFGENV, "GAS_NREFCAP", "Inf")) massexp=$(get(CFGENV, "GAS_MASSEXP", "0"))", log2(h_top / d_tier[1]), pm_ / fc))
-    for l_ in lstat:lmax; thr_ = NREFP > 0 ? pol.dm_pmass * 8.0^l_ : pol.dthresh * 8.0^l_ * BA.dm_mass_factor(pol, l_); say(@sprintf("   level %2d: density thr %.4e = %.4g real particles per cell", l_, thr_, thr_ * 8.0^(-l_) / pm_)); end
+    say(@sprintf("DM REFINE thresholds (%s): tier-0 IC cell = level %.2f, 1 real particle = %.3e level-0 cell masses (x fc)", NREFP_REGION ? "GAS_NREFP=$NREFP INSIDE sphere R200m x $NREFP_R200 / $(NREFP_RPC) pc (R200m = $(R200M_PC) pc at z=$(R200M_Z)), outside NREF=$NREF cap=$(get(CFGENV, "GAS_NREFCAP", "Inf")) massexp=$(get(CFGENV, "GAS_MASSEXP", "0"))" : NREFP > 0 ? "GAS_NREFP=$NREFP" : "NREF=$NREF cap=$(get(CFGENV, "GAS_NREFCAP", "Inf")) massexp=$(get(CFGENV, "GAS_MASSEXP", "0"))", log2(h_top / d_tier[1]), pm_ / fc))
+    for l_ in lstat:lmax; thr_ = NREFP_REGION ? pol.dm_pmass_in * 8.0^l_ : NREFP > 0 ? pol.dm_pmass * 8.0^l_ : pol.dthresh * 8.0^l_ * BA.dm_mass_factor(pol, l_); say(@sprintf("   level %2d: density thr %.4e = %.4g real particles per cell", l_, thr_, thr_ * 8.0^(-l_) / pm_)); end
 end
 tmark("diagnostic setup (core_dev..jeans)")
 get(CFGENV, "GAS_STREAM_DEBUG", "0") == "1" && (BA.stream_debug!(true); say("stream_debug! ON"))
@@ -1112,7 +1125,7 @@ get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step0")
 get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("step0"; light = true)
 try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow && !(isfile(STOPFILE) && (say("STOPFILE ", STOPFILE, " found: stopping with a checkpoint"); global WALLSTOP = true; true))
-        tpre0 = time(); tlim0 = tdiag[1]; refresh_region!(); HOSTPROF && say(@sprintf("   HOSTPROF refresh_region! %.2f s", time() - tpre0))
+        tpre0 = time(); tlim0 = tdiag[1]; refresh_region!(); (rr_ = refresh_nrefp!(a)) !== nothing && (step <= 2 || step % 20 == 0) && say(@sprintf("   NREFP region: centre (%.6f %.6f %.6f) R = %.1f pc proper (%.4e box), ramp %.0f %%", rr_.c..., rr_.Rpc, rr_.Rbox, 100 * NREFP_BUF));  HOSTPROF && say(@sprintf("   HOSTPROF refresh_region! %.2f s", time() - tpre0))
         dl = dlna_dm(a, st)
         if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3 && (nH_now > LIMNH || step % LIMEV == 0)      # GAS_LIMNH/GAS_LIMEV: below n_H = LIMNH the (host-side, ~20 s) limiter diagnostics run only every LIMEV steps
             (tm0 = time(); jeans_update!(hier, gc, a); limstep[] = step + 1; tdiag[1] += time() - tm0)     # every step: the collapse outruns a 2-step cadence
