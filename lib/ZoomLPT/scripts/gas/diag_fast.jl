@@ -185,7 +185,7 @@ function _sph_levels(hier, c, rmax, thr2)       # sums over all levels: (mg, cen
 end
 const _COREV = Ref{Any}(nothing)      # ic.V[coreidx] (host, built once)
 function core_conc(hier, hz, st; fac = 1.0)      # == core_conc_ref (device preselection of the sphere, exact host predicate on the subset: same elements, same order, same sum)
-    rs = fac * st.r10 / L; c = st.c; P = hz.parts; _COREV[] === nothing && (_COREV[] = ic.V[coreidx])
+    rs = fac * st.r10 / L; c = st.c; P = hz.parts; _COREV[] === nothing && (_COREV[] = (@isdefined(Vic_core) ? Vic_core : ic.V[coreidx]))
     if PSOPT !== nothing      # gaszoom-stream: streamed particles (host store, O(core) gather)
         px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
         Mdm = sum(_COREV[][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
@@ -197,7 +197,7 @@ function core_conc(hier, hz, st; fac = 1.0)      # == core_conc_ref (device pres
     return (; Mg_over_fb = Mgf, Mdm_over_fc = Mdm, conc = Mgf / Mdm)
 end
 function gas_profile(hier, hz, st, facs)      # == gas_profile_ref
-    P = hz.parts; c = st.c; rmax = maximum(facs) * st.r10 / L; _COREV[] === nothing && (_COREV[] = ic.V[coreidx])
+    P = hz.parts; c = st.c; rmax = maximum(facs) * st.r10 / L; _COREV[] === nothing && (_COREV[] = (@isdefined(Vic_core) ? Vic_core : ic.V[coreidx]))
     if PSOPT !== nothing      # gaszoom-stream: streamed particles (host store, O(core) gather)
         px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
         r2p = (px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2; Vc = _COREV[]

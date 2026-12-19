@@ -364,6 +364,7 @@ BA.set_gas_reset!(gs, R_T / L)      # beyond the particle zone the gas is held a
 # ---- diagnostics ---------------------------------------------------------------------------------------------------------------------------------
 STOPFILE = joinpath(out, "STOP"); WALLSTOP = false      # touch <out>/STOP: finish the current step, write ckpt_wall.jls, exit (SIGTERM cannot be caught from Julia: the runtime's own handler kills the process)
 RCORE = 1.0RL; coreidx = findall((mtier .== 0) .& (vec(sqrt.(sum(abs2, ic.q; dims = 1))) .< RCORE)); coredev = BA.to_device(be, Int32.(coreidx), Int32)
+Vic_core = ic.V[coreidx]      # M16: the only run-time use of the IC arrays (core DM masses); lets the setup release `ic` (GAS_FREE_LEFTOVERS)
 tmark("coreidx")
 include(joinpath(SCRIPTDIR, "core_dev.jl"))      # device-side, bit-identical versions of core_state / dm_core_vel / the core particle selections (test_core_dev.jl)
 DEVCHECK = get(CFGENV, "GAS_DEVCHECK", "0") == "1"; const devchk = zeros(4)      # [core_state calls, mismatches, hf calls, mismatches]
@@ -426,7 +427,7 @@ end
 function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r10 of the DM core centre (fac*r10 < R_L), each normalised by its mean fraction: 1 = gas traces the DM
     rs = fac * st.r10 / L; c = st.c; P = hz.parts
     px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz)
-    Mdm = sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
+    Mdm = sum(Vic_core[(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< rs^2]) / L^3
     Mg = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
@@ -442,7 +443,7 @@ function core_conc_ref(hier, hz, st; fac = 1.0)   # gas vs DM mass inside fac*r1
 end
 function gas_profile_ref(hier, hz, st, facs)    # gas mass and DM mass inside fac*r10 of the DM core centre (each / mean fraction), and the gas centroid offset (gas-weighted, within the largest radius) from the DM core centre [r10 units, and R_L]
     P = hz.parts; px = core_part(hz, :px); py = core_part(hz, :py); pz = core_part(hz, :pz); c = st.c; rmax = maximum(facs) * st.r10 / L
-    mdm = [sum(ic.V[coreidx][(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
+    mdm = [sum(Vic_core[(px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2 .< (f * st.r10 / L)^2]) / L^3 / fc for f in facs]; mg = zeros(length(facs)); cen = zeros(3); wsum = 0.0
     for l in 0:length(hier.levels)-1
         lev = hier.levels[l+1]; isempty(lev.live) && continue
         cm = Array(BA._cov_mask!(hier, l)); D = BA.hostpool(hier, lev, :D); Dsc = Array(lev.Dsc); (gi0, gfr) = BA.block_geometry_exact(lev)
@@ -738,7 +739,10 @@ if RESTART != ""
         Dict(l => (chunk_blocks = parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), nresident = parse(Int, get(CFGENV, "GAS_STREAM_NRES", "0"))) for l in SLEV))
     haskey(ex, :rs) || error("GAS_RESTART: checkpoint $RESTART has no two-fluid restart state (written by an older driver)")
     BA.restore_gas_restart_state!(gs, ex.rs); gsync(); global RS = ex
-    say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, ex.step, ex.a, 1 / ex.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
+    if get(CFGENV, "GAS_FREE_LEFTOVERS", "1") == "1"      # M16 item 3: the deserialized checkpoint extras (upos / vel / V copies, restart state) are dead once the state is restored; keep the small fields only
+        global RS = NamedTuple{Tuple(k for k in keys(ex) if !(k in (:upos, :vel, :V, :rs)))}(Tuple(getfield(ex, k) for k in keys(ex) if !(k in (:upos, :vel, :V, :rs)))); global ex = nothing
+    end
+    say(@sprintf("RESTART from %s: step %d a=%.8f (z %.4f), levels %d, blocks %s", RESTART, RS.step, RS.a, 1 / RS.a - 1, length(hier.levels), join((length(l.live) for l in hier.levels), "/")))
 end
 # GAS_STEPHASH=3 (M5 bisect): per-level, per-field bit hashes of the ACTIVE cells of every live block (resident or streamed: `hostpool`), plus the pinned particle store.
 _bm_u(x::Float32) = UInt64(reinterpret(UInt32, x)); _bm_u(x::Float64) = reinterpret(UInt64, x); _bm_u(x::Float16) = UInt64(reinterpret(UInt16, x)); _bm_u(x::UInt16) = UInt64(x); _bm_u(x::Int64) = reinterpret(UInt64, x); _bm_u(x::UInt32) = UInt64(x); _bm_u(x::Int32) = UInt64(reinterpret(UInt32, x))
@@ -853,6 +857,11 @@ function fieldcmp(stp)
     return nothing
 end
 tmark("restore_checkpoint+restart_state")
+function rss_gib(); for l in eachline("/proc/self/status"); startswith(l, "VmRSS:") && return parse(Float64, split(l)[2]) / 2^20; end; return NaN; end
+if get(CFGENV, "GAS_FREE_LEFTOVERS", "1") == "1"      # M16 item 3: release the IC arrays (xrel, prel, q, V, ...: ~109 GB host) after setup / restore, then a full GC (no numerical effect; RSS before/after reported)
+    rss0_ = rss_gib(); t0_ = time(); global ic = nothing; GC.gc(true); GC.gc(true); ccall(:malloc_trim, Cint, (Cint,), 0)
+    say(@sprintf("FREE_LEFTOVERS: RSS %.1f -> %.1f GiB (ic arrays, checkpoint extras; %.1f s)", rss0_, rss_gib(), time() - t0_))
+end
 RESTART != "" && get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("restore"; light = true)
 RESTART != "" && BA.jeans_efix_code(gc, RS.a, hier.gamma) > 0 && try      # M3b: TFIX analytic nH threshold per level (printed for verification against the flagged cells)
     a_ = RS.a; efT_ = BA.jeans_efix_code(gc, a_, hier.gamma); jc_ = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a_); nHm_ = fh * Ωb * hlittle^2 * 1.87847e-29 / 1.6735e-24 * (1 / a_)^3
