@@ -2382,6 +2382,34 @@ function _stream_report(io, hier::AMRHierarchy)
     return nothing
 end
 
+"""
+    stream_profile_report(hier; io = stdout, bw_h2d = 22e9, bw_d2h = 22e9)
+
+M17: cost profile of the streamed levels since the last `stream_reset_stats!` + `reset_timers!` (use with `GAS_TIMERS=1`, which makes the phase timers sync-accurate): per
+streamed level and pass tag the number of passes, the sync-accurate wall time, the bytes moved H2D / D2H, the number of copies of the level and the transfer time the bytes
+alone would need at `bw_*` (pinned PCIe): `t_xfer` ≤ `t` always; `t - t_xfer` is the compute + host + wait residue of the pass (a pass whose `t` ≈ `t_xfer` is transfer-bound).
+"""
+function stream_profile_report(hier::AMRHierarchy; io::IO = stdout, bw_h2d::Real = 22e9, bw_d2h::Real = 22e9)
+    @printf(io, "STREAMPROF  L  blocks tag               passes   t[s]  t_xfer[s]  H2D[GB]  D2H[GB]\n")
+    th = 0.0; td = 0.0; tt = 0.0; tx = 0.0
+    for lev in hier.levels
+        _isstreamed(lev) || continue
+        ss = _stream(lev); l = ss.l
+        tags = sort!(unique(Symbol[Symbol(chop(String(k); tail = 2)) for k in keys(ss.stats) if endswith(String(k), "_n") && k !== :h2d_n && k !== :d2h_n]))
+        for tg in tags
+            n = get(ss.stats, Symbol(tg, :_n), 0.0); n > 0 || continue
+            h = get(ss.stats, Symbol(tg, :_h2d), 0.0); d = get(ss.stats, Symbol(tg, :_d2h), 0.0)
+            t = get(_TIMERS, (tg, l), 0.0); txf = h / bw_h2d + d / bw_d2h
+            @printf(io, "STREAMPROF %2d %7d %-18s %6d %7.2f %9.2f %8.2f %8.2f\n", l, ss.nb, tg, n, t, txf, h / 1e9, d / 1e9)
+            th += h; td += d; tt += t; tx += txf
+        end
+        @printf(io, "STREAMPROF %2d %7d TOTAL(stats)        %6d  copies H2D %d D2H %d, H2D %.2f GB D2H %.2f GB\n", l, ss.nb, Int(ss.stats[:passes]), Int(ss.stats[:h2d_n]), Int(ss.stats[:d2h_n]),
+                ss.stats[:h2d] / 1e9, ss.stats[:d2h] / 1e9)
+    end
+    @printf(io, "STREAMPROF all tagged passes: t %.1f s, transfer-bound minimum %.1f s, H2D %.1f GB, D2H %.1f GB\n", tt, tx, th / 1e9, td / 1e9)
+    return nothing
+end
+
 "Reset the transfer counters of every streamed level."
 stream_reset_stats!(hier::AMRHierarchy) =
     (for lev in hier.levels; _isstreamed(lev) && (s = _stream(lev).stats; for k in keys(s); s[k] = 0; end); end; nothing)

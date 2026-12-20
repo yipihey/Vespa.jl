@@ -901,17 +901,26 @@ end
     bl = [4096, 846, 1319, 2415, 6020, 19797, 456, 449, 437, 473, 393, 389, 343, 349, 294, 252, 252, 252, 66]
     ns = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
     GiB = 2.0^30
-    p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 40GiB, fixed = 2GiB)
+    p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 40GiB, fixed = 2GiB, fresh = false)
     @test p.fits && isempty(p.levels)                               # fits: no streaming
-    p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB)
+    p = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB, fresh = false)
     @test p.fits && p.levels == [4, 5]                              # the static grid goes to the host, every hot level stays on the device
-    pa = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB, chunk_blocks = :auto)
-    pb = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 5GiB, fixed = 2GiB, chunk_blocks = :auto)
+    pa = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB, chunk_blocks = :auto, fresh = false)
+    pb = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 5GiB, fixed = 2GiB, chunk_blocks = :auto, fresh = false)
     @test pa.fits && pa.chunk_blocks >= pb.chunk_blocks && 5 in pa.levels && !(18 in pa.levels)       # a bigger budget buys bigger chunks; the hot levels stay resident
     big = vcat(bl[1:6], [100_000, 200_000, 300_000, 400_000, 300_000, 200_000, 150_000, 100_000, 80_000, 60_000, 40_000, 30_000, 20_000])
     nsb = vcat(ns[1:6], [1, 1, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
-    q = BA.stream_plan_levels(big, nsb; B = 8, ng = 3, nsp = 3, budget = 30GiB, fixed = 8GiB, chunk_blocks = 4096)
+    q = BA.stream_plan_levels(big, nsb; B = 8, ng = 3, nsp = 3, budget = 30GiB, fixed = 8GiB, chunk_blocks = 4096, fresh = false)
     @test length(q.levels) > 10 && 18 in q.levels                    # J1024-like: even the hottest levels exceed the card; the device-resident face buffers then dominate (fits = false)
+    # M17: under BAM_FRESH_PGHOST=1 a resident level below the first streamed level needs a STREAMED parent (GAS_STREAM=auto:13 once picked [2,3,4,5,7,8])
+    fresh_ok(lv) = isempty(lv) || all(l -> l in lv || (l - 1) in lv || blocks0[l+1] == 0, (first(lv) + 1):(length(bl) - 1))
+    blocks0 = bl
+    for bud in (8GiB, 5GiB, 3GiB, 2.6GiB)
+        pf = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = bud, fixed = 2GiB, fresh = true)
+        pn = BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = bud, fixed = 2GiB, fresh = false)
+        @test fresh_ok(pf.levels) && issubset(pn.levels, pf.levels)
+    end
+    @test !fresh_ok(BA.stream_plan_levels(bl, ns; B = 8, ng = 3, nsp = 3, budget = 8GiB, fixed = 2GiB, fresh = false).levels)     # [4, 5] + resident 7: the old plan is not valid under FRESH_PGHOST
 end
 
 # M5: restore_gas_restart_state! saves the level potentials before the accel recompute and puts them back afterwards; a STREAMED level keeps its φ in the pinned host store

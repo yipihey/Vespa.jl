@@ -707,6 +707,19 @@ function hf_step!(an)       # called before every root step a -> an
 end
 NSYSW = (s_ = get(CFGENV, "GAS_NSYS", ""); isempty(s_) ? nothing : Tuple(parse.(Int, split(s_, ":"))))
 TIMERS = get(CFGENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); TBENCH0 = 0.0; TDIAG0 = nothing; TCK = 0.0
+# M17 streaming cost profile: GAS_STREAMPROF=1 prints, after EVERY step, the per-level / per-pass-tag table (time, bytes, copies) and the phase timers (needs GAS_TIMERS=1), then resets them;
+# GAS_PROFDEV=<step> runs that step under the CUPTI device timeline (BA.profile_device): kernel busy time, H2D/D2H active seconds and bytes, overlap, host syncs, top kernels / API calls.
+SPROF = get(CFGENV, "GAS_STREAMPROF", "0") == "1"; PROFDEV = parse(Int, get(CFGENV, "GAS_PROFDEV", "0"))
+function profdev_step!(an)
+    BA.stream_reset_stats!(hier); BA.reset_timers!(); was = BA._TON[]; BA.enable_timers!(false)      # (the sync-accurate timers would serialize the timeline)
+    r = BA.profile_device(() -> BA.gaszoom_step!(gs, an)); BA.enable_timers!(was)
+    say(@sprintf("PROFDEV step %d: wall %.2f s | kernel busy %.2f s (%.1f %%, %d kernels) | memcpy union %.2f s | H2D %.1f GB in %d copies (%.2f s active, %.1f GB/s) | D2H %.1f GB in %d copies (%.2f s active, %.1f GB/s) | transfers hidden behind kernels %.1f %% | bidirectional overlap %.2f s | host syncs %d (%.2f s) | launches %d",
+                 step + 1, r.wall, r.kernel_s, 100 * r.busy, r.nkernels, r.memcpy_s, r.h2d / 1e9, r.nh2d, r.h2d_s, r.h2d / 1e9 / max(r.h2d_s, 1e-9), r.d2h / 1e9, r.nd2h, r.d2h_s, r.d2h / 1e9 / max(r.d2h_s, 1e-9), 100 * r.overlap, r.bidir_s, r.nsync, r.sync_s, r.nlaunch))
+    for k in r.by_kernel[1:min(12, end)]; say(@sprintf("PROFDEV   kernel %-70s %7d x %9.3f s", first(k.name, 70), k.n, k.s)); end
+    for k in r.by_api[1:min(12, end)]; say(@sprintf("PROFDEV   api    %-40s %9d x %9.3f s", first(k.name, 40), k.n, k.s)); end
+    BA.stream_profile_report(hier)
+    return nothing
+end
 RS = nothing
 # gaszoom-stream: GAS_STREAM=l1,l2,... runs those grid levels through the ADR-0009 :stream executor (pinned host pools, chunks over PCIe).  Needs RK2 (done), per-level steps FINE-FIRST
 # (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
@@ -1157,9 +1170,12 @@ try
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
         get(CFGENV, "GAS_STEPHASH", "0") != "0" && open(io_ -> println(io_, step + 1, " an ", string(reinterpret(UInt64, Float64(an)), base = 16), " a ", string(reinterpret(UInt64, Float64(a)), base = 16)), joinpath(out, "adump.txt"), "a")      # M16: exact time-step record for bitwise bisection
-        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
+        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
+        if SPROF
+            say("STREAMPROF step $step (phase timers need GAS_TIMERS=1):"); BA.stream_profile_report(hier); BA.timer_report(); BA.stream_reset_stats!(hier); BA.reset_timers!()
+        end
         (m_ = parse(Int, get(CFGENV, "GAS_MEMREPORT", "1"))) > 0 && try; BA.live_memory_report_step!(hier, hz; mode = m_, step, z = 1 / a - 1, csv = joinpath(out, "memreport.csv"), pool = (CUDA.used_memory(), CUDA.cached_memory())); catch e_; say("MEMREPORT failed: ", sprint(showerror, e_)); end      # M15: live memory report once per root step (GAS_MEMREPORT=0 off, 1 summary + table every 10 steps / regrid, 2 table every step)
         get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step$(step)")
         get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("step$(step)")

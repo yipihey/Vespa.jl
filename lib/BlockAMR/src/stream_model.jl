@@ -235,14 +235,15 @@ touches per byte are streamed first: the large, rarely stepped coarse/static lev
 Returns `(levels, resident_bytes, host_bytes, fits)`.
 """
 function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVector{<:Real}; B::Int, ng::Int, nsp::Int, budget::Real, fixed::Real,
-                            K::Int = 3, chunk_blocks::Union{Int,Symbol} = 2048, slim::Bool = true, overhead::Real = 0.15)
+                            K::Int = 3, chunk_blocks::Union{Int,Symbol} = 2048, slim::Bool = true, overhead::Real = 0.15,
+                            fresh::Bool = fresh_pghost())
     if chunk_blocks === :auto          # the LARGEST chunk (fewest passes, best copy/compute overlap: 4096 was 1.7x faster than 1024 at C5) whose plan still fits 90 % of the budget
         best = nothing
         for cb in (16384, 8192, 4096, 2048, 1024, 512)
-            p = stream_plan_levels(blocks, nsub; B, ng, nsp, budget = 0.9 * budget, fixed, K, chunk_blocks = cb, slim, overhead)
+            p = stream_plan_levels(blocks, nsub; B, ng, nsp, budget = 0.9 * budget, fixed, K, chunk_blocks = cb, slim, overhead, fresh)
             p.fits && (best = (; p..., chunk_blocks = cb); break)
         end
-        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K, chunk_blocks = 512, slim, overhead)..., chunk_blocks = 512))
+        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K, chunk_blocks = 512, slim, overhead, fresh)..., chunk_blocks = 512))
         return best
     end
     nd = B + 2ng; stride = ((nd^3 + 63) ÷ 64) * 64
@@ -260,5 +261,15 @@ function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVec
         res -= bytes[l+1] * (1 - overhead); push!(chosen, l)
     end
     sort!(chosen)
+    if fresh && !isempty(chosen)
+        # M17: BAM_FRESH_PGHOST=1 (regrid.jl `_fresh_news_prefix!`): below the first streamed level a RESIDENT level may only have a STREAMED parent (its news go through the
+        # parent's window, `resnews`); a resident level under a resident parent below a streamed level gets fresh news the prefix refresh cannot give
+        # ("resident level .. below the streamed level .. gets regrid news (unsupported)": GAS_STREAM=auto:13 once picked [2,3,4,5,7,8]).  Stream the finer level of every such pair.
+        for l in (chosen[1] + 1):(length(blocks) - 1)
+            (blocks[l+1] > 0 && !(l in chosen) && !((l - 1) in chosen)) || continue
+            push!(chosen, l); res -= bytes[l+1] * (1 - overhead)
+        end
+        sort!(chosen)
+    end
     return (; levels = chosen, chunk_blocks, resident_bytes = res, host_bytes = sum(bytes[l+1] for l in chosen; init = 0.0) * 0.4, fits = res <= budget)
 end
