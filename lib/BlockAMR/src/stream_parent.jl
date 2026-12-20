@@ -48,7 +48,7 @@ end
 # M14: [windows built, total window blocks, total runs]
 const WIN_STATS = zeros(Float64, 3)
 "Parent window of a child unit `cl` (its meta's `parent` = global parent slots) against the parent level `plev`."
-function _st_window(cl::Level, plev::Level)
+function _st_window_host(cl::Level, plev::Level)              # M19: the host part (threadable: no device arrays)
     S = Set{Int32}()
     for J in (build_prolong_jobs(cl, plev), build_prolong_jobs(cl, plev; interior = true)), j in 1:J.njobs
         push!(S, J.jobs[(j - 1) * _JOB + 2])
@@ -63,9 +63,13 @@ function _st_window(cl::Level, plev::Level)
         while j < length(slots) && slots[j + 1] == slots[j] + 1; j += 1; end
         push!(runs, (Int(slots[i]), i, j - i + 1)); i = j + 1
     end
-    WIN_STATS[1] += 1; WIN_STATS[2] += length(slots); WIN_STATS[3] += length(runs)
-    return (; slots, wmap, runs, wl = _st_sublevel(plev, slots), nw = length(slots))
+    return (; slots, wmap, runs, nw = length(slots))
 end
+function _st_window_finish(h, plev::Level)                    # the window Level (device scales): main thread
+    WIN_STATS[1] += 1; WIN_STATS[2] += length(h.slots); WIN_STATS[3] += length(h.runs)
+    return (; h.slots, h.wmap, h.runs, wl = _st_sublevel(plev, h.slots), h.nw)
+end
+_st_window(cl::Level, plev::Level) = _st_window_finish(_st_window_host(cl, plev), plev)
 
 # the window classes a child reads from its parent: gas R and O (the CTU ghost fill runs at θ = 0, but θ·O must see
 # the reference's O — exact zeros keep their sign), species R and O, φ, dm
@@ -74,6 +78,20 @@ _st_wkeys(pss::StreamLevel) = vcat(pss.gravity_only ? Symbol[] : vcat(collect(_S
 
 # M18: the hydro passes (ghost fill + stage) read the parent's gas / species R and O only — not its φ or dm (41 % of the window bytes).  BAM_ST_WINHYDRO=0: all classes.
 _st_winkeys_hydro(pss::StreamLevel) = get(ENV, "BAM_ST_WINHYDRO", "1") == "1" ? Symbol[k for k in _st_wkeys(pss) if k !== :phi && k !== :dm] : nothing
+
+# M19: the ghost fill reads the parent at S = (1-θ)·R + θ·O: at θ = 0 (buf :R) the O twins and at θ = 1 (buf :O) the R twins carry zero weight, so a window need not load them
+# (a quarter of the window bytes of a 2-substep cycle: the passes at θ0 = 0 and θ1 = 1).  The unloaded buffers keep stale FINITE data (0·x = ±0), the same value up to the sign of an exact zero.
+# BAM_ST_WINTH=0 loads both twins always.
+function _st_winkeys_th(pss::StreamLevel, θ::Real, buf::Symbol)
+    ks = _st_winkeys_hydro(pss)
+    (ks === nothing || pss.poison || get(ENV, "BAM_ST_WINTH", "1") != "1") && return ks
+    if buf === :R && θ == 0
+        return Symbol[k for k in ks if !(k in _ST_GASO) && !(k in (_spok(q) for q in 1:pss.nsp))]
+    elseif buf === :O && θ == 1
+        return Symbol[k for k in ks if !(k in _ST_GAS) && !(k in (_spk(q) for q in 1:pss.nsp))]
+    end
+    return ks
+end
 
 function _st_win_buffers(pss::StreamLevel, nw::Int, lev::Level)
     T = eltype(lev.D)
@@ -146,14 +164,17 @@ function _st_win_prep!(eng, slot::Int, pss, win, stride::Int, B::Int, ks, fr, pa
     task = nothing
     if async
         # M18: the host gather of the NEXT chunk runs on worker threads while the main thread launches the current chunk's kernels
+        XPH[11] += 1
         task = Threads.@spawn begin
+            _tg0 = time_ns()
             @sync for ji in eachindex(jobs); Threads.@spawn gather1(ji); end
+            XPH[13] += (time_ns() - _tg0) * 1e-9
             nothing
         end
     else
         _tw0 = time_ns()
         Threads.@threads :static for ji in eachindex(jobs); gather1(ji); end
-        XPH[2] += (time_ns() - _tw0) * 1e-9
+        XPH[2] += (time_ns() - _tw0) * 1e-9; XPH[9] += (time_ns() - _tw0) * 1e-9; XPH[12] += 1
     end
     return (; jobs, posv, nF, nw, B3, task)
 end
@@ -161,7 +182,7 @@ function _st_win_issue!(eng, prep, wb, stride::Int)
     nbytes = 0; _tw0 = time_ns()
     if prep.task !== nothing
         wait(prep.task)                                    # rethrows a failed gather
-        XPH[2] += (time_ns() - _tw0) * 1e-9; _tw0 = time_ns()
+        XPH[2] += (time_ns() - _tw0) * 1e-9; XPH[10] += (time_ns() - _tw0) * 1e-9; _tw0 = time_ns()
     end
     (; jobs, posv, nF, nw, B3) = prep
     posd = nothing
@@ -178,7 +199,7 @@ function _st_win_issue!(eng, prep, wb, stride::Int)
             _st_h2d!(eng, wb[k], 1, v, 1, nw * stride); nbytes += nw * stride * sizeof(eltype(v))
         end
     end
-    XPH[3] += (time_ns() - _tw0) * 1e-9
+    XPH[3] += (time_ns() - _tw0) * 1e-9; XPH[14] += nbytes
     return nbytes
 end
 _st_win_copy_staged!(eng, slot::Int, pss::StreamLevel, win, wb, stride::Int, B::Int, ks, fr, pack::Bool) =

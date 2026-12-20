@@ -612,12 +612,22 @@ end
 # sibling exchange — intra-chunk copies + the cross-chunk import of the neighbours' interiors (face buffer = current φ)
 # M14: the φ-ring refresh reads the parent's φ only (`_phi_ring!`); BAM_ST_WINKEYS=0 restores the full window copy
 _st_phikeys() = get(ENV, "BAM_ST_WINKEYS", "1") == "1" ? Symbol[:phi] : nothing
+const PHI_INCR_STATS = zeros(Int, 2)          # M19: [chunks skipped, chunks total] of the incremental φ refresh
 function _stream_refresh_phi!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; ss = _stream(lev)
     l >= 1 || return nothing
     phi_off_ensure!(hier, l)
     proxy = _st_proxy!(ss, hier)
-    _st_pass!(ss, Symbol[:phi], Symbol[:phi]; tag = :st_refresh_phi, pwin = true, winkeys = _st_phikeys()) do ch, cl
+    # M19: only the DIRTY chunks (TOPO / NBR / PAR classes of this regrid's incremental plan): the φ ghosts of a kept chunk are rewritten before any use
+    # (layout-a S0 dead-store probe C1, bitwise with FRESH_PGHOST=1); BAM_ST_PHIINCR=0 refreshes every chunk
+    pc_ = get(ss.shared, :ph_clean, nothing); sub = nothing
+    if pc_ !== nothing && pc_[1] == _INCR_EPOCH[] && length(pc_[2]) == length(ss.chunks) && get(ENV, "BAM_ST_PHIINCR", "1") == "1" && any(pc_[2])
+        sub = StChunk[ch for ch in ss.chunks if !pc_[2][ch.c]]
+        PHI_INCR_STATS[1] += length(ss.chunks) - length(sub); PHI_INCR_STATS[2] += length(ss.chunks)
+    elseif pc_ !== nothing
+        PHI_INCR_STATS[2] += length(ss.chunks)
+    end
+    _st_pass!(ss, Symbol[:phi], Symbol[:phi]; tag = :st_refresh_phi, pwin = true, winkeys = _st_phikeys(), chunks = sub) do ch, cl
         p = proxy.levels[l]; pro = _tabt(cl, :pro)
         _phi_ring!(cl.be, cl.phi, p.phi, pro, cl.nd, cl.stride, _phi_delta(cl, p))
         _run_copy!(cl.be, _tabt(cl, :sib), cl.phi, cl.phi, cl.nd, cl.stride)

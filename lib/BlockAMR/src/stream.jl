@@ -949,15 +949,33 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     hosts = Vector{Any}(undef, nch)
     if pstr
-        for c in 1:nch                                         # S7: the parent window of this chunk (window-local parents)
-            s0 = s0c(c); s1 = s1c(c)
-            lvg = liv(c) === nothing ? collect(Int32, s0:s1) : Int32[Int32(s0 - 1) + ls for ls in liv(c)]
-            if isreuse[c]
-                push!(wins, reuse_[segid[c]].win); hosts[c] = nothing; continue
+        # M19: the windows' host work and the chunk host tables run on CPU threads (the device parts -- sublevel scale uploads, window Levels -- stay on the calling task);
+        # BAM_ST_WINTHR=0 restores the serial loop.  Results are stored by chunk index: identical tables.
+        wins_ = Vector{Any}(nothing, nch); subs = Vector{Any}(nothing, nch); whs = Vector{Any}(nothing, nch)
+        lvg_(c) = (s0 = s0c(c); liv(c) === nothing ? collect(Int32, s0:s1c(c)) : Int32[Int32(s0 - 1) + ls for ls in liv(c)])
+        if get(ENV, "BAM_ST_WINTHR", "1") == "1"
+            for c in 1:nch; isreuse[c] || (subs[c] = _st_sublevel(lev, lvg_(c))); end
+            Threads.@threads :dynamic for c in 1:nch
+                isreuse[c] || (whs[c] = _st_window_host(subs[c], plev))
             end
-            win = _st_window(_st_sublevel(lev, lvg), plev)
-            push!(wins, win)
-            hosts[c] = chunk_host(c, win)
+            for c in 1:nch; isreuse[c] || (wins_[c] = _st_window_finish(whs[c], plev)); end
+            Threads.@threads :dynamic for c in 1:nch
+                isreuse[c] || (hosts[c] = chunk_host(c, wins_[c]))
+            end
+            for c in 1:nch
+                if isreuse[c]; wins_[c] = reuse_[segid[c]].win; hosts[c] = nothing; end
+                push!(wins, wins_[c])
+            end
+        else
+            for c in 1:nch                                     # S7: the parent window of this chunk (window-local parents)
+                lvg = lvg_(c)
+                if isreuse[c]
+                    push!(wins, reuse_[segid[c]].win); hosts[c] = nothing; continue
+                end
+                win = _st_window(_st_sublevel(lev, lvg), plev)
+                push!(wins, win)
+                hosts[c] = chunk_host(c, win)
+            end
         end
     else
         Threads.@threads :dynamic for c in 1:nch
@@ -1094,6 +1112,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
             end
         end
         shared[:incr] = snaps
+        shared[:ph_clean] = (_INCR_EPOCH[], Bool[incr && isreuse[c] for c in 1:nch])      # M19: kept (clean) chunks of THIS regrid: their φ ghost refresh is a dead store (test_layout_s0 C1)
         INCR_STATS[:reused] += count(isreuse); INCR_STATS[:built] += nch - count(isreuse); INCR_STATS[:levels] += 1
         _stlog() && println("INCR L$l: chunks ", nch, " reused ", count(isreuse))
     end
@@ -1253,32 +1272,17 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     pss = wins === nothing ? nothing : ss.shared[:pss]
     pss === nothing || _st_wait_other!(eng, pss.eng)
     plev0 = ss.proxy.levels[ss.l]
-    h0_ = ss.stats[:h2d]; d0_ = ss.stats[:d2h]
+    h0_ = ss.stats[:h2d]; d0_ = ss.stats[:d2h]; w0_ = XPH[14]
     _st_pass_begin!(eng)
     k = 0
     chlist = chunks === nothing ? ss.chunks : chunks          # M6: `chunks` = a subset (batched particle sweeps)
     pref_on = wins !== nothing && _st_stage_ok(eng) && !ss.poison && get(ENV, "BAM_ST_WINPREF", "1") == "1" && get(ENV, "BAM_ST_WINSTAGE", "1") == "1"
-    pre = nothing                                            # M18: (chunk index, prefetched window gather) of the next streamed chunk
-    for (ci, ch) in enumerate(chlist)
-        if ch.resident
-            if wins !== nothing
-                wb = ss.shared[:wsets][end]
-                _st_ord_begin!(eng)
-                _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c], wb, st, ch.cl.B; keys = winkeys)
-                _st_ord_end!(eng)
-                _st_win_unpack!(pss, wins[ch.c], wb; keys = winkeys)
-                ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, wb, pss)
-            end
-            fbx === nothing || (fbx.cur_ch = ch; fbx.cur_set = fbx.rstage)
-            f(ch, ch.cl)
-            ss.proxy.levels[ss.l] = plev0
-            fbx === nothing || _st_fbx_flush_sync!(fbx)
-            if xd2h !== nothing                    # (rare: compact-vector parking of a resident chunk — plain copies)
-                for (h, hoff, d, doff, nx_) in xd2h(ch); KA.synchronize(ch.cl.be); copyto!(h, hoff, d, doff, nx_); end
-            end
-            continue
-        end
-        k += 1; s = mod1(k, K); set = ss.sets[s]
+    pre = Dict{Int,Any}()                                    # M18/M19: chunk number -> prefetched window gather
+    # M19: per-chunk setup and the H2D issue are closures so that the loads of chunk k+1 can be issued BEFORE chunk k's kernels are launched
+    # (CUPTI at M19_D: 9 % of the transfer time hidden behind kernels -- the main thread launched all of chunk k's kernels first, so the GPU idled between
+    # chunk k's compute and chunk k+1's copies).  BAM_ST_LOOKAHEAD=0 restores the old order.
+    function setup_chunk(ch, k)
+        s = mod1(k, K); set = ss.sets[s]
         cl = ch.cl; B = cl.B; B3 = B^3
         ispk(key) = pack && _st_packed(key)
         gm = gmode_ && !isempty(hostg_)
@@ -1293,6 +1297,10 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
         offk(key) = ispk(key) ? (ch.s0 - 1) * B3 + 1 : (ch.s0 - 1) * st + 1
         nk(key) = ispk(key) ? ch.n * B3 : ch.n * st
         hmeta = ch.hm !== nothing
+        return (; s, set, cl, B, B3, ispk, gm, cruns, hasg, gdesc, gload!, offk, nk, hmeta)
+    end
+    function issue_loads!(P, ch)
+        (; s, set, cl, B, B3, ispk, gm, cruns, hasg, gdesc, gload!, offk, nk, hmeta) = P
         _tq0 = time_ns()
         if !isempty(loads)
             _st_h2d_begin!(eng, s)
@@ -1321,31 +1329,70 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
             end
             if wins !== nothing
                 XCAT_CUR[] = 4
-                pp = (pre !== nothing && pre[1] == ch.c) ? pre[2] : nothing
-                pre = nothing
+                pp = pop!(pre, ch.c, nothing)
                 ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c],
                                                 ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s), prep = pp)
             end
             XCAT_CUR[] = 6
             _st_h2d_end!(eng, s)
-            if pref_on            # M18: gather the next streamed chunk's window on worker threads while this chunk computes
-                for cj in ci + 1:length(chlist)
-                    nx = chlist[cj]; nx.resident && continue
-                    pre = (nx.c, _st_win_prefetch!(eng, mod1(k + 1, K), pss, wins[nx.c], st, nx.cl.B; keys = winkeys))
-                    break
-                end
-            end
         elseif wins !== nothing || hmeta
             _st_h2d_begin!(eng, s)
             XCAT_CUR[] = 3
             hmeta && (ss.stats[:meta_h2d] = get(ss.stats, :meta_h2d, 0.0) + _st_hm_upload!(eng, ch.hm, set))
             XCAT_CUR[] = 4
             wins === nothing || (ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss,
-                                                                 wins[ch.c], ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s)))
+                                                                 wins[ch.c], ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s), prep = pop!(pre, ch.c, nothing)))
             _st_h2d_end!(eng, s)
         end
         XCAT_CUR[] = 6
-        _tq1 = time_ns(); ss.stats[:host_h2d] = get(ss.stats, :host_h2d, 0.0) + (_tq1 - _tq0) * 1e-9
+        ss.stats[:host_h2d] = get(ss.stats, :host_h2d, 0.0) + (time_ns() - _tq0) * 1e-9
+        return nothing
+    end
+    ldone = Dict{Int,Any}()                                   # chunk index -> its setup, loads already issued by the look-ahead
+    look_on = get(ENV, "BAM_ST_LOOKAHEAD", "1") == "1" && K >= 2 && !ss.poison && (wins === nothing || (pref_on && K >= 3)) &&
+              (!isempty(loads) || wins !== nothing || any(c -> c.hm !== nothing, chlist))
+    function ensure_pre!(idx, kk)                              # start the (asynchronous) host gather of chunk `idx`'s window into staging slot mod1(kk, K)
+        (pref_on && idx <= length(chlist)) || return nothing
+        nx = chlist[idx]; nx.resident && return nothing
+        haskey(pre, nx.c) || (pre[nx.c] = _st_win_prefetch!(eng, mod1(kk, K), pss, wins[nx.c], st, nx.cl.B; keys = winkeys))
+        return nothing
+    end
+    for (ci, ch) in enumerate(chlist)
+        if ch.resident
+            if wins !== nothing
+                wb = ss.shared[:wsets][end]
+                _st_ord_begin!(eng)
+                _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c], wb, st, ch.cl.B; keys = winkeys)
+                _st_ord_end!(eng)
+                _st_win_unpack!(pss, wins[ch.c], wb; keys = winkeys)
+                ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, wb, pss)
+            end
+            fbx === nothing || (fbx.cur_ch = ch; fbx.cur_set = fbx.rstage)
+            f(ch, ch.cl)
+            ss.proxy.levels[ss.l] = plev0
+            fbx === nothing || _st_fbx_flush_sync!(fbx)
+            if xd2h !== nothing                    # (rare: compact-vector parking of a resident chunk — plain copies)
+                for (h, hoff, d, doff, nx_) in xd2h(ch); KA.synchronize(ch.cl.be); copyto!(h, hoff, d, doff, nx_); end
+            end
+            continue
+        end
+        k += 1
+        P = get(ldone, ci, nothing)
+        if P === nothing
+            ci + 1 <= length(chlist) && !chlist[ci + 1].resident && ensure_pre!(ci + 1, k + 1)
+            P = setup_chunk(ch, k); issue_loads!(P, ch)
+        else
+            delete!(ldone, ci)
+        end
+        (; s, set, cl, B, B3, ispk, gm, cruns, hasg, gdesc, gload!, offk, nk, hmeta) = P
+        if look_on && ci + 1 <= length(chlist) && !chlist[ci + 1].resident        # look-ahead: issue the next chunk's copies before this chunk's kernels
+            nx = chlist[ci + 1]
+            ldone[ci + 1] = (P2 = setup_chunk(nx, k + 1); issue_loads!(P2, nx); P2)
+            ci + 2 <= length(chlist) && !chlist[ci + 2].resident && ensure_pre!(ci + 2, k + 2)
+        elseif pref_on && !look_on
+            ci + 1 <= length(chlist) && ensure_pre!(ci + 1, k + 1)
+        end
+        _tq1 = time_ns()
         _st_comp_begin!(eng, s, !isempty(loads) || wins !== nothing || hmeta)
         wins === nothing || (ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, ss.shared[:wsets][s], pss); _st_win_unpack!(pss, wins[ch.c], ss.shared[:wsets][s]; keys = winkeys))
         _st_bind!(cl, set, ss)
@@ -1423,6 +1470,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     th = Symbol(tag, :_h2d); td = Symbol(tag, :_d2h)
     ss.stats[th] = get(ss.stats, th, 0.0) + ss.stats[:h2d] - h0_; ss.stats[td] = get(ss.stats, td, 0.0) + ss.stats[:d2h] - d0_
     ss.stats[Symbol(tag, :_n)] = get(ss.stats, Symbol(tag, :_n), 0.0) + 1
+    ss.stats[Symbol(tag, :_win)] = get(ss.stats, Symbol(tag, :_win), 0.0) + (XPH[14] - w0_)
     (isempty(stores) && xd2h === nothing) || (ss.shared[:version] = ss.shared[:version]::Int + 1)
     _toc(lev_be, tag, ss.l, _t)
     ss.poison && _st_check_poison(ss)
@@ -1514,7 +1562,7 @@ function _st_fresh_exchange!(ss::StreamLevel, hier::AMRHierarchy, l::Int, θ::Re
     _st_pass!(ss, keys_, Symbol[]; tag = :st_fx_exp) do ch, cl
         buf === :R ? _st_export_gas!(ss, ch, cl, keys_, 1) : _st_export_O!(ss, ch, cl)
     end
-    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
+    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true, winkeys = _st_winkeys_th(ss, θ, buf)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = Float32(θ), buf)
         buf === :R ? _st_import_gas!(ss, ch, cl, lev) : _st_import_O!(ss, ch, cl, lev)
@@ -1835,7 +1883,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     # stage 1
     # a parent also stores R after stage 1: its filled ghost frames persist (the children's C/F prolongation reads them in
     # the next substep, as in the resident path where the stage-1 ghost fill is in place)
-    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
+    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true, winkeys = _st_winkeys_th(ss, th[1], :R)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = th[1], buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
@@ -1846,7 +1894,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     end
     # stage 2
     loads = vcat(gk, ok, rk); k2 === nothing || push!(loads, :phi)
-    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
+    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true, winkeys = _st_winkeys_th(ss, th[2], :O)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = th[2], buf = :O)
         _st_import_O!(ss, ch, cl, lev)
@@ -2470,7 +2518,7 @@ streamed level and pass tag the number of passes, the sync-accurate wall time, t
 alone would need at `bw_*` (pinned PCIe): `t_xfer` ≤ `t` always; `t - t_xfer` is the compute + host + wait residue of the pass (a pass whose `t` ≈ `t_xfer` is transfer-bound).
 """
 function stream_profile_report(hier::AMRHierarchy; io::IO = stdout, bw_h2d::Real = 22e9, bw_d2h::Real = 22e9)
-    @printf(io, "STREAMPROF  L  blocks tag               passes   t[s]  t_xfer[s]  H2D[GB]  D2H[GB]\n")
+    @printf(io, "STREAMPROF  L  blocks tag               passes   t[s]  t_xfer[s]  H2D[GB]  D2H[GB]  win[GB]\n")
     th = 0.0; td = 0.0; tt = 0.0; tx = 0.0
     for lev in hier.levels
         _isstreamed(lev) || continue
@@ -2480,13 +2528,13 @@ function stream_profile_report(hier::AMRHierarchy; io::IO = stdout, bw_h2d::Real
             n = get(ss.stats, Symbol(tg, :_n), 0.0); n > 0 || continue
             h = get(ss.stats, Symbol(tg, :_h2d), 0.0); d = get(ss.stats, Symbol(tg, :_d2h), 0.0)
             t = get(_TIMERS, (tg, l), 0.0); txf = h / bw_h2d + d / bw_d2h
-            @printf(io, "STREAMPROF %2d %7d %-18s %6d %7.2f %9.2f %8.2f %8.2f\n", l, ss.nb, tg, n, t, txf, h / 1e9, d / 1e9)
+            @printf(io, "STREAMPROF %2d %7d %-18s %6d %7.2f %9.2f %8.2f %8.2f %8.2f\n", l, ss.nb, tg, n, t, txf, h / 1e9, d / 1e9, get(ss.stats, Symbol(tg, :_win), 0.0) / 1e9)
             th += h; td += d; tt += t; tx += txf
         end
         @printf(io, "STREAMPROF %2d %7d TOTAL(stats)        %6d  copies H2D %d D2H %d, H2D %.2f GB D2H %.2f GB | K %d chunks %d | main-thread issue: h2d %.1f s, kernels %.1f s, d2h+pack %.1f s\n", l, ss.nb, Int(ss.stats[:passes]), Int(ss.stats[:h2d_n]), Int(ss.stats[:d2h_n]),
                 ss.stats[:h2d] / 1e9, ss.stats[:d2h] / 1e9, length(ss.sets), length(ss.chunks), get(ss.stats, :host_h2d, 0.0), get(ss.stats, :host_f, 0.0), get(ss.stats, :host_d2h, 0.0))
     end
-    @printf(io, "STREAMPROF main-thread sections [s]: win stage-wait %.1f, win gather %.1f, win issue %.1f, hm upload %.1f, own loads %.1f, gframe loads %.1f, fb imports %.1f, comp_begin+bind %.1f\n", XPH...)
+    @printf(io, "STREAMPROF main-thread sections [s]: win stage-wait %.1f, win gather %.1f, win issue %.1f, hm upload %.1f, own loads %.1f, gframe loads %.1f, fb imports %.1f, comp_begin+bind %.1f | gather: sync %.1f s (%d windows), prefetch-wait %.1f s (%d windows, worker time %.1f s), window bytes %.0f GB\n", XPH[1:8]..., XPH[9], Int(XPH[12]), XPH[10], Int(XPH[11]), XPH[13], XPH[14] / 1e9)
     fill!(XPH, 0.0)
     for (nm, X) in (("H2D", XCAT_H), ("D2H", XCAT_D))
         @printf(io, "STREAMPROF xfer-by-category %s:", nm)
