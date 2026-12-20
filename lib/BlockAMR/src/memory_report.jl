@@ -59,7 +59,7 @@ function _mr_level(lev::Level, seen::IdDict{Any,Bool})
         for (k, h) in ss.host; add!(_mr_gasgroup(k), _mr_bytes(h, seen)); end
         for (k, h) in get(ss.shared, :hostg, Dict{Symbol,Any}()); add!(:frames, _mr_bytes(h, seen)); end
         add!(:frames, _mr_bytes(get(ss.shared, :fidx, nothing), seen))
-        for (k, h) in ss.fb; add!(:fbuf, _mr_bytes(h isa Vector ? [x.host for x in h] : h.host, seen)); end
+        for (k, h) in ss.fb; add!(:fbuf, _mr_bytes(_fb_hostarr(h), seen)); end
         for ch in ss.chunks
             ch.hm === nothing || add!(:tabs, _mr_bytes(collect(values(ch.hm.blobs)), seen))
             cl = ch.cl

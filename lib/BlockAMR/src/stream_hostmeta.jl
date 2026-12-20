@@ -139,6 +139,9 @@ function _st_hfb_new!(ss, ::Type{T}, tag::Symbol) where {T}
     return HostFB{T}(_st_host_alloc(x.be, T, max(ss.nx, 1)), tag, x)
 end
 
+# M17: the array behind a face-buffer entry (a HostFB, a plain device array when BAM_STREAM_HOSTFB=0, or a vector of them) for the memory reports
+_fb_hostarr(h) = h isa HostFB ? h.host : (h isa AbstractVector && !isempty(h) && first(h) isa Union{HostFB,AbstractArray}) ? Any[_fb_hostarr(x) for x in h] : h
+
 # the staging arrays a kernel works on, optionally filled from the host (import) — plain device arrays pass through
 _fbstage(fb, kind::Symbol) = fb
 _fbin(fb, kind::Symbol) = fb

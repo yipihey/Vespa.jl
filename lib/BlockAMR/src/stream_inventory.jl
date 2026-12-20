@@ -62,7 +62,7 @@ function stream_inventory(hier::AMRHierarchy; io = stdout, verbose::Bool = true)
         for (k, h) in ss.host; w!("$tag host.pool.$(startswith(String(k), "sp") ? "species" : String(k))", h); end
         for (k, h) in get(ss.shared, :hostg, Dict{Symbol,Any}()); w!("$tag host.pool.ghostF(M11)", h); end
         w!("$tag host.pool.fidx(M11)", get(ss.shared, :fidx, Int32[]))
-        for (k, h) in ss.fb; w!("$tag host.facebuf", h isa Vector ? [x.host for x in h] : h.host); end
+        for (k, h) in ss.fb; w!("$tag host.facebuf", _fb_hostarr(h)); end
         for ch in ss.chunks
             ch.hm === nothing || w!("$tag host.chunk.hm_blobs", collect(values(ch.hm.blobs)))
         end

@@ -56,6 +56,19 @@ end
     finally
         BA.set_memory_mode!(:device)
     end
+    # M17: BAM_STREAM_HOSTMETA=0 / HOSTFB=0 (device face buffers): the report must not assume HostFB entries ("CuArray has no field host")
+    BA.set_memory_mode!(:stream)
+    try
+        withenv("BAM_STREAM_HOSTMETA" => "0", "BAM_STREAM_HOSTFB" => "0") do
+            h3 = _mr_hier()
+            for l in 1:2; BA.stream_level!(h3, l; chunk_blocks = 8, K = 2, nresident = 0); end
+            @test !any(x -> x isa BA.HostFB, Iterators.flatten(v isa Vector ? v : [v] for v in values(BA._stream(h3.levels[2]).fb)))
+            r3 = live_memory_report(h3; io = devnull, full = true)
+            @test r3.rss > 0 && r3.groups[:hydro][1] > 0
+        end
+    finally
+        BA.set_memory_mode!(:device)
+    end
     # DM: resident synthetic HybridZoom
     hz = BA._pcw_hz(:cpu; n = 600)
     rd = live_memory_report(hz.hier, hz; io = devnull)
