@@ -243,7 +243,8 @@ function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVec
             p = stream_plan_levels(blocks, nsub; B, ng, nsp, budget = 0.9 * budget, fixed, K, chunk_blocks = cb, slim, overhead, fresh)
             p.fits && (best = (; p..., chunk_blocks = cb); break)
         end
-        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K, chunk_blocks = 512, slim, overhead, fresh)..., chunk_blocks = 512))
+        # M19: nothing fits the budget (everything is streamed anyway) -> 2048-block chunks, NOT 512: M18 measured 512-block chunks 3.4x more kernel launches / 1.2x slower (218 vs 265 s/step at L28)
+        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K = max(K, 3), chunk_blocks = 2048, slim, overhead, fresh)..., chunk_blocks = 2048))
         return best
     end
     nd = B + 2ng; stride = ((nd^3 + 63) ÷ 64) * 64
