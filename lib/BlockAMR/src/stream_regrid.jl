@@ -307,6 +307,13 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
         nres == 0 || error("re-stream: resident chunks are not supported across a regrid yet")
         K = length(ss_old.sets); cb = ss_old.cb; plan = ss_old.plan
     end
+    # M18: the slot-set count and chunk size of a level born with a few blocks (1 chunk -> K = 1, cb = nb) must not stay that small
+    # for the life of the level: K = 1 serialises H2D | compute | D2H (CUPTI: 1.1 % of the transfer time hidden)
+    let cfg = STREAM_BORN[]
+        if cfg !== nothing && get(ENV, "BAM_STREAM_KKEEP", "0") != "1"
+            K = max(K, cfg.K); cb = max(cb, cfg.chunk_blocks)
+        end
+    end
     o_from_r = false
     go0 = born ? ss_old.gravity_only : ss_old.gravity_only
     iplan = _st_incr_plan(hier, l, ss_old, pchanged, go0)            # layout (a) S2: chunks that keep their tables

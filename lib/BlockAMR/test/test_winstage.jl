@@ -11,6 +11,13 @@ function BA._st_scatter_frames!(::Nothing, dst, src, pos, nrows::Int, stride::In
     end
     return nothing
 end
+BA._st_gstage_dev!(::Nothing, slot::Int, key, ::Type{T}, n::Int) where {T} = (get!(() -> Dict{Any,Any}(), BA._TEST_GSTAGE, (slot, key, T)); d = BA._TEST_GSTAGE[(slot, key, T)]; (!haskey(d, :a) || length(d[:a]) < n) && (d[:a] = zeros(T, max(n, 1))); d[:a])
+function BA._st_gather_frames!(::Nothing, dst, src, pos, nrows::Int, stride::Int)
+    for j in 1:nrows, c in 1:stride
+        dst[(j - 1) * stride + c] = src[Int(pos[j]) * stride + c]
+    end
+    return nothing
+end
 @testset "M14 staged window copies (CPU emulation of the staging hooks): streamed parents, regrid, news prolongation" begin
     include("test_stream_parent.jl")
 end

@@ -532,6 +532,13 @@ end
 "M14: wall-clock phase profile of the regrid (BAM_RGPROF=1): `[HH:MM:SS] RGPROF <what> <seconds>`; returns the new time origin."
 # M14: [h2d call seconds, h2d bytes, d2h call seconds, d2h bytes, h2d calls, d2h calls] of the streamed transfers issued by the main thread (CUDA extension)
 const XFER_STATS = zeros(Float64, 6)
+# M18: transfer categories (1 own classes, 2 ghost frames, 3 host meta, 4 parent window, 5 face-buffer import / export, 6 other): [category, (calls, bytes, seconds)] per direction
+const XCAT_NAMES = ("own", "gframes", "meta", "window", "fb", "other")
+const XCAT_H = zeros(Float64, 6, 3)
+const XCAT_D = zeros(Float64, 6, 3)
+const XCAT_CUR = Ref(6)
+# M18: main-thread seconds per section: 1 window stage-wait, 2 window host gather, 3 window device issue, 4 hm upload, 5 own loads, 6 gframe loads, 7 fb imports, 8 comp_begin/bind
+const XPH = zeros(Float64, 8)
 const _RGP_X = zeros(Float64, 6)
 const _RGP_W = zeros(Float64, 3)
 const _RGP_GC = Ref(UInt64(0))

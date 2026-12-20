@@ -94,6 +94,9 @@ _st_stage_ok(eng) = false
 function _st_stage_vec! end
 function _st_stage_dev! end
 function _st_scatter_frames! end
+# M18: staged ghost-frame copies of a packed parent (one copy + one scatter / gather kernel per class instead of one copy per run of F blocks)
+function _st_gather_frames! end        # (eng, dst, src, pos, nrows, stride): dst[(j-1)*stride + c] = src[pos[j]*stride + c], on the COMPUTE stream
+function _st_gstage_dev! end           # (eng, slot, key, T, n): a per-(set, class) device staging array of >= n elements for the gathered frames
 _st_stage_wait!(eng, slot::Int) = nothing
 
 "S7: pack the streamed classes (B³ actives only) unless the level is (or can become) a parent: children read their
@@ -112,6 +115,24 @@ function _st_packparent_on()
     on = get(ENV, "BAM_STREAM_PACKPARENT", "0") == "1"
     (on && !fresh_pghost()) && error("BAM_STREAM_PACKPARENT=1 requires BAM_FRESH_PGHOST=1 (the exchanges refresh the ghost cells the packed parents do not store)")
     return on
+end
+# M18: per-chunk descriptor of the F frames of a packed parent: (first row in the ghost pool, nF, device positions of the rows' blocks within the chunk) when the
+# chunk's F rows are consecutive in the pool (they are: ranks follow the slot order), else nothing (per-run copies).  Cached per chunk in `ss.shared[:gdesc]`.
+function _st_gdesc(ss, ch, cruns)
+    cache = get!(() -> Dict{Int,Any}(), ss.shared, :gdesc)::Dict{Int,Any}
+    haskey(cache, ch.c) && return cache[ch.c]
+    d = nothing
+    if !isempty(cruns)
+        ok = true
+        for i in 2:length(cruns); (cruns[i][2] == cruns[i-1][2] + cruns[i-1][3]) || (ok = false; break); end
+        if ok
+            pos = Int32[]; for (b0, _, len) in cruns, t in 0:len-1; push!(pos, Int32(b0 + t)); end
+            posd = to_device(ch.cl.be, pos, Int32); KA.synchronize(ch.cl.be)      # (complete before a copy-stream kernel reads it)
+            d = (; r0 = cruns[1][2], nF = length(pos), pos = posd)
+        end
+    end
+    cache[ch.c] = d
+    return d
 end
 const _ST_FRADIUS = 2           # prolongation stencil reach (cells) beyond the footprint of a job's source rectangle
 "True for a host class that has ghost frames to keep for the F blocks of a packed parent (gas R/O, species R/O u16; not φ (full frame), dm, residuals)."
@@ -286,6 +307,7 @@ end
 
 # TEST-ONLY (layout-a S0): see stream_level!
 const _TEST_CUTS = Ref{Any}(nothing)
+const _TEST_GSTAGE = Dict{Any,Any}()       # M18: CPU emulation of the per-(set, class) gather stage arrays (test_winstage.jl)
 
 mutable struct StreamLevel
     l        :: Int
@@ -1234,7 +1256,10 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
     h0_ = ss.stats[:h2d]; d0_ = ss.stats[:d2h]
     _st_pass_begin!(eng)
     k = 0
-    for ch in (chunks === nothing ? ss.chunks : chunks)       # M6: `chunks` = a subset (batched particle sweeps)
+    chlist = chunks === nothing ? ss.chunks : chunks          # M6: `chunks` = a subset (batched particle sweeps)
+    pref_on = wins !== nothing && _st_stage_ok(eng) && !ss.poison && get(ENV, "BAM_ST_WINPREF", "1") == "1" && get(ENV, "BAM_ST_WINSTAGE", "1") == "1"
+    pre = nothing                                            # M18: (chunk index, prefetched window gather) of the next streamed chunk
+    for (ci, ch) in enumerate(chlist)
         if ch.resident
             if wins !== nothing
                 wb = ss.shared[:wsets][end]
@@ -1259,6 +1284,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
         gm = gmode_ && !isempty(hostg_)
         cruns = gm ? _st_fruns(fidx_, ch.s0, ch.n) : nothing
         hasg(key) = gm && haskey(hostg_, key)
+        gdesc = (gm && !ss.poison && _st_stage_ok(eng) && get(ENV, "BAM_ST_GSTAGE", "1") == "1") ? _st_gdesc(ss, ch, cruns) : nothing
         # M11: the F blocks' ghost frames of a packed parent (loaded before the packed actives are unpacked over them)
         gload!(key, h2d!) = for (b0, r0, len) in cruns
             h2d!(set[key], b0 * st + 1, hostg_[key], (r0 - 1) * st + 1, len * st)
@@ -1267,32 +1293,64 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
         offk(key) = ispk(key) ? (ch.s0 - 1) * B3 + 1 : (ch.s0 - 1) * st + 1
         nk(key) = ispk(key) ? ch.n * B3 : ch.n * st
         hmeta = ch.hm !== nothing
+        _tq0 = time_ns()
         if !isempty(loads)
             _st_h2d_begin!(eng, s)
+            XCAT_CUR[] = 3; _tz = time_ns()
             hmeta && (ss.stats[:meta_h2d] = get(ss.stats, :meta_h2d, 0.0) + _st_hm_upload!(eng, ch.hm, set))
+            XPH[4] += (time_ns() - _tz) * 1e-9
             for key in loads
                 h = ss.host[key]; n = nk(key)
-                (hasg(key) && !ss.poison) && gload!(key, (d, doff, hh, hoff, nn) -> _st_h2d!(eng, d, doff, hh, hoff, nn))
+                XCAT_CUR[] = 2; _tz = time_ns()
+                if hasg(key) && !ss.poison
+                    if gdesc !== nothing
+                        hg = hostg_[key]; nn = gdesc.nF * st; stg = _st_stage_dev!(eng, eltype(hg), nn)
+                        _st_h2d!(eng, stg, 1, hg, (gdesc.r0 - 1) * st + 1, nn)
+                        _st_scatter_frames!(eng, set[key], stg, gdesc.pos, gdesc.nF, st)
+                        ss.stats[:h2d] += nn * sizeof(eltype(hg)); ss.stats[:h2d_n] += 1
+                    else
+                        gload!(key, (d, doff, hh, hoff, nn) -> _st_h2d!(eng, d, doff, hh, hoff, nn))
+                    end
+                end
+                XPH[6] += (time_ns() - _tz) * 1e-9; _tz = time_ns()
+                XCAT_CUR[] = 1
                 _st_h2d!(eng, ispk(key) ? set[_pkk(key)] : set[key], 1, h, offk(key), n)
+                XPH[5] += (time_ns() - _tz) * 1e-9
                 ss.stats[:h2d] += n * sizeof(eltype(h)); ss.stats[:h2d_n] += 1
                 _h2d!(set[key], n * sizeof(eltype(h)))
             end
             if wins !== nothing
+                XCAT_CUR[] = 4
+                pp = (pre !== nothing && pre[1] == ch.c) ? pre[2] : nothing
+                pre = nothing
                 ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss, wins[ch.c],
-                                                ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s))
+                                                ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s), prep = pp)
             end
+            XCAT_CUR[] = 6
             _st_h2d_end!(eng, s)
+            if pref_on            # M18: gather the next streamed chunk's window on worker threads while this chunk computes
+                for cj in ci + 1:length(chlist)
+                    nx = chlist[cj]; nx.resident && continue
+                    pre = (nx.c, _st_win_prefetch!(eng, mod1(k + 1, K), pss, wins[nx.c], st, nx.cl.B; keys = winkeys))
+                    break
+                end
+            end
         elseif wins !== nothing || hmeta
             _st_h2d_begin!(eng, s)
+            XCAT_CUR[] = 3
             hmeta && (ss.stats[:meta_h2d] = get(ss.stats, :meta_h2d, 0.0) + _st_hm_upload!(eng, ch.hm, set))
+            XCAT_CUR[] = 4
             wins === nothing || (ss.stats[:h2d] += _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d!(eng, d, doff, h, hoff, n), pss,
                                                                  wins[ch.c], ss.shared[:wsets][s], st, B; keys = winkeys, stg = (eng, s)))
             _st_h2d_end!(eng, s)
         end
+        XCAT_CUR[] = 6
+        _tq1 = time_ns(); ss.stats[:host_h2d] = get(ss.stats, :host_h2d, 0.0) + (_tq1 - _tq0) * 1e-9
         _st_comp_begin!(eng, s, !isempty(loads) || wins !== nothing || hmeta)
         wins === nothing || (ss.proxy.levels[ss.l] = _st_bind_win!(wins[ch.c].wl, ss.shared[:wsets][s], pss); _st_win_unpack!(pss, wins[ch.c], ss.shared[:wsets][s]; keys = winkeys))
         _st_bind!(cl, set, ss)
         hmeta && _st_hm_bind!(cl, ch, ch.hm, set, cl.be)
+        XPH[8] += (time_ns() - _tq1) * 1e-9
         fbx === nothing || (fbx.cur_ch = ch; fbx.cur_set = set)
         if ss.poison
             for key in ss.setkeys
@@ -1308,6 +1366,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
             ispk(key) && _st_pack!(cl.be, set[_pkk(key)], set[key], ch.n, B, cl.ng, cl.nd, st; unpack = true)
         end
         f(ch, cl)
+        _tq2 = time_ns(); ss.stats[:host_f] = get(ss.stats, :host_f, 0.0) + (_tq2 - _tq1) * 1e-9
         ss.proxy.levels[ss.l] = plev0
         hmeta && _st_hm_bind!(cl, ch, ch.hm, ss.shared[:hm_null], cl.be)      # unbind: the slot arrays belong to the next chunk
         if ss.poison && wins !== nothing                        # S7: whatever a window load does not cover reads as NaN
@@ -1315,6 +1374,7 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
         end
         for key in stores
             ispk(key) && _st_pack!(cl.be, set[_pkk(key)], _st_arr(cl, key), ch.n, B, cl.ng, cl.nd, st; unpack = false)
+            (gdesc !== nothing && hasg(key)) && _st_gather_frames!(eng, _st_gstage_dev!(eng, s, key, eltype(hostg_[key]), gdesc.nF * st), _st_arr(cl, key), gdesc.pos, gdesc.nF, st)
         end
         xs = xd2h === nothing ? () : xd2h(ch)
         if fbx !== nothing && !isempty(fbx.pend)
@@ -1323,16 +1383,24 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
         _st_comp_end!(eng, s, !isempty(stores) || !isempty(xs))
         if !isempty(stores) || !isempty(xs)
             _st_d2h_begin!(eng, s)
+            XCAT_CUR[] = 5
             for (h, hoff, d, doff, nx_) in xs
                 _st_d2h!(eng, h, hoff, d, doff, nx_)
                 ss.stats[:d2h] += nx_ * sizeof(eltype(h)); ss.stats[:d2h_n] += 1
             end
             for key in stores
                 h = ss.host[key]; n = nk(key)
+                XCAT_CUR[] = 1
                 _st_d2h!(eng, h, offk(key), ispk(key) ? set[_pkk(key)] : _st_arr(cl, key), 1, n)
                 ss.stats[:d2h] += n * sizeof(eltype(h)); ss.stats[:d2h_n] += 1
-                if hasg(key)
+                if hasg(key) && gdesc !== nothing
+                    hg = hostg_[key]; nn = gdesc.nF * st
+                    XCAT_CUR[] = 2
+                    _st_d2h!(eng, hg, (gdesc.r0 - 1) * st + 1, _st_gstage_dev!(eng, s, key, eltype(hg), nn), 1, nn)
+                    ss.stats[:d2h] += nn * sizeof(eltype(hg)); ss.stats[:d2h_n] += 1
+                elseif hasg(key)
                     hg = hostg_[key]; fa = _st_arr(cl, key)
+                    XCAT_CUR[] = 2
                     for (b0, r0, len) in cruns
                         _st_d2h!(eng, hg, (r0 - 1) * st + 1, fa, b0 * st + 1, len * st)
                         ss.stats[:d2h] += len * st * sizeof(eltype(hg)); ss.stats[:d2h_n] += 1
@@ -1346,6 +1414,8 @@ function _st_pass!(f, ss::StreamLevel, loads, stores; tag::Symbol = :pass, xd2h 
             end
             _st_d2h_end!(eng, s)
         end
+        XCAT_CUR[] = 6
+        ss.stats[:host_d2h] = get(ss.stats, :host_d2h, 0.0) + (time_ns() - _tq2) * 1e-9
     end
     _st_pass_end!(eng)
     ss.stats[:passes] += 1
@@ -1436,15 +1506,25 @@ function _st_fresh_exchange!(ss::StreamLevel, hier::AMRHierarchy, l::Int, θ::Re
     lev = hier.levels[l + 1]
     proxy = _st_proxy!(ss, hier)
     keys_ = buf === :R ? vcat(collect(_ST_GAS), _st_spkeys(ss)) : vcat(collect(_ST_GASO), [_spok(q) for q in 1:ss.nsp])
+    fxchk = get(ENV, "BAM_ST_FXCHECK", "0") == "1" && get(ss.shared, :gmode, false)::Bool && !isempty(get(ss.shared, :hostg, Dict()))      # M18 diagnostic: do the exchange's F frames differ from the stored ones?
+    if fxchk
+        _st_sync!(ss.eng); hg_ = ss.shared[:hostg]
+        snap_ = Dict{Symbol,Vector}(k => copy(hg_[k]) for k in keys_ if haskey(hg_, k))
+    end
     _st_pass!(ss, keys_, Symbol[]; tag = :st_fx_exp) do ch, cl
         buf === :R ? _st_export_gas!(ss, ch, cl, keys_, 1) : _st_export_O!(ss, ch, cl)
     end
-    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true) do ch, cl
+    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = Float32(θ), buf)
         buf === :R ? _st_import_gas!(ss, ch, cl, lev) : _st_import_O!(ss, ch, cl, lev)
     end
     proxy.levels[l + 1] = lev
+    if fxchk
+        _st_sync!(ss.eng); hg_ = ss.shared[:hostg]
+        nd_ = Dict(k => count(i -> !isequal(snap_[k][i], hg_[k][i]), eachindex(snap_[k])) for k in keys(snap_))
+        println("FXCHECK L$l θ=$θ $buf: F-frame cells changed by the exchange: ", join(("$k=$(nd_[k])/$(length(snap_[k]))" for k in keys(snap_)), " ")); flush(stdout)
+    end
     _st_ftrace(ss, "after exchange θ=$θ $buf")
     return nothing
 end
@@ -1698,7 +1778,7 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
     reg = _tabf(lev, :cfreg)
     γ = Float32(hier.gamma)
     chemargs = chem === nothing ? nothing : Base.structdiff(chem, NamedTuple{(:chemk,)})
-    _st_pass!(ss, loads, stores; tag = :st_hydro, pwin = true) do ch, cl
+    _st_pass!(ss, loads, stores; tag = :st_hydro, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = 0.5f0 * (th[1] + th[2]), buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
@@ -1755,7 +1835,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     # stage 1
     # a parent also stores R after stage 1: its filled ghost frames persist (the children's C/F prolongation reads them in
     # the next substep, as in the resident path where the stage-1 ghost fill is in place)
-    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true) do ch, cl
+    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = th[1], buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
@@ -1766,7 +1846,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     end
     # stage 2
     loads = vcat(gk, ok, rk); k2 === nothing || push!(loads, :phi)
-    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true) do ch, cl
+    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = th[2], buf = :O)
         _st_import_O!(ss, ch, cl, lev)
@@ -2403,8 +2483,15 @@ function stream_profile_report(hier::AMRHierarchy; io::IO = stdout, bw_h2d::Real
             @printf(io, "STREAMPROF %2d %7d %-18s %6d %7.2f %9.2f %8.2f %8.2f\n", l, ss.nb, tg, n, t, txf, h / 1e9, d / 1e9)
             th += h; td += d; tt += t; tx += txf
         end
-        @printf(io, "STREAMPROF %2d %7d TOTAL(stats)        %6d  copies H2D %d D2H %d, H2D %.2f GB D2H %.2f GB\n", l, ss.nb, Int(ss.stats[:passes]), Int(ss.stats[:h2d_n]), Int(ss.stats[:d2h_n]),
-                ss.stats[:h2d] / 1e9, ss.stats[:d2h] / 1e9)
+        @printf(io, "STREAMPROF %2d %7d TOTAL(stats)        %6d  copies H2D %d D2H %d, H2D %.2f GB D2H %.2f GB | K %d chunks %d | main-thread issue: h2d %.1f s, kernels %.1f s, d2h+pack %.1f s\n", l, ss.nb, Int(ss.stats[:passes]), Int(ss.stats[:h2d_n]), Int(ss.stats[:d2h_n]),
+                ss.stats[:h2d] / 1e9, ss.stats[:d2h] / 1e9, length(ss.sets), length(ss.chunks), get(ss.stats, :host_h2d, 0.0), get(ss.stats, :host_f, 0.0), get(ss.stats, :host_d2h, 0.0))
+    end
+    @printf(io, "STREAMPROF main-thread sections [s]: win stage-wait %.1f, win gather %.1f, win issue %.1f, hm upload %.1f, own loads %.1f, gframe loads %.1f, fb imports %.1f, comp_begin+bind %.1f\n", XPH...)
+    fill!(XPH, 0.0)
+    for (nm, X) in (("H2D", XCAT_H), ("D2H", XCAT_D))
+        @printf(io, "STREAMPROF xfer-by-category %s:", nm)
+        for (i, c) in enumerate(XCAT_NAMES); @printf(io, "  %s %.2fM calls %.0f GB %.1f s", c, X[i, 1] / 1e6, X[i, 2] / 1e9, X[i, 3]); end
+        println(io); fill!(X, 0.0)
     end
     @printf(io, "STREAMPROF all tagged passes: t %.1f s, transfer-bound minimum %.1f s, H2D %.1f GB, D2H %.1f GB\n", tt, tx, th / 1e9, td / 1e9)
     return nothing

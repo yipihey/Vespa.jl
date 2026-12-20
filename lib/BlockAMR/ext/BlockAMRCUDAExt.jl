@@ -238,6 +238,7 @@ function BlockAMR._st_h2d!(e::StEngine, d::_CuV{T}, doff::Int, h::Vector{T}, hof
     _t = time()
     GC.@preserve d h unsafe_copyto!(pointer(d, doff), pointer(h, hoff), n; stream = e.h2d, async = true)
     BlockAMR.XFER_STATS[1] += time() - _t; BlockAMR.XFER_STATS[2] += n * sizeof(T); BlockAMR.XFER_STATS[5] += 1       # M14: host-side call time and bytes (the main thread's cost of the issue)
+    _c = BlockAMR.XCAT_CUR[]; BlockAMR.XCAT_H[_c, 1] += 1; BlockAMR.XCAT_H[_c, 2] += n * sizeof(T); BlockAMR.XCAT_H[_c, 3] += time() - _t
     return nothing
 end
 function BlockAMR._st_d2h!(e::StEngine, h::Vector{T}, hoff::Int, d::_CuV{T}, doff::Int, n::Int) where {T}
@@ -245,6 +246,7 @@ function BlockAMR._st_d2h!(e::StEngine, h::Vector{T}, hoff::Int, d::_CuV{T}, dof
     _t = time()
     GC.@preserve d h unsafe_copyto!(pointer(h, hoff), pointer(d, doff), n; stream = e.d2h, async = true)
     BlockAMR.XFER_STATS[3] += time() - _t; BlockAMR.XFER_STATS[4] += n * sizeof(T); BlockAMR.XFER_STATS[6] += 1
+    _c = BlockAMR.XCAT_CUR[]; BlockAMR.XCAT_D[_c, 1] += 1; BlockAMR.XCAT_D[_c, 2] += n * sizeof(T); BlockAMR.XCAT_D[_c, 3] += time() - _t
     return nothing
 end
 function BlockAMR._st_h2d_ordered!(e::StEngine, d::_CuV{T}, doff::Int, h::Vector{T}, hoff::Int, n::Int) where {T}
@@ -298,6 +300,29 @@ function BlockAMR._st_scatter_frames!(e::StEngine, dst, src, pos, nrows::Int, st
     n = nrows * stride
     @cuda threads = 256 blocks = cld(n, 256) stream = e.h2d _st_scatter_cuda!(dst, src, pos, Int32(stride), Int32(n))
     return nothing
+end
+function _st_gather_cuda!(dst, src, pos, stride::Int32, n::Int32)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if i <= n
+        j = (i - Int32(1)) ÷ stride + Int32(1)
+        c = (i - Int32(1)) % stride + Int32(1)
+        @inbounds dst[i] = src[Int(pos[j]) * Int(stride) + Int(c)]
+    end
+    return nothing
+end
+function BlockAMR._st_gather_frames!(e::StEngine, dst, src, pos, nrows::Int, stride::Int)
+    n = nrows * stride
+    n > 0 && @cuda threads = 256 blocks = cld(n, 256) _st_gather_cuda!(dst, src, pos, Int32(stride), Int32(n))
+    return nothing
+end
+function BlockAMR._st_gstage_dev!(e::StEngine, slot::Int, key, ::Type{T}, n::Int) where {T}
+    k = (:gdev, slot, key); a = get(e.stage, k, nothing)
+    if a === nothing || length(a) < n
+        CUDA.synchronize(e.d2h); CUDA.synchronize()          # (queued gathers / D2H of the old array)
+        a === nothing || CUDA.unsafe_free!(a)
+        a = CUDA.zeros(T, max(n, 1) + (n >> 2)); CUDA.synchronize(); e.stage[k] = a
+    end
+    return a
 end
 BlockAMR._st_compute_wait_d2h!(e::StEngine) = (e.haslast && CUDA.wait(e.last, CUDA.stream()); nothing)
 BlockAMR._st_wait_other!(e::StEngine, o::StEngine) = (o === e || !o.haslast || CUDA.wait(o.last, e.h2d); nothing)
