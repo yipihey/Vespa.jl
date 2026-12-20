@@ -167,3 +167,45 @@ for BE in BACKENDS
         end
     end
 end
+
+# M17: the HF core velocity (pass_core_vel) is a function of the particle SET: the same bits before and after a PSG sort permutes the store (the cached
+# membership mask is rebuilt for the new order; the sums are exact Int64 fixed point).  The stale mask of a store sorted AFTER the mask was built averaged a wrong set.
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "M17 pass_core_vel: permuted (PSG-sorted) store ≡ unsorted store, bit for bit, ≡ the set mean [$BE]" begin
+        BA.set_overlap!(:s1)
+        hz = _pst_setup(BE)
+        hier = hz.hier; BA._ensure_all_tables!(hier)
+        enable_particle_stream!(hz; tile = 700, K = 2)
+        ps = BA._PSTREAM[hz]
+        g = BA._psg_get!(ps, hier)
+        n = ps.main.n; H = ps.main.host
+        rng = Random.Xoshiro(11)
+        idx = sort!(Random.shuffle(rng, findall(rand(rng, n) .< 0.7)))
+        c0 = (Float64(sum(H[:px][idx]) / length(idx)), Float64(sum(H[:py][idx]) / length(idx)), Float64(sum(H[:pz][idx]) / length(idx)))
+        rad0 = 0.2; HF_R = 0.05
+        r0 = BA.pass_core_vel(hz; c0, rad0, HF_R, idx)                     # unsorted store: builds + caches the mask
+        @test r0 !== nothing
+        g.Lk = 3; g.B = hier.B; g.N = Float32(hier.nbase[1] * 2^3)
+        ks = [BA._psg_key(H[:px][i], H[:py][i], H[:pz][i], g.N, Int32(g.B)) for i in 1:n]
+        sk = sort(ks); q(f) = sk[clamp(round(Int, f * n), 1, n)]
+        A = unique(UInt64[q(f) for f in range(0.05, 0.95, length = 24)])
+        g.bounds = A; g.bounds_d = BA.to_device(hier.be, A, UInt64)
+        BA._psg_sort!(ps, ps.main, g)                                       # permutes the store; the cached mask is now stale
+        @test g.inv !== nothing && g.ids != 1:n
+        r1 = BA.pass_core_vel(hz; c0, rad0, HF_R, idx)
+        @test r1 !== nothing
+        @test r1.n == r0.n && r1.c == r0.c && r1.v == r0.v                  # bit for bit
+        px, py, pz = ntuple(d -> Float64.(BA.hz_gather_host_cur(hz, (:px, :py, :pz), idx)[d]), 3)
+        vx, vy, vz = ntuple(d -> Float64.(BA.hz_gather_host_cur(hz, (:vx, :vy, :vz), idx)[d]), 3)
+        c = collect(Float64.(c0)); rad = rad0
+        for _ in 1:40
+            rad = max(HF_R, rad * 0.75); m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< rad^2
+            c = [sum(px[m]) / count(m), sum(py[m]) / count(m), sum(pz[m]) / count(m)]; rad <= HF_R && break
+        end
+        m = ((px .- c[1]) .^ 2 .+ (py .- c[2]) .^ 2 .+ (pz .- c[3]) .^ 2) .< HF_R^2
+        @test r1.n == count(m)
+        @test maximum(abs.(r1.c .- c)) < 1e-12
+        @test maximum(abs.(collect(r1.v) .- [sum(vx[m]), sum(vy[m]), sum(vz[m])] ./ count(m))) < 1e-9 * max(1.0, maximum(abs, vx))
+    end
+end

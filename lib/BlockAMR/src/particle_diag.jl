@@ -23,27 +23,35 @@ _pdwhy(args...) = (get(ENV, "BAM_PDVERBOSE", "0") == "1" && (println(stderr, "  
 struct PDMask
     host::Union{Nothing,Vector{UInt8}}
     nmem::Int
-    key::NTuple{4,Int}
+    key::NTuple{6,Int}
     refidx::Vector{Int}           # the first <=1000 member indices (original order of the subset): the reference of the envelope
 end
-_pdkey(idx) = isempty(idx) ? (0, 0, 0, 0) : (length(idx), Int(idx[1]), Int(idx[end]), Int(idx[(length(idx) + 1) ÷ 2]))
+_pdkey0(idx) = isempty(idx) ? (0, 0, 0, 0) : (length(idx), Int(idx[1]), Int(idx[end]), Int(idx[(length(idx) + 1) ÷ 2]))
+# M17: the mask is by STORE SLOT, so it is only valid for the order of the store it was built for: the key carries the sort epoch of the PSG sorts
+# (every `_psg_sort!` / incremental re-sort bumps `stats[:sorts]`; an unsort flips `ids`).  Before, a mask cached before the first sort of a streamed-grid run
+# (step 1201 of the L28 restart) was reused on the permuted store: the device HF core velocity then averaged a wrong particle set (n 70528565 vs 70642367).
+function _pdkey(ps::PStream, idx)
+    g = _psg(ps)
+    ep = g === nothing ? (0, 0) : (Int(get(g.stats, :sorts, 0.0)), g.ids === nothing ? 0 : 1)
+    return (_pdkey0(idx)..., ep...)
+end
 function _pd_mask(ps::PStream, idx)
     n = ps.main.n
-    g = _psg(ps); (g === nothing || g.inv === nothing) || return nothing          # sorted (S8) stores: not supported -> host path
     ri = Int[Int(idx[i]) for i in 1:min(1000, length(idx))]
     if length(idx) == n && (n == 0 || (idx isa UnitRange && first(idx) == 1))
-        return PDMask(nothing, n, _pdkey(idx), ri)
+        return PDMask(nothing, n, _pdkey(ps, idx), ri)
     end
+    sl = _psg_slots_t(ps, idx)                      # M17: original index -> store slot (identity on an unsorted store): sorted (S8) stores are supported
     m = zeros(UInt8, n)
-    nt = Threads.nthreads(); ch = cld(length(idx), nt)
+    nt = Threads.nthreads(); ch = cld(length(sl), nt)
     Threads.@threads :static for t in 1:nt
-        @inbounds for a in (t - 1) * ch + 1:min(length(idx), t * ch); m[idx[a]] = 0x01; end
+        @inbounds for a in (t - 1) * ch + 1:min(length(sl), t * ch); m[sl[a]] = 0x01; end
     end
-    return PDMask(m, count(!iszero, m), _pdkey(idx), ri)
+    return PDMask(m, count(!iszero, m), _pdkey(ps, idx), ri)
 end
 "mask for `idx`, reusing `old` when it is the same subset"
 function _pd_mask_cached(ps::PStream, old, idx)
-    (old !== nothing && old.key == _pdkey(idx)) && return old
+    (old !== nothing && old.key == _pdkey(ps, idx)) && return old
     return _pd_mask(ps, idx)
 end
 "upload the membership of tile `r` into the device buffer `buf` (returns the device view, or nothing for the whole store)"
@@ -422,7 +430,14 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
         L, _ = _ps_pend_classes(ps)
         return unique(vcat(L, collect(_PS_X), needv ? collect(_PS_V) : Symbol[]))
     end
-    R = device_zeros(be, Float64, (5 * nt,))
+    # M17: ORDER-INDEPENDENT sums.  The member count and the sums are exact Int64 (fixed point: position terms (x - c)/rad and velocity terms v/vb scaled to
+    # <= 2^nbits per particle, n <= 2^ceil(log2 n) members -> |sum| <= 2^60), so the result is a function of the particle SET only: the same bits for the resident store, the
+    # PSG-sorted streamed store, any tile order, any reduction tree (the Float64 tile sums depended on the store order -> the HF frame boost differed between layouts).
+    # vb: bound of the member velocities (code units); the velocity sweep also reduces max|v| and is repeated with a larger vb if it was exceeded.
+    R = device_zeros(be, Int64, (5 * nt,))
+    RV = device_zeros(be, Float32, (nt,))
+    nbits = 60 - ceil(Int, log2(max(ps.main.n, 2)))
+    vb = Ref(2.0^-8); vmaxr = Ref(0.0)
     pend0 = ps.pend
     if !any(op -> op[1] === :kick || op[1] === :binkick, pend0)      # :sub only changes the acceleration, which the read-only passes never use (no :kick after it): do not load it
         ps.pend = Any[op for op in pend0 if op[1] !== :sub]
@@ -442,7 +457,7 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
     cache = Dict{Int,Any}(); cbytes = Ref(0.0); lastcnt = Ref(0.0); nact_last = Ref(1); full = Ref(false)
     centry_bytes(m) = 16.0 * m
     function sweep(c, rad2, needv)
-        fill!(R, 0.0); tsw = time(); nskip[] = 0
+        fill!(R, Int64(0)); fill!(RV, 0.0f0); tsw = time(); nskip[] = 0
         c1, c2, c3 = Float64(c[1]), Float64(c[2]), Float64(c[3]); rad_ = sqrt(rad2)
         mkbb = skipok && bbh[] === nothing
         ld_ = loads_(needv)
@@ -451,17 +466,20 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
         act = (skipok && bbh[] !== nothing) ? [k for k in 1:nt if d2t(k) < rad2 * (1 + 1e-9)] : nothing
         actset = act === nothing ? nothing : Set(act)
         inb(a, b, c_) = (da = Float64(a) - c1; db = Float64(b) - c2; dc = Float64(c_) - c3; da * da + db * db + dc * dc < rad2)
+        sx = 2.0^nbits / rad_; sv = 2.0^nbits / vb[]
+        fq(t_, sc) = unsafe_trunc(Int64, round(t_ * sc))
         function body(k, x, y, z, vv)
             j = 5 * (k - 1)
-            _devreduce!(view(R, j + 1:j + 1), (a, b, c_) -> inb(a, b, c_) ? 1.0 : 0.0, +, x, y, z)
+            _devreduce!(view(R, j + 1:j + 1), (a, b, c_) -> inb(a, b, c_) ? Int64(1) : Int64(0), +, x, y, z)
             if vv !== nothing
-                _devreduce!(view(R, j + 2:j + 2), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, vv[1])
-                _devreduce!(view(R, j + 3:j + 3), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, vv[2])
-                _devreduce!(view(R, j + 4:j + 4), (a, b, c_, v) -> inb(a, b, c_) ? Float64(v) : 0.0, +, x, y, z, vv[3])
+                _devreduce!(view(R, j + 2:j + 2), (a, b, c_, v) -> inb(a, b, c_) ? fq(Float64(v), sv) : Int64(0), +, x, y, z, vv[1])
+                _devreduce!(view(R, j + 3:j + 3), (a, b, c_, v) -> inb(a, b, c_) ? fq(Float64(v), sv) : Int64(0), +, x, y, z, vv[2])
+                _devreduce!(view(R, j + 4:j + 4), (a, b, c_, v) -> inb(a, b, c_) ? fq(Float64(v), sv) : Int64(0), +, x, y, z, vv[3])
+                _devreduce!(view(RV, k:k), (a, b, c_, v1, v2, v3) -> inb(a, b, c_) ? max(abs(v1), abs(v2), abs(v3)) : 0.0f0, max, x, y, z, vv[1], vv[2], vv[3])
             else
-                _devreduce!(view(R, j + 2:j + 2), (a, b, c_) -> inb(a, b, c_) ? Float64(a) : 0.0, +, x, y, z)
-                _devreduce!(view(R, j + 3:j + 3), (a, b, c_) -> inb(a, b, c_) ? Float64(b) : 0.0, +, x, y, z)
-                _devreduce!(view(R, j + 4:j + 4), (a, b, c_) -> inb(a, b, c_) ? Float64(c_) : 0.0, +, x, y, z)
+                _devreduce!(view(R, j + 2:j + 2), (a, b, c_) -> inb(a, b, c_) ? fq(Float64(a) - c1, sx) : Int64(0), +, x, y, z)
+                _devreduce!(view(R, j + 3:j + 3), (a, b, c_) -> inb(a, b, c_) ? fq(Float64(b) - c2, sx) : Int64(0), +, x, y, z)
+                _devreduce!(view(R, j + 4:j + 4), (a, b, c_) -> inb(a, b, c_) ? fq(Float64(c_) - c3, sx) : Int64(0), +, x, y, z)
             end
         end
         # an entry serves this sweep when its stamped ball contains this one
@@ -540,8 +558,15 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
                 end
             end
         end
-        KA.synchronize(be); h = Array(R); s = zeros(4)
-        for t in 1:nt, d in 1:4; s[d] += h[5 * (t - 1) + d]; end
+        KA.synchronize(be); h = Array(R); S = zeros(Int64, 4)
+        for t in 1:nt, d in 1:4; S[d] += h[5 * (t - 1) + d]; end
+        s = zeros(4); s[1] = Float64(S[1])
+        if needv
+            for d in 1:3; s[1 + d] = Float64(S[1 + d]) / sv; end                  # sum of v (exact integer / power of two)
+            vmaxr[] = Float64(maximum(Array(RV)))
+        else
+            for d in 1:3; s[1 + d] = s[1] * (d == 1 ? c1 : d == 2 ? c2 : c3) + Float64(S[1 + d]) / sx; end     # sum of x = n c + (exact integer) / sx
+        end
         mkbb && (bbh[] = Array(bb))
         !needv && (lastcnt[] = s[1]; nact_last[] = act === nothing ? nt : length(act))
         _pdwhy("hf sweep rad=", sqrt(rad2), " count=", s[1], " needv=", needv, " tiles skipped=", nskip[], " from cache=", ncache, " cached=", length(cache), "/", nt, " cache GB=", round(cbytes[] / 2.0^30, digits = 2), " t=", round(time() - tsw, digits = 3))
@@ -556,6 +581,9 @@ function pass_core_vel(hz; c0, rad0::Real, HF_R::Real, idx)
         rad <= HF_R && break
     end
     s = sweep(c, Float64(HF_R)^2, true)
+    if vmaxr[] > vb[]                         # a member velocity beyond the fixed-point bound: repeat with a larger bound (power of two)
+        vb[] = 2.0^ceil(log2(vmaxr[])); s = sweep(c, Float64(HF_R)^2, true)
+    end
     s[1] < 1 && return nothing
     return (; c, n = Int(round(s[1])), v = ntuple(d -> s[1 + d] / s[1], 3))
     finally
