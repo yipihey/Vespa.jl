@@ -247,6 +247,46 @@ function _born_prepare!(hier::AMRHierarchy, lc::Int)
     return StBorn(cfg.chunk_blocks, cfg.K, nothing, go, host)
 end
 
+"""
+M17: a streamed level whose last block was derefined (L28 NREFP run: L18 20 -> 0 blocks at a steady regrid).  There is nothing to re-stream: the
+machinery (device slot sets, face buffers, host pools, host metadata, windows) is released and the level becomes an EMPTY POOL-LESS level
+(`tabs[:deferred]`, as `defer_level!` leaves it), so a later birth takes the stream-born path (`_born_prepare!`).  Before this the re-stream ran
+`stream_level!` on the empty level and died with "the streamed parent level .. stores packed pools" (its parent had just been flipped to a leaf).
+"""
+function _st_release_empty!(hier::AMRHierarchy, l::Int, ss_old)
+    lev = hier.levels[l + 1]; be = lev.be
+    _st_sync!(ss_old.eng); KA.synchronize(be)
+    get(ss_old.shared, :slotpool, false) === true || for set in ss_old.sets, a in values(set); a isa AbstractArray && finalize(a); end
+    for ch in ss_old.chunks
+        if ch.hm !== nothing
+            _st_free_dev!(ch.cl.tabs[:vb]); continue
+        end
+        _st_free_dev!((ch.nbr, ch.ximp, ch.xexp, ch.xseed, ch.cfidx, ch.cl.tabs, ch.cl.Dsc, ch.cl.Ssc, ch.cl.Esc, ch.cl.Gsc, ch.cl.live_d)); ch.resident && _st_free_dev!(ch.set)
+    end
+    ss_old.fbx === nothing || (for a in values(ss_old.fbx.rstage); finalize(a); end)
+    _st_free_dev!(ss_old.fb); _st_free_dev!(ss_old.smax)
+    for (k, v) in ss_old.shared; (k in (:pss, :lev, :pwin) || (k === :wsets && get(ss_old.shared, :slotpool, false) === true)) || _st_free_dev!(v); end
+    for (k, v) in ss_old.host; _st_host_free!(be, v); end
+    ss_old.host = Dict{Symbol,Any}()
+    if get(ss_old.shared, :gmode, false)::Bool
+        for (k, v) in ss_old.shared[:hostg]; _st_host_free!(be, v); end
+        ss_old.shared[:hostg] = Dict{Symbol,Any}()
+    end
+    for ch in ss_old.chunks; ch.hm === nothing || _st_host_free_tree!(be, collect(values(ch.hm.blobs))); end
+    for v in values(ss_old.fb), x in (v isa Vector ? v : [v]); x isa HostFB && _st_host_free!(be, x.host); end
+    let c = pop!(ss_old.shared, :childcf, nothing); c === nothing || _st_cf_free!(be, c); end
+    for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)
+        v = pop!(ss_old.shared, k, nothing); v === nothing || _st_host_free_tree!(be, v)
+    end
+    for k in (:stream, :st_regrid, :bsmg, :seg, :st_compacted, :pkey, :pslot, :sib, :sibf, :pro, :proint, :res, :gi0, :gfr, :gfl, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :covmask)
+        delete!(lev.tabs, k)
+    end
+    lev.tabs[:deferred] = ss_old.gravity_only
+    GC.gc(false)
+    _stlog() && (println("RESTREAM L$l: level emptied, streamed machinery released (empty pool-less level)"); flush(stdout))
+    return nothing
+end
+
 const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 """
     _st_restream!(hier, l, oldmap, params)
@@ -258,6 +298,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _tr = _tic(be); _t0r = time(); _tq = _t0r; _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
+    (!born && isempty(lev.live)) && return _st_release_empty!(hier, l, ss_old)      # M17: every block derefined
     if born
         K = ss_old.K; cb = ss_old.cb; plan = ss_old.plan
     else

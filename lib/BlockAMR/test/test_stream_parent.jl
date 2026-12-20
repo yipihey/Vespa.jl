@@ -90,7 +90,7 @@ for BE in BACKENDS
 end
 
 # ── S7 restriction 3: regrid with streamed levels in place (chunk-wise flags, pool-less topology change, re-stream) ──
-function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false, pre = nothing, aft = nothing)   # pre/aft: layout-a S0 test hooks (hier, round) around each regrid!; aft(hier, 0) after the build
+function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, debug = false, scheme = :ctu, hk = (;), born = nothing, lmax = 2, defer = false, pre = nothing, aft = nothing, polfn = nothing)   # pre/aft: layout-a S0 test hooks (hier, round) around each regrid!; aft(hier, 0) after the build
     BA.set_memory_mode!(mode === :device ? :device : :stream)
     BA.stream_debug!(debug)
     try
@@ -106,7 +106,7 @@ function _sp_regrid_run(BE, mode; levels = [1, 2], nroot = 3, chunk = 3, K = 2, 
             λ = compute_lambda!(hier)
             advance_level_w!(hier, 0, λ; selfgrav = merge(_ST_SG, (use_dm = false,)))
             pre === nothing || r < nroot && pre(hier, r)
-            r < nroot && regrid!(hier, pol; defer_tables = defer)
+            r < nroot && regrid!(hier, polfn === nothing ? pol : polfn(r, pol); defer_tables = defer)
             aft === nothing || r < nroot && aft(hier, r)
             push!(live, [length(l.live) for l in hier.levels])
         end
@@ -174,6 +174,22 @@ for BE in BACKENDS
             ok = all(k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
             ok || @info "M10 leaf->parent" scheme levels [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
             @test ok
+        end
+    end
+    # M17: a streamed level loses ALL its blocks at a regrid (L28: L18 20 -> 0), then is born again (stream-born) at a later one
+    @testset "M17 streamed level emptied at a regrid (and its streamed parent flipped to a leaf), re-born later ≡ device [$BE]" begin
+        for scheme in (:ctu, :rk2)
+            polfn = (r, pol) -> r == 1 ? BlockRefinementPolicy(; dthresh = 1.0e9, nbuf = 2, every = 1, lmax = 2) : pol
+            ref = _sp_regrid_run(BE, :device; scheme, nroot = 4, polfn)
+            @test any(l -> l[3] == 0, ref[:live]) && ref[:live][end][3] > 0           # emptied, then re-born
+            for levels in ([2], [1, 2])
+                str = _sp_regrid_run(BE, :stream; levels, scheme, nroot = 4, polfn, born = (; budget = 0.0, forced = [2]))
+                @test str[:live] == ref[:live]
+                BlockAMR.fresh_pghost() || continue              # (the re-born blocks read the parent's FRESH ghosts only with BAM_FRESH_PGHOST=1, as in the M10 test)
+                ok = all(k -> k === :live || k === :born_stats || (k isa Tuple && k[2] in (:Do, :S1o, :S2o, :S3o, :Tauo, :Geo)) || ref[k] == str[k], keys(ref))
+                ok || @info "M17 emptied level" scheme levels [(k, maximum(o -> maximum(abs, ref[k][o] .- str[k][o]), keys(ref[k]))) for k in keys(ref) if k isa Tuple && keys(ref[k]) == keys(str[k]) && ref[k] != str[k]]
+                @test ok
+            end
         end
     end
     @testset "S7 regrid with streamed levels: gas + gravity W-cycle, topology changes, ≡ device [$BE]" begin
