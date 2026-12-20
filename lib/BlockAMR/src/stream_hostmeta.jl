@@ -21,6 +21,11 @@
 _st_hostmeta_on() = get(ENV, "BAM_STREAM_HOSTMETA", "1") == "1"
 _st_hostfb_on() = get(ENV, "BAM_STREAM_HOSTFB", "1") == "1"
 
+# M17: device array key of metadata table `k` of element type T.  The slot sets (and a shared slot pool) are common to all streamed
+# levels, so a level whose particle-lookup key is Int128 (lattice > 2^21 blocks/dim, from level 17 at nbase 128, B=8) must not share
+# `mt_pkey` with the Int64 levels: the wide variants get their own `mt_<k>_w` array.
+_st_mtkey(k::Symbol, ::Type{T}) where {T} = T === Int128 ? Symbol(:mt_, k, :_w) : Symbol(:mt_, k)
+
 # ── pair-major layout of the cross-chunk face-buffer cells ────────────────────────────────────────────────────────────
 function _st_fb_layout(gsib, chunk_of, nch::Int)
     nj = gsib.njobs; J = gsib.jobs
@@ -189,7 +194,7 @@ function _st_hm_pack(be, ents::Vector{Pair{Symbol,Vector}}, scal::Dict{Symbol,In
     return (; blobs, idx, scal)
 end
 function _st_hm_bind!(cl, ch, hm, set, be)
-    arr(k::Symbol) = (a = get(set, Symbol(:mt_, k), nothing); a === nothing ? device_zeros(be, hm.idx[k][1], (0,)) : a)
+    arr(k::Symbol) = (T = hm.idx[k][1]; a = get(set, _st_mtkey(k, T), nothing); a === nothing ? device_zeros(be, T, (0,)) : a)
     tab(nm::Symbol) = RectJobTable(hm.scal[Symbol(nm, :_n)], hm.scal[Symbol(nm, :_t)], arr(Symbol(nm, :_j)), arr(Symbol(nm, :_c)))
     sib = tab(:sib); cl.tabs[:sib] = sib; cl.tabs[:sibf] = sib
     cl.tabs[:pro] = tab(:pro); cl.tabs[:proint] = tab(:proint); cl.tabs[:res] = tab(:res)
@@ -206,14 +211,14 @@ function _st_hm_upload!(eng, hm, set)
     nb = 0
     for (k, (T, o, len)) in hm.idx
         len > 0 || continue
-        _st_h2d!(eng, set[Symbol(:mt_, k)], 1, hm.blobs[T], o, len)
+        _st_h2d!(eng, set[_st_mtkey(k, T)], 1, hm.blobs[T], o, len)
         nb += len * sizeof(T)
     end
     return nb
 end
 function _st_meta_alloc!(be, eng, sets, caps::Dict{Symbol,Tuple{DataType,Int}})
     for (k, (T, len)) in caps
-        _st_extra!(be, eng, sets, Symbol(:mt_, k), T, len)
+        _st_extra!(be, eng, sets, _st_mtkey(k, T), T, len)
     end
     return nothing
 end

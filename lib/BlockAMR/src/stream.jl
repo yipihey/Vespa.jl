@@ -1035,7 +1035,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     end
     if hostmeta
         _st_meta_alloc!(be, share ? _SLOTPOOLS[_slotpool_key(be, pack, okeep, go)].eng : nothing, sets, caps)
-        for (k, (T_, _)) in caps; nullset[Symbol(:mt_, k)] = device_zeros(be, T_, (0,)); end
+        for (k, (T_, _)) in caps; nullset[_st_mtkey(k, T_)] = device_zeros(be, T_, (0,)); end
         shared[:hm_null] = nullset
         for ch in chunks; ch.hm === nothing || _st_hm_bind!(ch.cl, nothing, ch.hm, nullset, be); end
     end

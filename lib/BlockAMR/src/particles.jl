@@ -92,6 +92,7 @@ _fine_active(hier::AMRHierarchy) = particle_lmax(hier) >= _pfine_l0(hier)
 "Key element type of level l: Int64 (3 x 21 bits) when the block lattice fits, else Int128 (3 x 42 bits)."
 _pkey_type(hier::AMRHierarchy, l::Int) =
     (get(ENV, "BAM_PKEY128", "0") == "1" ? false : true) &&       # BAM_PKEY128=1 forces the wide key (tests)
+    (l < parse(Int, get(ENV, "BAM_PKEY128_FROM", "1000"))) &&      # BAM_PKEY128_FROM=<l0> forces it from level l0 up (tests of mixed-width slot pools)
     all(d -> (UInt128(hier.nbase[d]) << l) ÷ UInt128(hier.B) <= UInt128(1) << 21, 1:3) ? Int64 : Int128
 @inline _mkkey(::Type{Int64}, a, b, c) = Int64(a) | (Int64(b) << 21) | (Int64(c) << 42)
 @inline _mkkey(::Type{Int128}, a, b, c) = Int128(a) | (Int128(b) << 42) | (Int128(c) << 84)

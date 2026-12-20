@@ -834,6 +834,40 @@ for BE in BACKENDS
     end
 end
 
+# M17: a streamed level with Int128 particle-lookup keys (L17+ of an L28 run) next to Int64 levels in ONE shared slot pool:
+# the host-meta arrays of the two key widths must not collide (BoundsError in _st_hm_upload!, "Int128 d (20 el.)" at the L28 regrid that births L17)
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "stream M17: host-meta with Int128 particle keys (mixed widths, shared pool, regrid) ≡ device [$BE]" begin
+        BA._ST_SHARE[] = true; empty!(BA._SLOTPOOLS); empty!(BA._WINPOOLS)
+        try
+            withenv("BAM_PKEY128_FROM" => "2") do
+                refg, _ = _st_run(BE, :device; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true)
+                strg, hs = _st_run(BE, :stream; parts = false, scheme = :rk2, nfix = [2, 3, 2, 2], pf = true, levels = [1, 2], chunk = 4, K = 2, nres = 0)
+                @test all(k -> refg[k] == strg[k], keys(refg))
+                BA.set_memory_mode!(:stream)
+                try
+                    h = _st_hier(BE; nb = 32, s1 = 64, s2 = 64, scheme = :rk2)          # RK2: one slot pool for both levels
+                    BA.stream_level!(h, 1; chunk_blocks = 64, K = 2, nresident = 0); BA.stream_level!(h, 2; chunk_blocks = 64, K = 2, nresident = 0)
+                    ts = [Tuple(ch.hm.idx[:pkey][1] for ch in BA._stream(h.levels[l + 1]).chunks) for l in (1, 2)]
+                    @test all(==(Int64), ts[1]) && all(==(Int128), ts[2])
+                    @test length(BA._SLOTPOOLS) == 1; pool = BA._SLOTPOOLS[first(keys(BA._SLOTPOOLS))]
+                    @test any(d -> haskey(d, :mt_pkey) && haskey(d, :mt_pkey_w), pool.sets)
+                    # an upload of every chunk of both levels into the shared sets must not fail (it did: Int64 blob into the Int128 array)
+                    for l in (1, 2), ch in BA._stream(h.levels[l + 1]).chunks
+                        set = BA._stream(h.levels[l + 1]).sets[1]
+                        @test BA._st_hm_upload!(nothing, ch.hm, set) >= 0
+                    end
+                finally
+                    BA.set_memory_mode!(:device)
+                end
+            end
+        finally
+            BA._ST_SHARE[] = false; empty!(BA._SLOTPOOLS)
+        end
+    end
+end
+
 # gaszoom-stream: fused gravity + uniform gas kick (one chunk pass per streamed level) ≡ the two separate kicks, bit for bit
 for BE in BACKENDS
     BE === :metal && continue
