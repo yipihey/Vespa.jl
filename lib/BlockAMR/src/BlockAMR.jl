@@ -92,7 +92,7 @@ export zoommovie_async!, ZoomMovieWriter, zoommovie_mark!, zoommovie_keyframe!, 
 export memory_mode, set_memory_mode!, memory_report, stream_inventory, slim_pools!, shrink_pools!, set_gamma_eff!, clear_gamma_eff!, set_gamma_eff_units!
 export stream_predict, stream_predict_counts, stream_set_measured!, stream_autotune, calibrate_stream!, STREAM_CAL
 export stream_level!, stream_unconfigure!, stream_plan, stream_apply!, stream_sync!, stream_field, stream_debug!,
-       stream_stats, stream_reset_stats!, stream_profile_report, is_streamed, stream_map!, defer_pools, defer_level!, set_stream_born!, clear_stream_born!, set_time_bins!, clear_time_bins!
+       stream_stats, stream_reset_stats!, stream_profile_report, is_streamed, stream_map!, defer_pools, defer_level!, set_stream_born!, clear_stream_born!, set_subcycle_lmin!, GROWSTATS, GROWSTATS_L, reset_growstats!, GROWDIAG, set_time_bins!, clear_time_bins!
 export set_particle_bins!, clear_particle_bins!, particle_bins, particle_bins_report
 export enable_particle_stream!, is_particle_streamed, particle_grid_stats, particle_stream_stats, particle_stream_tag_stats, particle_stream_reset_stats!, hz_nparticles
 export live_memory_report

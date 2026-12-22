@@ -726,6 +726,13 @@ RS = nothing
 # GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
 # GAS_STREAM=auto:<budget GiB>: the multi-level residency plan (`BA.stream_plan_levels`, evaluated on the restart checkpoint's level census; lowest touches per byte go to the host first)
 GSTR = get(CFGENV, "GAS_STREAM", ""); AUTOSTREAM = startswith(GSTR, "auto")
+# M20: GAS_SUBREGRID=1: Enzo-style per-substep refinement (BA.GROWREGRID: grow-only `grow_level!` at every substep of every SUBCYCLING level, the root regrid's gas Jeans criterion at T_J / GAS_JEANS_TFIX
+# with the build margin GAS_RGBUILD; derefinement and the DM criterion stay at the root regrid -- the DM criterion does not exist above the particle depth (BA._plmax_default, 17 at 112/B8) where the
+# subcycling levels live).  GAS_SUBCYC_LMIN = first subcycling level (REQUIRED with GAS_SUBREGRID=1; the SUBSTEPS print shows it: first level with more substeps than L0): the planner never streams a
+# level >= it, a level the regrid builds at >= it is born resident.  GAS_SUBDIAG=0 switches off the per-substep leaf lamJ(T_J)/dx >= GAS_JEANS assertion counter.  Unset: bit-identical.
+SUBREGRID = get(CFGENV, "GAS_SUBREGRID", "0") == "1"; SUBCYC_LMIN = parse(Int, get(CFGENV, "GAS_SUBCYC_LMIN", "0"))
+SUBREGRID && SUBCYC_LMIN <= 0 && error("GAS_SUBREGRID=1 needs GAS_SUBCYC_LMIN=<first subcycling level> (see the SUBSTEPS print of the previous run)")
+SUBCYC_LMIN > 0 && (BA.set_subcycle_lmin!(SUBCYC_LMIN); say("M20: subcycling levels >= L$(SUBCYC_LMIN) stay resident (planner + stream-born rule), GAS_SUBREGRID=$(SUBREGRID)"))
 SLEV = (AUTOSTREAM || isempty(GSTR)) ? Int[] : sort(parse.(Int, split(GSTR, ",")))
 AUTOSTREAM && (SLEV = [-1])       # placeholder: replaced by the planner's levels inside the restore
 if !isempty(SLEV)
@@ -742,7 +749,7 @@ get(CFGENV, "GAS_STREAM_DEBUG", "0") == "1" && (BA.stream_debug!(true); say("str
 if RESTART != ""
     ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
             bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
-            pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), chunk_blocks = (get(CFGENV, "GAS_STREAM_CHUNK", "auto") == "auto" ? :auto : parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096"))), slim = BA.SLIM_POOLS[])
+            pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), chunk_blocks = (get(CFGENV, "GAS_STREAM_CHUNK", "auto") == "auto" ? :auto : parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096"))), slim = BA.SLIM_POOLS[], resident_from = SUBCYC_LMIN > 0 ? SUBCYC_LMIN : typemax(Int))
             say(@sprintf("STREAM PLAN (budget %.1f GiB, fixed %.1f GiB): stream levels %s, resident after %.1f GiB (fits %s), host ~%.1f GiB", bud_ / 2^30, fx_ / 2^30, string(pl_.levels), pl_.resident_bytes / 2^30, string(pl_.fits), pl_.host_bytes / 2^30))
             global SLEV = pl_.levels; say("STREAM PLAN chunk = ", pl_.chunk_blocks, " blocks")
             # M7 stream-born levels: a level the regrid creates / grows is built pool-less on the host when the planner streams it (or when it would push the resident pools past the planner's residual budget)
@@ -1142,6 +1149,50 @@ get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs;
 RS !== nothing && hasproperty(RS, :rgtrig) && BA.regrid_trigger_apply!(gs, RS.rgtrig) && say("RESTART: regrid trigger state restored")
 RS !== nothing && hasproperty(RS, :rgmisc) && BA.regrid_misc_apply!(gs, RS.rgmisc) && say("RESTART: level birth registry and regrid streak restored")
 function rg_report(); tr = BA.regrid_trigger(gs); tr === nothing ? "regrid: fixed cadence" : @sprintf("regrid trigger: %d checks (%.1f s), %d regrids, reasons %s", tr.nchk, tr.tchk, tr.nreg, tr.reasons); end
+# ── M20 per-substep refinement (GAS_SUBREGRID=1) ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+const SUBDIAG = SUBREGRID && get(CFGENV, "GAS_SUBDIAG", "1") == "1"
+const SUBNS = Ref{Any}(nothing); const SUBFRONT = Ref(SUBCYC_LMIN); const SUBDT = Ref(0.0); const SUBVIOL = Ref(0); const SUBEVAL = Ref(0); const SUBWARN = Ref(false)
+const SUBD = Dict{Int,Vector{Float64}}()            # per level, this root step: [evaluations, evaluations with a violation, violating cells, min lamJ(T_J)/dx]
+const SUBPOL = Ref{Any}(nothing); const SUBJC = Ref(0.0)
+SUBREGRID && (iosub = open(joinpath(out, "subregrid.csv"), "a"); println(iosub, "step,z,wall_step,wall_nodiag,grow_calls,grow_s,grow_s_per_call,grow_hits,grow_blocks,diag_s,diag_evals,viol_evals,viol_cells,min_lamJ_dx,min_lamJ_L,front,lmin_grow,Lfinest,nblocks,gpu_used_GiB,pool_used_GiB")
+function subregrid_pre!(a_)
+    tr = BA.regrid_trigger(gs); mg = tr === nothing ? 0.0 : tr.build_margin
+    BA.set_jeans_efix!(gs.gc, a_, hier.gamma)
+    jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a_) : 0.0
+    SUBPOL[] = hz.policy; SUBJC[] = jc
+    pol_g = mg == 0 ? hz.policy : BA._scaled_policy(hz.policy, mg)
+    if SUBNS[] !== nothing                                 # measured front: first level with more substeps than the root level in the previous root step
+        ns = hier.nstep; pv = SUBNS[]; d = [ns[i] - (i <= length(pv) ? pv[i] : 0) for i in eachindex(ns)]
+        fr = findfirst(l -> l >= 2 && d[l] > d[1], eachindex(d))
+        fr !== nothing && (SUBFRONT[] = fr - 1)
+    end
+    BA.set_subcycle_lmin!(min(SUBCYC_LMIN, SUBFRONT[]))
+    lstr = findlast(l -> BA._isstreamed(hier.levels[l + 1]), 0:length(hier.levels) - 1)          # growth starts above the deepest streamed level (a streamed level cannot grow its child)
+    lmin = max(SUBFRONT[], lstr === nothing ? 0 : lstr)                                           # (lstr is a Julia index = level + 1: the first level above the streamed one)
+    (lmin > SUBFRONT[] && !SUBWARN[]) && (SUBWARN[] = true; say("SUBREGRID WARNING: streamed level L$(lstr - 1) is at or above the subcycling front L$(SUBFRONT[]); per-substep growth starts at L$lmin"))
+    BA.GROWREGRID[] = (pol = pol_g, jc = jc, ef = 0.0, lmin = lmin)
+    SUBDIAG && (BA.GROWDIAG[] = (h, l) -> begin
+        t0 = time()
+        nv, lam, ne = BA.jeans_leaf_stats(h, l, SUBPOL[]; jeans_coef = SUBJC[])
+        if ne > 0
+            r = get!(() -> [0.0, 0.0, 0.0, Inf], SUBD, l); r[1] += 1; nv > 0 && (r[2] += 1; r[3] += nv); r[4] = min(r[4], lam)
+        end
+        SUBDT[] += time() - t0
+        return nothing
+    end)
+    return lmin
+end
+function subregrid_post!(step_, z_, dt_, Lf_, nbl_)
+    gst = BA.GROWSTATS; nc = gst[:calls]; gsec = gst[:sec]
+    ev = sum((r[1] for r in values(SUBD)); init = 0.0); ve = sum((r[2] for r in values(SUBD)); init = 0.0); vc = sum((r[3] for r in values(SUBD)); init = 0.0)
+    ml, mlL = Inf, -1; for (l, r) in SUBD; r[4] < ml && (ml = r[4]; mlL = l); end
+    SUBVIOL[] += Int(vc); SUBEVAL[] += Int(ev)
+    println(iosub, join((step_, @sprintf("%.5f", z_), @sprintf("%.3f", dt_), @sprintf("%.3f", dt_ - SUBDT[]), Int(nc), @sprintf("%.3f", gsec), @sprintf("%.4f", nc > 0 ? gsec / nc : 0.0), Int(gst[:hits]), Int(gst[:blocks]), @sprintf("%.3f", SUBDT[]), Int(ev), Int(ve), Int(vc), @sprintf("%.3f", ml), mlL, SUBFRONT[], (BA.GROWREGRID[] === nothing ? -1 : BA.GROWREGRID[].lmin), Lf_, nbl_, @sprintf("%.2f", gmem()), @sprintf("%.2f", CUDA.used_memory() / 2^30)), ",")); flush(iosub)
+    say(@sprintf("   SUBREGRID step %d: grow calls %d (%d with new blocks, +%d blocks) %.2f s = %.3f s/call = %.1f %% of the %.1f s step | diag %.2f s: %d substep evals, %d with lamJ/dx < %g (%d cells), min lamJ/dx %.2f (L%d) | per-level +blocks %s | front L%d, device %.2f GiB",
+        step_, nc, gst[:hits], gst[:blocks], gsec, nc > 0 ? gsec / nc : 0.0, 100 * gsec / max(dt_, 1e-9), dt_, SUBDT[], ev, ve, NJ, vc, ml, mlL, join(("L$(l):+$(Int(v[3]))" for (l, v) in sort!(collect(BA.GROWSTATS_L)) if v[3] > 0), " "), SUBFRONT[], gmem()))
+    BA.reset_growstats!(); empty!(SUBD); SUBDT[] = 0.0; SUBNS[] = copy(hier.nstep)
+    return nothing
+end
 get(CFGENV, "GAS_DIAGCHECK", "0") == "1" && (diag_check(hier, hz, gc, a, st); say("DIAGCHECK done"); exit(0))
 get(CFGENV, "GAS_STEPHASH", "0") in ("1", "2") && stephash("step0")
 get(CFGENV, "GAS_STEPHASH", "0") == "3" && stephash3("step0"; light = true)
@@ -1170,7 +1221,8 @@ try
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
         get(CFGENV, "GAS_STEPHASH", "0") != "0" && open(io_ -> println(io_, step + 1, " an ", string(reinterpret(UInt64, Float64(an)), base = 16), " a ", string(reinterpret(UInt64, Float64(a)), base = 16)), joinpath(out, "adump.txt"), "a")      # M16: exact time-step record for bitwise bisection
-        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
+        SUBREGRID && subregrid_pre!(a)
+        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); SUBREGRID && subregrid_post!(step + 1, 1 / gs.a - 1, dt, maximum((l.l for l in hier.levels if !isempty(l.live)); init = 0), sum(length(l.live) for l in hier.levels)); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
         if SPROF

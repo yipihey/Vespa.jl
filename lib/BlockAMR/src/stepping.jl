@@ -321,6 +321,21 @@ end
 # Ref because advance_level_w! recurses — the policy travels with the hierarchy
 # walk without threading another kwarg through every call site.
 const GROWREGRID = Ref{Any}(nothing)
+# M20 per-substep growth statistics (calls, seconds, blocks added), total and per flagged level; reset by `reset_growstats!`
+const GROWSTATS = Dict{Symbol,Float64}(:calls => 0.0, :sec => 0.0, :blocks => 0.0, :hits => 0.0)
+const GROWSTATS_L = Dict{Int,NTuple{3,Float64}}()
+function _growstat!(l::Int, na::Integer, dt::Float64)
+    GROWSTATS[:calls] += 1; GROWSTATS[:sec] += dt; GROWSTATS[:blocks] += na; na > 0 && (GROWSTATS[:hits] += 1)
+    c, s_, b = get(GROWSTATS_L, l, (0.0, 0.0, 0.0)); GROWSTATS_L[l] = (c + 1, s_ + dt, b + na)
+    return nothing
+end
+function reset_growstats!()
+    for k in keys(GROWSTATS); GROWSTATS[k] = 0.0; end
+    empty!(GROWSTATS_L)
+    return nothing
+end
+# M20 diagnostic hook: called as hook(hier, l) at the END of every resident level-l substep (after restriction / reflux); nothing = off
+const GROWDIAG = Ref{Any}(nothing)
 
 "Slim pools (shared O twins) are valid only for the RK2 scheme with parent-first per-level steps."
 function _slim_check(hier::AMRHierarchy)
@@ -474,12 +489,15 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     # The recursion grows l+2 at the child's own entry, so a fast collapse can
     # cascade multiple new levels within one root step.
     g = GROWREGRID[]
-    if g !== nothing
-        _t = _tic(lev.be)
+    # M20: `g.lmin` = lowest level that grows its children per substep (the GasZoomRun driver sets it to the first SUBCYCLING level: below it a substep IS a
+    # root step and the root regrid already refines at that cadence); a streamed child level is never grown here
+    if g !== nothing && l >= get(g, :lmin, 0) && !(l + 2 <= length(hier.levels) && _isstreamed(hier.levels[l + 2]))
+        _t = _tic(lev.be); _tg0 = time()
         GHOST_TH[] = th[1]
         na = grow_level!(hier, l, g.pol; jeans_coef = g.jc, jeans_efix = g.ef,
                          on_newlevel = get(g, :dump, nothing))
         _toc(lev.be, :growregrid, l, _t)
+        _growstat!(l, na, time() - _tg0)
         na > 0 && ZOOMMOVIE[] !== nothing && _zoommovie_regrid_hook!(hier, l)
         na > 0 && get(ENV, "BAM_GROWVERB", "0") == "1" &&
             (println("GROW L$(l + 1) +$na blocks (substep $(Int(hier.nstep[l + 1])) of L$l)"); flush(stdout))
@@ -655,6 +673,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         # for the working set.  (No-op unless memory_mode() === :managed.)
         evict_level!(hier.levels[l + 2])
     end
+    GROWDIAG[] === nothing || GROWDIAG[](hier, l)
     hier.nstep[l + 1] += 1
     # zoom movie: this level and all its descendants are synchronized HERE
     ZOOMMOVIE[] === nothing || _zoommovie_hook!(hier, l)

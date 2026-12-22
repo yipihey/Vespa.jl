@@ -2101,7 +2101,7 @@ end
 function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing,
                             nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev)
-    GROWREGRID[] === nothing || _st_unsupported("per-substep growth (GROWREGRID)")
+    (g_ = GROWREGRID[]) === nothing || l < get(g_, :lmin, 0) || _st_unsupported("per-substep growth (GROWREGRID) at a streamed level >= lmin")      # M20: streamed levels sit below the first subcycling level
     ZOOMMOVIE[] === nothing || _st_unsupported("the zoom-movie tap")
     haskids = l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live)
     (haskids && !(ss.shared[:haskids]::Bool)) && _st_unsupported("children born after the level was streamed (re-stream it)")

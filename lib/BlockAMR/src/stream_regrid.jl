@@ -182,6 +182,14 @@ always streamed.  `clear_stream_born!()` disables it.
 set_stream_born!(; budget::Real, chunk_blocks::Int, K::Int = 3, forced = Int[]) =
     (STREAM_BORN[] = StreamBornCfg(Float64(budget), chunk_blocks, K, Set{Int}(forced), Dict{Symbol,Int}(:born => 0, :migrated => 0)); nothing)
 clear_stream_born!() = (STREAM_BORN[] = nothing; nothing)
+"""
+    set_subcycle_lmin!(l)
+
+M20: levels `>= l` (the first level that takes more than one substep per root step) are never born / migrated to the host by `_born_wants_stream`; they are resident
+so the per-substep growth (`GROWREGRID`, `grow_level!`) can refine them.  `typemax(Int)` (default) = off.
+"""
+const SUBCYCLE_LMIN = Ref(typemax(Int))
+set_subcycle_lmin!(l::Integer) = (SUBCYCLE_LMIN[] = Int(l); nothing)
 
 "Device bytes per slot a level would need resident (gas R+O f16/T pools, species, φ, rhs, dm)."
 function _born_slot_bytes(lev::Level)
@@ -192,6 +200,7 @@ end
 function _born_wants_stream(hier::AMRHierarchy, lc::Int, nwant::Int, nnew::Int)
     cfg = STREAM_BORN[]
     (cfg === nothing || memory_mode() !== :stream || lc < 1 || nnew == 0) && return false
+    lc >= SUBCYCLE_LMIN[] && return false                  # M20: subcycling levels stay resident
     hier.scheme in (:ctu, :rk2) || return false
     lc + 1 <= length(hier.levels) || return (lc in cfg.forced) || nwant * _born_slot_bytes(hier.levels[1]) > cfg.budget
     lev = hier.levels[lc + 1]

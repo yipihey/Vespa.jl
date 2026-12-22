@@ -47,6 +47,7 @@ const BACKENDS = (:cpu,
     include("test_pstream.jl")      # ADR-0009 S7: streamed particles (HybridZoom) ≡ device-resident
     include("test_pbins.jl")        # ADR-0009 S9: hierarchical particle time steps
     include("test_stream_parent.jl")  # ADR-0009 S7: streamed parents, regrid with streamed levels
+    include("test_subregrid.jl")      # M20: per-substep growth, resident subcycling tail under a streamed prefix
     include("test_winstage.jl")      # M14: staged window copies, CPU emulation of the staging hooks (keep after the stream tests)
     include("test_topdep64.jl")     # P18: Float64-accumulated top-grid deposit (TOPDEP64)
     include("test_gamma_eff.jl")    # per-cell effective gamma(x_H2, T): chemistry-consistent Γ₁, two-gamma Sod vs exact, conservation, CPU == CUDA

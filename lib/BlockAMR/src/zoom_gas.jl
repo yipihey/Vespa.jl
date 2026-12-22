@@ -1600,6 +1600,51 @@ function cap_jeans_violations(gs, a::Real)
     return (n, lcap)
 end
 
+# M20: leaf-cell Jeans diagnostic of ONE resident level.  Per cell of a live block (interior, not covered by a finer level, block inside the Jeans region) with rho > rho_floor:
+# count the cells with rho > thr (lamJ(T_J)/dx < NJ, the cold-T term of `_flag_k!`) and write rho (else 0) for the max reduction.
+@kernel function _jleaf_k!(cnt, rho_out, @Const(D), @Const(Dsc), @Const(cov), @Const(live_d), @Const(jon), thr::Float32, rfloor::Float32,
+                           B::Int32, ng::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    B3 = B * B * B
+    bi = t0 ÷ B3; c = t0 % B3
+    @inbounds begin
+        slot = live_d[bi + Int32(1)]
+        base = (slot - Int32(1)) * stride
+        i = c % B + ng; j = (c ÷ B) % B + ng; k = c ÷ (B * B) + ng
+        idx = base + _lidx(i, j, k, nd)
+        if cov[idx] == 0x00 && jon[slot] != 0x00
+            ρ = Float32(D[idx]) * Dsc[slot]
+            if ρ > rfloor
+                rho_out[idx] = ρ
+                ρ > thr && (KA.@atomic cnt[slot] += Int32(1))
+            end
+        end
+    end
+end
+"""
+    jeans_leaf_stats(hier, l, pol; jeans_coef, jeans_efix) -> (nviol, lamdx_min, nlev)
+
+M20 diagnostic: over the LEAF cells of the resident level `l` inside the Jeans region (rho above the policy's Jeans density floor): the number of cells with
+lambda_J(T_J)/dx < `pol.jeans_ncells` (T_J via `jeans_efix`, or the global `JEANS_EFIX`) and the minimum lambda_J/dx (Inf when no cell qualifies).
+`nlev` = 0 for a streamed / empty level (not evaluated).
+"""
+function jeans_leaf_stats(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy; jeans_coef::Real, jeans_efix::Real = 0.0)
+    lev = hier.levels[l + 1]
+    (isempty(lev.live) || _isstreamed(lev) || isempty(lev.Ge)) && return (0, Inf, 0)
+    ef = JEANS_EFIX[] > 0 ? JEANS_EFIX[] : Float64(jeans_efix)
+    ef > 0 || return (0, Inf, 0)
+    dx = level_dx(hier, l)
+    thr = Float32(Float64(jeans_coef) * ef / (pol.jeans_ncells * dx)^2)
+    be = lev.be
+    cnt = device_zeros(be, Int32, (lev.cap,)); rho = device_zeros(be, Float32, (lev.cap * lev.stride,))
+    cov = _cov_mask!(hier, l); jon = _jeans_block_mask(hier, l)
+    _jleaf_k!(be)(cnt, rho, lev.D, lev.Dsc, cov, lev.live_d, jon, thr, Float32(pol.jeans_rho_floor), Int32(lev.B), Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
+                  ndrange = length(lev.live) * lev.B^3)
+    nv = Int(sum(Array(cnt))); rmx = Float64(maximum(rho))
+    return (nv, rmx > 0 ? sqrt(Float64(jeans_coef) * ef / rmx) / dx : Inf, 1)
+end
+
 function _level_rhomax(hier)
     r = zeros(length(hier.levels))
     for l in 0:length(hier.levels)-1

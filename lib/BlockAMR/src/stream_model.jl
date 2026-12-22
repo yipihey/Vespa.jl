@@ -232,19 +232,20 @@ per root step (touches; 2^l for the strict W-cycle, measured ratios of `hier.nst
 (top grid + HybridZoom, particles, MG work vectors, scratch).  A level costs `bytes[l] = blocks x stride x (6 + 6 O (unless slim) + nsp x 8 + 12) x 4 B`-ish on the device;
 streaming it leaves `overhead x bytes[l]` (face buffers, chunk tables) plus the shared slot pool `K x chunk_blocks x per-block bytes`.  The levels with the LOWEST
 touches per byte are streamed first: the large, rarely stepped coarse/static levels go to the host, the many-times-stepped hot fine levels stay resident as long as they fit.
-Returns `(levels, resident_bytes, host_bytes, fits)`.
+Returns `(levels, resident_bytes, host_bytes, fits)`.  M20: levels `>= resident_from` (the subcycling levels: GROWREGRID refines their children every substep, and they take many
+substeps per root step) are never streamed and stay in the resident byte count.
 """
 function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVector{<:Real}; B::Int, ng::Int, nsp::Int, budget::Real, fixed::Real,
                             K::Int = 3, chunk_blocks::Union{Int,Symbol} = 2048, slim::Bool = true, overhead::Real = 0.15,
-                            fresh::Bool = fresh_pghost())
+                            fresh::Bool = fresh_pghost(), resident_from::Int = typemax(Int))
     if chunk_blocks === :auto          # the LARGEST chunk (fewest passes, best copy/compute overlap: 4096 was 1.7x faster than 1024 at C5) whose plan still fits 90 % of the budget
         best = nothing
         for cb in (16384, 8192, 4096, 2048, 1024, 512)
-            p = stream_plan_levels(blocks, nsub; B, ng, nsp, budget = 0.9 * budget, fixed, K, chunk_blocks = cb, slim, overhead, fresh)
+            p = stream_plan_levels(blocks, nsub; B, ng, nsp, budget = 0.9 * budget, fixed, K, chunk_blocks = cb, slim, overhead, fresh, resident_from)
             p.fits && (best = (; p..., chunk_blocks = cb); break)
         end
         # M19: nothing fits the budget (everything is streamed anyway) -> 4096-block chunks, NOT 512: M18/M19 at L28: 512 265 s, 2048 184-192 s, 4096 ~164 s/step (fewer launches, smaller parent-window halo; +3.3 GiB device vs 2048)
-        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K = max(K, 3), chunk_blocks = 4096, slim, overhead, fresh)..., chunk_blocks = 4096))
+        best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K = max(K, 3), chunk_blocks = 4096, slim, overhead, fresh, resident_from)..., chunk_blocks = 4096))
         return best
     end
     nd = B + 2ng; stride = ((nd^3 + 63) ÷ 64) * 64
@@ -252,7 +253,7 @@ function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVec
     bytes = [b * perblk for b in blocks]
     total = fixed + sum(bytes) + (slim ? 6 * stride * 4.0 * maximum(blocks; init = 0) : 0.0)       # the shared slim O set is sized by the largest level
     total <= budget && return (; levels = Int[], chunk_blocks, resident_bytes = total, host_bytes = 0.0, fits = true)
-    cand = [l for l in 1:length(blocks)-1 if blocks[l+1] > 0]
+    cand = [l for l in 1:length(blocks)-1 if blocks[l+1] > 0 && l < resident_from]      # M20: levels >= resident_from (the subcycling ones) are never streamed
     sort!(cand; by = l -> nsub[l+1] / max(bytes[l+1], 1.0))
     chosen = Int[]; res = total
     pool = K * chunk_blocks * perblk * (1.3 + 0.35)        # slot sets + parent-window buffers (measured: 1.65 GiB for K 2, 2048 blocks)
@@ -266,7 +267,7 @@ function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVec
         # M17: BAM_FRESH_PGHOST=1 (regrid.jl `_fresh_news_prefix!`): below the first streamed level a RESIDENT level may only have a STREAMED parent (its news go through the
         # parent's window, `resnews`); a resident level under a resident parent below a streamed level gets fresh news the prefix refresh cannot give
         # ("resident level .. below the streamed level .. gets regrid news (unsupported)": GAS_STREAM=auto:13 once picked [2,3,4,5,7,8]).  Stream the finer level of every such pair.
-        for l in (chosen[1] + 1):(length(blocks) - 1)
+        for l in (chosen[1] + 1):min(length(blocks) - 1, resident_from - 1)       # (M20: resident chains below the streamed prefix get their news in `_fresh_news_tail!`)
             (blocks[l+1] > 0 && !(l in chosen) && !((l - 1) in chosen)) || continue
             push!(chosen, l); res -= bytes[l+1] * (1 - overhead)
         end
