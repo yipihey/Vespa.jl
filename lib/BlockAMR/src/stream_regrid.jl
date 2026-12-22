@@ -303,7 +303,7 @@ const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
 old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
 """
-function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true, pchanged::Bool = true)
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true, pchanged::Bool = true, keepreg::Bool = false)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _tr = _tic(be); _t0r = time(); _tq = _t0r; _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
@@ -518,7 +518,17 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
             (gmode && haskey(hostg, _spok(q)) && fidx[s] != 0) && copyto!(hostg[_spok(q)], (fidx[s] - 1) * st + 1, hostg[_spk(q)], (fidx[s] - 1) * st + 1, st)
         end
     end
-    go || build_cf_register!(hier, l)
+    if !go
+        # M21 S2 `keepreg`: the level's own blocks and its parent are unchanged (only its CHILDREN changed, e.g. a packed parent's ghost-frame set), so the C/F register entries are
+        # identical and the register is PARTLY FILLED (the parent's coarse flux captured at the start of this step, or the fine captures of earlier substeps): carry it over
+        oreg = keepreg ? (get(lev.tabs, :cfreg, nothing), get(lev.tabs, :cfres, nothing), get(lev.tabs, :cfn, -1)) : nothing
+        build_cf_register!(hier, l)
+        if oreg !== nothing && oreg[1] !== nothing && oreg[3] == get(lev.tabs, :cfn, 0)
+            length(oreg[1]) == length(lev.tabs[:cfreg]) || error("EvolveLevel: the C/F register of the re-streamed level $l changed size although its topology did not")
+            copyto!(lev.tabs[:cfreg], oreg[1])
+            oreg[2] !== nothing && length(oreg[2]) == length(lev.tabs[:cfres]) && copyto!(lev.tabs[:cfres], oreg[2])
+        end
+    end
     _tq = _rgp("  rs_build_cf_register L$l", _tq)
     lev.tabs[:deferred] = go                                  # the level's kind (its own pools are zero-length)
     ss = stream_level!(hier, l; chunk_blocks = cb, K, nresident = 0, plan, host_in = host, gin = gmode ? (; hostg, fidx, nF) : nothing,

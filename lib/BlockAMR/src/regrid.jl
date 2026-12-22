@@ -932,7 +932,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
         (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, _fth(l - 1), :R)   # M10: news prolonged from a refreshed streamed parent
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
-        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l])
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l], keepreg = evolve && !changed[l + 1] && !(l >= 1 && changed[l]))
         _tp = _rgp("restream L$l", _tp)
     end
     isempty(stold) || device_reclaim!(hier.be)
@@ -1199,11 +1199,13 @@ const GHOST_TH = Ref(0.0f0)     # time level (θ of the level's own parent inter
 # New blocks (by origin, per level) are prolonged coarse→fine AFTER the tables exist, each from a parent whose ghost shell was just refreshed.
 # `chain` (root regrid): refresh levels 0..lmax-1 coarse→fine; else (mid-W-cycle grow) only the direct parent: its own parent chain was refreshed
 # by the parent-first pre-children exchange.
+# ghost refresh of level j through the window of its streamed parent when it has one (`_st_with_parent!` is the identity otherwise)
+_fill_ghosts_pw!(hier::AMRHierarchy, j::Int, θ::Real) = j >= 1 ? _st_with_parent!(() -> fill_ghosts!(hier, j; θ, buf = :R), hier, j) : fill_ghosts!(hier, j; θ, buf = :R)
 function _fresh_news!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}; chain::Bool, θ::Float32)
     lmax = maximum(keys(fnews))
     for j in (chain ? _FRESH_ST[].from : lmax - 1):lmax - 1
         _isstreamed(hier.levels[j + 1]) && continue
-        fill_ghosts!(hier, j; θ = (chain ? _fth(j) : θ), buf = :R)
+        _fill_ghosts_pw!(hier, j, (chain ? _fth(j) : θ))      # (M21 S2: level j may sit under a streamed parent: its window)
         if haskey(fnews, j + 1)
             lev = hier.levels[j + 2]
             _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])
@@ -1218,7 +1220,7 @@ function _fresh_news_prefix!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}
     # M20: a resident level with a RESIDENT parent below the first streamed level (lc >= s: the subcycling levels kept on the device under a streamed
     # root-cadence prefix) gets its news after the re-streams, `_fresh_news_tail!`; here only the levels above the first streamed one
     for j in _FRESH_ST[].from:(s - 2)
-        fill_ghosts!(hier, j; θ = _fth(j), buf = :R)
+        _fill_ghosts_pw!(hier, j, _fth(j))
         if haskey(fnews, j + 1)
             lev = hier.levels[j + 2]
             _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])

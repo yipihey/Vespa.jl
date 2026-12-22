@@ -58,7 +58,11 @@ function evolve_rebuild!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
         (_isstreamed(hier.levels[lv + 1]) && !haskey(hier.levels[lv + 1].tabs, :seg)) &&
             error("EvolveLevel: streamed level $lv has no slot-stable layout (BAM_STREAM_SEG=1): the per-level rebuild does not compact, and compaction would restream every block at every level step")
     end
+    lev_l = hier.levels[lmin + 1]
+    reg0 = (EVOLVE_CHECK_REG[] && haskey(lev_l.tabs, :cfreg)) ? copy(Array(_tabf(lev_l, :cfreg))) : nothing      # the register between lmin-1 and lmin is partly filled: it must come out untouched
     regrid!(hier, pol; compact = false, lmin, evolve = true, th0 = th[1], kw...)
+    reg0 === nothing || (haskey(lev_l.tabs, :cfreg) && Array(_tabf(lev_l, :cfreg)) == reg0) ||
+        error("EvolveLevel: the partly filled flux register of level $lmin was lost or changed by the rebuild of the levels > $lmin")
     ch = LAST_REGRID_CHANGED[]
     ch ? delete!(_EV_CLEAN, hier) : (_EV_CLEAN[hier] = (; lmin, key, nstep = copy(hier.nstep)))
     st = get!(() -> zeros(7), EVOLVE_RGSTAT, l)
