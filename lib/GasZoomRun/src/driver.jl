@@ -1217,6 +1217,22 @@ try
                 say("TSMEAS   L: nblk | smax | dt_gas/dt2 | np | dt_dm/dt2 | n_enzo | n_lit : ", join((@sprintf("L%d %d %.3g %.3g %d %.3g %d %d", l - 1, cz.nblk[l], cz.smax[l], cz.dt_g[l] / cz.dt2, cz.npl[l], cz.dt_p[l] / cz.dt2, cz.n_eq[l], cz.n_lit[l]) for l in eachindex(cz.nblk)), " ; "))
             end
         end
+        if get(CFGENV, "GAS_CENSUS", "0") == "1"      # M21 S0: per-level required dt from each limit separately, then stop BEFORE the step (read-only)
+            let t0c = time()
+                hz.acc_valid || BA.hybrid_compute_accel!(hz, a)
+                say(@sprintf("CENSUS step %d a=%.8f z=%.4f accel/phi prepared in %.1f s", step, a, 1 / a - 1, time() - t0c))
+                cz = BA.evolve_census(gs; rho_mean = fb)
+                droot = gs.gc.drift(a, an); dt0 = droot
+                say(@sprintf("CENSUS root step: an/a-1 = %.4e (dlna %.4e), dt_root = %.6e drift units; limiter dlna: dm %.4e (DMIN %.1e DMAX %.1e) ff-limiter %.4e (rho_ff_now %.4e rhomax_now %.4e TFF %.2f TFFS %.2f) final dl %.4e", an / a - 1, log(an / a), droot, dlna_dm(a, st), DMIN, DMAX, rho_ff_now[] > 0 ? TFF * 0.44 / sqrt(rho_ff_now[]) : Inf, rho_ff_now[], rhomax_now, TFF, TFFS, dl))
+                say(@sprintf("CENSUS units: nu(code accel per drift) %.4e ; vmax(particles, global) %.4e ; eta_acc %.2f eta_ff %s cfl_part %.2f ; per-level particle accel criterion NOT MEASURED", cz.ν, cz.vmax, cz.eta_acc, string(cz.eta_ff), cz.cfl_part))
+                say("CENSUS L blocks strm | smax gmax rhomax | dt/dt_root: cfl acc ff(eta1) ff(eta2) cross(globalvmax) ; dlna_ff(eta1) dlna_ff(eta2)")
+                for l in 0:cz.lmax
+                    say(@sprintf("CENSUS L%d %d %d | %.4e %.4e %.4e | %.4e %.4e %.4e %.4e %.4e ; %.4e %.4e", l, cz.nblk[l+1], cz.strm[l+1], cz.smax[l+1], cz.gmax[l+1], cz.rmax[l+1], cz.dt_cfl[l+1] / dt0, cz.dt_acc[l+1] / dt0, cz.dt_ff[1][l+1] / dt0, cz.dt_ff[2][l+1] / dt0, cz.dt_cross[l+1] / dt0, cz.dlna_ff[1][l+1], cz.dlna_ff[2][l+1]))
+                end
+                say("CENSUS dt_root(drift) = ", dt0, " ; dlna floor 1e-6 -> drift ", gs.gc.drift(a, a * exp(1e-6)))
+                say("CENSUS done"); flush(stdout); exit(0)
+            end
+        end
         tdiag[6] += time() - tpre0 - (tdiag[1] - tlim0)
         HFMON && (tm0 = time(); hf_step!(an); tdiag[5] += time() - tm0)
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
