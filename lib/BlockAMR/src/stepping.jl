@@ -267,6 +267,8 @@ end
 # ends exactly at the parent time).  `nfix` (Vector, index = child level) overrides n for tests.  Flux registers weigh the child
 # captures by 1/n (capture_fine! w = ½/n per RK2 stage, 1/n CTU); `reflux_apply!` is unchanged (it multiplies the parent's λ).
 const LEVELSTEP = Ref{Any}(nothing)
+"Fine flux-capture weight: `h/nsub` (equal child steps, the legacy arithmetic) or `h·cw` with cw = dt_child/dt_parent (M21 variable steps)."
+@inline _wfine(nsub::Int, cw, h::Float32) = cw === nothing ? h / Float32(nsub) : h * Float32(cw)
 
 """
     set_levelstep!(; cfl = nothing, nmax = 64, nfix = nothing)
@@ -279,7 +281,98 @@ function set_levelstep!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, 
     LEVELSTEP[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), nmax, nfix = nfix === nothing ? nothing : collect(Int, nfix), pf = parent_first)
     return LEVELSTEP[]
 end
-clear_levelstep!() = (LEVELSTEP[] = nothing; nothing)
+clear_levelstep!() = (LEVELSTEP[] = nothing; EVOLVE[] = nothing; nothing)
+
+# ── M21 S1: variable hydro steps ("EvolveLevel") ────────────────────────────────────────────────────────────────────────────────────
+# `set_evolve!` (opt-in, parent-first only): the child loop of a parent step of length dt_p = λ·dx_l runs
+#     rem = dt_p − t_child (Float64);  dt = rem / ceil(rem / dt_need);  dt_need re-evaluated from the child's CURRENT state before every child step;
+#     the last step is the remainder, so the loop ends exactly at the parent's end.  θ0, θ1 are the ACTUAL fractions of the parent step, the child's
+#     flux-register weights are dt_child/dt_parent (the last one 1 − Σ previous, so the Float32 weights sum to 1), chemistry gets the actual dt.
+# No nmax clamp: more than `maxsub` child steps in one parent step is an ERROR.  Test hooks: `nfix` (forced equal partition, legacy arithmetic ==
+# LEVELSTEP nfix bitwise) and `fracs` (forced unequal fractions of the parent step per child level, index = child level).
+const EVOLVE = Ref{Any}(nothing)
+const EVOLVE_TRACE = Ref{Any}(nothing)      # test hook: a Vector; every child step pushes (child level, k, dt_child/dt_parent, λc)
+
+"""
+    set_evolve!(hier; cfl = nothing, maxsub = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing)
+
+Enable the variable-step child loop (implies parent-first level steps).  `dtfun(hier, l) -> Float64` (optional) is an extra per-level limit on the step in
+drift-time units, min-ed with the CFL step.  `clear_levelstep!()` (or `clear_evolve!()`) restores the existing paths.
+"""
+function set_evolve!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, maxsub::Int = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing)
+    set_levelstep!(hier; cfl, nmax = typemax(Int), nfix, parent_first = true)
+    EVOLVE[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), maxsub, nfix = nfix === nothing ? nothing : collect(Int, nfix),
+                fracs = fracs === nothing ? nothing : [Float64.(f) for f in fracs], dtfun)
+    return EVOLVE[]
+end
+clear_evolve!() = clear_levelstep!()
+
+@inline function _evolve_dtneed(hier::AMRHierarchy, l::Int, ev)
+    dt = _own_dt(hier, l, ev.cfl)
+    ev.dtfun === nothing || (dt = min(dt, Float64(ev.dtfun(hier, l))))
+    return dt
+end
+
+"""
+Run the children of a parent step of length λ·dx_l with the variable-step rule.  `runchild(λc, θ0, θ1, nsub, cw)` advances one child step
+(cw === nothing: legacy 1/nsub flux weights).  Returns the number of child steps.
+"""
+function _evolve_children!(runchild, hier::AMRHierarchy, l::Int, λ::Float32)
+    ev = EVOLVE[]
+    dxc = level_dx(hier, l + 1); dtp = Float64(λ) * level_dx(hier, l)
+    tr = EVOLVE_TRACE[]
+    if ev.nfix !== nothing                                   # forced equal partition: the LEVELSTEP arithmetic, bit for bit
+        n = clamp(ev.nfix[l + 2], 1, ev.maxsub)
+        λc = n == 2 ? λ : (2.0f0 * λ) / Float32(n)
+        for k in 1:n
+            tr === nothing || push!(tr, (l + 1, k, 1.0 / n, λc))
+            runchild(λc, Float32((k - 1) / n), Float32(k / n), n, nothing)
+        end
+        return n
+    end
+    fr = ev.fracs === nothing ? nothing : ev.fracs[l + 2]
+    fr === nothing || (abs(sum(fr) - 1) < 1e-12 || error("set_evolve!: the forced fractions of level $(l + 1) must sum to 1 (got $(sum(fr)))"))
+    t = 0.0                                                  # elapsed time of this parent step (Float64, from the Float32 λc actually used)
+    cwacc = 0.0f0                                            # Float32 sum of the flux weights handed out
+    nplan = 0; eq = false                                    # dynamic mode: while the steps are an equal partition the LEVELSTEP arithmetic is used
+    k = 0
+    while true
+        k += 1
+        k > ev.maxsub && error("EvolveLevel: more than $(ev.maxsub) child steps of level $(l + 1) in one parent step (dt_parent = $dtp): runaway step count")
+        rem = dtp - t
+        rem > 0 || error("EvolveLevel: level $(l + 1) child loop has no time left (k=$k rem=$rem dtp=$dtp)")
+        if fr !== nothing
+            k > length(fr) && error("EvolveLevel: forced fractions exhausted before the parent step ended")
+            dtk = fr[k] * dtp; last = k == length(fr); n = length(fr) - k + 1
+        else
+            dn = _evolve_dtneed(hier, l + 1, ev)
+            n = isfinite(dn) && dn > 0 ? max(1, ceil(Int, rem / dn - 1e-10)) : 1
+            n > ev.maxsub && error("EvolveLevel: level $(l + 1) wants $n child steps in one parent step (dt_need = $dn, remaining $rem): runaway step count")
+            if k == 1; nplan = n; eq = true; end
+            eq = eq && n == nplan - k + 1
+            dtk = rem / n; last = n == 1
+        end
+        if fr === nothing && eq
+            λc = nplan == 2 ? λ : (2.0f0 * λ) / Float32(nplan)
+            tr === nothing || push!(tr, (l + 1, k, 1.0 / nplan, λc))
+            runchild(λc, Float32((k - 1) / nplan), Float32(k / nplan), nplan, nothing)
+            cwacc += 1.0f0 / Float32(nplan)
+            t = dtp * (k / nplan)
+            last && break
+            continue
+        end
+        λc = last ? Float32(rem / dxc) : Float32(dtk / dxc)
+        dta = Float64(λc) * dxc
+        θ0 = Float32(t / dtp); θ1 = last ? 1.0f0 : Float32((t + dta) / dtp)
+        cw = last ? 1.0f0 - cwacc : Float32(dta / dtp)
+        cw > 0 || error("EvolveLevel: non-positive flux weight $cw at child step $k of level $(l + 1)")
+        tr === nothing || push!(tr, (l + 1, k, dta / dtp, λc))
+        runchild(λc, θ0, θ1, max(n, 1), cw)
+        cwacc += cw; t += dta
+        last && break
+    end
+    return k
+end
 
 @inline function _own_dt(hier::AMRHierarchy, l::Int, cfl::Real)
     lev = hier.levels[l + 1]
@@ -471,18 +564,18 @@ end
 const AW_HOOK = Ref{Any}(nothing)      # M5 bisect hook: called as hook(hier, l, tag) at W-cycle level entries and gaszoom_step! phase points (diagnostics only)
 function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
                           φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2,
-                          th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
+                          th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing, cw = nothing)
     lev = hier.levels[l + 1]
     AW_HOOK[] === nothing || AW_HOOK[](hier, l, :enter)
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
     l == 0 && gamma_eff_active() && hier.scheme !== :rk2 && error("per-cell gamma_eff (set_gamma_eff!) supports the RK2 scheme only")
     isempty(lev.live) && return nothing
-    _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ)   # ADR-0009 S3 (stream.jl)
+    _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw)   # ADR-0009 S3 (stream.jl)
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent
     # (inside, hier.levels[l] is the window — not streamed — so this recursion happens once)
     (l >= 1 && _isstreamed(hier.levels[l])) &&
-        return _st_with_parent!(() -> advance_level_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ), hier, l)
+        return _st_with_parent!(() -> advance_level_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw), hier, l)
     # per-substep GROW-ONLY refinement: refinement latency = one substep of the
     # level that wants it (Enzo RebuildHierarchy / RAMSES refine_fine cadence) —
     # kills the Truelove-wall over-heating built by root-cadence regridding.
@@ -518,6 +611,13 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     # children: n substeps of dt_l/n.  Fine-first (frozen parent) runs them BEFORE this level's step; parent-first runs them AFTER it,
     # with the parent's start/end states in R/O so the child ghost fill reads (1-θ)·old + θ·new at the child's own time θ.
     function run_children!(pfk)
+        if pfk && EVOLVE[] !== nothing                                # M21 S1: variable steps (parent-first only)
+            _evolve_children!(hier, l, λ) do λc, θ0, θ1, nsc, cwc
+                bc = _pf_phi_ring!(lev, θ0, θ1)
+                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nsc, th = (θ0, θ1), bcφ = bc, cw = cwc)
+            end
+            return nothing
+        end
         nc = _child_nsub(hier, l, λ)
         λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
         for k in 1:nc
@@ -603,7 +703,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be); fill_ghosts!(hier, l; θ = 0.5f0 * (th[1] + th[2]), buf = :R); _toc(lev.be, :ghost, l, _t)
         _t = _tic(lev.be); ctu_level!(hier, l, λ); _toc(lev.be, :hydro, l, _t)
         _t = _tic(lev.be)
-        l >= 1   && capture_fine!(hier, l, :R, 1.0f0 / Float32(nsub); λ)
+        l >= 1   && capture_fine!(hier, l, :R, _wfine(nsub, cw, 1.0f0); λ)
         haskids  && capture_coarse!(hier, l + 1, :R, 1.0f0; λ)
         swap_buffers!(lev)
         _toc(lev.be, :capture, l, _t)
@@ -612,13 +712,13 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         fill_ghosts!(hier, l; θ = th[1], buf = :R)
         _spwatch(hier, l, :ghost1)
         stage_level!(hier, l, λ; w = 0.0f0, IN = :R, OUT = :O)
-        l >= 1   && capture_fine!(hier, l, :R, 0.5f0 / Float32(nsub))
+        l >= 1   && capture_fine!(hier, l, :R, _wfine(nsub, cw, 0.5f0))
         haskids  && capture_coarse!(hier, l + 1, :R, 0.5f0)
         fill_ghosts!(hier, l; θ = th[2], buf = :O)
         _spwatch(hier, l, :ghost2)
         stage_level!(hier, l, λ; w = 0.5f0, IN = :O, OUT = :R)
         _spwatch(hier, l, :stage2)
-        l >= 1   && capture_fine!(hier, l, :O, 0.5f0 / Float32(nsub))
+        l >= 1   && capture_fine!(hier, l, :O, _wfine(nsub, cw, 0.5f0))
         haskids  && capture_coarse!(hier, l + 1, :O, 0.5f0)
         _toc(lev.be, :hydro, l, _t)                       # RK2 hydro: ghost fills + both stages + captures
     end
@@ -637,6 +737,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         # the cadence removes is the fixed per-cell solver overhead (~19 ns ×
         # cells × 2^l calls — the deepest level's dominant cost at high N_J).
         ck = get(chem, :chemk, 1)
+        (ck > 1 && EVOLVE[] !== nothing) && error("EvolveLevel: the chemistry cadence chemk > 1 accumulates dt_l over equal substeps; it is undefined with variable steps")
         if ck <= 1 || hier.nstep[l + 1] % ck == ck - 1
             cdt = dt_l * max(ck, 1)
             chemargs = Base.structdiff(chem, NamedTuple{(:chemk,)})

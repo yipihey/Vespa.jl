@@ -1806,8 +1806,8 @@ end
 
 # ── stage C: hydro substep (+K2, chem, max signal) ───────────────────────────────────────────────────────────────
 function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2,
-                    th::NTuple{2,Float32} = (0.0f0, 0.0f0))
-    ss.shared[:rk2]::Bool && return _st_hydro_rk2!(ss, hier, l, λ; k2, chem, cdt, nsub, th)
+                    th::NTuple{2,Float32} = (0.0f0, 0.0f0), cw = nothing)
+    ss.shared[:rk2]::Bool && return _st_hydro_rk2!(ss, hier, l, λ; k2, chem, cdt, nsub, th, cw)
     lev = hier.levels[l + 1]; be = lev.be
     ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
     proxy = _st_proxy!(ss, hier)
@@ -1833,7 +1833,7 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
         ctu_level!(proxy, l, λ)
         if ch.ncf > 0
             _sx_regcopy_k!(be)(cl.tabs[:cfreg], reg, ch.cfidx, W, true; ndrange = ch.ncf * Int(W))
-            capture_fine!(proxy, l, :R, 1.0f0 / Float32(nsub); λ)
+            capture_fine!(proxy, l, :R, _wfine(nsub, cw, 1.0f0); λ)
             _sx_regcopy_k!(be)(reg, cl.tabs[:cfreg], ch.cfidx, W, false; ndrange = ch.ncf * Int(W))
         end
         hk && _st_capture_coarse!(ss, hier, ch, cl, λ, γ)      # S7: the coarse fluxes into the children's register
@@ -1856,7 +1856,7 @@ end
 # stage 1 — so O is stored to the host between the passes.  Each chunk runs the reference kernels (stage_level!,
 # capture_*!) on its own Level: the arithmetic is the resident RK2 arithmetic.
 function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2 = nothing, chem = nothing, cdt = 0.0, nsub::Int = 2,
-                        th::NTuple{2,Float32} = (0.0f0, 0.0f0))
+                        th::NTuple{2,Float32} = (0.0f0, 0.0f0), cw = nothing)
     lev = hier.levels[l + 1]; be = lev.be
     ss.gravity_only && error("streamed level $l is gravity_only: no hydro")
     gamma_eff_active() && _st_unsupported("per-cell gamma_eff")
@@ -1873,7 +1873,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     W = Int32(6 + ss.nsp)
     reg = _tabf(lev, :cfreg)
     γ = Float32(hier.gamma)
-    wf = 0.5f0 / Float32(nsub)
+    wf = _wfine(nsub, cw, 0.5f0)
     chemargs = chem === nothing ? nothing : Base.structdiff(chem, NamedTuple{(:chemk,)})
     capf!(cl, ch, buf) = if ch.ncf > 0
         _sx_regcopy_k!(be)(cl.tabs[:cfreg], reg, ch.cfidx, W, true; ndrange = ch.ncf * Int(W))
@@ -2099,7 +2099,7 @@ end
 @inline _st_bc(bc) = bc isa _StRing ? (_st_ring_apply!(bc); nothing) : bc
 
 function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing,
-                            nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing)
+                            nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing, cw = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev)
     (g_ = GROWREGRID[]) === nothing || l < get(g_, :lmin, 0) || _st_unsupported("per-substep growth (GROWREGRID) at a streamed level >= lmin")      # M20: streamed levels sit below the first subcycling level
     ZOOMMOVIE[] === nothing || _st_unsupported("the zoom-movie tap")
@@ -2108,7 +2108,8 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     φ === nothing || _st_unsupported("the topgrid-φ kick (grav_kick_level!)")
     lsp = LEVELSTEP[]
     pf = haskids && lsp !== nothing && lsp.pf                # ADR-0009 S10 parent-first order
-    nc = haskids ? _child_nsub(hier, l, λ) : 2
+    evo = EVOLVE[] !== nothing && pf                         # M21 S1: variable child steps
+    nc = (haskids && !evo) ? _child_nsub(hier, l, λ) : 2
     λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
     if haskids && !pf                                         # S7: fine first (the frozen parent is read through windows)
         fresh_pghost() && _st_fresh_exchange!(ss, hier, l, th[1], :R)      # M10: children read this parent's FRESH ghosts
@@ -2147,12 +2148,13 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     cdt = 0.0; chemk = nothing
     if chem !== nothing
         ck = get(chem, :chemk, 1)
+        (ck > 1 && EVOLVE[] !== nothing) && error("EvolveLevel: the chemistry cadence chemk > 1 is undefined with variable steps")
         if ck <= 1 || hier.nstep[l + 1] % ck == ck - 1
             cdt = dt_l * max(ck, 1); chemk = chem
         end
     end
     _t = _tic(lev.be)
-    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub, th)
+    _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub, th, cw)
     _toc(lev.be, :hydro, l, _t)
     if pf
         ringed && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
@@ -2163,10 +2165,17 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         end
         ringed && _st_ring_begin!(ss, p0)
         try
-            for k in 1:nc
-                θ0 = Float32((k - 1) / nc); θ1 = Float32(k / nc)
-                bc = ringed ? (a = _StRing(hier, l, θ0, ss), b = _StRing(hier, l, θ1, ss)) : nothing
-                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc, th = (θ0, θ1), bcφ = bc)
+            if evo
+                _evolve_children!(hier, l, λ) do λc_, θ0, θ1, nsc, cwc
+                    bc = ringed ? (a = _StRing(hier, l, θ0, ss), b = _StRing(hier, l, θ1, ss)) : nothing
+                    advance_level_w!(hier, l + 1, λc_; φ, chem, selfgrav, nsub = nsc, th = (θ0, θ1), bcφ = bc, cw = cwc)
+                end
+            else
+                for k in 1:nc
+                    θ0 = Float32((k - 1) / nc); θ1 = Float32(k / nc)
+                    bc = ringed ? (a = _StRing(hier, l, θ0, ss), b = _StRing(hier, l, θ1, ss)) : nothing
+                    advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nc, th = (θ0, θ1), bcφ = bc)
+                end
             end
         finally
             ringed && _st_ring_end!(ss)
