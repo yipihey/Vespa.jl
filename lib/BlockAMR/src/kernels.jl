@@ -424,4 +424,3 @@ function stage_level!(hier::AMRHierarchy, l::Int, λ::Float32;
                          Int32(lev.nd), Int32(lev.stride), gm, vg, Val(NS); ndrange = n)
     return nothing
 end
-# limiter build tag: minmod control
