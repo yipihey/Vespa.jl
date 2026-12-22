@@ -60,7 +60,7 @@ end
 "PLM (minmod) one-sided face value; side −1 = lo face, +1 = hi face."
 @inline _recon_one(m::NTuple{5,Float32}, c::NTuple{5,Float32}, p::NTuple{5,Float32},
                    side::Float32) =
-    ntuple(q -> c[q] + 0.5f0 * side * _minmod(c[q] - m[q], p[q] - c[q]), 5)
+    ntuple(q -> c[q] + 0.5f0 * side * _slope(c[q] - m[q], p[q] - c[q]), 5)
 
 "per-cell CTU predictor dU (5 lanes) = −λ/2·Σ_dirs(F(face⁺)−F(face⁻))."
 @inline function _ctu_dU5(xm::NTuple{5,Float32}, xc::NTuple{5,Float32},
@@ -88,13 +88,13 @@ end
                           Xzm::Float32, Xzp::Float32,
                           λ::Float32, γ::Float32)
     acc = 0.0f0
-    sX = _minmod(Xc - Xxm, Xxp - Xc)
+    sX = _slope(Xc - Xxm, Xxp - Xc)
     acc += _ctu_flux5(_recon_one(xm, xc, xp,  1.0f0), γ, Int32(1))[1] * (Xc + 0.5f0 * sX) -
            _ctu_flux5(_recon_one(xm, xc, xp, -1.0f0), γ, Int32(1))[1] * (Xc - 0.5f0 * sX)
-    sX = _minmod(Xc - Xym, Xyp - Xc)
+    sX = _slope(Xc - Xym, Xyp - Xc)
     acc += _ctu_flux5(_recon_one(ym, xc, yp,  1.0f0), γ, Int32(2))[1] * (Xc + 0.5f0 * sX) -
            _ctu_flux5(_recon_one(ym, xc, yp, -1.0f0), γ, Int32(2))[1] * (Xc - 0.5f0 * sX)
-    sX = _minmod(Xc - Xzm, Xzp - Xc)
+    sX = _slope(Xc - Xzm, Xzp - Xc)
     acc += _ctu_flux5(_recon_one(zm, xc, zp,  1.0f0), γ, Int32(3))[1] * (Xc + 0.5f0 * sX) -
            _ctu_flux5(_recon_one(zm, xc, zp, -1.0f0), γ, Int32(3))[1] * (Xc - 0.5f0 * sX)
     return acc * (-0.5f0) * λ
@@ -136,8 +136,8 @@ end
                             ρfL::Float32, ρfR::Float32,
                             XmL::Float32, XcL::Float32, XcR::Float32, XpR::Float32,
                             dUXL::Float32, dUXR::Float32)
-    XfL = (ρfL * (XcL + 0.5f0 * _minmod(XcL - XmL, XcR - XcL)) + dUXL) / max(ρpL, 1.0f-30)
-    XfR = (ρfR * (XcR - 0.5f0 * _minmod(XcR - XcL, XpR - XcR)) + dUXR) / max(ρpR, 1.0f-30)
+    XfL = (ρfL * (XcL + 0.5f0 * _slope(XcL - XmL, XcR - XcL)) + dUXL) / max(ρpL, 1.0f-30)
+    XfR = (ρfR * (XcR - 0.5f0 * _slope(XcR - XcL, XpR - XcR)) + dUXR) / max(ρpR, 1.0f-30)
     return Fm * (Fm >= 0.0f0 ? XfL : XfR)
 end
 

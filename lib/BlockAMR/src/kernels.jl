@@ -66,8 +66,14 @@ end
 @inline _minmod(a::Float32, b::Float32) = a * b <= 0.0f0 ? 0.0f0 :
                                           (abs(a) < abs(b) ? a : b)
 
+# M21 (Amendment 2): the hydro reconstruction limiter.  MC (monotonized central) is the default; BAM_LIMITER=minmod selects the previous limiter, bit for bit.
+# The choice is a compile-time constant (read when the package is precompiled: change BAM_LIMITER, then `touch` this file / re-precompile), so it costs nothing per cell.
+const LIMITER_NAME = get(ENV, "BAM_LIMITER", "mc") == "minmod" ? :minmod : :mc
+@inline _mc(a::Float32, b::Float32) = a * b <= 0.0f0 ? 0.0f0 : copysign(min(2.0f0 * abs(a), 2.0f0 * abs(b), 0.5f0 * abs(a + b)), a)
+@inline _slope(a::Float32, b::Float32) = LIMITER_NAME === :mc ? _mc(a, b) : _minmod(a, b)
+
 @inline _slopes(Wm::NTuple{5,Float32}, Wc::NTuple{5,Float32}, Wp::NTuple{5,Float32}) =
-    ntuple(q -> _minmod(Wc[q] - Wm[q], Wp[q] - Wc[q]), 5)
+    ntuple(q -> _slope(Wc[q] - Wm[q], Wp[q] - Wc[q]), 5)
 
 @inline function _prim2cons(W::NTuple{5,Float32}, γ::Float32)
     ρ, vx, vy, vz, P = W
@@ -418,3 +424,4 @@ function stage_level!(hier::AMRHierarchy, l::Int, λ::Float32;
                          Int32(lev.nd), Int32(lev.stride), gm, vg, Val(NS); ndrange = n)
     return nothing
 end
+# limiter build tag: minmod control
