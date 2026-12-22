@@ -2126,6 +2126,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
                           nub = get(selfgrav, :nub, 80), mgeps = get(selfgrav, :mgeps, 0), bc_phi = bc, kick)
     if selfgrav !== nothing
         gravk = get(selfgrav, :gravk, 0)
+        (gravk > 1 && EVOLVE[] !== nothing) && error("EvolveLevel: the gravity-solve cadence gravk counts level steps (hier.nstep) and assumes equal substeps; it is undefined with variable steps")
         (gravk > 1 && get(selfgrav, :gravk_lmin, 6) <= l <= get(selfgrav, :gravk_lmax, 999)) &&
             _st_unsupported("the gravity-solve cadence (gravk)")
         (l >= max(1, get(selfgrav, :mg2_lmin, 3)) && get(selfgrav, :mg2, false)) && _st_unsupported("MG2")
@@ -2151,6 +2152,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         (ck > 1 && EVOLVE[] !== nothing) && error("EvolveLevel: the chemistry cadence chemk > 1 is undefined with variable steps")
         if ck <= 1 || hier.nstep[l + 1] % ck == ck - 1
             cdt = dt_l * max(ck, 1); chemk = chem
+            CHEM_DT_TRACE[] === nothing || push!(CHEM_DT_TRACE[], (l, cdt))
         end
     end
     _t = _tic(lev.be)

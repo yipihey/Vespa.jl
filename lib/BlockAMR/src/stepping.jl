@@ -292,17 +292,19 @@ clear_levelstep!() = (LEVELSTEP[] = nothing; EVOLVE[] = nothing; nothing)
 # LEVELSTEP nfix bitwise) and `fracs` (forced unequal fractions of the parent step per child level, index = child level).
 const EVOLVE = Ref{Any}(nothing)
 const EVOLVE_TRACE = Ref{Any}(nothing)      # test hook: a Vector; every child step pushes (child level, k, dt_child/dt_parent, λc)
+const CHEM_DT_TRACE = Ref{Any}(nothing)     # test hook: a Vector; every chemistry call pushes (level, dt handed to the chemistry solver, in drift units)
 
 """
-    set_evolve!(hier; cfl = nothing, maxsub = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing)
+    set_evolve!(hier; cfl = nothing, maxsub = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing)
 
 Enable the variable-step child loop (implies parent-first level steps).  `dtfun(hier, l) -> Float64` (optional) is an extra per-level limit on the step in
-drift-time units, min-ed with the CFL step.  `clear_levelstep!()` (or `clear_evolve!()`) restores the existing paths.
+drift-time units, min-ed with the CFL step.  `regrid(hier, l, th)` (M21 S2, e.g. `(h, l, th) -> evolve_rebuild!(h, l, pol; ...)`) runs at the entry of every step of level `l` and
+rebuilds the levels `> l` (refine + derefine) from the current, synchronised state; see evolve_regrid.jl.  `clear_levelstep!()` (or `clear_evolve!()`) restores the existing paths.
 """
-function set_evolve!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, maxsub::Int = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing)
+function set_evolve!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, maxsub::Int = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing)
     set_levelstep!(hier; cfl, nmax = typemax(Int), nfix, parent_first = true)
     EVOLVE[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), maxsub, nfix = nfix === nothing ? nothing : collect(Int, nfix),
-                fracs = fracs === nothing ? nothing : [Float64.(f) for f in fracs], dtfun)
+                fracs = fracs === nothing ? nothing : [Float64.(f) for f in fracs], dtfun, regrid)
     return EVOLVE[]
 end
 clear_evolve!() = clear_levelstep!()
@@ -564,18 +566,26 @@ end
 const AW_HOOK = Ref{Any}(nothing)      # M5 bisect hook: called as hook(hier, l, tag) at W-cycle level entries and gaszoom_step! phase points (diagnostics only)
 function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
                           φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2,
-                          th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing, cw = nothing)
+                          th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing, cw = nothing, _rb::Bool = true)
     lev = hier.levels[l + 1]
     AW_HOOK[] === nothing || AW_HOOK[](hier, l, :enter)
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
     l == 0 && gamma_eff_active() && hier.scheme !== :rk2 && error("per-cell gamma_eff (set_gamma_eff!) supports the RK2 scheme only")
     isempty(lev.live) && return nothing
+    (l == 0 && EVOLVE[] !== nothing && ZOOMMOVIE[] !== nothing) && error("EvolveLevel: the zoom-movie tap stamps level times as hier.nstep[l]/2^l (equal substeps); it is undefined with variable steps")
+    # M21 S2: rebuild levels > l from the current (synchronised) state, BEFORE this level's step and before any streamed / window redirection
+    if _rb && (ev_ = EVOLVE[]) !== nothing && ev_.regrid !== nothing
+        GROWREGRID[] === nothing || error("EvolveLevel: the per-level rebuild (set_evolve! regrid) and GROWREGRID are mutually exclusive")
+        _t = _tic(lev.be)
+        ev_.regrid(hier, l, th)
+        _toc(lev.be, :evolve_rebuild, l, _t)
+    end
     _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw)   # ADR-0009 S3 (stream.jl)
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent
     # (inside, hier.levels[l] is the window — not streamed — so this recursion happens once)
     (l >= 1 && _isstreamed(hier.levels[l])) &&
-        return _st_with_parent!(() -> advance_level_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw), hier, l)
+        return _st_with_parent!(() -> advance_level_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw, _rb = false), hier, l)
     # per-substep GROW-ONLY refinement: refinement latency = one substep of the
     # level that wants it (Enzo RebuildHierarchy / RAMSES refine_fine cadence) —
     # kills the Truelove-wall over-heating built by root-cadence regridding.
@@ -661,6 +671,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     dosolve = true
     if selfgrav !== nothing
         gravk = get(selfgrav, :gravk, 0)
+        (gravk > 1 && EVOLVE[] !== nothing) && error("EvolveLevel: the gravity-solve cadence gravk counts level steps (hier.nstep) and assumes equal substeps; it is undefined with variable steps")
         # cadence band [gravk_lmin, gravk_lmax]: the original out-of-core use
         # capped traffic at DEEP levels (lmin=6, lmax=∞); the shallow-static-
         # union case (DM-criterion runs: L1-L3 = 90+% of wall time in full-MG
@@ -740,6 +751,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         (ck > 1 && EVOLVE[] !== nothing) && error("EvolveLevel: the chemistry cadence chemk > 1 accumulates dt_l over equal substeps; it is undefined with variable steps")
         if ck <= 1 || hier.nstep[l + 1] % ck == ck - 1
             cdt = dt_l * max(ck, 1)
+            CHEM_DT_TRACE[] === nothing || push!(CHEM_DT_TRACE[], (l, cdt))
             chemargs = Base.structdiff(chem, NamedTuple{(:chemk,)})
             _t = _tic(lev.be); chem_level!(hier, l, cdt; chemargs...); _toc(lev.be, :chem, l, _t)
             _nanstage!(hier, l, :chem)

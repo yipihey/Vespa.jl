@@ -63,7 +63,7 @@ export ctu_level!
 export build_level_tables!, build_cf_register!, capture_cf!, reflux_apply!
 export BlockRefinementPolicy, regrid!, compact_level!
 export set_nrefp_region!, clear_nrefp_region!, nrefp_region, set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, tier0_envelope, restore_checkpoint!, set_gas_jeans_confine!, update_jeans_region!, gas_jeans_envelope, gas_restart_state, restore_gas_restart_state!
-export evolve_census, set_evolve!, clear_evolve!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
+export evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
 export grav_kick_level!, sync_block_geometry!, block_geometry, block_geometry_exact
@@ -197,6 +197,7 @@ include("stepping.jl")     # hierarchy integrator + conservation diagnostics
 include("scales.jl")       # per-block power-of-two f32 scale maintenance (f16)
 include("overlap.jl")      # ADR-0009 S1: overlap switches, pinned lagged reads, device-resident reductions
 include("regrid.jl")       # dynamic refinement: flag → cluster → rebuild
+include("evolve_regrid.jl") # M21 S2: per-level subtree rebuild (evolve_rebuild!)
 include("regrid_async.jl") # ADR-0009 S1: regrid host table builds on CPU threads
 include("gravity.jl")      # KDK half-kicks from the topgrid potential
 include("phi_offset.jl")   # M3a: per-level Float64 φ offset (Float32 force accuracy on deep nests)

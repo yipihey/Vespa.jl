@@ -1145,6 +1145,30 @@ let nck = parse(Int, get(CFGENV, "GAS_CKPT_AFTER_REGRID", "0")), done = Ref(0)
         say(@sprintf("POSTREGRID checkpoint %d written in %.0f s", done[], time() - tck0)); tg0 = time(); GC.gc(true); say(@sprintf("POSTREGRID full GC %.1f s", time() - tg0))
     end)
 end
+# M21 S1+S2: GAS_EVOLVE=1: variable per-level hydro steps (dt_need from CFL) and the per-level-step rebuild of the finer levels (BA.evolve_rebuild!).  Gravity and the DM particles stay on the root step
+# (S3), so the DM-driven levels (<= particle depth + 1) keep their root-regrid topology; the root level's own rebuild is the driver's root regrid (gaszoom_step!).  The streamed levels need BAM_STREAM_SEG=1.
+const EV_NSTEP0 = Ref(Int64[])
+if get(CFGENV, "GAS_EVOLVE", "0") == "1"
+    get(CFGENV, "GAS_SUBREGRID", "0") == "1" && error("GAS_EVOLVE=1 and GAS_SUBREGRID=1 are mutually exclusive")
+    BA.reset_evolve_regrid_stats!(); EV_NSTEP0[] = copy(hier.nstep)
+    BA.set_evolve!(hier; regrid = (h_, l_, th_) -> begin
+        l_ == 0 && return false
+        a_ = gs.a; BA.set_jeans_efix!(gs.gc, a_, h_.gamma)
+        jc_ = hz.policy.jeans_ncells > 0 ? 8π^2 * h_.gamma * (h_.gamma - 1) / (3 * hz.spec.Ωm * a_) : 0.0
+        BA.evolve_rebuild!(h_, l_, hz.policy; jeans_coef = jc_, th = th_)
+    end)
+    println("EVOLVE: variable per-level steps + per-level-step rebuild ON (M21 S1/S2)")
+end
+function evolve_report(step_, dt_)
+    st = BA.EVOLVE_RGSTAT; ns = copy(hier.nstep); d = ns .- (isempty(EV_NSTEP0[]) ? zeros(Int64, length(ns)) : [i <= length(EV_NSTEP0[]) ? EV_NSTEP0[][i] : 0 for i in eachindex(ns)])
+    EV_NSTEP0[] = ns
+    tot = sum((v[5] for v in values(st)); init = 0.0)
+    say(@sprintf("EVOLVE step %d: wall %.2f s, rebuild total %.2f s (%.1f %%), level steps %s", step_, dt_, tot, 100 * tot / max(dt_, 1e-9), join(d, ",")))
+    for l in sort!(collect(keys(st))); v = st[l]
+        say(@sprintf("EVOLVE   rebuild at level-%d steps: calls %d (skipped by the memo %d, changed blocks in %d) +%d -%d blocks, %.2f s, deferred wants %d", l, v[1], v[7], v[2], v[3], v[4], v[5], v[6]))
+    end
+    BA.reset_evolve_regrid_stats!()
+end
 get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(CFGENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(CFGENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(CFGENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(CFGENV, "GAS_RGMAXINT", "16")), verify = get(CFGENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(CFGENV, "GAS_RGFULL", "1")), backoff = get(CFGENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
 RS !== nothing && hasproperty(RS, :rgtrig) && BA.regrid_trigger_apply!(gs, RS.rgtrig) && say("RESTART: regrid trigger state restored")
 RS !== nothing && hasproperty(RS, :rgmisc) && BA.regrid_misc_apply!(gs, RS.rgmisc) && say("RESTART: level birth registry and regrid streak restored")
@@ -1239,6 +1263,7 @@ try
         get(CFGENV, "GAS_STEPHASH", "0") != "0" && open(io_ -> println(io_, step + 1, " an ", string(reinterpret(UInt64, Float64(an)), base = 16), " a ", string(reinterpret(UInt64, Float64(a)), base = 16)), joinpath(out, "adump.txt"), "a")      # M16: exact time-step record for bitwise bisection
         SUBREGRID && subregrid_pre!(a)
         ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); SUBREGRID && subregrid_post!(step + 1, 1 / gs.a - 1, dt, maximum((l.l for l in hier.levels if !isempty(l.live)); init = 0), sum(length(l.live) for l in hier.levels)); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
+        get(CFGENV, "GAS_EVOLVE", "0") == "1" && evolve_report(step + 1, dt)
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
         if SPROF

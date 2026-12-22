@@ -551,6 +551,8 @@ function _rgp(what, t0)
     return time()
 end
 const FUSE_STATIC = Ref(get(ENV, "P20_FUSE_STATIC", "1") != "0")      # P20: one fused pass for the static-level selection deposits
+const REGRID_DEFER = Dict{Int,Int}()                                        # M21 S2: level => new wants deferred because the parent level does not cover their footprint
+const REGRID_CHG = Dict{Int,NTuple{2,Int}}()                              # M21 S2: level => (blocks added, blocks removed) of the last regrid! (levels that changed only)
 const LAST_REGRID_CHANGED = Ref(true)                                   # P20: did the last regrid! change any block (a no-change regrid is a fixed point)
 """
     regrid!(hier, pol; compact = true) -> nothing
@@ -564,7 +566,11 @@ tables and C/F registers are rebuilt.
 function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool = true,
                  parts = nothing, mass_code = 0.0, jeans_coef = 0.0, jeans_efix = 0.0,
                  static_parts = nothing, static_mass_code = 0.0, defer_tables::Bool = false, grow_only::Bool = false,
-                 conf_parts = nothing, conf_mass = 0.0)
+                 conf_parts = nothing, conf_mass = 0.0, lmin::Int = 0, gas_off::Bool = false, evolve::Bool = false, th0::Float32 = 0.0f0)
+    # M21 S2 `lmin > 0` (subtree rebuild, `evolve_rebuild!`): levels <= lmin are NOT touched; the criterion flags of levels lmin..ltop rebuild the levels lmin+1..Ltarget.
+    # The caller guarantees that levels > lmin are synchronised with lmin (a step boundary: no partly filled flux register, restricted parents).
+    empty!(REGRID_CHG); empty!(REGRID_DEFER)
+    _FRESH_ST[] = (from = lmin, th = th0)      # M21 S2: BAM_FRESH_PGHOST refresh chain starts at level lmin, whose own parent is read at θ = th0 (the level-lmin step's start fraction); (0, 0) = the root regrid
     _INCR_EPOCH[] += 1                     # layout (a) S2: stamps the per-level changed-origin sets of this regrid
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
     if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a regrid
@@ -573,7 +579,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     SLIM_POOLS[] && device_reclaim!(hier.be)   # slim pools: start the cascade with every dead array finalized and the cache returned
     # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
     stold = Dict{Int,Any}()
-    for l in 0:length(hier.levels)-1
+    for l in lmin:length(hier.levels)-1
         lev = hier.levels[l + 1]
         _isstreamed(lev) || continue
         stold[l] = (_stream(lev), Dict{Origin,Int32}(lev.meta[s].origin => s for s in lev.live))
@@ -604,7 +610,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     _tp = _rgp("flag.deposits", _tp)
     if static_parts isa Function && FUSE_STATIC[] && pol.dm_criterion && pol.must_refine_lmax > 0
         fl = Int[]; fs = Any[]
-        for l in 0:ltop
+        for l in lmin:ltop
             lev = hier.levels[l + 1]
             (isempty(lev.live) || haskey(stold, l) || l in predone || l >= pol.must_refine_lmax || l > _plmax_default(hier)) && continue
             sp = static_parts(l)
@@ -615,7 +621,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             _ps_deposit_levels!(hier, fl, fs); union!(predone, fl)
         end
     end
-    for l in 0:ltop
+    for l in lmin:ltop
         lev = hier.levels[l + 1]
         isempty(lev.live) && continue
         if haskey(stold, l)
@@ -626,7 +632,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             continue
         end
         Fd[l], cnt[l] = _criterion_flags(hier, l, pol; parts, mass_code, jeans_coef,
-                                         jeans_efix, static_parts, static_mass_code, predone = l in predone, conf_parts, conf_mass)
+                                         jeans_efix, static_parts, static_mass_code, predone = l in predone, conf_parts, conf_mass, gas_off)
     end
     _tp = _rgp("flag.criterion(all levels)", _tp)
     # 2) tile cascade fine→coarse: T[lf] = forced level-lf child footprints as
@@ -634,7 +640,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     #    exactly one parent tile).  Pure tile arithmetic — no per-cell state —
     #    so flags forced OUTSIDE currently-live blocks still cascade down.
     T = Dict{Int,Set{NTuple{3,Int128}}}()
-    for lf in ltop:-1:1
+    for lf in ltop:-1:lmin + 1
         tset = Set{NTuple{3,Int128}}()
         lev = hier.levels[lf + 1]
         if haskey(cnt, lf)
@@ -662,7 +668,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     #    (8 per block) — captured with block ORIGINS so step 4 can revalidate
     #    parents after coarser levels rebuild.
     oct = Dict{Int,Tuple{Vector{Origin},Vector{UInt8}}}()
-    for l in 0:ltop
+    for l in lmin:ltop
         haskey(cnt, l) || continue
         sum(cnt[l]) == 0 && (delete!(Fd, l); continue)
         haskey(octS, l) && (oct[l] = octS[l]; continue)          # S7: a streamed level's octants, chunk-wise
@@ -703,7 +709,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # them); BAM_FRESH_NEWS=1 gives the resident / unpacked paths the same semantics (the reference for the bitwise gate).
     fnews = (fresh_pghost() && !isempty(hier.levels[1].Do) &&
              (!defer_tables || get(ENV, "BAM_FRESH_NEWS", "0") == "1" || _st_packparent_on())) ? Dict{Int,Vector{Origin}}() : nothing
-    for lc in 1:Ltarget
+    for lc in lmin + 1:Ltarget
         plev = hier.levels[lc]
         Pc = level_period(hier.nbase, lc)
         want = Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}()
@@ -812,6 +818,22 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
                 d2 <= r2b
             end
         end
+        # M21 S2 (lmin >= 1): the first rebuilt level cannot ask its parent level for more blocks (the parent is not rebuilt).  A NEW want whose ghost-grown footprint
+        # (±2 parent cells around the child, as in grow_level!) is not covered by the parent's lattice is deferred to the rebuild of a coarser level, which grows the parent
+        # (the nbuf dilation of that rebuild guarantees the margin for any front that moves < nbuf/2 parent cells per parent step); the count is REGRID_DEFER[lc].
+        if lmin >= 1 && lc == lmin + 1 && !isempty(want)
+            Bh_ = hier.B ÷ 2; ndef_ = 0; cur_ = lc + 1 <= length(hier.levels) ? hier.levels[lc + 1] : nothing
+            for (org, (ps_, off_)) in collect(want)
+                (cur_ !== nothing && haskey(cur_.byorigin, org)) && continue
+                po_ = plev.meta[ps_].origin; ok_ = true
+                for ck in (-2, Bh_ + 1), cj in (-2, Bh_ + 1), ci in (-2, Bh_ + 1)
+                    q_ = ntuple(d -> UInt128(wrapc(Int128(po_[d]) + Int128(off_[d]) + Int128((ci, cj, ck)[d]), plev.P[d])), 3)
+                    if lattice_owner(plev, q_, hier.B) == Int32(0); ok_ = false; break; end
+                end
+                ok_ || (delete!(want, org); ndef_ += 1)
+            end
+            ndef_ > 0 && (REGRID_DEFER[lc] = ndef_)
+        end
         # cascade rate-limit (policy newlev_delay): gate the CREATION of a new
         # level on its parent's age; existing levels are never touched.  At
         # restart the birth registry is empty → all pre-existing levels count
@@ -837,7 +859,12 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
             end
         end
         _tp = _rgp("rebuild.want L$lc", _tp)
-        nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only, fnews)
+        nb_before_ = lc + 1 <= length(hier.levels) ? length(hier.levels[lc + 1].live) : 0
+        nch_ = _rebuild_level!(hier, lc, want; resnews, keep = grow_only, fnews, morton = evolve)
+        if nch_ > 0                                   # M21 S2 statistics: adds + removes = nch_, adds - removes = the change of the live count
+            dlive_ = length(hier.levels[lc + 1].live) - nb_before_
+            REGRID_CHG[lc] = ((nch_ + dlive_) ÷ 2, (nch_ - dlive_) ÷ 2)
+        end
         _tp = _rgp("rebuild.rebuild_level L$lc (changed $nch_)", _tp)
         changed[lc + 1] = nch_ > 0; _rgstat !== nothing && (_rgstat[lc] = (nch_, length(hier.levels[lc + 1].live)))
         if !isempty(hier.levels[lc + 1].live)
@@ -900,10 +927,10 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # their new blocks' data through the parent's window
     for l in sort!(collect(keys(stold)))
         delete!(hier.levels[l + 1].tabs, :st_regrid)
-        flip = fnews !== nothing && !(stold[l][1] isa StBorn) && (stold[l][1].shared[:haskids]::Bool) != (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live))
+        flip = (fnews !== nothing || evolve) && !(stold[l][1] isa StBorn) && (stold[l][1].shared[:haskids]::Bool) != (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live))
         kidchg = _st_packparent_on() && l + 2 <= length(changed) && changed[l + 2]      # M11: the packed parent's F set follows its child's topology
         (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
-        (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, 0.0f0, :R)   # M10: news prolonged from a refreshed streamed parent
+        (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, _fth(l - 1), :R)   # M10: news prolonged from a refreshed streamed parent
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
         _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l])
         _tp = _rgp("restream L$l", _tp)
@@ -912,12 +939,12 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     _tp = _rgp("device_reclaim", _tp)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
     _exch = Set{Int}()
     for (lc, orgs) in resnews
-        (fnews !== nothing && lc >= 2 && _isstreamed(hier.levels[lc])) && (_st_fresh_exchange!(_stream(hier.levels[lc]), hier, lc - 1, 0.0f0, :R); push!(_exch, lc - 1))
+        (fnews !== nothing && lc >= 2 && _isstreamed(hier.levels[lc])) && (_st_fresh_exchange!(_stream(hier.levels[lc]), hier, lc - 1, _fth(lc - 1), :R); push!(_exch, lc - 1))
         _st_resident_news!(hier, lc, orgs)
     end
     (fnews !== nothing && !isempty(stold)) && _fresh_news_tail!(hier, fnews, minimum(keys(stold)) + 1, _exch)     # M20
     _tp = _rgp("resnews", _tp)
-    for l in 1:length(hier.levels)-1; phi_off_rebase!(hier, l); end      # per-level φ offsets (phi_offset.jl): re-centre, coarse → fine
+    for l in max(1, lmin + 1):length(hier.levels)-1; phi_off_rebase!(hier, l); end      # per-level φ offsets (phi_offset.jl): re-centre, coarse → fine
     tPH = @elapsed for l in 0:length(hier.levels)-1
         defer && break
         (changed[l + 1] || (l >= 1 && changed[l])) || continue
@@ -1077,7 +1104,7 @@ end
 
 "Rebuild one level's block set from its `want` footprint map; returns adds+frees."
 function _rebuild_level!(hier::AMRHierarchy, lc::Int,
-                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing, keep::Bool = false, fnews = nothing)
+                         want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing, keep::Bool = false, fnews = nothing, morton::Bool = false)
     plev = hier.levels[lc]
     lev  = ensure_level!(hier, lc)
     # ADR-0009 S7: a streamed level — metadata + scales only; S8: also a level born pool-less under `defer_pools` (memory
@@ -1116,8 +1143,15 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
         L_ = lev.tabs[:seg]::SegLayout
         (nchg > 0 && get(ENV, "BAM_SEG_REBALANCE", "1") == "1") && seg_rebalance!(L_)
         mv_ = seg_flush!(hier, lc)
-        isempty(mv_) || (for i in eachindex(news); news[i] = lev.byorigin[norgs[i]]; end)      # (a later split / merge may have moved a new block)
+        for i in eachindex(news); news[i] = lev.byorigin[norgs[i]]; end      # a later split / merge may have moved a NEW block: `seg_flush!` returns only the net move of the ORIGINAL blocks, so re-read every new slot (M21 S2: was `isempty(mv_) ||`, which left stale slots when only fresh blocks moved)
         (nchg > 0 && haskey(lev.tabs, :st_regrid)) && (lev.tabs[:st_compacted] = true)      # the re-stream applies O := R (as after the Morton compaction)
+    end
+    if morton && (nremoved > 0 || !isempty(news)) && !haskey(lev.tabs, :seg)
+        # M21 S2 (no compaction): keep the launch list and the tile registry in Morton RANK order, as the compacted and the segmented layouts do, so that every order-dependent
+        # table build / summation sees the blocks in the same sequence whatever the slot numbering (streamed == resident bitwise)
+        sort!(lev.live; by = s -> _morton(lev.meta[s], lev.B))
+        empty!(lev.tilemap); empty!(lev.byorigin)
+        for s in lev.live; _register!(lev, s); end
     end
     (nremoved > 0 || !isempty(news)) && sync_live!(lev)   # single device upload
     if !isempty(news)
@@ -1158,6 +1192,8 @@ current time level — instead of whatever stale values were carried through the
 discrete solution (M9).
 """
 fresh_pghost() = get(ENV, "BAM_FRESH_PGHOST", "0") == "1"
+const _FRESH_ST = Ref((from = 0, th = 0.0f0))
+@inline _fth(j::Int) = j == _FRESH_ST[].from ? _FRESH_ST[].th : 0.0f0     # θ at which level j's ghost shell is refreshed for the news of level j+1
 const GHOST_TH = Ref(0.0f0)     # time level (θ of the level's own parent interval) at which grow_level! refreshes the parent's R ghosts
 
 # New blocks (by origin, per level) are prolonged coarse→fine AFTER the tables exist, each from a parent whose ghost shell was just refreshed.
@@ -1165,9 +1201,9 @@ const GHOST_TH = Ref(0.0f0)     # time level (θ of the level's own parent inter
 # by the parent-first pre-children exchange.
 function _fresh_news!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}; chain::Bool, θ::Float32)
     lmax = maximum(keys(fnews))
-    for j in (chain ? 0 : lmax - 1):lmax - 1
+    for j in (chain ? _FRESH_ST[].from : lmax - 1):lmax - 1
         _isstreamed(hier.levels[j + 1]) && continue
-        fill_ghosts!(hier, j; θ = (chain ? 0.0f0 : θ), buf = :R)
+        fill_ghosts!(hier, j; θ = (chain ? _fth(j) : θ), buf = :R)
         if haskey(fnews, j + 1)
             lev = hier.levels[j + 2]
             _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])
@@ -1181,8 +1217,8 @@ end
 function _fresh_news_prefix!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}, s::Int)     # s = Julia index of the first (re-)streamed level
     # M20: a resident level with a RESIDENT parent below the first streamed level (lc >= s: the subcycling levels kept on the device under a streamed
     # root-cadence prefix) gets its news after the re-streams, `_fresh_news_tail!`; here only the levels above the first streamed one
-    for j in 0:(s - 2)
-        fill_ghosts!(hier, j; θ = 0.0f0, buf = :R)
+    for j in _FRESH_ST[].from:(s - 2)
+        fill_ghosts!(hier, j; θ = _fth(j), buf = :R)
         if haskey(fnews, j + 1)
             lev = hier.levels[j + 2]
             _prolong_news!(hier, j + 1, Int32[lev.byorigin[o] for o in fnews[j + 1]])
@@ -1199,10 +1235,10 @@ function _fresh_news_tail!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}, 
         j = lc - 1
         _isstreamed(hier.levels[j + 1]) && error("BAM_FRESH_PGHOST: level $lc gets regrid news below the streamed level $j (unsupported)")
         if j >= 1 && _isstreamed(hier.levels[j]) && !((j - 1) in exchanged)      # `exchanged`: streamed levels whose ghosts were refreshed already
-            _st_fresh_exchange!(_stream(hier.levels[j]), hier, j - 1, 0.0f0, :R); push!(exchanged, j - 1)
+            _st_fresh_exchange!(_stream(hier.levels[j]), hier, j - 1, _fth(j - 1), :R); push!(exchanged, j - 1)
         end
-        j >= 1 && _st_with_parent!(() -> fill_ghosts!(hier, j; θ = 0.0f0, buf = :R), hier, j)
-        j == 0 && fill_ghosts!(hier, 0; θ = 0.0f0, buf = :R)
+        j >= 1 && _st_with_parent!(() -> fill_ghosts!(hier, j; θ = _fth(j), buf = :R), hier, j)
+        j == 0 && fill_ghosts!(hier, 0; θ = _fth(0), buf = :R)
         lev = hier.levels[lc + 1]
         _prolong_news!(hier, lc, Int32[lev.byorigin[o] for o in fnews[lc]])
     end
