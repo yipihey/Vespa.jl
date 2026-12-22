@@ -339,7 +339,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
                           parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
                           jeans_efix = 0.0,
                           static_parts = nothing, static_mass_code = 0.0, predone::Bool = false,
-                          conf_parts = nothing, conf_mass = 0.0)
+                          conf_parts = nothing, conf_mass = 0.0, gas_off::Bool = false)
     lev = hier.levels[l + 1]
     flags = device_zeros(lev.be, UInt8, (lev.cap * lev.stride,))
     count = device_zeros(lev.be, Int32, (lev.cap,))
@@ -402,7 +402,7 @@ function _criterion_flags(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy
         tthr = nothing
         dmarr = lev.D; dmmul = 0.0f0                                 # gas-only (dummy)
         thr = Inf32
-        gthr = _gas_density_thr(pol, l, dparts)
+        gthr = gas_off ? Inf32 : _gas_density_thr(pol, l, dparts)      # (M20 gas_off: grow_level! has no particles but the root regrid has: same DM-replace-mode answer, no gas density term)
     end
     # Jeans: enabled only for a gas run (Ge allocated) with a positive coefficient
     # and cell target.  jdx2 = (N_J·dx_l)²; the a-dependent physics is in jeans_coef.
@@ -968,8 +968,12 @@ function grow_level!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
     lev = hier.levels[l + 1]
     isempty(lev.live) && return 0
     # gas + Jeans flags (parts = nothing ⇒ the DM term is off in _criterion_flags)
+    # M20: with a DM-driven policy (replace mode) the root regrid flags with `parts` present: levels beyond the particle depth have NO DM term and NO gas density term
+    # (`_gas_density_thr` = Inf), only Jeans.  Without particles here the gas term would flag every dense cell -> same flags only there; above the particle depth the DM term is needed: root cadence.
+    dmrep = pol.dm_criterion && pol.dm_thresh == 0 && !DEEP_GAS_TERM[]
+    (dmrep && l <= _plmax_default(hier)) && return 0
     F, cnt = _criterion_flags(hier, l, pol; parts = nothing, mass_code = 0.0,
-                              jeans_coef, jeans_efix)
+                              jeans_coef, jeans_efix, gas_off = dmrep)
     sum(cnt) == 0 && return 0
     nbuf = pol.nbuf
     _run_copy!(lev.be, _tabt(lev, :sib), F, F, lev.nd, lev.stride)

@@ -1154,7 +1154,7 @@ const SUBDIAG = SUBREGRID && get(CFGENV, "GAS_SUBDIAG", "1") == "1"
 const SUBNS = Ref{Any}(nothing); const SUBFRONT = Ref(SUBCYC_LMIN); const SUBDT = Ref(0.0); const SUBVIOL = Ref(0); const SUBEVAL = Ref(0); const SUBWARN = Ref(false)
 const SUBD = Dict{Int,Vector{Float64}}()            # per level, this root step: [evaluations, evaluations with a violation, violating cells, min lamJ(T_J)/dx]
 const SUBPOL = Ref{Any}(nothing); const SUBJC = Ref(0.0)
-SUBREGRID && (iosub = open(joinpath(out, "subregrid.csv"), "a"); println(iosub, "step,z,wall_step,wall_nodiag,grow_calls,grow_s,grow_s_per_call,grow_hits,grow_blocks,diag_s,diag_evals,viol_evals,viol_cells,min_lamJ_dx,min_lamJ_L,front,lmin_grow,Lfinest,nblocks,gpu_used_GiB,pool_used_GiB")
+SUBREGRID && (iosub = open(joinpath(out, "subregrid.csv"), "a"); println(iosub, "step,z,wall_step,wall_nodiag,grow_calls,grow_s,grow_s_per_call,grow_hits,grow_blocks,diag_s,diag_evals,viol_evals,viol_cells,min_lamJ_dx,min_lamJ_L,front,lmin_grow,Lfinest,nblocks,gpu_used_GiB,pool_used_GiB"))
 function subregrid_pre!(a_)
     tr = BA.regrid_trigger(gs); mg = tr === nothing ? 0.0 : tr.build_margin
     BA.set_jeans_efix!(gs.gc, a_, hier.gamma)
