@@ -544,7 +544,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :D); Ge = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :Ge); Gsc = Array(lev.Gsc)
         s2 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp2); s1 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp1); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2)
         (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l)
-        ljmin = Inf; ljlive = Inf; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
+        ljmin = Inf; ljlive = Inf; ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljnv = 0; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in slots
             base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -560,7 +560,10 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
                     T = BA.gas_T_of_e(gc, e * u.v^2, xe); h2 = CK.decode_log2sp(Float64, s2[idx]); hd = CK.decode_log2sp(Float64, s3[idx])
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
                     ljlive = min(ljlive, sqrt(jcoef_a * e / ρ) / dx)        # live-T lambda_J / dx (lambda_J^2 = jcoef e / rho)
-                    ljmin = min(ljmin, efT > 0 ? sqrt(jcoef_a * efT / ρ) / dx : sqrt(jcoef_a * e / ρ) / dx)      # the criterion's own value: lamJ(T_J)/dx under GAS_JEANS_TFIX, else the live-T one
+                    ljv_ = efT > 0 ? sqrt(jcoef_a * efT / ρ) / dx : sqrt(jcoef_a * e / ρ) / dx       # the criterion's own value: lamJ(T_J)/dx under GAS_JEANS_TFIX, else the live-T one
+                    ljnv += 1; ljv_ < NJ && (ljviol += 1)
+                    ljv_ < ljmin && (ljat = (ρ = ρ / fb, T = T, x = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, y = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, z = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N))     # M21 S2 (f): where the minimum sits
+                    ljmin = min(ljmin, ljv_)
                     ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe; hdmax = hd)
                     CONTAM && ρ > cpk_ρ && (cpk_ρ = ρ; cpk_c = (((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N))   # GAS_CONTAM monitor only
                 end
@@ -568,7 +571,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         end
         Mtot += mass
         push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
-                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive))
+                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive, lj_at = ljat, lj_viol = ljviol, lj_n = ljnv))
     end
     CONTAM && (CONTAM_PEAK[] = cpk_c)
     return Mtot, rows
@@ -1316,6 +1319,10 @@ try
             xdiag && let cc = core_conc(hier, hz, st); say(@sprintf("   CORE CONC (r < 1 r10): gas mass/f_b = %.4e, DM mass/f_c = %.4e, ratio gas/DM = %.4f (1 = gas traces the DM)", cc.Mg_over_fb, cc.Mdm_over_fc, cc.conc)); end
             tsec[3] += time() - ts0; ts0 = time()
             xdiag && let gp = gas_profile(hier, hz, st, (1.0, 2.0, 4.0, 8.0)); say(@sprintf("   PROFILE gas/DM(<f r10) f=1,2,4,8: %s | gas centroid (within 8 r10, gas-weighted) offset from DM centre = %.2f r10 = %.3f R_L, vec[R_L] (%.3f %.3f %.3f)", join((@sprintf("%.3f", gp.gas[i] / gp.dm[i]) for i in 1:4), " "), gp.off, gp.offR, gp.offvec...)); end
+            let jt = get(CFGENV, "GAS_JEANS_TFIX", "0") != "0" ? "T_J = fixed $(get(CFGENV, "GAS_JEANS_TFIX", "?")) K" : "live T"
+                say(@sprintf("   LJMIN (leaf cells = not covered by the next level, rho > %g x mean; lamJ from %s; criterion NJ = %g): per level [cells counted, cells below NJ, min lamJ/dx, its rho/mean, live T K, position (box fractions)]:", JFL, jt, NJ))
+                for r in rows; isfinite(r.lj_min) && say(@sprintf("   LJMIN L%d: %d cells, %d below NJ, min %.2f at rho/mean %.4e, T %.1f K, (%.5f %.5f %.5f)", r.l, r.lj_n, r.lj_viol, r.lj_min, r.lj_at.ρ, r.lj_at.T, r.lj_at.x, r.lj_at.y, r.lj_at.z)); end
+            end
             say(@sprintf("   DM core: rho10 = %.4e r10 = %.4e (P16 run B: rho10 1.64e2 z=22.5, 3.38e2 z=21.05, 3.757e2 z=20.0); min lambda_J/dx per level (cells > floor): %s", st.ρ10, st.r10, join((@sprintf("L%d:%.1f", r.l, r.lj_min) for r in rows if isfinite(r.lj_min)), " ")))
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))
             tsec[4] += time() - ts0; ts0 = time()

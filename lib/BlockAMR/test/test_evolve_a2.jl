@@ -39,7 +39,7 @@ end
 
 if get(ENV, "BAM_EVOLVE_A2", "0") == "1"
 for BE in BACKENDS
-BE === :cpu || continue
+BE in (:cpu, :cuda) || continue      # (the CPU run is slow at dx = 1/256: BACKENDS = (:cuda,) runs it on the GPU, under the gpu.lock)
 
 @testset "evolve A2 + regridding at every level step: Sod, finest dx = 1/256 from a 32x8x8 root, vs the exact Riemann solution (2 %) [$BE]" begin
     γ = 5 / 3; T = 0.08
@@ -65,7 +65,16 @@ BE === :cpu || continue
         ce = _cons_err(h, M0, pscale, E0)
         st = BA.EVOLVE_RGSTAT
         lev_cells = [count(==(l), c.l) for l in 0:3]
-        @info "A2 Sod + regrid [$name]" t nroot L1_rho = num / den L1_p = nump / denp ce.dM ce.dP ce.dE leaf_cells_by_level = lev_cells nstep = h.nstep rebuilds = Dict(l => (Int(v[1]), Int(v[2]), Int(v[3]), Int(v[4]), round(v[5], digits = 1), Int(v[6])) for (l, v) in st)
+        # the region that contains waves at the final time (|rho|, |u| or |p| differ from the initial state by > 1 % of it) must be entirely at the finest level (S1's cube patch left 44 % of the x-lines coarse)
+        wv = 0.0; wf = 0.0
+        for i in eachindex(c.l)
+            ρe, ue, pe = _sod_exact(c.x[i], t, γ); ρ0, p0 = (0.3 <= c.x[i] < 0.7) ? (1.0, 1.0) : (0.125, 0.1)
+            (abs(ρe - ρ0) > 0.01 * ρ0 || abs(ue) > 0.01 || abs(pe - p0) > 0.01 * p0) || continue
+            wv += c.dV[i]; c.l[i] == 3 && (wf += c.dV[i])
+        end
+        frac_fine = wf / wv
+        @info "A2 Sod + regrid [$name]" t nroot wave_region_volume_fraction_at_finest = frac_fine L1_rho = num / den L1_p = nump / denp ce.dM ce.dP ce.dE leaf_cells_by_level = lev_cells nstep = h.nstep rebuilds = Dict(l => (Int(v[1]), Int(v[2]), Int(v[3]), Int(v[4]), round(v[5], digits = 1), Int(v[6])) for (l, v) in st)
+        @test frac_fine >= 0.999
         @test num / den < 0.02
         @test nump / denp < 0.02
         @test ce.dM < 3e-5 && ce.dP < 3e-5 && ce.dE < 3e-5
