@@ -11,7 +11,7 @@ get() { # repository, branch, directory (default: the repository name): an exist
 get music music2-deep-gpuref; get music music2-deep-fast music-fast; get Music.jl baryon-ic; get ChemistryKernels.jl high-density; get EmissionKernels.jl main; get DiscoDJ.jl main
 cd "$TOP/music"
 if [ ! -x build/MUSIC ]; then
-  [ -f "${FFTW_PIC:-$HOME/.local/fftw-pic}/lib/libfftw3.a" ] || bash deps/build_fftw_pic.sh
+  [ -f "${FFTW_PIC:-$HOME/.local/fftw-pic}/lib/libfftw3.a" ] || bash deps/build_fftw_pic.sh "${FFTW_PIC:-$HOME/.local/fftw-pic}"
   bash deps/build_music_linux.sh
 fi
 if [ ! -x "$TOP/music-fast/build/MUSIC" ]; then    # second MUSIC, for make_ics.sh: writes the grid metadata and transfer-function tables for the GPU code
