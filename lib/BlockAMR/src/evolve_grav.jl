@@ -20,7 +20,9 @@ function _eg_normalize(g)
     hasproperty(g, :coef) && hasproperty(g, :root) || error("set_evolve!: grav needs `coef` (number or function of t) and `root` (hier, coef) -> flat phi")
     solve = merge(_EG_DEFAULT_SOLVE, hasproperty(g, :solve) ? g.solve : (;))
     return (; coef = g.coef, root = g.root, eta_acc = Float64(hasproperty(g, :eta_acc) ? g.eta_acc : 0.3),
-            eta_ff = Float64(hasproperty(g, :eta_ff) ? g.eta_ff : 0.03), solve)
+            eta_ff = Float64(hasproperty(g, :eta_ff) ? g.eta_ff : 0.03), solve,
+            frozen = hasproperty(g, :frozen) ? Bool(g.frozen) : false,
+            root_floor = Float64(hasproperty(g, :root_floor) ? g.root_floor : 0.0))
 end
 
 "selfgrav NamedTuple of the solver options at level time `t` (coef evaluated)."
@@ -35,6 +37,14 @@ max_rho(hier::AMRHierarchy, l::Int) = _census_levelmax(hier, l, :rho)
 # (b) the gravity limits of dt_need (drift-time units)
 function _eg_dtneed(hier::AMRHierarchy, l::Int, ev)
     g = ev.grav; dt = Inf
+    if g.frozen
+        # NEGATIVE CONTROL (the L28P1 scheme): phi is solved once per ROOT step and frozen; the root step is max(0.44 t_ff(rho_max), floor), the children follow the CFL step only
+        l == 0 || return Inf
+        c = g.coef isa Function ? Float64(g.coef(ev.tl[l + 1])) : Float64(g.coef)
+        ρm = maximum(max_rho(hier, ll) for ll in 0:length(hier.levels)-1)
+        tff = ρm > 0 ? sqrt(3π / (32 * (c / 4π) * ρm)) : Inf
+        return max(0.44 * tff, g.root_floor)
+    end
     c = g.coef isa Function ? Float64(g.coef(ev.tl[l + 1])) : Float64(g.coef)
     ga = _census_levelmax(hier, l, :phi)      # max |grad phi| (the kick's own operator), resident or streamed
     ga > 0 && (dt = min(dt, g.eta_acc * sqrt(level_dx(hier, l) / ga)))
@@ -48,6 +58,11 @@ function _eg_phi_solve!(hier::AMRHierarchy, l::Int, ev, sg, bc)
     if l == 0
         φg = ev.grav.root(hier, sg.coef)
         phi_from_global!(hier, φg)
+        if ev.grav.frozen                                  # control: every level solved ONCE, top-down, at the start of the root step; never again
+            for ll in 1:length(hier.levels)-1
+                isempty(hier.levels[ll + 1].live) || _level_grav_solve!(hier, ll, sg, true, nothing)
+            end
+        end
     else
         _level_grav_solve!(hier, l, sg, true, bc)
     end
@@ -56,12 +71,14 @@ end
 
 # the parent's child loop solved phi^n of level `l` before choosing its dt: mark it so that the step does not solve again
 function _eg_presolve!(hier::AMRHierarchy, l::Int, ev, ring)
+    ev.grav.frozen && return nothing
     isempty(hier.levels[l + 1].live) && return nothing
-    _eg_phi_solve!(hier, l, ev, _eg_sg(ev, ev.tl[l + 1]), ring === nothing ? nothing : ring.a)
+    _st_with_parent!(() -> _eg_phi_solve!(hier, l, ev, _eg_sg(ev, ev.tl[l + 1]), ring === nothing ? nothing : ring.a), hier, l)     # (a resident level under a streamed parent solves through the parent's window)
     ev.pres[l] = true
     return nothing
 end
 function _eg_take_pres!(ev, l::Int)
+    ev.grav.frozen && return l != 0                             # (control: only the root step's entry solves, every level at once)
     r = get(ev.pres, l, false)
     r && (ev.pres[l] = false)
     return r
@@ -73,7 +90,7 @@ end
 Root steps of the per-level scheme with gravity (`set_evolve!(...; grav)`): phi^n of the root, dt_need of the root level (all limits), `dt = rem/ceil(rem/dt_need)`,
 `advance_level_w!`.  The Float64 clock `EVOLVE[].tl[1]` runs to `t_end` exactly (the last step is the remainder).
 """
-function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000)
+function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000, on_step = nothing)
     ev = EVOLVE[]; (ev === nothing || ev.grav === nothing) && error("evolve_root!: set_evolve!(hier; grav = ...) first")
     dx0 = level_dx(hier, 0); k = 0
     while true
@@ -81,7 +98,7 @@ function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000
         rem > 1e-12 * abs(Float64(t_end)) || break
         k += 1; k > maxsteps && error("evolve_root!: more than $maxsteps root steps (runaway)")
         ev.tl[1] = ev.tl[1]                                   # (clock unchanged)
-        _eg_phi_solve!(hier, 0, ev, _eg_sg(ev, ev.tl[1]), nothing); ev.pres[0] = true
+        ev.grav.frozen || (_eg_phi_solve!(hier, 0, ev, _eg_sg(ev, ev.tl[1]), nothing); ev.pres[0] = true)
         dn = _evolve_dtneed(hier, 0, ev)
         n = isfinite(dn) && dn > 0 ? max(1, ceil(Int, rem / dn - 1e-10)) : 1
         dt = rem / n
@@ -89,6 +106,7 @@ function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000
         t0 = ev.tl[1]
         advance_level_w!(hier, 0, λ)
         ev.tl[1] = n == 1 ? Float64(t_end) : t0 + Float64(λ) * dx0
+        on_step === nothing || on_step(hier, ev.tl[1]) === true && break                # (callback returning true stops the run)
     end
     return k
 end

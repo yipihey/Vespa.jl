@@ -2109,6 +2109,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     lsp = LEVELSTEP[]
     pf = haskids && lsp !== nothing && lsp.pf                # ADR-0009 S10 parent-first order
     evo = EVOLVE[] !== nothing && pf                         # M21 S1: variable child steps
+    ev0 = EVOLVE[]; egrav = ev0 !== nothing && ev0.grav !== nothing        # M21 S3a: phi^n before dt, phi^{n+1} before K2 (evolve_grav.jl)
     nc = (haskids && !evo) ? _child_nsub(hier, l, λ) : 2
     λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
     if haskids && !pf                                         # S7: fine first (the frozen parent is read through windows)
@@ -2132,9 +2133,14 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         (l >= max(1, get(selfgrav, :mg2_lmin, 3)) && get(selfgrav, :mg2, false)) && _st_unsupported("MG2")
         get(selfgrav, :mg, false) || _st_unsupported("the red-black level solve (selfgrav.mg = false)")
         _t = _tic(lev.be)
-        gsolve(bcφ === nothing ? nothing : bcφ.a, 0.5 * dt_l)
+        if egrav
+            _eg_take_pres!(ev0, l) || gsolve(bcφ === nothing ? nothing : bcφ.a, nothing)     # (a) phi^n
+            _stream_kick!(hier, l, 0.5 * dt_l)                                               # K1 with phi^n
+        else
+            gsolve(bcφ === nothing ? nothing : bcφ.a, 0.5 * dt_l)
+            k2 = 0.5 * dt_l
+        end
         _toc(lev.be, :grav_solve, l, _t)
-        k2 = 0.5 * dt_l
     end
     pgas = pf && !ss.gravity_only
     ringed = pf && selfgrav !== nothing && l >= 1
@@ -2158,8 +2164,15 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     _t = _tic(lev.be)
     _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub, th, cw)
     _toc(lev.be, :hydro, l, _t)
+    if egrav
+        # (d) phi^{n+1} from the advanced density, every streamed level (leaf included), ring at theta1; (e) K2 with phi^{n+1}
+        _t = _tic(lev.be)
+        ev0.grav.frozen || gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)
+        _stream_kick!(hier, l, 0.5 * dt_l)
+        _toc(lev.be, :grav_solve, l, _t)
+    end
     if pf
-        ringed && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
+        (ringed && !egrav) && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
         pgas && _st_pf_arrange!(ss)
         if fresh_pghost() && pgas                              # M10: old state in R at θ0, new state in O at θ1, both with exchanged ghosts
             _st_fresh_exchange!(ss, hier, l, th[1], :R)
@@ -2168,9 +2181,10 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         ringed && _st_ring_begin!(ss, p0)
         try
             if evo
-                _evolve_children!(hier, l, λ) do λc_, θ0, θ1, nsc, cwc
+                presolve = egrav ? (θ0 -> _eg_presolve!(hier, l + 1, ev0, ringed ? (a = _StRing(hier, l, θ0, ss),) : nothing)) : nothing
+                _evolve_children!(hier, l, λ; presolve) do λc_, θ0, θ1, nsc, cwc
                     bc = ringed ? (a = _StRing(hier, l, θ0, ss), b = _StRing(hier, l, θ1, ss)) : nothing
-                    advance_level_w!(hier, l + 1, λc_; φ, chem, selfgrav, nsub = nsc, th = (θ0, θ1), bcφ = bc, cw = cwc)
+                    advance_level_w!(hier, l + 1, λc_; φ, chem, selfgrav = egrav ? nothing : selfgrav, nsub = nsc, th = (θ0, θ1), bcφ = bc, cw = cwc)
                 end
             else
                 for k in 1:nc
