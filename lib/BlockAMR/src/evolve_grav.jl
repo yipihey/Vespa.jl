@@ -24,7 +24,7 @@ function _eg_normalize(g, hier = nothing)
     if hasproperty(g, :dm) && g.dm !== nothing
         hier === nothing && error("set_evolve!: grav.dm needs the hierarchy")
         d = g.dm
-        dm = DMState(hier, d.parts; mass = d.mass, order = hasproperty(d, :order) ? d.order : 2, eta_x = hasproperty(d, :eta_x) ? d.eta_x : 0.4, frozen)
+        dm = DMState(hier, d.parts; mass = d.mass, order = hasproperty(d, :order) ? d.order : 2, eta_x = hasproperty(d, :eta_x) ? d.eta_x : 0.4, frozen, fixed = hasproperty(d, :fixed) ? d.fixed : nothing)
         solve = merge(solve, (; use_dm = true))
     end
     kick = hasproperty(g, :kick) ? g.kick : nothing
@@ -35,6 +35,7 @@ function _eg_normalize(g, hier = nothing)
             eta_ff = Float64(hasproperty(g, :eta_ff) ? g.eta_ff : 0.03), solve,
             frozen, root_floor = Float64(hasproperty(g, :root_floor) ? g.root_floor : 0.0),
             dm, kick, drift, nu_h = Float64(hasproperty(g, :nu_h) ? g.nu_h : 1e-4),
+            global_step = hasproperty(g, :global_step) ? Bool(g.global_step) : false,
             mgerror = hasproperty(g, :mgerror) ? Bool(g.mgerror) : false, mglog = Any[])
 end
 
@@ -55,17 +56,34 @@ max_rho(hier::AMRHierarchy, l::Int) = _census_levelmax(hier, l, :rho)
 
 # (b) the gravity limits of dt_need (drift-time units)
 function _eg_dtneed(hier::AMRHierarchy, l::Int, ev)
-    g = ev.grav; dt = Inf
+    g = ev.grav
     if g.frozen
         # NEGATIVE CONTROL (the L28P1 scheme): phi is solved once per ROOT step and frozen; the root step is max(0.44 t_ff(rho_max), floor), the children follow the CFL step only
         l == 0 || return Inf
         c = g.coef isa Function ? Float64(g.coef(ev.tl[l + 1])) : Float64(g.coef)
         ρm = maximum(max_rho(hier, ll) for ll in 0:length(hier.levels)-1)
+        g.dm === nothing || (ρm = max(ρm, _dm_rhomax_all!(hier, ev, ev.tl[1])))       # rho_max of gas AND DM
         tff = ρm > 0 ? sqrt(3π / (32 * (c / 4π) * ρm)) : Inf
         return max(0.44 * tff, g.root_floor)
     end
-    c = g.coef isa Function ? Float64(g.coef(ev.tl[l + 1])) : Float64(g.coef)
-    ν = _eg_nu(ev, ev.tl[l + 1])
+    if g.global_step                                     # reference run: ONE global step = the smallest dt_need of any level (all levels solved top-down first); the children take exactly the root step
+        l == 0 || return Inf
+        sg = _eg_sg(ev, ev.tl[1])
+        dt = Inf
+        for ll in 0:length(hier.levels)-1
+            isempty(hier.levels[ll + 1].live) && continue
+            ll >= 1 && (g.dm === nothing || _dm_deposit_at!(hier, ll, ev, ev.tl[1]); _level_grav_solve!(hier, ll, sg, true, nothing))
+            dt = min(dt, _eg_dtneed_level(hier, ll, ev))
+        end
+        return dt
+    end
+    return _eg_dtneed_level(hier, l, ev)
+end
+function _eg_dtneed_level(hier::AMRHierarchy, l::Int, ev)
+    g = ev.grav; dt = Inf
+    tt = g.global_step ? ev.tl[1] : ev.tl[l + 1]
+    c = g.coef isa Function ? Float64(g.coef(tt)) : Float64(g.coef)
+    ν = _eg_nu(ev, tt)
     c *= ν
     ga = _census_levelmax(hier, l, :phi)      # max |grad phi| (the kick's own operator), resident or streamed
     ga > 0 && (dt = min(dt, g.eta_acc * sqrt(level_dx(hier, l) / (ν == 1.0 ? ga : ν * ga))))

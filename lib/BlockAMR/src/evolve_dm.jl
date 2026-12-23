@@ -28,17 +28,18 @@ mutable struct DMState{P,A,U}
     nown::Vector{Int}               # owned counts per level (index m + 1), refreshed at every re-own
     order::Int
     eta_x::Float64
+    fixed::Union{Nothing,U}         # test support (a static background of particles, e.g. the clump of A7): never kicked or drifted
     frozen::Bool
     inited::Bool
     stats::Dict{Symbol,Float64}
 end
 
-function DMState(hier::AMRHierarchy, parts; mass, order::Int = 2, eta_x::Real = 0.4, frozen::Bool = false)
+function DMState(hier::AMRHierarchy, parts; mass, order::Int = 2, eta_x::Real = 0.4, frozen::Bool = false, fixed = nothing)
     be = hier.be; np = length(parts.px)
     z() = device_zeros(be, Float32, (np,))
     plev = device_zeros(be, UInt8, (np,))
     return DMState(parts, mass, plev, device_zeros(be, UInt8, (np,)), device_zeros(be, UInt8, (np,)), z(), z(), z(), z(), z(), z(), z(),
-                   zeros(Float64, 64), zeros(Int, 64), order, Float64(eta_x), frozen, false, Dict{Symbol,Float64}(:stale => 0.0, :reown => 0.0))
+                   zeros(Float64, 64), zeros(Int, 64), order, Float64(eta_x), fixed, frozen, false, Dict{Symbol,Float64}(:stale => 0.0, :reown => 0.0))
 end
 
 # ── kernels ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -54,23 +55,23 @@ end
     p = @index(Global)
     @inbounds done[p] = ifelse(plev[p] == lid, UInt8(0), UInt8(1))
 end
-@kernel function _dmo_kick_k!(vx, vy, vz, @Const(ax), @Const(ay), @Const(az), @Const(plev), lid::UInt8, f::Float32)
+@kernel function _dmo_kick_k!(vx, vy, vz, @Const(ax), @Const(ay), @Const(az), @Const(plev), @Const(fx), hasfx::Bool, lid::UInt8, f::Float32)
     p = @index(Global)
-    @inbounds if plev[p] == lid
+    @inbounds if plev[p] == lid && !(hasfx && fx[p] != UInt8(0))
         vx[p] += ax[p] * f; vy[p] += ay[p] * f; vz[p] += az[p] * f
     end
 end
-@kernel function _dmo_drift_k!(px, py, pz, @Const(vx), @Const(vy), @Const(vz), @Const(plev), lid::UInt8, c::Float32)
+@kernel function _dmo_drift_k!(px, py, pz, @Const(vx), @Const(vy), @Const(vz), @Const(plev), @Const(fx), hasfx::Bool, lid::UInt8, c::Float32)
     p = @index(Global)
-    @inbounds if plev[p] == lid
+    @inbounds if plev[p] == lid && !(hasfx && fx[p] != UInt8(0))
         px[p] = mod(px[p] + vx[p] * c, 1.0f0)
         py[p] = mod(py[p] + vy[p] * c, 1.0f0)
         pz[p] = mod(pz[p] + vz[p] * c, 1.0f0)
     end
 end
-@kernel function _dmo_drift_kc!(px, py, pz, cx, cy, cz, @Const(vx), @Const(vy), @Const(vz), @Const(plev), lid::UInt8, c::Float32)
+@kernel function _dmo_drift_kc!(px, py, pz, cx, cy, cz, @Const(vx), @Const(vy), @Const(vz), @Const(plev), @Const(fx), hasfx::Bool, lid::UInt8, c::Float32)
     p = @index(Global)
-    @inbounds if plev[p] == lid
+    @inbounds if plev[p] == lid && !(hasfx && fx[p] != UInt8(0))
         px[p], cx[p] = _cdrift(px[p], cx[p], vx[p] * c)
         py[p], cy[p] = _cdrift(py[p], cy[p], vy[p] * c)
         pz[p], cz[p] = _cdrift(pz[p], cz[p], vz[p] * c)
@@ -190,7 +191,7 @@ function _dm_kick!(hier::AMRHierarchy, ev, l::Int, ring, f::Real)
     S = ev.grav.dm; P = S.parts
     _dm_gather!(hier, ev, l, ring)
     lid = S.frozen ? UInt8(0) : UInt8(l)
-    _dmo_kick_k!(hier.be)(P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, lid, Float32(f); ndrange = length(P.px))
+    _dmo_kick_k!(hier.be)(P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, S.fixed === nothing ? S.plev : S.fixed, S.fixed !== nothing, lid, Float32(f); ndrange = length(P.px))
     return nothing
 end
 
@@ -200,9 +201,9 @@ function _dm_drift!(hier::AMRHierarchy, ev, l::Int, t0::Float64, t1::Float64, dt
     dr = ev.grav.drift === nothing ? dt : Float64(ev.grav.drift(t0, t1))
     c = Float32(dr / hier.box); lid = S.frozen ? UInt8(0) : UInt8(l)
     if hasproperty(P, :cx)
-        _dmo_drift_kc!(be)(P.px, P.py, P.pz, P.cx, P.cy, P.cz, P.vx, P.vy, P.vz, S.plev, lid, c; ndrange = length(P.px))
+        _dmo_drift_kc!(be)(P.px, P.py, P.pz, P.cx, P.cy, P.cz, P.vx, P.vy, P.vz, S.plev, S.fixed === nothing ? S.plev : S.fixed, S.fixed !== nothing, lid, c; ndrange = length(P.px))
     else
-        _dmo_drift_k!(be)(P.px, P.py, P.pz, P.vx, P.vy, P.vz, S.plev, lid, c; ndrange = length(P.px))
+        _dmo_drift_k!(be)(P.px, P.py, P.pz, P.vx, P.vy, P.vz, S.plev, S.fixed === nothing ? S.plev : S.fixed, S.fixed !== nothing, lid, c; ndrange = length(P.px))
     end
     S.pt[(S.frozen ? 0 : l) + 1] = t1
     return nothing
@@ -254,4 +255,15 @@ end
 "The particles at time `t` as host Float64 arrays (px, py, pz) (fractions of the box), predicted like the deposit does; for the refinement criterion of the rebuild and for the diagnostics."
 function dm_parts_at(hier::AMRHierarchy, t::Real = EVOLVE[].tl[1]; ev = EVOLVE[])
     return _dm_parts_at!(hier, ev, Float64(t))
+end
+
+"Max DM density over all levels at time t (deposits every level at t first): the frozen control's t_ff."
+function _dm_rhomax_all!(hier::AMRHierarchy, ev, t::Float64)
+    r = 0.0
+    for l in 0:length(hier.levels)-1
+        isempty(hier.levels[l + 1].live) && continue
+        _dm_deposit_at!(hier, l, ev, t)
+        r = max(r, _census_levelmax(hier, l, :dm))
+    end
+    return r
 end

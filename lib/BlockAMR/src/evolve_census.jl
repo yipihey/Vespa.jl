@@ -23,6 +23,8 @@ function _census_levelmax(hier::AMRHierarchy, l::Int, which::Symbol)
     function launch!(cl, out, nn)
         if which === :rho
             _max_rho_k!(cl.be)(out, cl.D, cl.live_d, cl.Dsc, Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = nn)
+        elseif which === :dm                                   # M21 S3b: the DM deposit of the level (lev.dm), unit scale
+            _max_rho_k!(cl.be)(out, cl.dm, cl.live_d, device_ones(cl.be, Float32, (length(cl.Dsc),)), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = nn)
         else
             inv2h = Float32(1.0 / (2.0 * level_dx(hier, l)))
             _max_accel_k!(cl.be)(out, cl.phi, cl.live_d, inv2h, Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = nn)
@@ -35,6 +37,7 @@ function _census_levelmax(hier::AMRHierarchy, l::Int, which::Symbol)
     end
     ss = _stream(lev); proxy = nothing
     acc = device_zeros(lev.be, Float32, (length(ss.chunks),))
+    which === :dm && error("DM density census: streamed levels are not supported (S3b-2)")
     ld = which === :rho ? Symbol[:D] : Symbol[:phi]
     _st_pass!(ss, ld, Symbol[]; tag = :ev_census) do ch, cl
         nn = ch.nl * cl.B^3
