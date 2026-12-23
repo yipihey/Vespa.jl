@@ -343,9 +343,25 @@ function _run_copy!(be, tab::RectJobTable, dst, src, nd::Int, stride::Int,
     return nothing
 end
 
+# the array arguments of a launch that raised "Attempt to use a freed reference": name them (a freed device array is otherwise anonymous)
+_arr_is_freed(a) = a === nothing ? false : (try; pointer(a); false; catch; true; end)
+function _freed_launch_error(what::AbstractString, e, args::Pair...)
+    (e isa ArgumentError && occursin("freed", sprint(showerror, e))) || rethrow(e)
+    bad = [string(n, "::", typeof(a), " length ", length(a)) for (n, a) in args if a isa AbstractArray && _arr_is_freed(a)]
+    error(what, ": freed array argument(s): ", isempty(bad) ? "none identifiable" : join(bad, "; "))
+end
+
 function _run_prolong!(be, tab::RectJobTable, dst, srcR, srcO, θ::Float32,
                        nd::Int, stride::Int, scd = nothing, scs = nothing)
     tab.total == 0 && return nothing
+    try
+        return _run_prolong_impl!(be, tab, dst, srcR, srcO, θ, nd, stride, scd, scs)
+    catch e
+        _freed_launch_error("_run_prolong!", e, :dst => dst, :srcR => srcR, :srcO => srcO, :scd => scd, :scs => scs, :jobs => tab.jobs, :cellstart => tab.cellstart)
+    end
+end
+function _run_prolong_impl!(be, tab::RectJobTable, dst, srcR, srcO, θ::Float32,
+                       nd::Int, stride::Int, scd, scs)
     if scd === nothing
         _rect_prolong_pc_k!(be)(dst, srcR, srcO, θ, tab.jobs, tab.cellstart,
                                 Int32(tab.njobs), Int32(nd), Int32(stride);
@@ -508,8 +524,14 @@ function fill_ghosts!(hier::AMRHierarchy, l::Int; θ::Real = 0, buf::Symbol = :R
         for fi in 1:6
             (evar_int && fi == 5) && continue               # Tau rebuilt below
             (prolE && fi == 6) && continue                  # Ge via specific-e kernel
-            _run_prolong!(lev.be, pro, dst[fi], srcR[fi], srcO[fi], Float32(θ),
-                          lev.nd, lev.stride, cf[fi], cc[fi])
+            try
+                _run_prolong!(lev.be, pro, dst[fi], srcR[fi], srcO[fi], Float32(θ),
+                              lev.nd, lev.stride, cf[fi], cc[fi])
+            catch e
+                occursin("freed array", sprint(showerror, e)) || rethrow()
+                error("fill_ghosts!(l = $l, buf = $buf, field $fi): ", sprint(showerror, e), " | child level object: l=", lev.l, " ", length(lev.live), " live, tabs=", sort!(collect(keys(lev.tabs))),
+                      " | parent level object: l=", plev.l, " ", length(plev.live), " live, length(D) = ", length(plev.D), " stride ", plev.stride, " streamed=", haskey(plev.tabs, :stream), " | hier has ", length(hier.levels), " levels, parent is hier.levels[l] ? ", plev === hier.levels[l])
+            end
         end
         if prolE && pro.total > 0                           # Ge: needs fine D (field 1) prolonged first
             _rect_prolong_e_k!(lev.be)(dst[6], dst[1], srcR[6], srcO[6], srcR[1], srcO[1],
