@@ -5,7 +5,7 @@
 #   collapse  from the last checkpoint of "start" (or GAS_RESTART=<file>) to nH = 1e7: more dark-matter resolution in the halo, AMR levels streamed from host memory
 # The baryons start with their own density and velocity fields, so the dark matter - baryon streaming velocity is included (9.1 km/s at z = 200 in this region).
 #   GAS_VBC=0     control run: without the mean streaming velocity and the mean displacement it has caused. Give it to "start"; "collapse" takes it over.
-#   MAXSTEPS=<n>  stop after n steps (0: no limit)     GAS_NHSTOP=<nH>, GAS_ZSTOP=<z>  other end points     GAS_JEANS=<n>  cells per Jeans length (64)
+#   MAXSTEPS=<n>  stop at step n, counted from z = 200 (0: no limit)     GAS_NHSTOP=<nH>, GAS_ZSTOP=<z>  other end points     GAS_JEANS=<n>  cells per Jeans length (64)
 # Any GAS_*, BAM_* or JULIA_* setting can be given as NAME=value; it replaces the setting below. JULIA, NUMA and GPU_LOCK as in make_ics.sh.
 # Results in <run directory>/<phase>/: steps.csv (one line per output step), levels.csv, snap_*.jls, ckpt*.jls; log in <run directory>/<phase>.out
 set -e -o pipefail
@@ -26,7 +26,7 @@ if [ "$PH" = start ]; then
   SET+=(GAS_NHSTOP=1e3 GAS_SNAPNH=1e2,1e3 GAS_CKPT_Z=25,22,21.5 GAS_CKPT_MIN=0 GAS_WALLCKPT=0 GAS_FINALSNAP=0 JULIA_CUDA_HARD_MEMORY_LIMIT=44GiB JULIA_CUDA_GC_EARLY=true)
   for a in "$@"; do case $a in GAS_VBC=*) V=$a;; esac; done; echo "${V:-GAS_VBC=1}" > "$O/streaming.txt"
 else
-  R=$(ls "$O"/start/ckpt_z*.jls 2>/dev/null | sort -V | head -1); G=; for a in "$@"; do case $a in GAS_RESTART=*) G=1;; esac; done
+  R=$(ls "$O"/start/ckpt_z*.jls 2>/dev/null | sort -V | head -1 || true); G=; for a in "$@"; do case $a in GAS_RESTART=*) G=1;; esac; done
   [ -n "$R$G" ] || { echo "no checkpoint in $O/start: run start first, or give GAS_RESTART=<file>"; exit 1; }
   SET+=(GAS_RESTART="$R" GAS_NHSTOP=1e7 GAS_SNAPNH=1e3,1e4,1e5,1e6,1e7 GAS_CKPT_MIN=240 GAS_CKPT_Z= GAS_WALLCKPT=1 GAS_FINALSNAP=1
         GAS_NREFP=8 GAS_NREFP_R200=1 GAS_NREFP_BUF=0.5 GAS_JEANS_TFIX=200 BAM_FRESH_NEWS=1 GAS_STREAM=auto:5 BAM_STREAM_SHARE=1 BAM_STREAM_HOSTMETA=1 BAM_STREAM_HOSTFB=1

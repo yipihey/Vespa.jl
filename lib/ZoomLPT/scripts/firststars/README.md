@@ -47,6 +47,35 @@ For another halo, make that run first.
 **PANPHASIA table.** The first run builds a table of rare noise cells in `~/.cache/panphasia_exceptions.bin` (26 MB, about a minute; `PANPHASIA_EXCEPTIONS` sets another path).
 It depends on the `log` and `sincos` of the C library; ours was made with glibc 2.28.
 
+## Gas runs
+
+`run_gas.sh` runs dark matter and baryons from the level-28 initial conditions, with H2 and HD chemistry and adaptive refinement (64 cells per Jeans length).
+
+    Vespa.jl/lib/ZoomLPT/scripts/firststars/run_gas.sh $PWD/ics_l28 $PWD/gas_l28 start
+    Vespa.jl/lib/ZoomLPT/scripts/firststars/run_gas.sh $PWD/ics_l28 $PWD/gas_l28 collapse
+
+| phase | range | time | host memory |
+|---|---|---|---|
+| `start` | z = 200 to nH = 1e3 cm^-3 (z = 21) | about 3 h | 110 GB |
+| `collapse` | from the last checkpoint of `start` to nH = 1e7 cm^-3 (z = 20.2) | about 27 h | 190 GB, plus 0.1 TB of disk per checkpoint |
+
+Both need a 48 GB GPU. Times are for one RTX A6000.
+
+**Streaming velocity.** Baryons and dark matter start with their own density and velocity fields (`species/species.jls`), so the relative velocity is part of the
+initial conditions: 9.08 km/s at z = 200 in this region, about 1.5 times the cosmic rms. It falls as 1/a (column `vbc_kms` of `steps.csv`; 1.04 km/s at z = 22).
+The gas is computed in the frame of the mean baryon velocity, which reduces numerical diffusion.
+The log prints `v_bc(species)` and `v_bc0` at the start; check them first.
+
+**Control run.** `run_gas.sh <ics> <new directory> start GAS_VBC=0` removes the mean streaming velocity and the mean displacement between baryons and dark matter that it
+has caused by z = 200. The fluctuations of the relative velocity stay. `collapse` takes the choice over from `start`.
+
+**Limits.** Do not trust the gas above nH of about 1e8 cm^-3 yet: the time step has a lower limit, and gravity is updated too rarely there.
+We are changing the time stepping (each level takes its own step and refines its children at every step). Results near the end of `collapse` can change with it.
+
+**Settings.** Any setting of the driver can follow as `NAME=value`, for example `GAS_NHSTOP=1e5`, `MAXSTEPS=20` or `GAS_JEANS=32`; the first lines of
+`lib/GasZoomRun/src/driver.jl` explain them. The mean ionization and baryon temperature at the start come from CLASS (`lib/GasZoomRun/data/class_thermodynamics.dat`;
+another file: `GAS_THERMO`).
+
 ## Settings
 
 **MUSIC build.** `music/deps/build_music_linux.sh` expects GSL, HDF5 and libtirpc in `/usr/lib64` (Red Hat type systems); change the paths there for others.
