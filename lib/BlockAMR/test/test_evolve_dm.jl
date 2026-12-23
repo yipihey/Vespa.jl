@@ -13,10 +13,10 @@ using LinearAlgebra: norm
 include(joinpath(@__DIR__, "fixtures_edm.jl"))
 try; @eval using ZoomLPT; catch; end
 _ed_long = get(ENV, "BAM_EVOLVE_DM", "0") == "1"
-_ed_sel(n) = (s = get(ENV, "BAM_EDM_SEL", "all"); s == "all" || occursin(n, s))
+_ed_sel(n) = (s = get(ENV, "BAM_EDM_SEL", "all"); s == "all" || n in split(s, ","))
 
 # ── helpers ───────────────────────────────────────────────────────────────────────────────────────────────────
-_ed_dev(be, a) = BA.to_device(be, Float32.(a), Float32)
+_ed_dev(be, a) = BA.to_device(be isa Symbol ? BA.backend(be) : be, Float32.(a), Float32)
 # particles from N x 3 positions (fractions of the box) and velocities (code units)
 _ed_parts(be, X, V) = (px = _ed_dev(be, X[:, 1]), py = _ed_dev(be, X[:, 2]), pz = _ed_dev(be, X[:, 3]), vx = _ed_dev(be, V[:, 1]), vy = _ed_dev(be, V[:, 2]), vz = _ed_dev(be, V[:, 3]))
 _ed_host(P) = (X = hcat(Float64.(Array(P.px)), Float64.(Array(P.py)), Float64.(Array(P.pz))), V = hcat(Float64.(Array(P.vx)), Float64.(Array(P.vy)), Float64.(Array(P.vz))))

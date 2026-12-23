@@ -260,7 +260,7 @@ function _dm_rhomax_all!(hier::AMRHierarchy, ev, t::Float64)
     r = 0.0
     for l in 0:length(hier.levels)-1
         isempty(hier.levels[l + 1].live) && continue
-        _dm_deposit_at!(hier, l, ev, t)
+        _dm_deposit_at!(hier, ev, l, t)
         r = max(r, _census_levelmax(hier, l, :dm))
     end
     return r

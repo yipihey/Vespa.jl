@@ -72,7 +72,7 @@ function _eg_dtneed(hier::AMRHierarchy, l::Int, ev)
         dt = Inf
         for ll in 0:length(hier.levels)-1
             isempty(hier.levels[ll + 1].live) && continue
-            ll >= 1 && (g.dm === nothing || _dm_deposit_at!(hier, ll, ev, ev.tl[1]); _level_grav_solve!(hier, ll, sg, true, nothing))
+            ll >= 1 && (g.dm === nothing || _dm_deposit_at!(hier, ev, ll, ev.tl[1]); _level_grav_solve!(hier, ll, sg, true, nothing))
             dt = min(dt, _eg_dtneed_level(hier, ll, ev))
         end
         return dt
@@ -101,19 +101,19 @@ end
 function _eg_phi_solve!(hier::AMRHierarchy, l::Int, ev, sg, bc)
     dm = ev.grav.dm
     if l == 0
-        dm === nothing || _dm_deposit_at!(hier, 0, ev, sg.t)
+        dm === nothing || _dm_deposit_at!(hier, ev, 0, sg.t)
         φg = ev.grav.root(hier, sg.coef)
         phi_from_global!(hier, φg)
         if ev.grav.frozen                                  # control: every level solved ONCE, top-down, at the start of the root step; never again
             for ll in 1:length(hier.levels)-1
                 isempty(hier.levels[ll + 1].live) && continue
-                dm === nothing || _dm_deposit_at!(hier, ll, ev, sg.t)
+                dm === nothing || _dm_deposit_at!(hier, ev, ll, sg.t)
                 _level_grav_solve!(hier, ll, sg, true, nothing)
                 _eg_mgcheck!(ev, ll, 0.0)
             end
         end
     else
-        dm === nothing || _dm_deposit_at!(hier, l, ev, sg.t)
+        dm === nothing || _dm_deposit_at!(hier, ev, l, sg.t)
         c0 = get(MGREC, l, nothing); c0 = c0 === nothing ? 0.0 : c0[2]
         _level_grav_solve!(hier, l, sg, true, bc)
         _eg_mgcheck!(ev, l, c0)
