@@ -322,6 +322,14 @@ function _nrefp_block_thr(hier::AMRHierarchy, l::Int, thr_in::Real, thr_out::Rea
     _NREFP_STATS[l] = (nin, nbf, nout)
     return to_device(lev.be, h, Float32)
 end
+# M21 S2b: a block is enabled when the NEAREST point of the block lies within the sphere (not its centre: cells inside the sphere can lie in a block whose centre is outside; same rule as `_nrefp_weight`)
+function _block_touches_jeans_region(rg, o, B, P)
+    d2 = 0.0
+    for d in 1:3
+        c = (o[d] + B / 2) / P[d]; δ = abs(c - rg.center[d]); δ = min(δ, 1 - δ); δ = max(δ - B / (2 * P[d]), 0.0); d2 += δ * δ
+    end
+    return d2 <= rg.radius^2
+end
 "Device UInt8 per slot (1 = gas Jeans refinement allowed) for level `l`."
 function _jeans_block_mask(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]; rg = jeans_region(hier)
@@ -329,7 +337,7 @@ function _jeans_block_mask(hier::AMRHierarchy, l::Int)
     h = zeros(UInt8, lev.cap); P = ntuple(d -> hier.nbase[d] * 2^l, 3)
     for s in lev.live
         o = lev.meta[s].origin
-        h[s] = in_jeans_region(hier, (o[1] + lev.B / 2) / P[1], (o[2] + lev.B / 2) / P[2], (o[3] + lev.B / 2) / P[3]) ? 0x01 : 0x00
+        h[s] = _block_touches_jeans_region(rg, o, lev.B, P) ? 0x01 : 0x00
     end
     return to_device(lev.be, h, UInt8)
 end

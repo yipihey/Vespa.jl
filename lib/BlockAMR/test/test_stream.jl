@@ -590,6 +590,41 @@ for BE in BACKENDS
     end
 end
 
+# M21 S2b: the driver's target Jeans sphere is a PERSISTENT override: update_jeans_region! (called by gaszoom_step!/_regrid_due! right before the flags) must install it, not fac x the tier-0 envelope.
+# Dense gas (Gaussian rho at (0.46,0.5,0.5)) lies between the envelope radius (0.02) and the override radius (0.15): with the old code the flags saw only the envelope.
+for BE in BACKENDS
+    BE === :metal && continue
+    @testset "S2b: Jeans-sphere override survives update_jeans_region!, resident and streamed [$BE]" begin
+        ctr = (0.46, 0.5, 0.5)
+        function nviolO(mode, levels, override)
+            BA.set_memory_mode!(mode === :device ? :device : :stream)
+            try
+                hier = _st_hier(BE; scheme = :rk2)
+                pol = BlockRefinementPolicy(; dthresh = 1e30, nbuf = 2, every = 1, lmax = 2, jeans_ncells = 4000.0, jeans_rho_floor = 1.0)
+                mode === :stream && for l in levels; BA.stream_level!(hier, l; chunk_blocks = 3, K = 2); end
+                gs = BA.GasZoom(; gc = nothing, hier, hz = (; nstep = 0), outside = BA.GasOutside(1.0, 1.0, 0.0, 0.0, 1.0), vbc = nothing, vtarget = nothing, a0 = 1.0)
+                BA.set_gas_jeans_confine!(gs; fac = 1.0)
+                BA._GASJENVC[gs] = (; stamp = (0, 1.0), e = (; center = ctr, r = 0.02, n = 1), q = 0.99)          # the tier-0 envelope: tiny sphere about the same centre
+                override === nothing || BA.set_gas_jeans_override!(gs; center = ctr, radius = override)
+                BA.update_jeans_region!(gs)
+                rg = BA.jeans_region(hier)
+                nv = BA._flag_violations(hier, pol, pol, (jeans_coef = 1.0e4, jeans_efix = 0.0))
+                return nv, rg.radius
+            finally
+                BA.set_memory_mode!(:device)
+            end
+        end
+        nenv, renv = nviolO(:device, Int[], nothing)
+        nov, rov = nviolO(:device, Int[], 0.15)
+        @test renv == 0.02 && rov == 0.15                       # no override: unchanged behaviour (fac x envelope); override: installed
+        @test nov > nenv                                        # dense gas between the radii is seen only with the override
+        for levels in ([1], [1, 2])
+            @test nviolO(:stream, levels, 0.15) == (nov, rov)
+            @test nviolO(:stream, levels, nothing) == (nenv, renv)
+        end
+    end
+end
+
 # gaszoom-stream G4: checkpoint + leaf-selection diagnostics read the host stores of streamed levels
 for BE in BACKENDS
     BE === :metal && continue

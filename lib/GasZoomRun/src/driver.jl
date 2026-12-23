@@ -172,7 +172,8 @@ function refresh_region!()
     BA.update_jeans_region!(gs); e = BA.gas_jeans_envelope(gs); jreg[] = (; center = e.center, radius = e.radius, r_env = e.r_env)
     # n1: GAS_JRAD (comoving kpc/h) > 0 and a target: the Jeans region is a sphere of that radius about the TARGET core (the tier-0 centroid is ~75 kpc/h from the neighbour halo)
     if JRAD > 0 && TGTR > 0 && isdefined(@__MODULE__, :tl) && step >= 4
-        c = tgt_c[]; BA.set_jeans_region!(hier; center = c, radius = JRAD / (L * 1000)); jreg[] = (; center = c, radius = JRAD / (L * 1000), r_env = e.r_env)
+        # M21 S2b: a PERSISTENT override: update_jeans_region! (called again by gaszoom_step! / _regrid_due! right before the flags) installs this sphere, not fac x the tier-0 envelope
+        c = tgt_c[]; BA.set_gas_jeans_override!(gs; center = c, radius = JRAD / (L * 1000)); BA.update_jeans_region!(gs); jreg[] = (; center = c, radius = JRAD / (L * 1000), r_env = e.r_env)
     end
     nothing
 end
@@ -531,6 +532,12 @@ function contam_monitor(hz, z)
     m300 = sum(Vp[CONTAM_HI[dd .< 300.0]]) * mu; nn = argmin(dd)
     say(@sprintf("   CONTAM: densest gas cell at (%.6f %.6f %.6f); nearest tier>=1 particle (tier %d) %.1f pc proper; tier>=1 mass within 300 pc = %.4e Msun (%d particles)", c..., mtier[CONTAM_HI[nn]], dd[nn], m300, count(<(300.0), dd)))
 end
+# M21 S2b: cell centre inside the Jeans sphere the flags actually used (BA.jeans_region(hier), installed by update_jeans_region! before the last regrid; periodic); no region = everywhere
+function in_jreg(x, y, z)
+    rg = BA.jeans_region(hier); rg === nothing && return true
+    d2 = 0.0; for (v, c) in zip((x, y, z), rg.center); d = abs(v - c); d = min(d, 1 - d); d2 += d * d; end
+    return d2 <= rg.radius^2
+end
 function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, densest cell, mass-weighted X_H2 / X_HD / T in cells > 30 x mean, Jeans cells
     cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
     u = BA.gas_units(gc, a); rows = NamedTuple[]; Mtot = 0.0; best = (ρ = 0.0,); cpk_ρ = 0.0; cpk_c = (0.5, 0.5, 0.5); jcoef_a = 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a); efT = BA.jeans_efix_code(gc, a, hier.gamma)   # efT > 0: GAS_JEANS_TFIX (criterion = lamJ(T_J)/dx)
@@ -544,7 +551,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         cm = isempty(slots) ? UInt8[] : Array(cmd); D = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :D); Ge = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :Ge); Gsc = Array(lev.Gsc)
         s2 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp2); s1 = isempty(slots) ? Float32[] : BA.hostpool(hier, lev, :sp1); s3 = isempty(slots) ? Float32[] : (NSP >= 3 ? BA.hostpool(hier, lev, :sp3) : s2)
         (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l)
-        ljmin = Inf; ljlive = Inf; ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljnv = 0; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
+        ljmin = Inf; ljlive = Inf; ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljviol_in = 0; ljnv = 0; mx = 0.0; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
         for s in slots
             base = (Int(s) - 1) * lev.stride; ds = Float64(Dsc[s]); gs_ = Float64(Gsc[s]); b0 = 3 * (Int(s) - 1)
             for k in 0:B-1, j in 0:B-1, i in 0:B-1
@@ -561,7 +568,8 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
                     wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
                     ljlive = min(ljlive, sqrt(jcoef_a * e / ρ) / dx)        # live-T lambda_J / dx (lambda_J^2 = jcoef e / rho)
                     ljv_ = efT > 0 ? sqrt(jcoef_a * efT / ρ) / dx : sqrt(jcoef_a * e / ρ) / dx       # the criterion's own value: lamJ(T_J)/dx under GAS_JEANS_TFIX, else the live-T one
-                    ljnv += 1; ljv_ < NJ && (ljviol += 1)
+                    ljnv += 1
+                    if ljv_ < NJ; ljviol += 1; in_jreg(((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N) && (ljviol_in += 1); end
                     ljv_ < ljmin && (ljat = (ρ = ρ / fb, T = T, x = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / N, y = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / N, z = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / N))     # M21 S2 (f): where the minimum sits
                     ljmin = min(ljmin, ljv_)
                     ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = xe; hdmax = hd)
@@ -571,7 +579,7 @@ function gas_diag_ref(hier, gc, a)      # leaf-cell stats per level: gas mass, d
         end
         Mtot += mass
         push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
-                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive, lj_at = ljat, lj_viol = ljviol, lj_n = ljnv))
+                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive, lj_at = ljat, lj_viol = ljviol, lj_viol_in = ljviol_in, lj_n = ljnv))
     end
     CONTAM && (CONTAM_PEAK[] = cpk_c)
     return Mtot, rows
@@ -1324,7 +1332,9 @@ try
             xdiag && let gp = gas_profile(hier, hz, st, (1.0, 2.0, 4.0, 8.0)); say(@sprintf("   PROFILE gas/DM(<f r10) f=1,2,4,8: %s | gas centroid (within 8 r10, gas-weighted) offset from DM centre = %.2f r10 = %.3f R_L, vec[R_L] (%.3f %.3f %.3f)", join((@sprintf("%.3f", gp.gas[i] / gp.dm[i]) for i in 1:4), " "), gp.off, gp.offR, gp.offvec...)); end
             let jt = get(CFGENV, "GAS_JEANS_TFIX", "0") != "0" ? "T_J = fixed $(get(CFGENV, "GAS_JEANS_TFIX", "?")) K" : "live T"
                 say(@sprintf("   LJMIN (leaf cells = not covered by the next level, rho > %g x mean; lamJ from %s; criterion NJ = %g): per level [cells counted, cells below NJ, min lamJ/dx, its rho/mean, live T K, position (box fractions)]:", JFL, jt, NJ))
-                for r in rows; isfinite(r.lj_min) && say(@sprintf("   LJMIN L%d: %d cells, %d below NJ, min %.2f at rho/mean %.4e, T %.1f K, (%.5f %.5f %.5f)", r.l, r.lj_n, r.lj_viol, r.lj_min, r.lj_at.ρ, r.lj_at.T, r.lj_at.x, r.lj_at.y, r.lj_at.z)); end
+                (rg_ = BA.jeans_region(hier)) !== nothing && (ov_ = get(BA.JEANS_REGION_AT_REGRID, gs, (; nstep = -1, center = rg_.center, radius = rg_.radius, override = false)); say(@sprintf("   LJREG: Jeans sphere used by the flags at the last regrid check (step-count %d): centre (%.5f %.5f %.5f) radius %.5f box = %.2f kpc/h, override %s; now installed: centre (%.5f %.5f %.5f) radius %.5f", ov_.nstep, ov_.center..., ov_.radius, ov_.radius * L * 1000, ov_.override, rg_.center..., rg_.radius)))
+                say(@sprintf("   LJVIOL inside the Jeans sphere: %d cells below NJ (per level %s); outside: %d", sum(r.lj_viol_in for r in rows), join(["L$(r.l):$(r.lj_viol_in)" for r in rows if r.lj_viol_in > 0], " "), sum(r.lj_viol - r.lj_viol_in for r in rows)))
+                for r in rows; isfinite(r.lj_min) && say(@sprintf("   LJMIN L%d: %d cells, %d below NJ (%d inside the Jeans sphere, %d outside), min %.2f at rho/mean %.4e, T %.1f K, (%.5f %.5f %.5f)", r.l, r.lj_n, r.lj_viol, r.lj_viol_in, r.lj_viol - r.lj_viol_in, r.lj_min, r.lj_at.ρ, r.lj_at.T, r.lj_at.x, r.lj_at.y, r.lj_at.z)); end
             end
             say(@sprintf("   DM core: rho10 = %.4e r10 = %.4e (P16 run B: rho10 1.64e2 z=22.5, 3.38e2 z=21.05, 3.757e2 z=20.0); min lambda_J/dx per level (cells > floor): %s", st.ρ10, st.r10, join((@sprintf("L%d:%.1f", r.l, r.lj_min) for r in rows if isfinite(r.lj_min)), " ")))
             haskey(BA._GASLPT, gs) && !isempty(BA._GASLPT[gs].hist) && (hh = BA._GASLPT[gs].hist[end]; say(@sprintf("   buffer mismatch before reset (evolved gas vs LPT target): outside band dv_rms %.4f km/s drho %.3e | inside band dv_rms %.4f km/s drho %.3e", hh.dv_out_kms, hh.drho_out, hh.dv_in_kms, hh.drho_in)))

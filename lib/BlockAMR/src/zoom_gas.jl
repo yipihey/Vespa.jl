@@ -960,6 +960,17 @@ end
 const _GASJFAC = IdDict{Any,Float64}()
 const _GASJENV = IdDict{Any,Any}()
 const _GASJENVC = IdDict{Any,Any}()      # (stamp = (hz.nstep, a), envelope, q) of the last update_jeans_region!
+const _GASJOVR = IdDict{Any,NamedTuple}()   # M21 S2b: persistent override of the Jeans sphere (centre, radius in box units); `update_jeans_region!` installs it instead of fac x envelope
+const JEANS_REGION_AT_REGRID = IdDict{Any,NamedTuple}()   # M21 S2b: (nstep, a, center, radius, override) of the sphere installed just before the last regrid check / regrid
+"""
+    set_gas_jeans_override!(gs; center, radius)
+
+Register a persistent Jeans sphere (box units, periodic) that `update_jeans_region!` installs in place of `fac` x the tier-0 envelope.  The envelope record (`gas_jeans_envelope`) is still refreshed
+(r_env, diagnostics).  Call again to move it (the target core); `clear_gas_jeans_override!` restores the envelope behaviour.  With no override set nothing changes.
+"""
+set_gas_jeans_override!(gs::GasZoom; center, radius::Real) = (_GASJOVR[gs] = (; center = NTuple{3,Float64}(center), radius = Float64(radius)); gs)
+clear_gas_jeans_override!(gs::GasZoom) = (delete!(_GASJOVR, gs); gs)
+gas_jeans_override(gs::GasZoom) = get(_GASJOVR, gs, nothing)
 """
     set_gas_jeans_confine!(gs; fac = 1.5, q = 0.99)
 
@@ -976,8 +987,10 @@ function update_jeans_region!(gs::GasZoom)
     stamp = (gs.hz.nstep, gs.a); cached = get(_GASJENVC, gs, nothing)
     e = (cached !== nothing && cached.stamp == stamp && cached.q == _GASJENV[gs].q) ? cached.e : tier0_envelope(gs.hz; q = _GASJENV[gs].q)
     _GASJENVC[gs] = (; stamp, e, q = _GASJENV[gs].q)
-    set_jeans_region!(gs.hier; center = e.center, radius = fac * e.r)
+    ov = get(_GASJOVR, gs, nothing)
+    set_jeans_region!(gs.hier; center = ov === nothing ? e.center : ov.center, radius = ov === nothing ? fac * e.r : ov.radius)
     _GASJENV[gs] = merge(_GASJENV[gs], (; center = e.center, r_env = e.r, radius = fac * e.r))
+    rg = jeans_region(gs.hier); JEANS_REGION_AT_REGRID[gs] = (; nstep = gs.hz.nstep, a = gs.a, center = rg.center, radius = rg.radius, override = ov !== nothing)
     return nothing
 end
 "Last tier-0 envelope / Jeans-region record of `gs` (`nothing` when not confined)"

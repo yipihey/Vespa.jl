@@ -190,6 +190,11 @@ for BE in BACKENDS
     _, c1 = BA._criterion_flags(hier, 0, pol; jeans_coef=1.0)
     @test nblk(c1) == 1 && sum(c1) == 16^3
     @test in_jeans_region(hier, 0.3, 0.2, 0.25) && !in_jeans_region(hier, 0.75, 0.75, 0.75)
+    # M21 S2b: the block is enabled by its NEAREST point (cells inside the sphere may lie in a block whose centre is outside): radius 0.3 about (.25,.25,.25) reaches the three face neighbours (nearest point 0.25), not the edge ones (0.354)
+    set_jeans_region!(hier; center=(0.25,0.25,0.25), radius=0.3)
+    _, c1n = BA._criterion_flags(hier, 0, pol; jeans_coef=1.0)
+    @test nblk(c1n) == 4
+    set_jeans_region!(hier; center=(0.25,0.25,0.25), radius=0.1)
     set_jeans_region!(hier; center=(0.02,0.5,0.5), radius=0.1); @test in_jeans_region(hier, 0.97, 0.5, 0.5) && !in_jeans_region(hier, 0.5, 0.5, 0.5)     # periodic
     set_jeans_region!(hier; center=(0.25,0.25,0.25), radius=0.1)
     clear_jeans_region!(hier)
