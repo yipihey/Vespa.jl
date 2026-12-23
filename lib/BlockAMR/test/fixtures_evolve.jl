@@ -5,7 +5,7 @@ include(joinpath(@__DIR__, "exact_riemann_2gamma.jl"))
 _ev_state(h) = [Array(getfield(h.levels[il], f)) for il in 1:length(h.levels) for f in (:D, :S1, :S2, :S3, :Tau, :Ge) if !isempty(h.levels[il].live)]
 
 # 2-level periodic hierarchy, N³ root, blocks of B, level 1 over the central half of the domain (parent blocks with origin in [N/4, 3N/4))
-function _ev_hier(N, B; backend = :cpu, gamma = 5 / 3, cfl = 0.4, scheme = :rk2, plo = 0.25, phi = 0.75, patch = true)
+function _ev_hier(N, B; backend = :cpu, gamma = 5 / 3, cfl = 0.3, scheme = :rk2, plo = 0.25, phi = 0.75, patch = true)
     hier = AMRHierarchy(; nbase = (N, N, N), B, ng = 2, backend, T = Float32, nsp = 0, gamma, cfl, Lcap = 1, scheme)
     init_base_level!(hier)
     if !patch

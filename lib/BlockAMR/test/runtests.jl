@@ -48,6 +48,7 @@ const BACKENDS = (:cpu,
     include("test_pbins.jl")        # ADR-0009 S9: hierarchical particle time steps
     include("test_stream_parent.jl")  # ADR-0009 S7: streamed parents, regrid with streamed levels
     include("test_subregrid.jl")      # M20: per-substep growth, resident subcycling tail under a streamed prefix
+    include("test_cfl_limit.jl")      # RK2 in 3D: stable only for cfl <= 1/3
     include("test_evolve.jl")         # M21 S1: variable hydro steps (set_evolve!)
     include("test_winstage.jl")      # M14: staged window copies, CPU emulation of the staging hooks (keep after the stream tests)
     include("test_topdep64.jl")     # P18: Float64-accumulated top-grid deposit (TOPDEP64)

@@ -439,12 +439,18 @@ end
 level_dx(hier::AMRHierarchy, l::Int) = hier.box / (hier.nbase[1] * exp2(l))
 lmax(hier::AMRHierarchy) = findlast(lv -> !isempty(lv.live), hier.levels) - 1
 
+# The step is cfl·dx/(max(|vx|,|vy|,|vz|)+c_s): for gas at rest the Courant numbers of the three axes add to 3·cfl, and the unsplit
+# RK2 + piecewise-linear scheme is unstable above 1 (test_cfl_limit.jl).  An error, never a silent clamp.
+_check_cfl(scheme::Symbol, cfl) = (scheme === :rk2 && cfl > 1/3) ?
+    error("cfl = $cfl is unstable for the unsplit RK2 scheme in 3D (limit 1/3)") : nothing
+
 function AMRHierarchy(; nbase::NTuple{3,Int}, box::Real = 1.0, B::Int = 16,
                         ng::Int = 2, backend::Symbol = :cpu, T::Type = Float32,
                         nsp::Int = 0, Lcap::Int = 60, gamma::Real = 5/3,
-                        cfl::Real = 0.4, cap0::Int = 8, scheme::Symbol = :rk2,
+                        cfl::Real = 0.3, cap0::Int = 8, scheme::Symbol = :rk2,
                         gravity_only::Bool = false)
     @assert scheme in (:rk2, :ctu) "scheme must be :rk2 or :ctu"
+    _check_cfl(scheme, cfl)
     be = BlockAMR.backend(backend)
     lev0 = Level(; l = 0, B, ng, nbase, be, T, nsp, cap0, gravity_only)
     AMRHierarchy{typeof(lev0)}([lev0], B, ng, nbase, Float64(box), Lcap, be, backend,

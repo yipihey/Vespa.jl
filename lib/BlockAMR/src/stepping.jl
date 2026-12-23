@@ -278,6 +278,7 @@ Enable Enzo-style per-level time steps for `advance_level_w!` (FINE-FIRST, paren
 function set_levelstep!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, nmax::Int = 64, nfix = nothing, parent_first::Bool = true)
     # gaszoom-stream G2: fine-first (frozen parent) per-level steps run on streamed levels; the parent-first time-interpolated
     # ghost / φ-ring protocol is not available for streamed levels (the stash + ring are host-pool operations not ported)
+    cfl === Inf || _check_cfl(hier.scheme, cfl === nothing ? hier.cfl : cfl)      # (`cfl = Inf`: explicitly no CFL limit, the caller's nfix / dtfun sets the step; tests)
     LEVELSTEP[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), nmax, nfix = nfix === nothing ? nothing : collect(Int, nfix), pf = parent_first)
     return LEVELSTEP[]
 end

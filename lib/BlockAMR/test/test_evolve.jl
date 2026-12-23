@@ -26,7 +26,7 @@ BE === :cpu || continue
         @test all(_ev_state(h1) .== _ev_state(h2))
         @test h1.nstep == h2.nstep
         # the dynamic loop (dt_need constant, ceil -> n each time) must land on the same equal partition and the same bits
-        BA.set_evolve!(h3; dtfun = (h, l) -> (l == 1 ? Float64(λ0) * BA.level_dx(h, 0) / (n - 0.5) : Float64(λ0) * BA.level_dx(h, 0) / n / (n - 0.5)), cfl = 1e6)
+        BA.set_evolve!(h3; dtfun = (h, l) -> (l == 1 ? Float64(λ0) * BA.level_dx(h, 0) / (n - 0.5) : Float64(λ0) * BA.level_dx(h, 0) / n / (n - 0.5)), cfl = Inf)
         for _ in 1:4; advance_level_w!(h3, 0, λ0); end
         BA.clear_evolve!()
         @test all(_ev_state(h1) .== _ev_state(h3))

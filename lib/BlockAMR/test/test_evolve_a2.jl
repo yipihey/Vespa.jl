@@ -45,7 +45,7 @@ BE in (:cpu, :cuda) || continue      # (the CPU run is slow at dx = 1/256: BACKE
     γ = 5 / 3; T = 0.08
     pol = BlockRefinementPolicy(; dthresh = 0.13, nbuf = 2, every = 1, lmax = 3)
     for (name, dyn) in (("natural dt_need", false), ("varying dt_need", true))
-        h = AMRHierarchy(; nbase = (32, 8, 8), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = γ, cfl = 0.4, Lcap = 3, scheme = :rk2)
+        h = AMRHierarchy(; nbase = (32, 8, 8), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = γ, cfl = 0.3, Lcap = 3, scheme = :rk2)
         init_base_level!(h); build_level_tables!(h, 0); set_ic!(h, 0, _sod_ic)
         for _ in 1:10
             ch = evolve_rebuild!(h, 0, pol)
@@ -86,7 +86,7 @@ end
     ξ0 = 1.15167; σ = 1.2 / 64; E0 = 1.0; γ = 5 / 3
     pol = BlockRefinementPolicy(; dthresh = 1.02, nbuf = 2, every = 1, lmax = 3)
     for Rt in (0.2, 0.3), (name, dyn) in (("natural dt_need", false), ("varying dt_need", true))
-        h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = γ, cfl = 0.4, Lcap = 3, scheme = :rk2)
+        h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = γ, cfl = 0.3, Lcap = 3, scheme = :rk2)
         init_base_level!(h)
         # initial refinement from the IC (the density criterion sees nothing in a uniform medium): nested centred cubes, L1 [0.25,0.75), L2 [0.375,0.625), L3 [0.4375,0.5625)
         _a2_nest!(h, [((8, 8, 8), (24, 24, 24)), ((24, 24, 24), (40, 40, 40)), ((56, 56, 56), (72, 72, 72))])

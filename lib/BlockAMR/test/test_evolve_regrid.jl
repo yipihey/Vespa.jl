@@ -14,7 +14,7 @@ _rg_blob(; σ = 0.05, xc = (0.3, 0.4, 0.5), v = (0.5, 0.3, 0.0), amp = 0.6, P = 
     x -> (r2 = sum(d -> min(abs(x[d] - xc[d]), 1 - abs(x[d] - xc[d]))^2, 1:3); (1.0 + amp * exp(-r2 / (2σ^2)), v[1], v[2], v[3], P))
 
 function _rg_hier(N, B, Lcap; scheme = :rk2, backend = :cpu)
-    hier = AMRHierarchy(; nbase = (N, N, N), B, ng = 2, backend, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.4, Lcap, scheme)
+    hier = AMRHierarchy(; nbase = (N, N, N), B, ng = 2, backend, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap, scheme)
     init_base_level!(hier); build_level_tables!(hier, 0); return hier
 end
 

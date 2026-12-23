@@ -136,7 +136,7 @@ function _eg_run_a4(; ndec, eta = (0.3, 0.03), frozen = false, eps = 1e-9, ρamb
     prof = x -> (r = sqrt(sum((x .- 0.5) .^ 2)); ρ = r < R0 ? ρ0 : ρamb; (ρ, 0.0, 0.0, 0.0, ρ * cs2 / (5 / 3)))
     Lc = ceil(Int, log2(10.0^ndec / 0.1) / 3) + 1                      # level l is flagged at rho > 0.1 * 8^l
     pol = BlockRefinementPolicy(; dthresh = 0.1, lfac = 8.0, nbuf = 2, every = 1, lmax = Lc)
-    h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.4, Lcap = Lc, scheme = :rk2)
+    h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap = Lc, scheme = :rk2)
     init_base_level!(h); build_level_tables!(h, 0); set_ic!(h, 0, prof); _eg_settle!(h, pol, prof)
     floor = frozen ? 3 * tff * 10.0^(-ndec / 2) : 0.0
     BA.set_evolve!(h; regrid = (hh, l, th) -> evolve_rebuild!(hh, l, pol; th),
@@ -205,7 +205,7 @@ function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, �
     jc = π * γ * (γ - 1) / G
     Lc = 12
     pol = BlockRefinementPolicy(; dthresh = 1e30, nbuf = 2, every = 1, lmax = Lc, jeans_ncells = NJ)
-    h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = γ, cfl = 0.4, Lcap = Lc, scheme = :rk2)
+    h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = γ, cfl = 0.3, Lcap = Lc, scheme = :rk2)
     init_base_level!(h); build_level_tables!(h, 0); set_ic!(h, 0, prof); _eg_settle!(h, pol, prof; jc)
     floor = frozen ? 3 * 1.49 * τi * 10.0^(-ndec / 2) : 0.0
     # sampling: at the entry of EVERY level step (the rebuild hook) the levels >= l are synchronised with level l's clock, so (t_l, max rho over levels >= l) is a consistent sample of the
@@ -264,7 +264,7 @@ _eg_sel("a3") && @testset "evolve grav A3: Jeans waves, periodic root FFT, stati
     for (name, coef) in (("stable (4 pi G rho = 15.8)", 15.8), ("unstable (4 pi G rho = 79)", 79.0))
         ω2th = cs2 * k^2 - coef * ρ0
         prof = x -> (ρ0 * (1 + δ * sin(2π * x[1])), 0.0, 0.0, 0.0, P0 * (1 + δ * γ * sin(2π * x[1])))     # adiabatic density-pressure perturbation, v = 0
-        h = _ev_hier(32, 16; gamma = γ, cfl = 0.4, patch = true, plo = 0.25, phi = 0.75)
+        h = _ev_hier(32, 16; gamma = γ, cfl = 0.3, patch = true, plo = 0.25, phi = 0.75)
         for l in 0:1; set_ic!(h, l, prof); end
         BA.set_evolve!(h; grav = (; coef, root = _eg_periodic_root(h), solve = (; rho_mean = ρ0)))
         ts = Float64[0.0]; As = Float64[_eg_wave_amp(h, ρ0)]
@@ -291,16 +291,18 @@ end
 # ── A6: n = 1 polytrope in hydrostatic equilibrium, refined centre ─────────────────────────────────────────────
 # P = K rho^2, rho = rho_c sin(xi)/xi, xi = pi r / R, a = R/pi, a^2 = K/(2 pi G) = 2K/coef; vacuum ambient rho_amb (pressure K rho_amb^2).  Isolated root solve.
 _eg_sel("a6") && @testset "evolve grav A6: n=1 polytrope, hydrostatic, refined centre, 5 sound crossings [$BE]" begin
-    coef = 10.0; R = 0.3; a = R / π; K = coef * a^2 / 2; ρc = 1.0; ρamb = 1e-3; cs = sqrt(2K * ρc)
+    coef = 10.0; R = 0.3; a = R / π; K = coef * a^2 / 2; ρc = 1.0; ρamb = 1e-5; cs = sqrt(2K * ρc)
     prof = x -> (r = sqrt(sum((x .- 0.5) .^ 2)); ρ = r < R ? max(ρc * sin(π * r / R) / (π * r / R + 1e-300), ρamb) : ρamb; (r < 1e-12 ? ρc : ρ, 0.0, 0.0, 0.0, K * (r < 1e-12 ? ρc : ρ)^2))
-    h = _ev_hier(32, 8; gamma = 2.0, cfl = 0.4, patch = true, plo = 0.25, phi = 0.75)
-    for l in 0:1; set_ic!(h, l, prof); end
+    # finest dx = 1/128 (SPEC Amendment 3b): L1 encloses the star (0.125-0.875), the L2 faces (0.25-0.75) cut it
+    h = AMRHierarchy(; nbase = (32, 32, 32), B = 4, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = 2.0, cfl = 0.3, Lcap = 2, scheme = :rk2)
+    init_base_level!(h); _eg_nest!(h, [((4, 4, 4), (28, 28, 28)), ((16, 16, 16), (48, 48, 48))]); @test check_nesting(h)
+    for l in 0:2; set_ic!(h, l, prof); end
     BA.set_evolve!(h; grav = (; coef, root = _eg_isolated_root(h), solve = (; rho_mean = 0.0)))
     Tc = R / cs; M0 = total_conserved(h)[1]
     ρ_0 = _eg_rho_center(h, 0.035); drift = Float64[0.0]; ts = Float64[0.0]
     ncs = parse(Int, get(ENV, "BAM_A6_NCROSS", "5"))
-    for i in 1:4ncs
-        BA.evolve_root!(h, Tc * i / 4); push!(ts, Tc * i / 4); push!(drift, _eg_rho_center(h, 0.035) / ρ_0 - 1)
+    for i in 1:40ncs                                       # 4 samples per crossing miss short extrema
+        BA.evolve_root!(h, Tc * i / 40); push!(ts, Tc * i / 40); push!(drift, _eg_rho_center(h, 0.035) / ρ_0 - 1)
     end
     BA.clear_evolve!()
     M1 = total_conserved(h)[1]
