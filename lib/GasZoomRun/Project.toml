@@ -25,7 +25,7 @@ ZoomLPT = "1a2b3c4d-0015-4000-8000-000000000015"
 [sources]
 BlockAMR = {path = "../BlockAMR"}
 ZoomLPT = {path = "../ZoomLPT"}
-ChemistryKernels = {path = "../../../ChemistryKernels-hd"}
+ChemistryKernels = {path = "../../../ChemistryKernels.jl"}
 
 [compat]
 julia = "1.10"

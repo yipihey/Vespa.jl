@@ -20,6 +20,7 @@ export RunConfig, main
 
 const SCRIPTDIR = normpath(joinpath(@__DIR__, "..", "..", "ZoomLPT", "scripts", "gas"))
 const DRIVER = joinpath(@__DIR__, "driver.jl")
+const THERMO_DEFAULT = normpath(joinpath(@__DIR__, "..", "data", "class_thermodynamics.dat"))     # CLASS mean x_e(z), T_b(z)
 
 """
     RunConfig(wd, outdir, maxsteps = 0, tag = "run"; env = ENV)
@@ -56,6 +57,7 @@ function main(cfg::RunConfig)
     Core.eval(sandbox, :(const CFGENV = $(cfg.env)))
     Core.eval(sandbox, :(const CFGRUN = $cfg))
     Core.eval(sandbox, :(const SCRIPTDIR = $SCRIPTDIR))
+    Core.eval(sandbox, :(const THERMO_DEFAULT = $THERMO_DEFAULT))
     Core.eval(sandbox, :(include(p::AbstractString) = Base.include($sandbox, p)))     # Module(:X) has no `include` (the driver includes core_dev/diag_fast/jeans_limiter)
     Core.eval(sandbox, :(using Profile, BlockAMR, ZoomLPT, CUDA, HDF5, TOML, Printf, Statistics, LinearAlgebra, Dates, FFTW, Serialization))
     Base.include(sandbox, DRIVER)

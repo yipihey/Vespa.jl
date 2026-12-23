@@ -86,17 +86,20 @@ function load_spec(path)
     try; serialize(meta * ".tmp$(getpid())", (; npart = sp.npart, vbc = sp.vbc, db_shift = sp.db_shift)); mv(meta * ".tmp$(getpid())", meta; force = true); catch e; say("species sidecar not written: ", sprint(showerror, e)); end
     return sp
 end
-SPEC = ICMODE == "species" ? load_spec(get(CFGENV, "GAS_SPEC", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/species/L25/species.jls")) : nothing
+SPECPATH = get(CFGENV, "GAS_SPEC", joinpath(dirname(abspath(rstrip(wd, '/'))), "species", "species.jls"))     # default: the layout of firststars/make_ics.sh (<dir>/ics = prep dir, <dir>/species)
+ICMODE != "species" || isfile(SPECPATH) || error("species file $SPECPATH not found: set GAS_SPEC")
+SPEC = ICMODE == "species" ? load_spec(SPECPATH) : nothing
 if SPEC !== nothing
     SPEC.npart == size(ic.q, 2) || error("species file has $(SPEC.npart) particles, the prep $(size(ic.q, 2))")
     (FOLLOW || RESTART != "") || (global ic = merge(ic, (; xrel = SPEC.xrel_new, prel = SPEC.prel_new)))     # restart: the matter-IC positions build the store, the checkpoint overwrites them         # CDM from dc (displacement) and Gc (velocity) in correction form; control: the matter ICs
-    say(@sprintf("species ICs (%s): CDM %s; v_bc(species) = (%.4f %.4f %.4f) km/s |%.4f|; baryon displacement offset d_b = (%.3e %.3e %.3e) Mpc/h = %.3f R_L", get(CFGENV, "GAS_SPEC", "L25"), FOLLOW ? "= matter ICs (control)" : "from dc/Gc",
+    say(@sprintf("species ICs (%s): CDM %s; v_bc(species) = (%.4f %.4f %.4f) km/s |%.4f|; baryon displacement offset d_b = (%.3e %.3e %.3e) Mpc/h = %.3f R_L", SPECPATH, FOLLOW ? "= matter ICs (control)" : "from dc/Gc",
                  SPEC.vbc..., norm(SPEC.vbc), SPEC.db_shift..., norm(SPEC.db_shift) / RL))
 end
+legacy_classdir() = (d = get(CFGENV, "VESPA_CLASS_DIR", ""); isdir(d) ? d : error("GAS_IC=lpt (legacy) needs CLASS tables: set VESPA_CLASS_DIR"))
 ICAMP = ICMODE == "lpt" && get(CFGENV, "GAS_ICAMP", "0") == "1"           # LEGACY (constant-factor CDM amplitude split), only with the legacy top-grid gas IC
 if ICAMP
     _cz = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
-    _ct = ZL.TwoFluid.read_class_tables("/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class", _cz); _iz = argmin(abs.(_cz .- (1 / a0 - 1)))
+    _ct = ZL.TwoFluid.read_class_tables(legacy_classdir(), _cz); _iz = argmin(abs.(_cz .- (1 / a0 - 1)))
     global ad, av = ZL.TwoFluid.cdm_split_amplitudes(_ct, _iz, fc, fb)
     ic = merge(ic, (; xrel = ic.q .+ ad .* (ic.xrel .- ic.q), prel = av .* ic.prel))
     say(@sprintf("GAS_ICAMP: CDM displacement x %.5f , velocity x %.5f", ad, av))
@@ -141,8 +144,11 @@ tmark("first accel")
 E = a -> ZL.lt_E(LT, a)
 om, ol = BA.match_chem_cosmology(E, hlittle, collect(15.0:15.0:210.0))
 gc = GasCosmo(; E, drift = spec.drift_factor, kick = spec.kick_factor, Ωb, Ωc = Ωc_, h = hlittle, box = L, Om_chem = om, OL_chem = ol)
-th = let tab_ = [parse.(Float64, split(l)) for l in eachline("/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class/thermo/th_thermodynamics.dat") if !startswith(l, "#") && !isempty(strip(l))]
-    o = sortperm([r[1] for r in tab_]; rev = true); (z = [tab_[i][1] for i in o], xe = [tab_[i][3] for i in o], Tb = [tab_[i][7] for i in o]) end
+THERMO = get(CFGENV, "GAS_THERMO", THERMO_DEFAULT)
+th = let tab_ = [parse.(Float64, split(l)) for l in eachline(THERMO) if !startswith(l, "#") && !isempty(strip(l))]
+    cx, cT = length(tab_[1]) >= 7 ? (3, 7) : (2, 3)          # GAS_THERMO: a CLASS thermodynamics file, or columns z, x_e, T_b [K] (the stored table)
+    o = sortperm([r[1] for r in tab_]; rev = true); (z = [tab_[i][1] for i in o], xe = [tab_[i][cx] for i in o], Tb = [tab_[i][cT] for i in o]) end
+1 / a0 - 1 <= th.z[1] || error("the thermodynamics table $THERMO ends at z = $(th.z[1]), below the start")
 interp_z(z, y) = (j = clamp(searchsortedlast(-th.z, -z), 1, length(th.z) - 1); t = (z - th.z[j]) / (th.z[j+1] - th.z[j]); y[j] * (1 - t) + y[j+1] * t)
 T_cls(z) = interp_z(z, th.Tb); xe_cls(z) = interp_z(z, th.xe)
 zs0 = 1 / a0 - 1; xe0 = xe_cls(zs0); T0 = haskey(CFGENV, "GAS_T0") ? parse(Float64, CFGENV["GAS_T0"]) : T_cls(zs0); fh = BA.gas_fh(gc)
@@ -234,7 +240,7 @@ if ICMODE == "species"
     end
 end
 if ICMODE == "lpt"
-    TFm = ZL.TwoFluid; CLASSDIR = "/zpool/nvme/data/tabel_scratch/deepzoom/p7b/class"; CZ = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
+    TFm = ZL.TwoFluid; CLASSDIR = legacy_classdir(); CZ = [1500, 1400, 1300, 1200, 1100, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 150, 100, 70, 50, 30, 20]
     ctab = TFm.read_class_tables(CLASSDIR, CZ); izc = argmin(abs.(CZ .- zs0)); abs(CZ[izc] - zs0) < 0.5 || error("GAS_IC=lpt: no CLASS table at z = $zs0")
     cb0 = collect(BA._expansion_cb(hz)); sh = hz.spec.shell; D0, _, _, _, dq0 = BA._frame(hz.spec, a0)
     qs = Float64.(Array(sh.qrel)); ps_ = Float64.(Array(sh.psi)); pwp = BA.shell_pos_weights(sh, D0); pwv = hz.spec.shell_pw(a0)

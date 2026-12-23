@@ -1,0 +1,40 @@
+[deps]
+BlockAMR = "1a2b3c4d-0014-4000-8000-000000000014"
+ChemistryKernels = "1a2b3c4d-0009-4000-8000-000000000009"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+CodeBridge = "1a2b3c4d-0010-4000-8000-000000000010"
+MusicLib = "24953f1b-bc07-41df-b160-2069462b055e"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+DiscoDJNative = "a63bbb6b-882d-410c-bee8-eee95503f980"
+FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
+HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+ZoomLPT = "1a2b3c4d-0015-4000-8000-000000000015"
+StreamFFT = "1a2b3c4d-0016-4000-8000-000000000016"
+Panphasia = "1a2b3c4d-0017-4000-8000-000000000017"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+EmissionKernels = "1a2b3c4d-0013-4000-8000-000000000013"
+GasZoomRun = "1a2b3c4d-0018-4000-8000-000000000018"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
+Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+
+[sources]
+GasZoomRun = {path = "../../../../GasZoomRun"}
+EmissionKernels = {path = "../../../../../../EmissionKernels.jl"}
+DiscoDJNative = {path = "../../../../../../DiscoDJ.jl/native/DiscoDJNative"}
+ZoomLPT = {path = "../../.."}
+StreamFFT = {path = "../../../../StreamFFT"}
+Panphasia = {path = "../../../../Panphasia"}
+CodeBridge = {path = "../../../../CodeBridge"}
+MusicLib = {path = "../../../../../../Music.jl/lib/MusicLib"}
+BlockAMR = {path = "../../../../BlockAMR"}
+ChemistryKernels = {path = "../../../../../../ChemistryKernels.jl"}

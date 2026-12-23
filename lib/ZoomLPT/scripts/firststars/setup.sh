@@ -23,4 +23,5 @@ fi
 [ -f "$TOP/class_tables/p13_background.dat" ] || examples/vespa_p13/class/unpack.sh "$TOP/class_tables"
 export MUSIC_LIB="$TOP/music/build/libmusic_capi.so"
 "$JULIA" --project="$VESPA/lib/ZoomLPT/scripts/p10" -e 'using Pkg; Pkg.instantiate(); using ZoomLPT, BlockAMR, MusicLib, CUDA; println("CUDA functional: ", CUDA.functional())'
+"$JULIA" --project="$HERE/gas" -e 'using Pkg; Pkg.instantiate(); using GasZoomRun; println("gas driver loaded")'
 echo "SETUP DONE in $TOP"
