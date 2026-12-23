@@ -47,7 +47,7 @@ end
 
 # ── 1. chunk-wise criterion flags ─────────────────────────────────────────────────────────────────────────────────────
 function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, mass_code = 0.0, jeans_coef = 0.0,
-                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0, violations = nothing, predone::Bool = false)
+                            jeans_efix = 0.0, static_parts = nothing, static_mass_code = 0.0, violations = nothing, predone::Bool = false, gas_off::Bool = false)
     lev = hier.levels[l + 1]; ss = _stream(lev); be = lev.be
     is_mustref = pol.dm_criterion && pol.must_refine_lmax > 0 && l < pol.must_refine_lmax
     sp = static_parts isa Function ? static_parts(l) : static_parts
@@ -64,7 +64,7 @@ function _stream_criterion!(hier::AMRHierarchy, l::Int, pol; parts = nothing, ma
         tthr = (is_mustref || additive || pol.dm_pmass_in <= 0) ? nothing : _nrefp_block_thr(hier, l, pol.dm_pmass_in * 8.0^l, thr)      # halo-local NREFP (off unless set_nrefp_region!)
     else
         tthr = nothing
-        dmmul = 0.0f0; thr = Inf32; gthr = _gas_density_thr(pol, l, dparts)
+        dmmul = 0.0f0; thr = Inf32; gthr = gas_off ? Inf32 : _gas_density_thr(pol, l, dparts)      # (M21 S2: the resident `_criterion_flags` honours gas_off (M20); the streamed path did not: a rebuild without particles flagged every cell above dthresh*lfac^l)
     end
     usejeans = pol.jeans_ncells > 0 && jeans_coef > 0 && !ss.gravity_only
     jcoef = usejeans ? Float32(jeans_coef) : 0.0f0

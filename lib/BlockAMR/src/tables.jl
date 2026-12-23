@@ -276,7 +276,7 @@ function _emit_prolong!(acc::_JobAcc, s::Int32, rlo::NTuple{3,Int128},
         end
     end
     covered == prod(rext) ||
-        error("prolongation under-covered (nesting violation): block slot $s rect $rlo/$rext")
+        error("prolongation under-covered (nesting violation): block slot $s rect $rlo/$rext of a level-$(plev.l + 1) block, parent level $(plev.l) covers $covered of $(prod(rext)) cells; block origin ", dlo .+ ntuple(_ -> 0, 3))
     return nothing
 end
 

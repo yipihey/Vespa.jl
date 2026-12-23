@@ -573,8 +573,8 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     _FRESH_ST[] = (from = lmin, th = th0)      # M21 S2: BAM_FRESH_PGHOST refresh chain starts at level lmin, whose own parent is read at θ = th0 (the level-lmin step's start fraction); (0, 0) = the root regrid
     _INCR_EPOCH[] += 1                     # layout (a) S2: stamps the per-level changed-origin sets of this regrid
     _ensure_all_tables!(hier)              # ADR-0009 S1: a previous asynchronous build must be installed first
-    if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a regrid
-        free_pf_cache!()
+    if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a ROOT regrid
+        evolve ? free_pf_cache!(hier, lmin) : free_pf_cache!()      # (a mid-step rebuild of M21 S2 runs inside the step of its parents: their stash and φ ring are live)
     end
     SLIM_POOLS[] && device_reclaim!(hier.be)   # slim pools: start the cascade with every dead array finalized and the cache returned
     # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
@@ -627,7 +627,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         if haskey(stold, l)
             conf_parts !== nothing && l >= pol.conf_lmin && l >= pol.must_refine_lmax && error("Lagrangian confinement (conf_lmin) is not supported on streamed grid levels (level $l)")
             cnt[l], octS[l] = _stream_criterion!(hier, l, pol; parts, mass_code, jeans_coef, jeans_efix, static_parts,
-                                                 static_mass_code, predone = l in pd_streamed)
+                                                 static_mass_code, predone = l in pd_streamed, gas_off)
             _tp = _rgp("flag.stream_criterion L$l ($(length(lev.live)) blk)", _tp)
             continue
         end
@@ -821,7 +821,10 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         # M21 S2 (lmin >= 1): the first rebuilt level cannot ask its parent level for more blocks (the parent is not rebuilt).  A NEW want whose ghost-grown footprint
         # (±2 parent cells around the child, as in grow_level!) is not covered by the parent's lattice is deferred to the rebuild of a coarser level, which grows the parent
         # (the nbuf dilation of that rebuild guarantees the margin for any front that moves < nbuf/2 parent cells per parent step); the count is REGRID_DEFER[lc].
-        if lmin >= 1 && lc == lmin + 1 && !isempty(want)
+        # (EVERY rebuilt level lc >= lmin + 1, not only lmin + 1: a deferral at lmin + 1 removes the level-(lmin+1) blocks that the wants of the deeper levels were projected onto, and
+        # the same footprint test against the level actually built below it keeps each deeper level properly nested in its parent: `lc == lmin + 1` alone left the real L28P1 state with
+        # "prolongation under-covered (nesting violation)" in the first rebuilds under a streamed parent.)
+        if lmin >= 1 && lc >= lmin + 1 && !isempty(want)
             Bh_ = hier.B ÷ 2; ndef_ = 0; cur_ = lc + 1 <= length(hier.levels) ? hier.levels[lc + 1] : nothing
             for (org, (ps_, off_)) in collect(want)
                 (cur_ !== nothing && haskey(cur_.byorigin, org)) && continue
@@ -934,6 +937,13 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
         _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l], keepreg = evolve && !changed[l + 1] && !(l >= 1 && changed[l]))
         _tp = _rgp("restream L$l", _tp)
+    end
+    # M21 S2: `_st_restream!` replaces the parent's StreamLevel object (new host pools / ghost-frame pool / engine; the old ones are freed).  A streamed child that is NOT
+    # re-streamed in the same regrid (its own topology and its parent's topology are unchanged: only the parent's PARENT changed) keeps `shared[:pss]`, which would then
+    # read the parent's old, dead host store: silently stale data on the CPU, a freed array on the GPU.  Re-link every streamed level to the live parent stream.
+    for l in 2:length(hier.levels)-1
+        (_isstreamed(hier.levels[l + 1]) && _isstreamed(hier.levels[l])) || continue
+        hier.levels[l + 1].tabs[:stream].shared[:pss] = _stream(hier.levels[l])
     end
     isempty(stold) || device_reclaim!(hier.be)
     _tp = _rgp("device_reclaim", _tp)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)

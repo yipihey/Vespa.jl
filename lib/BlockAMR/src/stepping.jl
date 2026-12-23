@@ -456,6 +456,20 @@ function free_pf_cache!()
     empty!(PFCACHE)
     return nothing
 end
+"""
+    free_pf_cache!(hier, lkeep)
+
+Free the parent-first scratch of the levels > `lkeep` only.  The entries of the levels <= `lkeep` are LIVE during a mid-step rebuild (M21 S2: `regrid!(...; lmin = lkeep, evolve = true)` runs inside the
+step of a parent whose R fields currently hold its stash arrays and whose child steps read its φ ring): finalizing them frees arrays the parent still uses ("Attempt to use a freed reference" on the GPU).
+"""
+function free_pf_cache!(hier::AMRHierarchy, lkeep::Int)
+    keep = Set(objectid(hier.levels[k + 1]) for k in 0:min(lkeep, length(hier.levels) - 1))
+    for key in collect(keys(PFCACHE))
+        key isa Tuple && key[1] in keep && continue
+        _pf_free!(PFCACHE[key]); delete!(PFCACHE, key)
+    end
+    return nothing
+end
 function _pf_stash!(lev::Level)
     eltype(lev.D) === Float32 || error("parent-first level steps need Float32 gas pools (per-block scales would differ between the old and new state)")
     st = get!(PFCACHE, (objectid(lev), :stash)) do

@@ -141,9 +141,12 @@ end
 @testset "S2 (c): streamed == resident bitwise with births and removals (leaf, parent with resident child, streamed chain) [$BE]" begin
     pol3 = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 3)
     cfgs = (("seg", ("BAM_STREAM_SEG" => "1", "BAM_STREAM_PACKPARENT" => "0", "BAM_FRESH_PGHOST" => "0", "BAM_FRESH_NEWS" => "0")),
-            ("seg+packparent+fresh+incr (production)", ("BAM_STREAM_SEG" => "1", "BAM_STREAM_PACKPARENT" => "1", "BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "1", "BAM_STREAM_INCR" => "1")))
+            ("seg+packparent+fresh+incr (production)", ("BAM_STREAM_SEG" => "1", "BAM_STREAM_PACKPARENT" => "1", "BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "1", "BAM_STREAM_INCR" => "1")),
+            # the production flag set of the GPU driver (m21/s2_gpu.sh) also shares ONE slot/window pool between all streamed levels (BAM_STREAM_SHARE=1): the CPU gate did not run it
+            ("seg+packparent+fresh+incr+SHARE (production)", ("BAM_STREAM_SEG" => "1", "BAM_STREAM_PACKPARENT" => "1", "BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "1", "BAM_STREAM_INCR" => "1", "BAM_STREAM_SHARE" => "1")))
     for (cname, env) in cfgs, scheme in (:rk2,)
-        withenv(env...) do
+        share_ = any(p -> p == ("BAM_STREAM_SHARE" => "1"), env); share0 = BA._ST_SHARE[]; BA._ST_SHARE[] = share_      # (`_ST_SHARE` is read once at load time)
+        try; withenv(env...) do
             ref = _rg_run(BE, pol3; scheme)
             @info "S2 (c) resident reference [$cname]" scheme live = ref.live added = ref.added removed = ref.removed per_level = Dict(l => Int.(v[[1, 2, 3, 4]]) for (l, v) in ref.st) dM = ref.dM dE = ref.dE
             @test ref.added > 0 && ref.removed > 0 && !ref.nan
@@ -159,7 +162,147 @@ end
                 @test !str.nan && str.dM < 1e-6
             end
             @info "S2 (c) incremental restream chunk counts [$cname]" reused = BA.INCR_STATS[:reused] built = BA.INCR_STATS[:built] full = BA.INCR_STATS[:full] restream = copy(BA._ST_RESTREAM)
+        end; finally BA._ST_SHARE[] = share0; end
+    end
+end
+
+# ── (f) save -> restore -> continue, bitwise, in the evolve mode with streamed levels ──────────────────────────────────────────────────────────
+@testset "S2 (f): checkpoint save -> restore (streamed levels, production flags) -> continue == the uninterrupted run, bitwise [$BE]" begin
+    pol3 = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 3)
+    prof = _rg_blob(v = (0.9, 0.55, 0.0))
+    env = ("BAM_STREAM_SEG" => "1", "BAM_STREAM_PACKPARENT" => "1", "BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "1", "BAM_STREAM_INCR" => "1")
+    for levels in ([2, 3], [1, 2, 3])
+        withenv(env...) do
+            BA.set_memory_mode!(:stream)
+            try
+                rb(hh, l, th) = evolve_rebuild!(hh, l, pol3; th)
+                ha = _st_hier(BE; scheme = :rk2, s1 = 32, s2 = 32, s3 = 32)
+                for l in 0:3; set_ic!(ha, l, prof); end
+                for l in levels; BA.stream_level!(ha, l; chunk_blocks = 3, K = 2); end
+                BA.reset_evolve_regrid_stats!(); BA.set_evolve!(ha; regrid = rb)
+                for _ in 1:2; advance_level_w!(ha, 0, compute_lambda!(ha)); end
+                ck = BA.checkpoint_state(ha)
+                for _ in 1:2; advance_level_w!(ha, 0, compute_lambda!(ha)); end
+                BA.clear_evolve!()
+                for l in reverse(levels); BA.is_streamed(ha, l) && BA.stream_unconfigure!(ha, l); end
+                hb = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap = 3, scheme = :rk2)
+                init_base_level!(hb); build_level_tables!(hb, 0)
+                BA.restore_checkpoint!(hb, ck; stream = Dict(l => (chunk_blocks = 3, K = 2) for l in levels))
+                @test all(l -> BA.is_streamed(hb, l), levels) && hb.nstep == ck.nstep
+                BA.reset_evolve_regrid_stats!(); BA.set_evolve!(hb; regrid = rb)
+                for _ in 1:2; advance_level_w!(hb, 0, compute_lambda!(hb)); end
+                BA.clear_evolve!()
+                for l in reverse(levels); BA.is_streamed(hb, l) && BA.stream_unconfigure!(hb, l); end
+                fa = _rg_fields(ha); fb = _rg_fields(hb)
+                @test [length(l.live) for l in ha.levels] == [length(l.live) for l in hb.levels] && ha.nstep == hb.nstep
+                ok = keys(fa) == keys(fb) && all(k -> fa[k] == fb[k], keys(fa))
+                ok || @info "S2 (f) mismatch" levels [(k, maximum(o -> maximum(abs, fa[k][o] .- fb[k][o]), keys(fa[k]))) for k in keys(fa) if haskey(fb, k) && keys(fa[k]) == keys(fb[k]) && fa[k] != fb[k]]
+                @test ok
+            finally
+                BA.set_memory_mode!(:device); BA.clear_evolve!()
+            end
         end
+    end
+end
+
+# ── (h) slim pools (BAM_SLIM_PARTS bit 16): the rebuild inside a parent's step must not free the parent-first scratch of the levels that are mid-step ─────────────
+# `regrid!` freed the whole PFCACHE ("dead across a regrid", true for a ROOT regrid).  The per-level-step rebuild runs inside the step of its parents, whose R fields hold their stash arrays and whose child steps read
+# their phi ring: on the GPU the first root step died with "Attempt to use a freed reference" in the C/F prolongation (S2EVO1, S2EVO2 on the real L28P1 state).  On the CPU a finalized array stays readable, so the
+# test also checks the cache itself.
+@testset "S2 (h): a mid-step rebuild keeps the parent-first scratch of the levels <= lmin, frees the deeper ones, and a run with it is unchanged [$BE]" begin
+    pol3 = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 3)
+    prof = _rg_blob(v = (0.9, 0.55, 0.0))
+    s0, p0 = BA.SLIM_POOLS[], BA.SLIM_PARTS[]
+    try
+        BA.SLIM_POOLS[] = true; BA.SLIM_PARTS[] = 16
+        h = _st_hier(BE; scheme = :rk2, s1 = 32, s2 = 32, s3 = 32)
+        for l in 0:3; set_ic!(h, l, prof); end
+        st = [BA._pf_stash!(h.levels[l + 1]) for l in 0:2]
+        kk(l) = (objectid(h.levels[l + 1]), :stash)
+        @test all(l -> haskey(BA.PFCACHE, kk(l)), 0:2)
+        evolve_rebuild!(h, 1, pol3; memo = false)                          # lmin = 1: levels 0 and 1 are mid-step, levels 2.. are not
+        @test haskey(BA.PFCACHE, kk(0)) && haskey(BA.PFCACHE, kk(1)) && !haskey(BA.PFCACHE, kk(2))
+        @test BA.PFCACHE[kk(1)] === st[2]
+        BA.free_pf_cache!()
+        BA.SLIM_POOLS[] = false; ref = _rg_run(BE, pol3; nroot = 3); BA.SLIM_POOLS[] = true
+        run1 = _rg_run(BE, pol3; nroot = 3)                                # slim bit 16 on: every rebuild inside a step used to free the live stash (a freed-array error on the GPU)
+        @test run1.live == ref.live && run1.nstep == ref.nstep && all(k -> ref.f[k] == run1.f[k], keys(ref.f)) && !run1.nan
+    finally
+        BA.SLIM_POOLS[] = s0; BA.SLIM_PARTS[] = p0; BA.free_pf_cache!()
+    end
+end
+
+# ── (g) proper nesting after every rebuild, 5 levels, a moving blob ─────────────────────────────────────────────────────────────────────────────
+# A rebuild at lmin >= 1 cannot grow level lmin: a NEW block of level lmin+1 whose ghost-grown footprint is not covered by it is deferred.  The deeper levels' wants were projected onto the level lmin+1 that was
+# PLANNED, so a deferral there removes the coverage the level lmin+2 blocks (and deeper) rely on: the real L28P1 state died with "prolongation under-covered (nesting violation)" in the first rebuilds below the
+# first streamed level.  The check: every level pair of the hierarchy builds its prolongation jobs (ghost shells and interiors) after every rebuild.
+function _rg_nesting(h)
+    for l in 1:length(h.levels)-1
+        (isempty(h.levels[l + 1].live) || isempty(h.levels[l].live)) && continue
+        for interior in (false, true)
+            try; BA.build_prolong_jobs(h.levels[l + 1], h.levels[l]; interior); catch e; return "level $l <- $(l - 1) (interior=$interior): " * sprint(showerror, e); end
+        end
+    end
+    return ""
+end
+@testset "S2 (g): proper nesting of every level in its parent after every rebuild (5 levels, moving blob, rebuild at every level step) [$BE]" begin
+    pol4 = BlockRefinementPolicy(; dthresh = 1.12, nbuf = 2, every = 1, lmax = 4)
+    for (σ, v) in ((0.03, (0.9, 0.55, 0.0)), (0.02, (1.3, -0.4, 0.7)))
+        prof = _rg_blob(; σ, v, amp = 3.0)
+        h = _rg_hier(32, 8, 4); set_ic!(h, 0, prof)
+        for _ in 1:10
+            ch = evolve_rebuild!(h, 0, pol4)
+            for l in 1:length(h.levels)-1; isempty(h.levels[l + 1].live) || set_ic!(h, l, prof); end
+            ch || break
+        end
+        @test length(h.levels) == 5 && !isempty(h.levels[5].live)
+        # a second, dense blob exactly at the upper x edge of the level-1 patch (the patch is frozen below: level 0 does not rebuild): the level-2 wants around it reach past the level-1 lattice
+        l1 = h.levels[2]; xe = (maximum(Int(l1.meta[s].origin[1]) for s in l1.live) + l1.B) / Int(l1.P[1])
+        xa = (0.3, 0.4, 0.5); xb = (xe - 0.01, 0.4, 0.5)
+        prof2 = function (x)
+            r2 = sum(d -> min(abs(x[d] - xa[d]), 1 - abs(x[d] - xa[d]))^2, 1:3); r2b = sum(d -> (x[d] - xb[d])^2, 1:3)
+            return (1.0 + 3.0 * exp(-r2 / (2σ^2)) + 6.0 * exp(-r2b / (2 * (0.5σ)^2)), v[1], v[2], v[3], 1.0)
+        end
+        for l in 0:length(h.levels)-1; isempty(h.levels[l + 1].live) || set_ic!(h, l, prof2); end
+        bad = String[]; nrb = Ref(0); ndef = Ref(0)
+        BA.reset_evolve_regrid_stats!()
+        # level 0 does NOT rebuild (the root regrid is the driver's: levels >= 1 are rebuilt at the level steps only), so the level-1 patch stays where the settle left it while the blob moves out of it:
+        # the rebuilds at l = 1 must defer the wants of level 2 that its lattice does not cover, and the wants of levels 3 and 4 that were projected onto them
+        BA.set_evolve!(h; regrid = (hh, l, th) -> (l == 0 && return false; ch = evolve_rebuild!(hh, l, pol4; th); nrb[] += 1; ndef[] += sum(values(BA.REGRID_DEFER); init = 0); m = _rg_nesting(hh); isempty(m) || push!(bad, "rebuild at l=$l: " * m); ch))
+        for _ in 1:10; advance_level_w!(h, 0, 0.9f0 * BA.levelstep_root_λ(h)); end
+        BA.clear_evolve!()
+        @info "S2 (g): nesting after every rebuild" σ v rebuilds = nrb[] wants_deferred = ndef[] live = [length(l.live) for l in h.levels] violations = length(bad) first_violation = isempty(bad) ? "" : bad[1]
+        @test nrb[] > 20
+        @test ndef[] > 0                                     # the scenario really exercises the deferral
+        @test isempty(bad)
+    end
+end
+
+# ── (i) gas_off on streamed levels ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# The per-level-step rebuild passes no particles, so in DM-replace mode (`dm_thresh = 0`) it must switch the gas density term off (`gas_off`, M20): the resident `_criterion_flags` did, the chunk-wise
+# `_stream_criterion!` did not.  On the real L28P1 state (all of L1..L22 streamed) the first rebuild flagged EVERY cell above dthresh * lfac^l, every level completely refined: +86 678 blocks on L19-L23 at
+# once, then a 213 k-block level 24, and the first root step ran > 50 min with the host at 1 TB.
+@testset "S2 (i): the streamed criterion honours gas_off exactly like the resident one (DM-replace mode, no particles) [$BE]" begin
+    pol = BlockRefinementPolicy(; dthresh = 1.05, nbuf = 2, every = 1, lmax = 3, dm_criterion = true, dm_thresh = 0.0)
+    prof = _rg_blob(v = (0.9, 0.55, 0.0))
+    href = _st_hier(BE; scheme = :rk2, s1 = 32, s2 = 32, s3 = 32); for l in 0:3; set_ic!(href, l, prof); end
+    BA.set_memory_mode!(:stream)
+    try
+        hs = _st_hier(BE; scheme = :rk2, s1 = 32, s2 = 32, s3 = 32); for l in 0:3; set_ic!(hs, l, prof); end
+        for l in (1, 2, 3); BA.stream_level!(hs, l; chunk_blocks = 3, K = 2); end
+        for gas_off in (false, true)
+            tot = 0
+            for l in 1:3
+                _, cr = BA._criterion_flags(href, l, pol; gas_off)
+                cs, _ = BA._stream_criterion!(hs, l, pol; gas_off)
+                nr = sum(Int, Array(cr)); ns = sum(Int, cs)
+                @test nr == ns
+                tot += ns
+            end
+            gas_off ? @test(tot == 0) : @test(tot > 0)          # (the blob exceeds dthresh * lfac^l on some level; with gas_off nothing may be flagged: no particles, no Jeans)
+        end
+    finally
+        BA.set_memory_mode!(:device)
     end
 end
 
