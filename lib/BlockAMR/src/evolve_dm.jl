@@ -86,11 +86,12 @@ end
 end
 # predicted positions: x + v c1 + g c2 per owner level (c1 = D(tp,t)/box, c2 = S(tp,t)/box); c1 = c2 = 0: x itself
 @kernel function _dmo_predict_k!(qx, qy, qz, @Const(px), @Const(py), @Const(pz), @Const(cx), @Const(cy), @Const(cz), hascx::Bool,
-                                 @Const(vx), @Const(vy), @Const(vz), @Const(ax), @Const(ay), @Const(az), @Const(plev), @Const(c1), @Const(c2))
+                                 @Const(vx), @Const(vy), @Const(vz), @Const(ax), @Const(ay), @Const(az), @Const(plev), @Const(c1), @Const(c2), @Const(fx), hasfx::Bool)
     p = @index(Global)
     @inbounds begin
         o = Int(plev[p]) + 1
         a1 = c1[o]; a2 = c2[o]
+        (hasfx && fx[p] != UInt8(0)) && (a1 = 0.0f0; a2 = 0.0f0)       # fixed particles never move
         x = px[p]; y = py[p]; z = pz[p]
         if hascx
             x = x + cx[p]; y = y + cy[p]; z = z + cz[p]
@@ -130,7 +131,7 @@ function _dm_parts_at!(hier::AMRHierarchy, ev, t::Float64)
     any_ || return S.parts
     P = S.parts; be = hier.be; hasc = hasproperty(P, :cx)
     _dmo_predict_k!(be)(S.qx, S.qy, S.qz, P.px, P.py, P.pz, hasc ? P.cx : P.px, hasc ? P.cy : P.py, hasc ? P.cz : P.pz, hasc,
-                        P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, to_device(be, c1, Float32), to_device(be, c2, Float32); ndrange = length(P.px))
+                        P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, to_device(be, c1, Float32), to_device(be, c2, Float32), S.fixed === nothing ? S.plev : S.fixed, S.fixed !== nothing; ndrange = length(P.px))
     return (px = S.qx, py = S.qy, pz = S.qz)
 end
 
