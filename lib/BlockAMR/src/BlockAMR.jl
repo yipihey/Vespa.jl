@@ -63,7 +63,7 @@ export ctu_level!
 export build_level_tables!, build_cf_register!, capture_cf!, reflux_apply!
 export BlockRefinementPolicy, regrid!, compact_level!
 export set_nrefp_region!, clear_nrefp_region!, nrefp_region, set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, tier0_envelope, restore_checkpoint!, set_gas_jeans_confine!, update_jeans_region!, gas_jeans_envelope, set_gas_jeans_override!, clear_gas_jeans_override!, gas_jeans_override, JEANS_REGION_AT_REGRID, PSS_RELINK, PSS_STALE_LEVELS, reset_pss_relink!, gas_restart_state, restore_gas_restart_state!
-export LIMITER_NAME, evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
+export evolve_root!, max_rho, LIMITER_NAME, evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
 export grav_kick_level!, sync_block_geometry!, block_geometry, block_geometry_exact
@@ -201,6 +201,7 @@ include("evolve_regrid.jl") # M21 S2: per-level subtree rebuild (evolve_rebuild!
 include("regrid_async.jl") # ADR-0009 S1: regrid host table builds on CPU threads
 include("gravity.jl")      # KDK half-kicks from the topgrid potential
 include("phi_offset.jl")   # M3a: per-level Float64 φ offset (Float32 force accuracy on deep nests)
+include("evolve_grav.jl")   # M21 S3a: gas self-gravity on per-level steps (set_evolve!(; grav))
 include("gravity_bsmg.jl") # ADR-0009 S5: block-sparse masked multigrid (the default level-MG solver)
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
 include("gamma_eff.jl")    # per-cell effective gamma(x_H2, T) for the RK2 hydro (opt-in)

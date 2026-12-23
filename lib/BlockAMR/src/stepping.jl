@@ -295,16 +295,22 @@ const EVOLVE_TRACE = Ref{Any}(nothing)      # test hook: a Vector; every child s
 const CHEM_DT_TRACE = Ref{Any}(nothing)     # test hook: a Vector; every chemistry call pushes (level, dt handed to the chemistry solver, in drift units)
 
 """
-    set_evolve!(hier; cfl = nothing, maxsub = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing)
+    set_evolve!(hier; cfl = nothing, maxsub = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing, grav = nothing)
+
+M21 S3a: `grav = (coef, root, eta_acc = 0.3, eta_ff = 0.03, solve = (; mg = true, ...))` switches on gas self-gravity on the level steps (evolve_grav.jl): the order of every
+level step is (a) phi^n (b) dt (c) K1 + hydro (d) phi^{n+1} (e) K2 (f) children, restrict, reflux.  `selfgrav` of advance_level_w! must then be `nothing`.
 
 Enable the variable-step child loop (implies parent-first level steps).  `dtfun(hier, l) -> Float64` (optional) is an extra per-level limit on the step in
 drift-time units, min-ed with the CFL step.  `regrid(hier, l, th)` (M21 S2, e.g. `(h, l, th) -> evolve_rebuild!(h, l, pol; ...)`) runs at the entry of every step of level `l` and
 rebuilds the levels `> l` (refine + derefine) from the current, synchronised state; see evolve_regrid.jl.  `clear_levelstep!()` (or `clear_evolve!()`) restores the existing paths.
 """
-function set_evolve!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, maxsub::Int = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing)
+function set_evolve!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, maxsub::Int = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing, grav = nothing)
     set_levelstep!(hier; cfl, nmax = typemax(Int), nfix, parent_first = true)
+    gv = grav === nothing ? nothing : _eg_normalize(grav)
+    (gv !== nothing && nfix !== nothing) && error("set_evolve!: forced equal steps (nfix) and grav (self-gravity on level steps) are mutually exclusive")
     EVOLVE[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), maxsub, nfix = nfix === nothing ? nothing : collect(Int, nfix),
-                fracs = fracs === nothing ? nothing : [Float64.(f) for f in fracs], dtfun, regrid)
+                fracs = fracs === nothing ? nothing : [Float64.(f) for f in fracs], dtfun, regrid,
+                grav = gv, tl = zeros(Float64, 64), pres = Dict{Int,Bool}())
     return EVOLVE[]
 end
 clear_evolve!() = clear_levelstep!()
@@ -312,6 +318,7 @@ clear_evolve!() = clear_levelstep!()
 @inline function _evolve_dtneed(hier::AMRHierarchy, l::Int, ev)
     dt = _own_dt(hier, l, ev.cfl)
     ev.dtfun === nothing || (dt = min(dt, Float64(ev.dtfun(hier, l))))
+    ev.grav === nothing || (dt = min(dt, _eg_dtneed(hier, l, ev)))
     return dt
 end
 
@@ -319,7 +326,7 @@ end
 Run the children of a parent step of length λ·dx_l with the variable-step rule.  `runchild(λc, θ0, θ1, nsub, cw)` advances one child step
 (cw === nothing: legacy 1/nsub flux weights).  Returns the number of child steps.
 """
-function _evolve_children!(runchild, hier::AMRHierarchy, l::Int, λ::Float32)
+function _evolve_children!(runchild, hier::AMRHierarchy, l::Int, λ::Float32; presolve = nothing)
     ev = EVOLVE[]
     dxc = level_dx(hier, l + 1); dtp = Float64(λ) * level_dx(hier, l)
     tr = EVOLVE_TRACE[]
@@ -345,12 +352,16 @@ function _evolve_children!(runchild, hier::AMRHierarchy, l::Int, λ::Float32)
         rem > 0 || error("EvolveLevel: level $(l + 1) child loop has no time left (k=$k rem=$rem dtp=$dtp)")
         if fr !== nothing
             k > length(fr) && error("EvolveLevel: forced fractions exhausted before the parent step ended")
+            ev.grav === nothing || (ev.tl[l + 2] = ev.tl[l + 1] + t)
+            presolve === nothing || presolve(Float32(t / dtp))
             dtk = fr[k] * dtp; last = k == length(fr); n = length(fr) - k + 1
         else
+            ev.grav === nothing || (ev.tl[l + 2] = ev.tl[l + 1] + t)
+            presolve === nothing || presolve(Float32(t / dtp))                     # M21 S3a (a): phi^n of the child BEFORE its dt is chosen
             dn = _evolve_dtneed(hier, l + 1, ev)
             n = isfinite(dn) && dn > 0 ? max(1, ceil(Int, rem / dn - 1e-10)) : 1
             n > ev.maxsub && error("EvolveLevel: level $(l + 1) wants $n child steps in one parent step (dt_need = $dn, remaining $rem): runaway step count")
-            if k == 1; nplan = n; eq = true; end
+            if k == 1; nplan = n; eq = ev.grav === nothing; end
             eq = eq && n == nplan - k + 1
             dtk = rem / n; last = n == 1
         end
@@ -582,6 +593,12 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
                           φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2,
                           th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing, cw = nothing, _rb::Bool = true)
     lev = hier.levels[l + 1]
+    ev0 = EVOLVE[]
+    egrav = ev0 !== nothing && ev0.grav !== nothing                  # M21 S3a: self-gravity on level steps (evolve_grav.jl)
+    if egrav
+        (!_rb || (selfgrav === nothing && φ === nothing)) || error("EvolveLevel grav: pass selfgrav = nothing and φ = nothing (all gravity options come from set_evolve!(; grav = ...))")
+        selfgrav = _eg_sg(ev0, ev0.tl[l + 1])
+    end
     AW_HOOK[] === nothing || AW_HOOK[](hier, l, :enter)
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
@@ -636,9 +653,10 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     # with the parent's start/end states in R/O so the child ghost fill reads (1-θ)·old + θ·new at the child's own time θ.
     function run_children!(pfk)
         if pfk && EVOLVE[] !== nothing                                # M21 S1: variable steps (parent-first only)
-            _evolve_children!(hier, l, λ) do λc, θ0, θ1, nsc, cwc
+            presolve = egrav ? (θ0 -> _eg_presolve!(hier, l + 1, ev0, _pf_phi_ring!(lev, θ0, θ0))) : nothing
+            _evolve_children!(hier, l, λ; presolve) do λc, θ0, θ1, nsc, cwc
                 bc = _pf_phi_ring!(lev, θ0, θ1)
-                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav, nsub = nsc, th = (θ0, θ1), bcφ = bc, cw = cwc)
+                advance_level_w!(hier, l + 1, λc; φ, chem, selfgrav = egrav ? nothing : selfgrav, nsub = nsc, th = (θ0, θ1), bcφ = bc, cw = cwc)
             end
             return nothing
         end
@@ -696,7 +714,12 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
             dosolve = hier.nstep[l + 1] % gravk == 0
         end
     end
-    if selfgrav !== nothing && (l >= 1 || φ === nothing)
+    if egrav
+        _t = _tic(lev.be)
+        _eg_take_pres!(ev0, l) || _eg_phi_solve!(hier, l, ev0, selfgrav, bcφ === nothing ? nothing : bcφ.a)       # (a) phi^n (already solved by the parent's child loop when it chose dt)
+        _toc(lev.be, :grav_solve, l, _t)
+        _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)       # (c) K1 with phi^n
+    elseif selfgrav !== nothing && (l >= 1 || φ === nothing)
         # cosmological convention: the source is coef·(ρ_tot − rho_mean) = coef·δ
         # at EVERY level (matching the mean-subtracted topgrid FFT that feeds the
         # level-1 Dirichlet BCs); use_dm adds the per-level particle deposit.
@@ -712,7 +735,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     pfst = nothing
     if pf
         pfst = _pf_stash!(lev)                                       # start-of-step state (after K1), for the children's ghost interpolation
-        if selfgrav !== nothing && l >= 1
+        if selfgrav !== nothing && (l >= 1 || egrav)
             p0 = get(PFCACHE, (objectid(lev), :phi0), nothing)
             (p0 === nothing || length(p0) != length(lev.phi) || typeof(p0) !== typeof(lev.phi)) && (p0 = similar(lev.phi); PFCACHE[(objectid(lev), :phi0)] = p0)
             copyto!(p0, lev.phi)
@@ -748,7 +771,9 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _toc(lev.be, :hydro, l, _t)                       # RK2 hydro: ghost fills + both stages + captures
     end
     _nanstage!(hier, l, :hydro)
-    if selfgrav !== nothing && (l >= 1 || φ === nothing)           # KDK: K2
+    if egrav
+        # (d)/(e) run AFTER the chemistry below: phi^{n+1} from the advanced state, then K2
+    elseif selfgrav !== nothing && (l >= 1 || φ === nothing)           # KDK: K2
         _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
     elseif φ !== nothing
         _t = _tic(lev.be); grav_kick_level!(hier, l, φ, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
@@ -771,9 +796,17 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
             _nanstage!(hier, l, :chem)
         end
     end
+    if egrav
+        # (d) phi^{n+1} from the advanced density (every level, leaf included; ring at theta1; root: the root solver), (e) K2 with phi^{n+1}
+        _t = _tic(lev.be)
+        _eg_phi_solve!(hier, l, ev0, _eg_sg(ev0, ev0.tl[l + 1] + dt_l), bcφ === nothing ? nothing : bcφ.b)
+        _toc(lev.be, :grav_solve, l, _t)
+        _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
+        _nanstage!(hier, l, :grav_K2)
+    end
     if pf
         prefetch_level!(lev)
-        if selfgrav !== nothing && l >= 1                            # φ at the END of the step: the ring's second node
+        if selfgrav !== nothing && l >= 1 && !egrav                  # φ at the END of the step: the ring's second node
             _level_grav_solve!(hier, l, selfgrav, true, bcφ === nothing ? nothing : bcφ.b)
         end
         saved = _pf_arrange!(lev, pfst)
@@ -801,6 +834,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         evict_level!(hier.levels[l + 2])
     end
     GROWDIAG[] === nothing || GROWDIAG[](hier, l)
+    egrav && (ev0.tl[l + 1] += dt_l)
     hier.nstep[l + 1] += 1
     # zoom movie: this level and all its descendants are synchronized HERE
     ZOOMMOVIE[] === nothing || _zoommovie_hook!(hier, l)

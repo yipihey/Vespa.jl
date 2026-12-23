@@ -1,0 +1,94 @@
+# evolve_grav.jl — M21 S3a: gas self-gravity on the per-level steps of `set_evolve!(hier; grav = (...))`.
+#
+# Order of one step of level l (SPEC.md, Amendment 3):
+#   (a) phi_l^n : level solve (MG) with the Dirichlet ring of the parent's phi interpolated linearly in time to the ACTUAL time of this step
+#       (root: the root solver on the current level-0 density).  It is done in the PARENT's child loop BEFORE dt is chosen (`_eg_presolve!`), so that
+#   (b) dt_need = min(CFL, eta_acc sqrt(dx/|g|max), eta_ff sqrt(3 pi/(32 G rho_max)), dtfun) sees the potential of the child's current state;
+#   (c) K1 (dt/2) with phi^n, stash the old state, hydro (+ chemistry);
+#   (d) phi_l^{n+1} from the advanced density, ring at theta1 (every level, leaf included; root: the root solver);
+#   (e) K2 (dt/2) with phi^{n+1}; then the children, whose ring is linear in time between phi^n and phi^{n+1};
+#   (f) restrict + reflux; the next step's (a) sees the corrected density.
+# With grav set, the chemistry runs BEFORE K2 (hydro, chem, solve, K2); without it the order is hydro, K2, chem as before.
+# `grav` = (coef, root, eta_acc = 0.3, eta_ff = 0.03, solve = (; mg = true, ncycle, mgeps, rho_mean, ...)):
+#   coef  : 4 pi G in code units (source of  lap(phi) = coef (rho - rho_mean)), a number or a function of the level time t_l (Float64 drift time);
+#   root  : (hier, coef) -> flat nbase^3 Float32 phi (device array) from the current level-0 density (periodic FFT or isolated Hockney); level 0's pool is filled by `phi_from_global!`.
+# The Float64 level times live in EVOLVE[].tl (index level + 1): a parent sets its child's start time before the child's presolve.
+
+const _EG_DEFAULT_SOLVE = (; mg = true, ncycle = 4, nu1 = 3, nu2 = 3, nub = 80, mgeps = 1.0e-5)
+
+function _eg_normalize(g)
+    hasproperty(g, :coef) && hasproperty(g, :root) || error("set_evolve!: grav needs `coef` (number or function of t) and `root` (hier, coef) -> flat phi")
+    solve = merge(_EG_DEFAULT_SOLVE, hasproperty(g, :solve) ? g.solve : (;))
+    return (; coef = g.coef, root = g.root, eta_acc = Float64(hasproperty(g, :eta_acc) ? g.eta_acc : 0.3),
+            eta_ff = Float64(hasproperty(g, :eta_ff) ? g.eta_ff : 0.03), solve)
+end
+
+"selfgrav NamedTuple of the solver options at level time `t` (coef evaluated)."
+function _eg_sg(ev, t::Real)
+    g = ev.grav
+    return merge(g.solve, (; coef = g.coef isa Function ? Float64(g.coef(Float64(t))) : Float64(g.coef)))
+end
+
+"Max density over the active cells of level `l` (resident or streamed; evolve_census.jl's reduction)."
+max_rho(hier::AMRHierarchy, l::Int) = _census_levelmax(hier, l, :rho)
+
+# (b) the gravity limits of dt_need (drift-time units)
+function _eg_dtneed(hier::AMRHierarchy, l::Int, ev)
+    g = ev.grav; dt = Inf
+    c = g.coef isa Function ? Float64(g.coef(ev.tl[l + 1])) : Float64(g.coef)
+    ga = _census_levelmax(hier, l, :phi)      # max |grad phi| (the kick's own operator), resident or streamed
+    ga > 0 && (dt = min(dt, g.eta_acc * sqrt(level_dx(hier, l) / ga)))
+    ρm = max_rho(hier, l)
+    (ρm > 0 && c > 0) && (dt = min(dt, g.eta_ff * sqrt(3π / (32 * (c / 4π) * ρm))))
+    return dt
+end
+
+# phi of level l from the current state: root = root solver + level-0 pool fill; l >= 1 = the level MG solve with the Dirichlet ring `bc`
+function _eg_phi_solve!(hier::AMRHierarchy, l::Int, ev, sg, bc)
+    if l == 0
+        φg = ev.grav.root(hier, sg.coef)
+        phi_from_global!(hier, φg)
+    else
+        _level_grav_solve!(hier, l, sg, true, bc)
+    end
+    return nothing
+end
+
+# the parent's child loop solved phi^n of level `l` before choosing its dt: mark it so that the step does not solve again
+function _eg_presolve!(hier::AMRHierarchy, l::Int, ev, ring)
+    isempty(hier.levels[l + 1].live) && return nothing
+    _eg_phi_solve!(hier, l, ev, _eg_sg(ev, ev.tl[l + 1]), ring === nothing ? nothing : ring.a)
+    ev.pres[l] = true
+    return nothing
+end
+function _eg_take_pres!(ev, l::Int)
+    r = get(ev.pres, l, false)
+    r && (ev.pres[l] = false)
+    return r
+end
+
+"""
+    evolve_root!(hier, t_end; maxsteps = 1_000_000) -> nsteps
+
+Root steps of the per-level scheme with gravity (`set_evolve!(...; grav)`): phi^n of the root, dt_need of the root level (all limits), `dt = rem/ceil(rem/dt_need)`,
+`advance_level_w!`.  The Float64 clock `EVOLVE[].tl[1]` runs to `t_end` exactly (the last step is the remainder).
+"""
+function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000)
+    ev = EVOLVE[]; (ev === nothing || ev.grav === nothing) && error("evolve_root!: set_evolve!(hier; grav = ...) first")
+    dx0 = level_dx(hier, 0); k = 0
+    while true
+        rem = Float64(t_end) - ev.tl[1]
+        rem > 1e-12 * abs(Float64(t_end)) || break
+        k += 1; k > maxsteps && error("evolve_root!: more than $maxsteps root steps (runaway)")
+        ev.tl[1] = ev.tl[1]                                   # (clock unchanged)
+        _eg_phi_solve!(hier, 0, ev, _eg_sg(ev, ev.tl[1]), nothing); ev.pres[0] = true
+        dn = _evolve_dtneed(hier, 0, ev)
+        n = isfinite(dn) && dn > 0 ? max(1, ceil(Int, rem / dn - 1e-10)) : 1
+        dt = rem / n
+        λ = Float32(dt / dx0)
+        t0 = ev.tl[1]
+        advance_level_w!(hier, 0, λ)
+        ev.tl[1] = n == 1 ? Float64(t_end) : t0 + Float64(λ) * dx0
+    end
+    return k
+end
