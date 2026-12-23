@@ -372,7 +372,6 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
         idx += 1; q = (i + 0.5) / nq
         X[idx, 1] = mod(_ed_za_x(q, ai / ac), 1.0); X[idx, 2] = (j + 0.5) / nq; X[idx, 3] = (k + 0.5) / nq; V[idx, 1] = _ed_za_p(q, ai / ac)
     end
-    Q = (i = repeat(((0:nq-1) .+ 0.5) ./ nq, outer = nq^2),)
     P = _ed_parts(:cpu, X, V)
     if adaptive
         for _ in 1:12
@@ -381,7 +380,7 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
             ch || break
         end
     end
-    M0 = 1.0
+    M0 = total_conserved(h)[1] + fb * 0 + (1 - fb)                  # mean total density: the gas actually on the grid + the DM mass (box volume 1)
     hook = adaptive ? ((hh, l, th) -> evolve_rebuild!(hh, l, pol; th, dm = (; parts = BA.dm_parts_at(hh, BA.EVOLVE[].tl[l + 1]), mass_code = mdm))) : nothing
     BA.set_evolve!(h; regrid = hook, grav = (; coef = D -> 1.5 / _ed_a_of_D(D), root = _ed_periodic_root(h; dm = true), eta_acc = eta[1], eta_ff = eta[2], global_step, solve = (; rho_mean = M0), mgerror = true,
                                               kick = _ed_kick, drift = _ed_drift, dm = (; parts = P, mass = mdm, eta_x)))

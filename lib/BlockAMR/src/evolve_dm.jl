@@ -181,9 +181,6 @@ function _dm_gather!(hier::AMRHierarchy, ev, l::Int, ring)
     finally
         swap && (hier.levels[l].phi = old)
     end
-    if !swap && !S.frozen && l >= 2 && ring === nothing
-        S.stats[:stale] += 0                                      # (no ring: nothing to count)
-    end
     return nothing
 end
 
