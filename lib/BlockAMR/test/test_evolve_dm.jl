@@ -317,6 +317,7 @@ _ed_sel("a4dm") && @testset "evolve dm A4(DM): cold lattice sphere, decade times
 end
 
 # ── A8 ───────────────────────────────────────────────────────────────────────────────────────────────────────
+# Refinement is confined to a central cube / sphere (a refined slab spanning the periodic box in y and z is solved wrongly by the level MG, pre-existing: see the A8 report).
 # Zel'dovich pancake in EdS (H0 = 1, Omega_m = 1; gas 0.2 + DM 0.8 of the mean density 1), planar along x, a_c = 1, a_i = 0.2 -> 0.9:
 #   x(q, a) = q - (a / a_c) sin(2 pi (q - 1/2)) / (2 pi),  p = a^2 dx/dt = -a^1.5 sin(2 pi (q - 1/2)) / (2 pi a_c),  rho = rho_mean / |1 - (a / a_c) cos(2 pi (q - 1/2))|.
 # Code: time = the drift variable D, coef(D) = 1.5 / a(D) (4 pi G rho_mean / a), kick(D0, D1) = cosmic time interval, drift = D1 - D0.  Exact for pressureless matter until the caustic.
@@ -361,7 +362,7 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
     gas = x -> (a = ai; q = _ed_za_q(x[1], a); ρ = fb * _ed_za_rho(x[1], a); u = _ed_za_p(q, a) / 1.0; (ρ, u, 0.0, 0.0, 1e-5 * ρ))
     h = AMRHierarchy(; nbase = (N, N, N), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap = max(Lc, 1), scheme = :rk2)
     init_base_level!(h)
-    pol = BlockRefinementPolicy(; dthresh = 1e30, lfac = 1.0, nbuf = 2, every = 1, lmax = Lc, dm_criterion = true, dm_thresh = dm_thr)
+    pol = BlockRefinementPolicy(; dthresh = 1e30, lfac = 1.0, nbuf = 2, every = 1, lmax = Lc, dm_criterion = true, dm_thresh = dm_thr, zoom_center = (0.5, 0.5, 0.5), zoom_r = 0.3, zoom_lmin = 1)   # (refinement confined to a central sphere: see the nest comment of the static test)
     adaptive || (isempty(nest) || _ed_nest!(h, nest))
     adaptive || build_level_tables!(h, 0)
     adaptive && build_level_tables!(h, 0)
@@ -386,9 +387,14 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
                                               kick = _ed_kick, drift = _ed_drift, dm = (; parts = P, mass = mdm, eta_x)))
     ev = BA.EVOLVE[]; li = NamedTuple[]; t0 = time()
     push!(li, _ed_a8_energy(h, nothing))
+    hist = NTuple{4,Float64}[]; qq0 = repeat(((0:nq-1) .+ 0.5) ./ nq, outer = nq^2)
     for i in 1:nsample
         BA.evolve_root!(h, D_end * i / nsample; maxsteps = 10^6)
         push!(li, _ed_a8_energy(h, nothing)); log === nothing || log(i, ev.tl[1], h, time() - t0)
+        ai_ = _ed_a_of_D(ev.tl[1]); Xi = Float64.(Array(P.px)); pi_ = Float64.(Array(P.vx))
+        dxi = [(d = Xi[j] - mod(_ed_za_x(qq0[j], ai_ / ac), 1.0); d - round(d)) for j in eachindex(qq0)]
+        dpi = pi_ .- [_ed_za_p(qq0[j], ai_ / ac) for j in eachindex(qq0)]
+        push!(hist, (ai_, sqrt(sum(dxi .^ 2) / length(dxi)) / (ai_ / (2π * ac)), sqrt(sum(dpi .^ 2) / length(dpi)) / (ai_^1.5 / (2π * ac)), maximum(abs, dxi) / (ai_ / (2π * ac))))
     end
     a = _ed_a_of_D(ev.tl[1])
     # displacement / velocity errors
@@ -412,13 +418,13 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
         push!(LI, res / (0.5 * (li[k].a * abs(li[k].W) + li[k + 1].a * abs(li[k + 1].W)) + 1e-30))
     end
     nst = copy(h.nstep); nlive = [length(l.live) for l in h.levels]; mgl = _ed_mg_report(h); BA.clear_evolve!()
-    return (; ex = sqrt(sum(dx .^ 2) / length(dx)) / ψmax, ep = sqrt(sum(dp .^ 2) / length(dp)) / pmax, exmax = maximum(abs, dx) / ψmax, epmax = maximum(abs, dp) / pmax, eug, erho, mom, scale, LI, li, nstep = nst, nlive, mglog = mgl, a, rhomax = maximum(c.ρ) / fb)
+    return (; ex = sqrt(sum(dx .^ 2) / length(dx)) / ψmax, ep = sqrt(sum(dp .^ 2) / length(dp)) / pmax, exmax = maximum(abs, dx) / ψmax, epmax = maximum(abs, dp) / pmax, eug, erho, mom, scale, LI, li, hist, nstep = nst, nlive, mglog = mgl, a, rhomax = maximum(c.ρ) / fb)
 end
 _ed_sel("a8") && @testset "evolve dm A8: gas + DM Zel'dovich pancake in EdS, static refinement, to 0.9 a_c: displacement and velocity 2 % [cpu]" begin
     Nq = _ed_long ? 128 : 64
-    nest = _ed_long ? [((8, 0, 0), (24, 32, 32)), ((24, 0, 0), (40, 64, 64))] : [((8, 0, 0), (24, 32, 32))]
+    nest = _ed_long ? [((8, 8, 8), (24, 24, 24)), ((24, 24, 24), (40, 40, 40))] : [((8, 8, 8), (24, 24, 24))]      # central cubes: a refined union that wraps the periodic box in y and z (a slab) is solved wrongly by the level MG (measured: level-1 force 0.56-0.78 of exact)
     r = _ed_run_a8(; Nq, nest)
-    @info "A8 static, per-level steps" Nq nstep = r.nstep nlive = r.nlive dm_disp_rms = r.ex dm_disp_max = r.exmax dm_vel_rms = r.ep dm_vel_max = r.epmax gas_vel_rms = r.eug gas_rho_L1 = r.erho rho_max_over_mean_gas = r.rhomax momentum_rel = norm(r.mom) / r.scale LI_residual_per_interval = r.LI mg = r.mglog
+    @info "A8 static, per-level steps" Nq nstep = repr(r.nstep) nlive = repr(r.nlive) dm_disp_rms = r.ex dm_disp_max = r.exmax dm_vel_rms = r.ep dm_vel_max = r.epmax gas_vel_rms = r.eug gas_rho_L1 = r.erho rho_max_over_mean_gas = r.rhomax momentum_rel = norm(r.mom) / r.scale LI_residual_per_interval = repr(round.(r.LI; sigdigits = 3)) error_history_a_ex_ep_exmax = repr([round.(collect(x); sigdigits = 3) for x in r.hist]) mg = r.mglog
     @test r.ex < 0.02 && r.ep < 0.02 && r.eug < 0.02
     if _ed_long
         rg = _ed_run_a8(; Nq, nest, global_step = true)
