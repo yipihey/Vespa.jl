@@ -312,5 +312,41 @@ _eg_sel("stream") && @testset "evolve grav: streamed == resident, bitwise, varyi
         end
     end
 end
+
+# ── A4 / A5 ───────────────────────────────────────────────────────────────────────────────────────────────────────
+# short versions (default): A4 to 3 decades, A5 to 1 decade at N_J = 16; long (BAM_EVOLVE_GRAV=1): A4 6 decades, A5 3 decades at N_J = 64, the negative controls and the eta halving (hours on the CPU).
+_eg_long = get(ENV, "BAM_EVOLVE_GRAV", "0") == "1"
+_eg_sel("a4") && @testset "evolve grav A4: pressureless uniform sphere (gas), exact cycloid, decade times within 1 % of t_ff [cpu]" begin
+    nd = _eg_long ? 6 : 3
+    r = _eg_run_a4(; ndec = nd)
+    errs = [tm - te for (tm, te) in r.tdec]
+    @info "A4 gas" decades = nd nstep = r.nstep nlive = r.nlive diffs_over_tff = errs
+    @test all(e -> abs(e) < 0.01, errs)
+    if _eg_long
+        rc = _eg_run_a4(; ndec = nd, frozen = true); ec = [tm - te for (tm, te) in rc.tdec]
+        @info "A4- (phi frozen over the root step, root step -> 3 t_ff)" diffs_over_tff = ec nstep = rc.nstep
+        @test maximum(abs, ec) > 0.01                                   # the control must FAIL the limit
+        rh = _eg_run_a4(; ndec = nd, eta = (0.15, 0.015)); eh = [tm - te for (tm, te) in rh.tdec]
+        @info "A4 eta halved" diffs_over_tff = eh change_vs_base = eh .- errs nstep = rh.nstep
+        @test all(e -> abs(e) < 0.01, eh) && maximum(abs, eh .- errs) < 0.005
+    end
+end
+_eg_sel("a5") && @testset "evolve grav A5: Larson-Penston collapse, 4 pi G rho_c (t_c - t)^2 within 10 % of 1.667 [cpu]" begin
+    nd = _eg_long ? 3.0 : 1.0; NJ = _eg_long ? 64.0 : 16.0
+    tab = _lp_solution()
+    @test 8.4 < tab[3][end] * tab[2][end]^2 < 9.2                          # the far field of the table is the LP one (alpha x^2 -> 8.86)
+    r = _eg_run_a5(; ndec = nd, tab, NJ)
+    q = [qq for (t, qq, d) in r.q]; dd = [d for (t, qq, d) in r.q]
+    @info "A5 LP" decades = log10(maximum(dd)) NJ nstep = r.nstep q_min = minimum(q) q_max = maximum(q) q_last = q[end]
+    @test log10(maximum(dd)) >= nd * 0.99 && all(x -> abs(x / 1.667 - 1) < 0.10, q)
+    if _eg_long
+        rc = _eg_run_a5(; ndec = nd, tab, NJ, frozen = true); qc = [qq for (t, qq, d) in rc.q]
+        @info "A5- (frozen)" decades = log10(maximum(d for (t, qq, d) in rc.q)) q_min = minimum(qc) q_max = maximum(qc) nstep = rc.nstep
+        @test any(x -> abs(x / 1.667 - 1) >= 0.10, qc)                   # the control must FAIL the limit
+        rh = _eg_run_a5(; ndec = nd, tab, NJ, eta = (0.15, 0.015)); qh = [qq for (t, qq, d) in rh.q]
+        @info "A5 eta halved" q_min = minimum(qh) q_max = maximum(qh) q_last = qh[end] nstep = rh.nstep
+        @test all(x -> abs(x / 1.667 - 1) < 0.10, qh)
+    end
+end
 end
 end
