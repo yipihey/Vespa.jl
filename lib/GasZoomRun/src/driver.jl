@@ -1160,6 +1160,7 @@ end
 # M21 S1+S2: GAS_EVOLVE=1: variable per-level hydro steps (dt_need from CFL) and the per-level-step rebuild of the finer levels (BA.evolve_rebuild!).  Gravity and the DM particles stay on the root step
 # (S3), so the DM-driven levels (<= particle depth + 1) keep their root-regrid topology; the root level's own rebuild is the driver's root regrid (gaszoom_step!).  The streamed levels need BAM_STREAM_SEG=1.
 const EV_NSTEP0 = Ref(Int64[])
+const EV_POL = Ref{Any}(nothing)
 if get(CFGENV, "GAS_EVOLVE", "0") == "1"
     get(CFGENV, "GAS_SUBREGRID", "0") == "1" && error("GAS_EVOLVE=1 and GAS_SUBREGRID=1 are mutually exclusive")
     BA.reset_evolve_regrid_stats!(); EV_NSTEP0[] = copy(hier.nstep)
@@ -1167,7 +1168,11 @@ if get(CFGENV, "GAS_EVOLVE", "0") == "1"
         l_ == 0 && return false
         a_ = gs.a; BA.set_jeans_efix!(gs.gc, a_, h_.gamma)
         jc_ = hz.policy.jeans_ncells > 0 ? 8π^2 * h_.gamma * (h_.gamma - 1) / (3 * hz.spec.Ωm * a_) : 0.0
-        BA.evolve_rebuild!(h_, l_, hz.policy; jeans_coef = jc_, th = th_)
+        # M21 S2b: the rebuild uses the SAME build margin policy as the root regrid (`_do_regrid!`: _scaled_policy(hz.policy, trig.build_margin)); built once per change of the margin or of hz.policy, because
+        # the memo key of evolve_rebuild! contains objectid(pol)
+        tr_ = BA.regrid_trigger(gs); mg_ = tr_ === nothing ? 0.0 : Float64(tr_.build_margin); ep_ = EV_POL[]
+        (ep_ !== nothing && ep_.base === hz.policy && ep_.m == mg_) || (EV_POL[] = ep_ = (; base = hz.policy, m = mg_, pol = mg_ == 0 ? hz.policy : BA._scaled_policy(hz.policy, mg_)))
+        BA.evolve_rebuild!(h_, l_, ep_.pol; jeans_coef = jc_, th = th_)
     end)
     println("EVOLVE: variable per-level steps + per-level-step rebuild ON (M21 S1/S2)")
 end
