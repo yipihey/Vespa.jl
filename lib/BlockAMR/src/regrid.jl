@@ -322,6 +322,9 @@ function _nrefp_block_thr(hier::AMRHierarchy, l::Int, thr_in::Real, thr_out::Rea
     _NREFP_STATS[l] = (nin, nbf, nout)
     return to_device(lev.be, h, Float32)
 end
+# M21 S2b: [regrids with streamed levels, streamed-child/streamed-parent links checked, links found stale, stale links whose host pools differ from the live stream's]; the child levels of the stale links since the last reset
+const PSS_RELINK = zeros(Int, 4); const PSS_STALE_LEVELS = Int[]
+reset_pss_relink!() = (fill!(PSS_RELINK, 0); empty!(PSS_STALE_LEVELS); nothing)
 # M21 S2b: a block is enabled when the NEAREST point of the block lies within the sphere (not its centre: cells inside the sphere can lie in a block whose centre is outside; same rule as `_nrefp_weight`)
 function _block_touches_jeans_region(rg, o, B, P)
     d2 = 0.0
@@ -949,9 +952,18 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # M21 S2: `_st_restream!` replaces the parent's StreamLevel object (new host pools / ghost-frame pool / engine; the old ones are freed).  A streamed child that is NOT
     # re-streamed in the same regrid (its own topology and its parent's topology are unchanged: only the parent's PARENT changed) keeps `shared[:pss]`, which would then
     # read the parent's old, dead host store: silently stale data on the CPU, a freed array on the GPU.  Re-link every streamed level to the live parent stream.
+    PSS_RELINK[1] += 1
     for l in 2:length(hier.levels)-1
         (_isstreamed(hier.levels[l + 1]) && _isstreamed(hier.levels[l])) || continue
-        hier.levels[l + 1].tabs[:stream].shared[:pss] = _stream(hier.levels[l])
+        sh_ = hier.levels[l + 1].tabs[:stream].shared; live_ = _stream(hier.levels[l])
+        PSS_RELINK[2] += 1
+        if sh_[:pss] !== live_
+            PSS_RELINK[3] += 1; push!(PSS_STALE_LEVELS, l)
+            old_ = sh_[:pss]; PSS_RELINK[4] += all(k -> get(old_.host, k, nothing) === get(live_.host, k, missing), union(keys(old_.host), keys(live_.host))) ? 0 : 1      # stale link whose host pools are NOT the live stream's arrays
+        end
+        #      # M21 S2b counter: the link found at this point points to a stream that is not the parent's live one
+        get(ENV, "BAM_PSS_NORELINK", "0") == "1" && continue                          # DEBUG ONLY: the behaviour before 44c2c8d3 (to measure what the stale link would read)
+        sh_[:pss] = live_
     end
     isempty(stold) || device_reclaim!(hier.be)
     _tp = _rgp("device_reclaim", _tp)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
