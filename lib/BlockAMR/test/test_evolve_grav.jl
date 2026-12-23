@@ -194,6 +194,7 @@ function _lp_interp(tab, x)
     return ((1 - f) * al[i] + f * al[i + 1], (1 - f) * vv[i] + f * vv[i + 1])
 end
 
+struct _EgStop <: Exception end
 function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, γ = 1.001, τi = 0.0125, log = nothing)
     coef = 4π; G = 1.0; α0 = tab[1]
     prof = x -> begin
@@ -207,12 +208,25 @@ function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, �
     h = AMRHierarchy(; nbase = (32, 32, 32), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = γ, cfl = 0.4, Lcap = Lc, scheme = :rk2)
     init_base_level!(h); build_level_tables!(h, 0); set_ic!(h, 0, prof); _eg_settle!(h, pol, prof; jc)
     floor = frozen ? 3 * 1.49 * τi * 10.0^(-ndec / 2) : 0.0
-    BA.set_evolve!(h; regrid = (hh, l, th) -> evolve_rebuild!(hh, l, pol; th, jeans_coef = jc),
-                   grav = (; coef, root = _eg_isolated_root(h), eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
-    rec = Tuple{Float64,Float64}[(0.0, _eg_rhomax(h))]; t0 = time()
-    BA.evolve_root!(h, τi * (1 - 1e-3); on_step = (hh, t) -> (push!(rec, (t, _eg_rhomax(hh))); log === nothing || log(length(rec), t, rec[end][2], hh, time() - t0); rec[end][2] >= 10.0^ndec * rec[1][2] * 1.02))
+    # sampling: at the entry of EVERY level step (the rebuild hook) the levels >= l are synchronised with level l's clock, so (t_l, max rho over levels >= l) is a consistent sample of the
+    # central density; a root step can span several decades (the root level's own t_ff), so root-step samples alone would skip them.  The run stops at the first sample >= 1.02 x 10^ndec rho_0.
+    rho0 = _eg_rhomax(h); target = 1.02 * 10.0^ndec * rho0
+    rec = Tuple{Float64,Float64}[(0.0, rho0)]; t0 = time(); nsamp = Ref(0)
+    function hook(hh, l, th)
+        ρ = maximum(BA.max_rho(hh, ll) for ll in l:length(hh.levels)-1); t = BA.EVOLVE[].tl[l + 1]
+        (t > rec[end][1] || ρ > rec[end][2]) && push!(rec, (t, ρ))
+        nsamp[] += 1; log === nothing || nsamp[] % 25 == 0 && log(nsamp[], t, ρ, hh, time() - t0)
+        ρ >= target && throw(_EgStop())
+        return evolve_rebuild!(hh, l, pol; th, jeans_coef = jc)
+    end
+    BA.set_evolve!(h; regrid = hook, grav = (; coef, root = _eg_isolated_root(h), eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
+    try
+        BA.evolve_root!(h, τi * (1 - 1e-3))
+    catch e
+        e isa _EgStop || rethrow()
+    end
     nst = copy(h.nstep); nlive = [length(l.live) for l in h.levels]; BA.clear_evolve!()
-    q = [(t, coef * ρ * (τi - t)^2, ρ / rec[1][2]) for (t, ρ) in rec]
+    q = [(t, coef * ρ * (τi - t)^2, ρ / rho0) for (t, ρ) in rec]
     return (; rec, q, nstep = nst, nlive, levels = length(h.levels))
 end
 
