@@ -1,6 +1,6 @@
 # P13b: radiation-aware linear tables of THIS universe (CLASS run `class/run_p13.ini`, same parameters MUSIC passes to its CLASS engine) and the ALL-MATTER growth law.
 using ZoomLPT, Printf
-const CD13 = joinpath("/zpool/nvme/data/tabel_scratch/deepzoom/p13b", "class")
+const CD13 = get(ENV, "VESPA_CLASS_DIR", "/zpool/nvme/data/tabel_scratch/deepzoom/p13b/class")      # tables: music repo, examples/vespa_p13/class (unpack.sh)
 const OMC13 = 0.259605; const OMB13 = 0.0488911        # CLASS Omega_cdm, Omega_b (MUSIC's input_class_parameters.ini)
 function load_lin13(; zmax=200.5)
     bg = LinBackground(joinpath(CD13, "p13_background.dat"); Ωc=OMC13, Ωb=OMB13)

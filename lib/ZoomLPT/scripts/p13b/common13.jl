@@ -2,8 +2,8 @@
 using Printf, Statistics, Random
 using MusicLib
 const P13ROOT = "/zpool/nvme/data/tabel_scratch/deepzoom/p13b"
-const MUSIC_EXE = "/zpool/nvme/data/tabel_scratch/deepzoom/p1/build-deep/MUSIC"      # music2-deep @ 7ea8a6a (ref_* blank-strip fix included), CLASS + PANPHASIA linked
-const CLASS_EXE = "/zpool/nvme/data/tabel_scratch/deepzoom/p1/class/src/class"
+const SIBLINGS13 = normpath(joinpath(@__DIR__, "..", "..", "..", "..", ".."))        # the directory that holds Vespa.jl, music, Music.jl, ...
+const MUSIC_EXE = get(ENV, "VESPA_MUSIC_EXE", joinpath(SIBLINGS13, "music", "build", "MUSIC"))      # branch music2-deep or music2-deep-gpuref, CLASS + PANPHASIA linked
 const BOX13 = 16384.0                                    # h^-1 Mpc = 2^14 (Tom: "factors of two"; 16192 was a typo)
 const ZSTART13 = 200.0
 const COSMO13 = MusicLib.music_cosmology("Planck2018EE+BAO+SN")      # A_s normalisation, transfer = "CLASS"
@@ -51,7 +51,7 @@ function music_conf13(wd; levelmin, levelmax, ref_center=nothing, ref_extent=not
     occursin("dc_fix", txt) || (txt = replace(txt, r"(\[setup\]\n)" => s"\1dc_fix       = yes\n"))
     write(conf, txt); return conf
 end
-music_busy() = any(l -> (occursin("MUSIC", l) || occursin("classsrc", l) || occursin("/class ", l) || occursin("music_capi", l)) && !occursin("claude", l) && !occursin("pgrep", l), split(read(ignorestatus(`pgrep -u tabel -fa "MUSIC|music_capi|class"`), String), '\n'))
+music_busy() = get(ENV, "VESPA_MUSIC_NOWAIT", "0") != "1" && any(l -> (occursin("MUSIC", l) || occursin("classsrc", l) || occursin("/class ", l) || occursin("music_capi", l)) && !occursin("claude", l) && !occursin("pgrep", l), split(read(ignorestatus(`pgrep -u $(ccall(:getuid, Cuint, ())) -fa "MUSIC|music_capi|class"`), String), '\n'))
 function run_music13(conf; force=false, timeout=7200, threads=16)
     wd = dirname(conf); out = joinpath(wd, "ic.hdf5")
     isfile(out) && !force && return out
