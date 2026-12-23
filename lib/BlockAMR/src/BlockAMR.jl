@@ -63,7 +63,7 @@ export ctu_level!
 export build_level_tables!, build_cf_register!, capture_cf!, reflux_apply!
 export BlockRefinementPolicy, regrid!, compact_level!
 export set_nrefp_region!, clear_nrefp_region!, nrefp_region, set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, tier0_envelope, restore_checkpoint!, set_gas_jeans_confine!, update_jeans_region!, gas_jeans_envelope, set_gas_jeans_override!, clear_gas_jeans_override!, gas_jeans_override, JEANS_REGION_AT_REGRID, PSS_RELINK, PSS_STALE_LEVELS, reset_pss_relink!, gas_restart_state, restore_gas_restart_state!
-export evolve_root!, max_rho, LIMITER_NAME, evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
+export evolve_root!, add_dm_level0!, dm_momentum, dm_parts_at, MGREC, max_rho, LIMITER_NAME, evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
 export grav_kick_level!, sync_block_geometry!, block_geometry, block_geometry_exact
@@ -206,6 +206,7 @@ include("gravity_bsmg.jl") # ADR-0009 S5: block-sparse masked multigrid (the def
 include("chem.jl")         # fast analytic H+H2 chemistry over block batches
 include("gamma_eff.jl")    # per-cell effective gamma(x_H2, T) for the RK2 hydro (opt-in)
 include("particles.jl")    # DM particles: per-level deposit + finest-level accel gather
+include("evolve_dm.jl")    # M21 S3b-1: DM particles on per-level steps (ownership, predicted deposit, exact factors)
 include("checkpoint.jl")   # root-boundary save/restore (topology+fields+scales+phi)
 include("isolated_topgrid.jl") # OPT-IN (ADR-0008 P3): isolated Hockney topgrid solve
 include("zoom_external.jl")    # OPT-IN: Φ_ext, taper hole, zone-S shell, FD4 gather

@@ -16,19 +16,38 @@
 
 const _EG_DEFAULT_SOLVE = (; mg = true, ncycle = 4, nu1 = 3, nu2 = 3, nub = 80, mgeps = 1.0e-5)
 
-function _eg_normalize(g)
+function _eg_normalize(g, hier = nothing)
     hasproperty(g, :coef) && hasproperty(g, :root) || error("set_evolve!: grav needs `coef` (number or function of t) and `root` (hier, coef) -> flat phi")
     solve = merge(_EG_DEFAULT_SOLVE, hasproperty(g, :solve) ? g.solve : (;))
+    frozen = hasproperty(g, :frozen) ? Bool(g.frozen) : false
+    dm = nothing
+    if hasproperty(g, :dm) && g.dm !== nothing
+        hier === nothing && error("set_evolve!: grav.dm needs the hierarchy")
+        d = g.dm
+        dm = DMState(hier, d.parts; mass = d.mass, order = hasproperty(d, :order) ? d.order : 2, eta_x = hasproperty(d, :eta_x) ? d.eta_x : 0.4, frozen)
+        solve = merge(solve, (; use_dm = true))
+    end
+    kick = hasproperty(g, :kick) ? g.kick : nothing
+    drift = hasproperty(g, :drift) ? g.drift : nothing
+    (kick !== nothing && drift === nothing) && (drift = (t0, t1) -> t1 - t0)
+    empty!(MGREC)
     return (; coef = g.coef, root = g.root, eta_acc = Float64(hasproperty(g, :eta_acc) ? g.eta_acc : 0.3),
             eta_ff = Float64(hasproperty(g, :eta_ff) ? g.eta_ff : 0.03), solve,
-            frozen = hasproperty(g, :frozen) ? Bool(g.frozen) : false,
-            root_floor = Float64(hasproperty(g, :root_floor) ? g.root_floor : 0.0))
+            frozen, root_floor = Float64(hasproperty(g, :root_floor) ? g.root_floor : 0.0),
+            dm, kick, drift, nu_h = Float64(hasproperty(g, :nu_h) ? g.nu_h : 1e-4),
+            mgerror = hasproperty(g, :mgerror) ? Bool(g.mgerror) : false, mglog = Any[])
 end
+
+"Kick factor over [t0, t1]: `grav.kick` or the plain interval value `plain` (bitwise the S3a value when unset)."
+_eg_kick(ev, t0::Real, t1::Real, plain::Real) = ev.grav.kick === nothing ? plain : Float64(ev.grav.kick(Float64(t0), Float64(t1)))
+"nu = kick/drift (code acceleration per unit drift time) at time t; 1 when unset."
+_eg_nu(ev, t::Real) = ev.grav.kick === nothing ? 1.0 : (h = ev.grav.nu_h; Float64(ev.grav.kick(Float64(t), Float64(t) + h)) / Float64(ev.grav.drift(Float64(t), Float64(t) + h)))
 
 "selfgrav NamedTuple of the solver options at level time `t` (coef evaluated)."
 function _eg_sg(ev, t::Real)
     g = ev.grav
-    return merge(g.solve, (; coef = g.coef isa Function ? Float64(g.coef(Float64(t))) : Float64(g.coef)))
+    m = merge(g.solve, (; coef = g.coef isa Function ? Float64(g.coef(Float64(t))) : Float64(g.coef)))
+    return g.dm === nothing ? m : merge(m, (; t = Float64(t)))
 end
 
 "Max density over the active cells of level `l` (resident or streamed; evolve_census.jl's reduction)."
@@ -46,26 +65,48 @@ function _eg_dtneed(hier::AMRHierarchy, l::Int, ev)
         return max(0.44 * tff, g.root_floor)
     end
     c = g.coef isa Function ? Float64(g.coef(ev.tl[l + 1])) : Float64(g.coef)
+    ν = _eg_nu(ev, ev.tl[l + 1])
+    c *= ν
     ga = _census_levelmax(hier, l, :phi)      # max |grad phi| (the kick's own operator), resident or streamed
-    ga > 0 && (dt = min(dt, g.eta_acc * sqrt(level_dx(hier, l) / ga)))
+    ga > 0 && (dt = min(dt, g.eta_acc * sqrt(level_dx(hier, l) / (ν == 1.0 ? ga : ν * ga))))
     ρm = max_rho(hier, l)
     (ρm > 0 && c > 0) && (dt = min(dt, g.eta_ff * sqrt(3π / (32 * (c / 4π) * ρm))))
+    if g.dm !== nothing                                     # D4: particle crossing of the particles owned by l
+        vm = _dm_vmax(hier, ev, l)
+        vm > 0 && (dt = min(dt, g.dm.eta_x * level_dx(hier, l) / vm))
+    end
     return dt
 end
 
 # phi of level l from the current state: root = root solver + level-0 pool fill; l >= 1 = the level MG solve with the Dirichlet ring `bc`
+# (DM: the D2 deposit at the time sg.t first; D7: the MG record of the solve is checked)
 function _eg_phi_solve!(hier::AMRHierarchy, l::Int, ev, sg, bc)
+    dm = ev.grav.dm
     if l == 0
+        dm === nothing || _dm_deposit_at!(hier, 0, ev, sg.t)
         φg = ev.grav.root(hier, sg.coef)
         phi_from_global!(hier, φg)
         if ev.grav.frozen                                  # control: every level solved ONCE, top-down, at the start of the root step; never again
             for ll in 1:length(hier.levels)-1
-                isempty(hier.levels[ll + 1].live) || _level_grav_solve!(hier, ll, sg, true, nothing)
+                isempty(hier.levels[ll + 1].live) && continue
+                dm === nothing || _dm_deposit_at!(hier, ll, ev, sg.t)
+                _level_grav_solve!(hier, ll, sg, true, nothing)
+                _eg_mgcheck!(ev, ll, 0.0)
             end
         end
     else
+        dm === nothing || _dm_deposit_at!(hier, l, ev, sg.t)
+        c0 = get(MGREC, l, nothing); c0 = c0 === nothing ? 0.0 : c0[2]
         _level_grav_solve!(hier, l, sg, true, bc)
+        _eg_mgcheck!(ev, l, c0)
     end
+    return nothing
+end
+# D7: a solve that reached the cycle cap above the tolerance is an error when grav.mgerror
+function _eg_mgcheck!(ev, l::Int, c0::Float64)
+    ev.grav.mgerror || return nothing
+    r = get(MGREC, l, nothing)
+    (r !== nothing && r[2] > c0) && error("EvolveLevel D7: the level-$l multigrid solve hit the cycle cap above the tolerance (relative residual $(r[3]), cycles $(r[4]))")
     return nothing
 end
 
@@ -73,6 +114,7 @@ end
 function _eg_presolve!(hier::AMRHierarchy, l::Int, ev, ring)
     ev.grav.frozen && return nothing
     isempty(hier.levels[l + 1].live) && return nothing
+    ev.grav.dm === nothing || _dm_reown!(hier, ev, l, ev.tl[l + 1])        # D1: the levels >= l are synchronous at the start of this step
     _st_with_parent!(() -> _eg_phi_solve!(hier, l, ev, _eg_sg(ev, ev.tl[l + 1]), ring === nothing ? nothing : ring.a), hier, l)     # (a resident level under a streamed parent solves through the parent's window)
     ev.pres[l] = true
     return nothing
@@ -98,6 +140,7 @@ function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000
         rem > 1e-12 * abs(Float64(t_end)) || break
         k += 1; k > maxsteps && error("evolve_root!: more than $maxsteps root steps (runaway)")
         ev.tl[1] = ev.tl[1]                                   # (clock unchanged)
+        ev.grav.dm === nothing || _dm_reown!(hier, ev, 0, ev.tl[1])
         ev.grav.frozen || (_eg_phi_solve!(hier, 0, ev, _eg_sg(ev, ev.tl[1]), nothing); ev.pres[0] = true)
         dn = _evolve_dtneed(hier, 0, ev)
         n = isfinite(dn) && dn > 0 ? max(1, ceil(Int, rem / dn - 1e-10)) : 1
@@ -106,6 +149,7 @@ function evolve_root!(hier::AMRHierarchy, t_end::Real; maxsteps::Int = 1_000_000
         t0 = ev.tl[1]
         advance_level_w!(hier, 0, λ)
         ev.tl[1] = n == 1 ? Float64(t_end) : t0 + Float64(λ) * dx0
+        isempty(MGREC) || push!(ev.grav.mglog, (ev.tl[1], Dict(kk => copy(v) for (kk, v) in MGREC)))      # D7: reported at every root step
         on_step === nothing || on_step(hier, ev.tl[1]) === true && break                # (callback returning true stops the run)
     end
     return k

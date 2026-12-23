@@ -62,6 +62,13 @@ end
 
 # per-solve statistics (bench / tests): solves, iterations, entry exits, guard reverts
 const _BSMG_STATS = Dict{Symbol,Int}(:solves => 0, :iters => 0, :entry => 0, :revert => 0, :capped => 0)
+# M21 S3b D7: per-level record of the block-sparse MG solves: level => [solves, solves that hit the cycle cap above the tolerance, last relative residual (defect/||rhs||inf), last cycle count, worst relative residual]
+const MGREC = Dict{Int,Vector{Float64}}()
+function _mgrec!(l::Int, rel::Float64, cyc::Int, capped::Bool)
+    r = get!(() -> zeros(5), MGREC, l)
+    r[1] += 1; capped && (r[2] += 1); r[3] = rel; r[4] = cyc; r[5] = max(r[5], rel)
+    return nothing
+end
 reset_bsmg_stats!() = (for k in keys(_BSMG_STATS); _BSMG_STATS[k] = 0; end)
 bsmg_stats() = copy(_BSMG_STATS)
 # optional per-iteration defect history of the last solves (tests / convergence reports): push (l, iter, r∞) when on
@@ -806,13 +813,14 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
     tol2 = eps2 * eps2 * rhs2
     if tolmode && ((mgeps > 0 && r0∞ <= tol) || (eps2 > 0.0f0 && r0_2 <= tol2))
         _BSMG_STATS[:entry] += 1
+        _mgrec!(l, rhs∞ > 0 ? Float64(r0∞ / rhs∞) : 0.0, 0, false)
         hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
         _run_copy!(be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
         return r0∞
     end
     conv(ri, r2i) = (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0∞)
     hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
-    it = 1; rlast = r0∞
+    it = 1; rlast = r0∞; capped_ = false
     if tolmode
         while true
             if it < maxit                               # speculative next iteration, then the lagged test of `it`
@@ -823,7 +831,7 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
             rlast = v[1]
             hist === nothing || push!(hist, (l, it, rlast, rhs∞))
             done = conv(rlast, eps2 > 0.0f0 ? v[2] : Inf32) || !isfinite(rlast)
-            it < maxit || (done || (_BSMG_STATS[:capped] += 1); break)
+            it < maxit || (done || (_BSMG_STATS[:capped] += 1; capped_ = true); break)
             it += 1; Rn = Rnext
             done && break                               # the speculative iteration it (now done too) is kept
         end
@@ -832,6 +840,7 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
         it = maxit
     end
     _BSMG_STATS[:iters] += it
+    tolmode && _mgrec!(l, rhs∞ > 0 ? Float64(rlast / rhs∞) : 0.0, it, capped_)
     # explicit defect of the correction + monotone guard (on the device), then φ += e
     _bs_defect_x_k!(be)(q, lev.phi, lev.rhs, lev.live_d, H.nbr0, x, B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride);
                         ndrange = n)                       # r0 − L e

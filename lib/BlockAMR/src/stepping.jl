@@ -307,7 +307,7 @@ rebuilds the levels `> l` (refine + derefine) from the current, synchronised sta
 """
 function set_evolve!(hier::AMRHierarchy; cfl::Union{Nothing,Real} = nothing, maxsub::Int = 100_000, nfix = nothing, fracs = nothing, dtfun = nothing, regrid = nothing, grav = nothing)
     set_levelstep!(hier; cfl, nmax = typemax(Int), nfix, parent_first = true)
-    gv = grav === nothing ? nothing : _eg_normalize(grav)
+    gv = grav === nothing ? nothing : _eg_normalize(grav, hier)
     (gv !== nothing && nfix !== nothing) && error("set_evolve!: forced equal steps (nfix) and grav (self-gravity on level steps) are mutually exclusive")
     EVOLVE[] = (; cfl = Float64(cfl === nothing ? hier.cfl : cfl), maxsub, nfix = nfix === nothing ? nothing : collect(Int, nfix),
                 fracs = fracs === nothing ? nothing : [Float64.(f) for f in fracs], dtfun, regrid,
@@ -600,6 +600,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         (!_rb || (selfgrav === nothing && φ === nothing)) || error("EvolveLevel grav: pass selfgrav = nothing and φ = nothing (all gravity options come from set_evolve!(; grav = ...))")
         selfgrav = _eg_sg(ev0, ev0.tl[l + 1])
     end
+    egdm = egrav && ev0.grav.dm !== nothing                          # M21 S3b: DM particles on level steps (evolve_dm.jl)
     AW_HOOK[] === nothing || AW_HOOK[](hier, l, :enter)
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
@@ -612,6 +613,10 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be)
         ev_.regrid(hier, l, th)
         _toc(lev.be, :evolve_rebuild, l, _t)
+    end
+    if egdm
+        any(_isstreamed, hier.levels) && error("EvolveLevel DM: streamed levels are not supported (S3b-2)")
+        _dm_reown!(hier, ev0, l, ev0.tl[l + 1])                       # D1: after the rebuild of the finer levels, all levels >= l are synchronous with l
     end
     _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw)   # ADR-0009 S3 (stream.jl)
     # ADR-0009 S7: a resident level under a streamed parent runs with the parent's window in place of the parent
@@ -719,7 +724,13 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be)
         _eg_take_pres!(ev0, l) || _eg_phi_solve!(hier, l, ev0, selfgrav, bcφ === nothing ? nothing : bcφ.a)       # (a) phi^n (already solved by the parent's child loop when it chose dt)
         _toc(lev.be, :grav_solve, l, _t)
-        _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)       # (c) K1 with phi^n
+        tl0 = ev0.tl[l + 1]
+        kf1 = _eg_kick(ev0, tl0, tl0 + 0.5 * dt_l, 0.5 * dt_l)
+        _t = _tic(lev.be); grav_kick_level_pool!(hier, l, kf1); _toc(lev.be, :grav_kick, l, _t)       # (c) K1 with phi^n
+        if egdm                                                                 # D3: K1 of the own particles (gather at x^n), drift over the whole step
+            _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.a, kf1)
+            _dm_drift!(hier, ev0, l, tl0, tl0 + dt_l, dt_l)
+        end
     elseif selfgrav !== nothing && (l >= 1 || φ === nothing)
         # cosmological convention: the source is coef·(ρ_tot − rho_mean) = coef·δ
         # at EVERY level (matching the mean-subtracted topgrid FFT that feeds the
@@ -802,7 +813,10 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be)
         ev0.grav.frozen || _eg_phi_solve!(hier, l, ev0, _eg_sg(ev0, ev0.tl[l + 1] + dt_l), bcφ === nothing ? nothing : bcφ.b)
         _toc(lev.be, :grav_solve, l, _t)
-        _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
+        tl0 = ev0.tl[l + 1]
+        kf2 = _eg_kick(ev0, tl0 + 0.5 * dt_l, tl0 + dt_l, 0.5 * dt_l)
+        _t = _tic(lev.be); grav_kick_level_pool!(hier, l, kf2); _toc(lev.be, :grav_kick, l, _t)
+        egdm && _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.b, kf2)       # K2 of the own particles at x^{n+1}
         _nanstage!(hier, l, :grav_K2)
     end
     if pf
@@ -835,6 +849,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         evict_level!(hier.levels[l + 2])
     end
     GROWDIAG[] === nothing || GROWDIAG[](hier, l)
+    egdm && _dm_reown!(hier, ev0, l, ev0.tl[l + 1] + dt_l)           # D1: end of the step: every level >= l has reached t_l + dt
     egrav && (ev0.tl[l + 1] += dt_l)
     hier.nstep[l + 1] += 1
     # zoom movie: this level and all its descendants are synchronized HERE

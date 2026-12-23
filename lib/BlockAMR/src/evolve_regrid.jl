@@ -28,10 +28,12 @@ Rebuild levels `> l` from the current state of the (synchronised) hierarchy.  `r
 `l == 0` (the root step, which is the legacy regrid with `compact = false`).  `th` = the (θ0, θ1) of the level-`l` step (the fraction of its parent's step; the ghost refresh of BAM_FRESH_PGHOST reads the parent at θ0).  `jeans_coef` may be a number or a function `hier -> number`.  Returns whether any block
 was added or removed.  Never compacts (slots stay put: the streamed layouts restream only the changed chunks).
 """
-function evolve_rebuild!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy; jeans_coef = 0.0, jeans_efix = 0.0, root::NamedTuple = (;), th::NTuple{2,Float32} = (0.0f0, 0.0f0), memo::Bool = true)
+function evolve_rebuild!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy; jeans_coef = 0.0, jeans_efix = 0.0, root::NamedTuple = (;), th::NTuple{2,Float32} = (0.0f0, 0.0f0), memo::Bool = true, dm = nothing)
+    # M21 S3b (D11 of S3b-1 scope): `dm = (; parts, mass_code)` (parts at the time of the step, `dm_parts_at`) makes the DM-driven levels follow the particles at every level step
+    dm === nothing || (memo = false)          # (particles move without any level >= lmin stepping: the memo's `nstep` key does not see it)
     Ltarget = min(pol.lmax, hier.Lcap)
     lmin = l
-    if l >= 1 && pol.dm_criterion
+    if dm === nothing && l >= 1 && pol.dm_criterion
         lmin = max(l, _plmax_default(hier) + 1)       # DM-driven levels: root-step topology (see the header)
     end
     lmin + 1 <= Ltarget || return false
@@ -48,6 +50,7 @@ function evolve_rebuild!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
     end
     dmrep = l >= 1 && pol.dm_criterion && pol.dm_thresh == 0 && !DEEP_GAS_TERM[]
     kw = l == 0 ? merge((; jeans_coef = jc, jeans_efix = Float64(jeans_efix)), root) : (; jeans_coef = jc, jeans_efix = Float64(jeans_efix), gas_off = dmrep)
+    dm === nothing || (kw = merge(kw, (; parts = dm.parts, mass_code = dm.mass_code)))
     if EVOLVE_CHECK_REG[]
         for lv in lmin + 1:length(hier.levels)-1
             lev_ = hier.levels[lv + 1]
