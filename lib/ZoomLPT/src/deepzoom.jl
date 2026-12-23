@@ -689,9 +689,9 @@ IC-fast 2: the density hierarchies of a MUSIC noise dump (`[setup] noise_only = 
 coarsening / patch cut / normalisation on the host), one MusicFields per transfer function (tf1 = the run's transfer_file, tf2 = density_tf2_file), in the
 layout `read_music_generic` returns (Poisson grids, `:delta` only).
 """
-function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0), noise=nothing, noise_spec=nothing, tabs=nothing, store=nothing, lmax_conv=nothing)
+function music_conv_fields(dir; backend, T=Float64, wait::Bool=true, shift=(0, 0, 0), noise=nothing, noise_spec=nothing, tabs=nothing, store=nothing, lmax_conv=nothing, dc_fix::Bool=true)
     t0 = time()
-    r = DeepDisp.music_conv(dir; backend, T, wait, noise, noise_spec, tabs, alloc = store, lmax_conv)
+    r = DeepDisp.music_conv(dir; backend, T, wait, noise, noise_spec, tabs, alloc = store, lmax_conv, dc_fix)
     t1 = time(); out = MusicFields[]; meta = r.meta
     for t in 1:r.ntf
         g = DeepDisp.music_conv_finish(meta, r.data[t]; alloc = store, lmax_data = lmax_conv)          # (consumes r.data[t]; levels are deleted as they are converted)

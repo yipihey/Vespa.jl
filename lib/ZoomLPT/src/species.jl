@@ -10,7 +10,7 @@
 module Species
 using ..ZoomLPT: lin_T, lin_theta
 using FFTW, Statistics, Printf, LinearAlgebra
-export BlockArr, block_mask_from_region, to_blockarr, bmap, brms, inv_jacobian_delta_blocks, sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
+export BlockArr, block_mask_from_region, to_blockarr, bmap, brms, inv_jacobian_delta_blocks, sample_levels, sample_levels_lag, inv_jacobian_delta, SPECIES, species_amplitude, kernel_table, kernel_tables, music_file_kernel, ratio_spectrum, class_ratio, cubic_sample!, cubic_sample, KERNEL_U0, KERNEL_U1
 
 const SPECIES = (:dc, :db, :dm, :Gc, :Gb, :Gm)
 const KERNEL_U0 = -8.559330641989835           # ln k range of MUSIC's tf1.bin (Nyquist of the level-25 patches x sqrt 3 is 1.1e4 h/Mpc)
@@ -53,6 +53,49 @@ function kernel_table(lt, s::Symbol, a0::Real; As=2.1064e-9, ns=0.96822, h=0.677
         (isfinite(T) && T > 0) || error("kernel_table($s): non-positive kernel T = $T at k = $k h/Mpc (the log-interpolated table needs a sign-definite species)")
         lnT[i] = log(T)
     end
+    return (; u0=Float64(u0), du=(u1 - u0) / (n - 1), lt=lnT, n)
+end
+
+# natural cubic spline (GSL gsl_interp_cspline) of y(x): second derivatives by the tridiagonal system, evaluation as gsl_spline_eval
+function _natural_spline(x::Vector{Float64}, y::Vector{Float64})
+    n = length(x); c = zeros(n); b = zeros(n); d = zeros(n)
+    if n > 2
+        h = diff(x); m = n - 2
+        diag = [2 * (h[i] + h[i+1]) for i in 1:m]; off = h[2:m]; rhs = [3 * ((y[i+2] - y[i+1]) / h[i+1] - (y[i+1] - y[i]) / h[i]) for i in 1:m]
+        # Thomas algorithm (symmetric tridiagonal: sub = super = h[2:m])
+        cp = zeros(m); dp = zeros(m); cp[1] = (m > 1 ? off[1] : 0.0) / diag[1]; dp[1] = rhs[1] / diag[1]
+        for i in 2:m
+            den = diag[i] - off[i-1] * cp[i-1]; cp[i] = i < m ? off[i] / den : 0.0; dp[i] = (rhs[i] - off[i-1] * dp[i-1]) / den
+        end
+        z = zeros(m); z[m] = dp[m]; for i in m-1:-1:1; z[i] = dp[i] - cp[i] * z[i+1]; end
+        c[2:n-1] .= z
+    end
+    for i in 1:n-1
+        h = x[i+1] - x[i]; b[i] = (y[i+1] - y[i]) / h - h * (c[i+1] + 2c[i]) / 3; d[i] = (c[i+1] - c[i]) / (3h)
+    end
+    return (; x, y, b, c, d)
+end
+function _spl_eval(s, xv::Float64)
+    i = clamp(searchsortedlast(s.x, xv), 1, length(s.x) - 1); dx = xv - s.x[i]
+    return s.y[i] + dx * (s.b[i] + dx * (s.c[i] + dx * s.d[i]))
+end
+
+"""
+    music_file_kernel(file, which; Omega_m, Omega_b, n, u0, u1, As, ns, h, kpiv) -> (; u0, du, lt, n)
+
+The convolution kernel MUSIC2's `camb_file` plugin evaluates for the total-matter transfer types, as a log-lin kernel table of the `kernel_table` format: `which = :delta_matter` (file column 7) or
+`:theta_matter` (columns 11, 12: ((Om - Ob) Tv_c + Ob Tv_b) / Om, as transfer_camb.cc read_table), interpolated exactly as MUSIC does (GSL natural cubic spline of log10 T vs log10 k on the file knots,
+constant below the first knot, log-log linear extrapolation from the last two knots above the last one) times sqrt(pnorm) k^(ns/2) (transfer_function.hh TransferFunction_k::compute),
+pnorm = As (h/kpiv)^(ns-1) / (4 pi) ([cosmology] normalisation = A_s).
+"""
+function music_file_kernel(file::AbstractString, which::Symbol; Omega_m=0.3099, Omega_b=0.048891054, n::Int=1 << 20, u0, u1, As=2.1064e-9, ns=0.96822, h=0.67742, kpiv=0.05)
+    rows = [parse.(Float64, split(l)) for l in eachline(file) if !isempty(strip(l)) && !occursin('#', l)]
+    lk = [log10(r[1]) for r in rows]
+    T = which === :delta_matter ? [r[7] for r in rows] : which === :theta_matter ? [((Omega_m - Omega_b) * r[11] + Omega_b * r[12]) / Omega_m for r in rows] : error("music_file_kernel: $which")
+    ly = log10.(T); sp = _natural_spline(lk, ly); N = length(lk)
+    Tk(k) = (l = log10(k); l < lk[1] ? 10.0^ly[1] : l > lk[N] ? 10.0^((ly[N] - ly[N-1]) / (lk[N] - lk[N-1]) * (l - lk[N]) + ly[N]) : 10.0^_spl_eval(sp, l))
+    sqrtpnorm = sqrt(As * (h / kpiv)^(ns - 1) / (4π))
+    lnT = [(k = exp(u0 + (u1 - u0) * (i - 1) / (n - 1)); log(sqrtpnorm * k^(ns / 2) * Tk(k))) for i in 1:n]
     return (; u0=Float64(u0), du=(u1 - u0) / (n - 1), lt=lnT, n)
 end
 kernel_tables(lt, a0; names=SPECIES, kw...) = Dict(s => kernel_table(lt, s, a0; kw...) for s in names)
@@ -241,7 +284,14 @@ function to_blockarr(A::AbstractArray{T,N}, B::Int, keep::AbstractArray{Bool,3})
     return BlockArr{T,N}(sz, B, grid)
 end
 "new BlockArr with `f` applied to every stored block (f: block -> block of the same size / eltype)"
-bmap(f, A::BlockArr{T,N}) where {T,N} = BlockArr{T,N}(A.sz, A.B, Array{Union{Nothing,Array{T,N}},3}([b === nothing ? nothing : f(b) for b in A.grid]))
+function bmap(f, A::BlockArr{T,N}) where {T,N}
+    out = Array{Union{Nothing,Array{T,N}},3}(nothing, size(A.grid)...)
+    todo = findall(b -> b !== nothing, A.grid)
+    Threads.@threads for t in eachindex(todo)                  # threaded over the stored blocks (f is pure)
+        I = todo[t]; out[I] = f(A.grid[I])
+    end
+    return BlockArr{T,N}(A.sz, A.B, out)
+end
 """
     block_mask_from_region(inside, lo, first_cell, n, B, ratio, pad_cells) -> Array{Bool,3}
 
@@ -267,9 +317,10 @@ near the edge of the stored set is NaN, which the padded block set keeps outside
 """
 function inv_jacobian_delta_blocks(psi::BlockArr{T,4}, dx::Real) where {T}
     B = psi.B; h = 3; nb = size(psi.grid); out = Array{Union{Nothing,Array{Float32,3}},3}(nothing, nb...)
-    Threads.@threads for bk in 1:nb[3]
-        for bj in 1:nb[2], bi in 1:nb[1]
-            psi.grid[bi, bj, bk] === nothing && continue
+    todo = findall(b -> b !== nothing, psi.grid)
+    Threads.@threads for t in eachindex(todo)                  # threaded over all stored blocks (was: over block layers bk only)
+        bi, bj, bk = Tuple(todo[t])
+        begin
             buf = Array{Float32,4}(undef, B + 2h, B + 2h, B + 2h, 3)
             for c in 1:3, k in 1:B+2h, j in 1:B+2h, i in 1:B+2h
                 I = (bi - 1) * B + i - h; J = (bj - 1) * B + j - h; K = (bk - 1) * B + k - h

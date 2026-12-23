@@ -93,6 +93,7 @@ function _pass1b!(e, g, bs::BlockedSpec, fs, dst, sx, timer)
     be = e.backend; n = bs.n; nh = bs.nh; c = bs.c; nb = bs.nb; T = ComplexF64; E = eltype(bs.As[1])
     dfz, dgz, dfn, dgn = bs.fac
     need = [dst[k] != 0 for k in 1:3]
+    zq = nyquist_zero()
     mk(s) = (F = [KA.allocate(be, Float64, n, n, s) for _ in 1:9], W = KA.allocate(be, T, nh, n, s),
              S = [need[k] ? KA.allocate(be, T, nh, n, s) : nothing for k in 1:3], D = KA.allocate(be, E, c, n, s, nb),
              pf = plan_rfft(KA.allocate(be, Float64, n, n, s), (1, 2)))
@@ -105,8 +106,8 @@ function _pass1b!(e, g, bs::BlockedSpec, fs, dst, sx, timer)
         tf = time()
         for f in fs
             mul!(B.W, B.pf, B.F[f])
-            _acc_k!(be)(S0, S1, SG, B.W, f, dfz, dgz, dfn, dgn, n; ndrange=size(B.W))
-            f == 1 && _pny_k!(be)(bs.Pny, B.W, x0, s; ndrange=(nh, n))
+            _acc_k!(be)(S0, S1, SG, B.W, f, dfz, dgz, dfn, dgn, n, zq; ndrange=size(B.W))
+            f == 1 && _pny_k!(be)(bs.Pny, B.W, x0, s, zq; ndrange=(nh, n))
         end
         KA.synchronize(be); tfft += time() - tf
         for k in 1:3
