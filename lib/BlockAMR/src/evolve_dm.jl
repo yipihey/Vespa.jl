@@ -7,7 +7,7 @@
 #    potential interpolated linearly in time (the child's ring pair, theta0 for K1, theta1 for K2), farther ancestors at the pool value (counted in `S.stats[:stale]`).
 #    A coarse-owned particle that enters a finer region inside the step is NOT given the finer level's potential (that level is not yet advanced): it is reassigned at the next step of its owner.
 # D2 DEPOSIT AT A TIME.  The DM density of level l at time t uses ALL particles, whatever their owner, at predicted positions x + v D(tp,t) + g S(tp,t) (`_dm_parts_at!`), S = int K(tp,t') dD(t')
-#    (midpoint rule, 16 intervals; exact for the plain interval); particles at t enter unpredicted (the very same arrays).  The prediction is never written back.
+#    (midpoint rule, 64 intervals; exact for the plain interval); particles at t enter unpredicted (the very same arrays).  The prediction is never written back.
 # D3 ORDER: phi^n; dt; K1 gas + own particles (gather at x^n); drift own particles; hydro + chemistry; phi^{n+1}; K2 gas + own (gather at x^{n+1}); children; restrict, reflux; re-own.
 # D4 TIME STEP: eta_x dx_l / max|v| over the particles owned by l is one more limit of `_eg_dtneed`.
 # D5 EXPANSION: grav.kick(t0, t1) / grav.drift(t0, t1) are the exact factors over the actual interval (unset = the plain interval); nu = kick/drift enters the limits.
@@ -105,13 +105,13 @@ end
 # ── time factors ────────────────────────────────────────────────────────────────────────────────────────────────────────
 @inline _dm_sgn(f, t0::Float64, t1::Float64) = t1 >= t0 ? Float64(f(t0, t1)) : -Float64(f(t1, t0))
 
-"Exact factors over [tp, t] (signed; t < tp = backwards): (D, S) with D = drift(tp, t), S = int_tp^t kick(tp, t') d drift(t')  (midpoint rule, 16 intervals)."
+"Exact factors over [tp, t] (signed; t < tp = backwards): (D, S) with D = drift(tp, t), S = int_tp^t kick(tp, t') d drift(t')  (midpoint rule, 64 intervals)."
 function _dm_factors(ev, tp::Float64, t::Float64)
     g = ev.grav
     dr = g.drift === nothing ? ((a, b) -> b - a) : g.drift
     kk = g.kick === nothing ? ((a, b) -> b - a) : g.kick
     D = _dm_sgn(dr, tp, t)
-    n = 16; S = 0.0
+    n = 64; S = 0.0
     for j in 1:n
         t0 = tp + (t - tp) * (j - 1) / n; t1 = tp + (t - tp) * j / n; tm = 0.5 * (t0 + t1)
         S += _dm_sgn(kk, tp, tm) * _dm_sgn(dr, t0, t1)

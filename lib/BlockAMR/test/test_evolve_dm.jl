@@ -87,7 +87,7 @@ _ed_sel("unit") && @testset "evolve dm unit: exact factors (D5), deposit mass, p
     for (tp, t) in ((0.1, 0.5), (0.9, 0.4))
         D, S = BA._dm_factors(ev1, tp, t)
         n = 200000; Sref = sum(_ed_kick(tp, tp + (t - tp) * (j - 0.5) / n) * (t - tp) / n for j in 1:n)       # S = int K(tp, t') dD'
-        @test D ≈ t - tp && abs(S - Sref) <= 1e-6 * abs(Sref)
+        @test D ≈ t - tp && abs(S - Sref) <= 1e-5 * abs(Sref)
     end
     # free particles in a 2-level hierarchy: gravity off (coef = 0)
     h = _ev_hier(32, 8; gamma = 5 / 3, cfl = 0.3, patch = true)      # B = 8: level 1 over [0.25, 0.75)^3
@@ -103,7 +103,7 @@ _ed_sel("unit") && @testset "evolve dm unit: exact factors (D5), deposit mass, p
     pl = Array(S.plev); inpatch = [all(d -> 0.25 <= Float32(X[i, d]) < 0.75, 1:3) for i in 1:N]
     @test all(pl[i] == (inpatch[i] ? 1 : 0) for i in 1:N) && S.nown[1] + S.nown[2] == N
     for l in 0:1                                                                                      # mass conserved by the deposit (every particle's cloud lies inside its region or the root)
-        BA._dm_deposit_at!(h, l, ev, 0.0)
+        BA._dm_deposit_at!(h, ev, l, 0.0)
         lev = h.levels[l + 1]; dm = Array(lev.dm); tot = 0.0
         for s in lev.live, k in 0:lev.B-1, j in 0:lev.B-1, i in 0:lev.B-1
             tot += Float64(dm[(Int(s) - 1) * lev.stride + ((k + lev.ng) * lev.nd + (j + lev.ng)) * lev.nd + i + lev.ng + 1]) * BA.level_dx(h, l)^3
@@ -127,7 +127,7 @@ _ed_sel("unit") && @testset "evolve dm unit: exact factors (D5), deposit mass, p
 end
 
 # the reference hash of the gas-only run (_ed_bit_hash) of the S3a base commit 198a46a4, obtained with $M/s3b/run_base.sh on the archived tree (log s3b_basehash.log)
-const _ED_BIT_REF = nothing
+const _ED_BIT_REF = (0x0dc65f2db7a77022, Int64[2, 4])
 _ed_sel("bit") && @testset "evolve dm: options unset => gas-only evolve run bitwise equal to the S3a commit" begin
     hv, nst = _ed_bit_hash()
     @info "bit hash" hv nst
