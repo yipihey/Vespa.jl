@@ -38,7 +38,8 @@ function _ckpt_level(hier::AMRHierarchy, l::Int)
         end
         origins = [lev.meta[s].origin for s in lev.live]
         offsets = [lev.meta[s].offset for s in lev.live]
-        gf = ntuple(_ -> Array{T}(undef, B^3, nl), 6)
+        hasgas = _isstreamed(lev) || length(lev.S1) > 0                    # a gravity-only (DMO) level allocates D (a density scratch) but zero-size momentum/energy pools (pool.jl `gz()`): nothing to read (the gather below read past the empty arrays)
+        gf = ntuple(_ -> hasgas ? Array{T}(undef, B^3, nl) : zeros(T, B^3, nl), 6)
         fsp = [Array{UInt16}(undef, B^3, nl) for _ in 1:lev.nsp]
         fphi = Array{Float32}(undef, B^3, nl)
         hostf = ntuple(i -> hostpool(hier, lev, _ST_GAS[i]), 6)           # streamed levels: the pinned host stores (gaszoom-stream G4)
@@ -56,8 +57,10 @@ function _ckpt_level(hier::AMRHierarchy, l::Int)
             for k in 1:B, j in 1:B, ii in 1:B
                 idx = base + ((ng+k-1) * nd + (ng+j-1)) * nd + (ng+ii-1) + 1
                 q += 1
-                for f in 1:6
-                    @inbounds gf[f][q, i] = hostf[f][idx]
+                if hasgas
+                    for f in 1:6
+                        @inbounds gf[f][q, i] = hostf[f][idx]
+                    end
                 end
                 for t in 1:lev.nsp
                     @inbounds fsp[t][q, i] = hsp[t][idx]
@@ -71,7 +74,7 @@ function _ckpt_level(hier::AMRHierarchy, l::Int)
         li = Int.(lev.live)
         # exact restart: the ghost zones of the last step are state too (the hydro reads them before they are refilled: zeros there made the first step after a restore diverge); full padded copies per live block
         full = nothing
-        if get(ENV, "BAM_CKPT_GHOSTS", "1") == "1" && !(_isstreamed(lev))
+        if hasgas && get(ENV, "BAM_CKPT_GHOSTS", "1") == "1" && !(_isstreamed(lev))
             gcol(h) = (a = Array{eltype(h)}(undef, lev.stride, nl); Threads.@threads for i in eachindex(live); @inbounds copyto!(view(a, :, i), 1, h, (Int(live[i]) - 1) * lev.stride + 1, lev.stride); end; a)
             full = (; f = ntuple(i -> gcol(hostf[i]), 6), sp = [gcol(h) for h in hsp], phi = gcol(hphi))
         end

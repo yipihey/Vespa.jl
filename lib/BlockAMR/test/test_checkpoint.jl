@@ -99,3 +99,23 @@ for BE in BACKENDS
     rm(ckf; force = true)
 end
 end # for BE
+
+# M21 S2: a gravity-only (DMO) hierarchy holds no gas pools: its checkpoint must not read them (the ghost-zone gather read past the empty arrays: the BlockAMR precompile
+# workload died with a BoundsError in `_ckpt_level` on its gravity-only fixture, on every precompile since the BAM_CKPT_GHOSTS commit d20fb0ca).
+for BE in BACKENDS
+@testset "checkpoint of a gravity-only hierarchy does not touch the (absent) gas pools [$BE]" begin
+    h = AMRHierarchy(; nbase = (16, 16, 16), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap = 1, scheme = :ctu, gravity_only = true)
+    init_base_level!(h); build_level_tables!(h, 0)
+    for ghosts in ("1", "0")
+        withenv("BAM_CKPT_GHOSTS" => ghosts) do
+            ck = BA.checkpoint_state(h; extra = (mark = 1,))
+            @test length(ck.levels) == 1 && length(ck.levels[1].origins) == length(h.levels[1].live)
+            @test ck.levels[1].full === nothing && ck.extra.mark == 1
+            f = tempname() * ".jls"
+            withenv("BAM_CKPT_CHUNKED" => "1") do; save_checkpoint(f, h; extra = (mark = 2,)); end
+            @test BA._ckpt_read(f).extra.mark == 2
+            rm(f; force = true)
+        end
+    end
+end
+end
