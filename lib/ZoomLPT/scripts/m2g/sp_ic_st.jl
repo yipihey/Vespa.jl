@@ -1,7 +1,7 @@
 # Step 4b driver: DM x, v (MUSIC delta_matter / theta_matter, as ic_all.jl ONLYG) with block-sparse fine levels.
 #   julia -t 8 --project=../p10 sp_ic.jl <noise dir> <out dir> <full|mask> <H cells> <lsp: first sparse level> [lamr0=19]
 # full: sparse levels tiled over the whole dense box (machinery check, stage A);  mask: tiles of the tier cells + coarsened finer set, dilated by H (stage B).
-# Environment: M2G_MIXED (default 1), M2G_ICYML (ics layout for the tier masks, default the L27 production layout), M2G_B (tile edge, 16).
+# Environment: M2G_MIXED (default 1), M2G_ICYML (required: ics.h5 with the particle layout, for the tier masks), M2G_B (tile edge, 16).
 using Printf, Statistics, Random, KernelAbstractions, CUDA, FFTW, Panphasia, Mmap, Serialization, SHA
 FFTW.set_num_threads(8)
 include(joinpath(@__DIR__, "../../src/m2g_ic.jl")); using .M2GIC
@@ -16,7 +16,7 @@ include(joinpath(@__DIR__, "sp_tiles.jl"))
 const MG_ = M2GIC.M2GMG; const P = Panphasia; const NB = 4
 noisedir = ARGS[1]; outdir = ARGS[2]; mode = ARGS[3]; H = parse(Int, ARGS[4]); lsp = parse(Int, ARGS[5]); lamr0 = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 19
 B = parse(Int, get(ENV, "M2G_B", "16")); MIXED = get(ENV, "M2G_MIXED", "1") == "1"
-ICS = get(ENV, "M2G_ICYML", "/zpool/nvme/data/tabel_scratch/deepzoom/gas/maskic/l27/ics.h5")
+ICS = get(() -> error("set M2G_ICYML: the ics.h5 with the particle layout"), ENV, "M2G_ICYML")
 xvdir = joinpath(outdir, "xv"); mkpath(xvdir); get(ENV, "M2G_SPILL", "0") == "1" && (M2GST.SPILL[] = joinpath(outdir, "spill")); be = CUDABackend()
 rows = Any[]
 const PEAK = Ref(0); const PEAKON = Ref(true)
@@ -50,7 +50,7 @@ end
 sub(f, name) = (KernelAbstractions.synchronize(be); t0 = time(); r = f(); KernelAbstractions.synchronize(be); SUB[name] = get(SUB, name, 0.0) + time() - t0; r)
 @printf("[startup] julia launch -> T00 (using/include/JIT of the modules): %.1f s\n", T00 - TLAUNCH)
 # ---------------------------------------------------------------------------------------------------------------- kernels (MUSIC camb_file delta_matter / theta_matter) and cosmology
-TFFILE = get(ENV, "M2G_TFFILE", "/zpool/nvme/data/tabel_scratch/music_gpu_port/l27/tf_inside_class.txt")
+TFFILE = get(ENV, "M2G_TFFILE", "")      # camb_file table, only without M2G_SPECIES=1
 TABN = parse(Int, get(ENV, "M2G_TABN", string(1 << 20)))
 tf1 = DD.read_tf_table(joinpath(noisedir, "tf1.bin")); tfu1 = tf1.u0 + tf1.du * (tf1.n - 1)
 # step 5: M2G_SPECIES=1 = complete ICs: the four CLASS species solves dc, db, Gc, Gb (ONE noise pass, 4 kernels), DM x from w_c dc + w_b db and v from (c/h/vfact)(wc Gc + wb Gb) by linearity

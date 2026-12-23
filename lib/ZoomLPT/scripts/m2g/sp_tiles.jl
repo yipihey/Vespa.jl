@@ -8,7 +8,7 @@ function build_D(ICS, noisedir, lmax, lsp, B, H; geo, covlow::Int=parse(Int, get
     hlow = parse(Int, get(ENV, "M2G_HLOW", "0")); hlowmax = parse(Int, get(ENV, "M2G_HLOWMAX", "19"))        # larger halo (cells) for the coarse sparse levels L < hlowmax: the sparse-truncation bulk offset shrinks with it
     Hf = hlow > 0 ? (L -> L < hlowmax ? max(H, hlow) : H) : H
     gkey = bytes2hex(sha1(join((dbs, dbl, (hlow > 0 ? (hlow, hlowmax) : ())..., ICS, stat(ICS).mtime, stat(ICS).size, lmax, lsp, B, H, covlow, noisedir, stat(joinpath(noisedir, "meta.txt")).mtime), "|")))
-    gfile = joinpath(get(ENV, "M2G_GEOCACHE", "/zpool/nvme/data/tabel_scratch/music_gpu_port/sparse_l28/geocache"), gkey * ".jls")
+    gfile = joinpath(get(ENV, "M2G_GEOCACHE", joinpath(outdir, "geocache")), gkey * ".jls")
     if isfile(gfile)
         println("[geometry] tile sets from cache ", gfile); return Serialization.deserialize(gfile)
     end

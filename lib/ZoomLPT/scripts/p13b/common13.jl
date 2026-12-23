@@ -1,7 +1,7 @@
 # P13b common: the 16384 h^-1Mpc PANPHASIA universe, Planck 2018 (MusicLib.music_cosmology), CLASS transfer at z = 200 (A_s), MUSIC2-deep conf writer / runner.
 using Printf, Statistics, Random
 using MusicLib
-const P13ROOT = "/zpool/nvme/data/tabel_scratch/deepzoom/p13b"
+const P13ROOT = get(ENV, "P13ROOT", "/zpool/nvme/data/tabel_scratch/deepzoom/p13b")
 const SIBLINGS13 = normpath(joinpath(@__DIR__, "..", "..", "..", "..", ".."))        # the directory that holds Vespa.jl, music, Music.jl, ...
 const MUSIC_EXE = get(ENV, "VESPA_MUSIC_EXE", joinpath(SIBLINGS13, "music", "build", "MUSIC"))      # branch music2-deep or music2-deep-gpuref, CLASS + PANPHASIA linked
 const BOX13 = 16384.0                                    # h^-1 Mpc = 2^14 (Tom: "factors of two"; 16192 was a typo)

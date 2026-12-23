@@ -35,8 +35,7 @@ const FAST = get(ENV, "IC_FAST", "1") == "1"; const GEO = FAST && get(ENV, "P17_
 # the device convolution, never written to disk;  = music (default): MUSIC's noise dump as in IC-fast 2-4.  The gpu path needs the music2-deep-fast build with
 # noise_external (icfast/build-music2-pan, default for gpu).
 const NOISE_GEN = get(ENV, "P17_NOISE_GEN", "music")
-const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", NOISE_GEN == "gpu" ? "/zpool/nvme/data/tabel_scratch/icfast/build-music2-pan/MUSIC" :
-                                                  "/zpool/nvme/data/tabel_scratch/icfast/build-music2-aocl/MUSIC")     # music2-deep-fast, tools/vespa/build_icfast2.sh (one FFTW, RPATH); round 1: icfast/build-music
+const MUSIC_FAST_EXE = get(ENV, "P17_MUSIC_EXE", joinpath(SIBLINGS13, "music-fast", "build", "MUSIC"))     # branch music2-deep-fast, cloned next to Vespa.jl as music-fast (firststars/setup.sh)
 NOISE_GEN == "gpu" && @eval using Panphasia
 const PAN_TIMES = Dict{String,Float64}()
 """the Panphasia device generator for music_conv (`noise(l, np)`).  Storage per level: the three half-spectra on the device if they fit next to the

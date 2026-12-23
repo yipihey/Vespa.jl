@@ -45,8 +45,7 @@ end
     return s == 0 ? dd_sincos(a) : @inbounds (t.vals[2, s], t.vals[3, s])
 end
 
-default_exceptions_path() = get(ENV, "PANPHASIA_EXCEPTIONS", isdir("/zpool/nvme/data/tabel_scratch/icfast/panphasia") ?
-                                 "/zpool/nvme/data/tabel_scratch/icfast/panphasia/exceptions_glibc228.bin" : joinpath(homedir(), ".cache", "panphasia_exceptions.bin"))
+default_exceptions_path() = get(ENV, "PANPHASIA_EXCEPTIONS", joinpath(homedir(), ".cache", "panphasia_exceptions.bin"))      # built on first use (all threads, minutes); belongs to the glibc it was built with
 
 """
     build_exceptions(; path, zrange=1:2^31-1) -> Vector{UInt32}

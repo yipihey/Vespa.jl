@@ -6,6 +6,7 @@
 #   crops (stored species db, Gb) on the reference crop windows:  sb = psi_db - mean_abs[dc] ;  vb = cf (psi_Gb - mean_abs[Gc]) [km/s] ;  rb = 1/det(I + d psi_db/dq) - 1 (4th-order central differences, species.jl)
 #   CDM correction: x_new = x_ics + (dpm(dc) - dpm(dm)), p_new = p_ics + a0 cf/100 (dpm(Gc) - dpm(Gm)), dpm = particle-set mean removed;  kx, kp = calibration slopes vs the ICs.
 using ZoomLPT, HDF5, Printf, Statistics, Mmap, TOML, LinearAlgebra, Serialization
+using HDF5: attributes
 const ZL = ZoomLPT; const SPc = ZL.Species; const NB = 4
 include(joinpath(@__DIR__, "..", "p12", "tiered.jl"))
 include(joinpath(@__DIR__, "ics_common.jl"))
@@ -22,7 +23,14 @@ mt = Dict(split(l)[1] => parse(Int, split(l)[2]) for l in eachline(joinpath(psid
 meta = read_m2g_meta(noisedir); Lbox = meta.L
 ip = dense_ip === nothing ? (waitfile(joinpath(icsdir, "run.toml")); joinpath(icsdir, "ics.h5")) : dense_ip; lay = open_layout(ip)      # streamed layout (chunked qidx/qrel reads): no N-sized arrays
 a0 = lay.a_start; N = lay.N; h = 0.67742; cf = ZL.TwoFluid.CLIGHT_KMS / h
-R = deserialize(refsp); GEOMONLY = hasproperty(R, :geom_only)      # a geometry cache (spec_geom_cache.jl) stands in for the 25 GB reference species.jls
+"crop windows of an HDF5 file written by firststars/export_crops.jl, with the fields of the serialized geometry"
+read_crops(f) = h5open(f, "r") do h
+    at(g, k) = read(attributes(g)[k]); lv = Dict{Int,Any}()
+    for k in keys(h); g = h[k]; sp = at(g, "sparse") == 1
+        lv[parse(Int, k[2:end])] = (; dx=at(g, "dx"), first=Tuple(at(g, "first")), n=Tuple(Int.(at(g, "n"))), sparse=sp, B=Int(at(g, "B")), keep=sp ? BitArray(read(g["keep"]) .== 1) : nothing); end
+    (; q_ref=at(h, "q_ref"), RT=at(h, "R_T"), levels=lv, geom_only=true)
+end
+R = endswith(refsp, ".h5") ? read_crops(refsp) : deserialize(refsp); GEOMONLY = hasproperty(R, :geom_only)      # a geometry cache (spec_geom_cache.jl) stands in for the 25 GB reference species.jls
 qref = Float64.(R.q_ref); org = lay.origin
 bg, lt = load_lin13(); fbar = lt.bg.Ωb / (lt.bg.Ωb + lt.bg.Ωc)
 # crop windows of the reference (first cell index relative to our Poisson box start, by level)

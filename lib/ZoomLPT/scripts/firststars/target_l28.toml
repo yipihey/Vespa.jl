@@ -1,0 +1,7 @@
+# target of the L28 / L29 zoom (same halo and same mask for both levels); mask cells: data/mask_c5b_lag2_cells.h5
+R_f_hMpc = 0.15
+R_L_hMpc = 0.0575
+nu_sigma = 3.0
+z_c_finder = 12.0
+q_hMpc = [14432.27392578125, 2691.46484375, 364.42578125]
+M_Msun = 1.0e8
