@@ -18,7 +18,8 @@ const EVOLVE_RGSTAT = Dict{Int,Vector{Float64}}()   # stepping level l => [calls
 # (this is what makes the rebuilds of the levels that share a time with their parent cheap: only a streamed level's flag sweep costs real time).  Any rebuild that changes a block drops it.
 const _EV_CLEAN = IdDict{Any,Any}()
 const EVOLVE_CHECK_REG = Ref(false)   # test hook: assert that every resident flux register of the levels to be rebuilt is empty (zero) at the rebuild, i.e. no partly filled register is lost
-reset_evolve_regrid_stats!() = (empty!(EVOLVE_RGSTAT); empty!(_EV_CLEAN); nothing)
+const EVOLVE_CHG_LEVEL = Dict{Int,Vector{Float64}}()   # TARGET level (the level whose blocks changed) => [blocks added, blocks removed, wants deferred (parent coverage)], summed over all rebuilds since the reset
+reset_evolve_regrid_stats!() = (empty!(EVOLVE_RGSTAT); empty!(EVOLVE_CHG_LEVEL); empty!(_EV_CLEAN); nothing)
 
 """
     evolve_rebuild!(hier, l, pol; jeans_coef = 0.0, jeans_efix = 0.0, root = (;)) -> Bool
@@ -79,7 +80,9 @@ function evolve_rebuild!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
     if ch
         st[2] += 1
         for (_, (a, r)) in REGRID_CHG; st[3] += a; st[4] += r; end
+        for (lc, (a, r)) in REGRID_CHG; v = get!(() -> zeros(3), EVOLVE_CHG_LEVEL, lc); v[1] += a; v[2] += r; end
     end
+    for (lc, d) in REGRID_DEFER; v = get!(() -> zeros(3), EVOLVE_CHG_LEVEL, lc); v[3] += d; end
     st[6] += sum(values(REGRID_DEFER); init = 0)
     return ch
 end

@@ -41,7 +41,7 @@ function _rg_dump(h)
 end
 
 for BE in BACKENDS
-BE === :cpu || continue
+BE in (:cpu, :cuda) || continue      # (cuda: test (h) is the regression of the GPU-only 'freed reference'; runsel.jl-style selection runs single testsets)
 pol2 = BlockRefinementPolicy(; dthresh = 1.15, nbuf = 2, every = 1, lmax = 2)
 
 @testset "S2 (a): a rebuild with nothing to change returns false, leaves every pool bitwise unchanged, and is cheap [$BE]" begin

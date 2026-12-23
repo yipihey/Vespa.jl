@@ -1171,6 +1171,9 @@ function evolve_report(step_, dt_)
     for l in sort!(collect(keys(st))); v = st[l]
         say(@sprintf("EVOLVE   rebuild at level-%d steps: calls %d (skipped by the memo %d, changed blocks in %d) +%d -%d blocks, %.2f s, deferred wants %d", l, v[1], v[7], v[2], v[3], v[4], v[5], v[6]))
     end
+    for lc in sort!(collect(keys(BA.EVOLVE_CHG_LEVEL))); v = BA.EVOLVE_CHG_LEVEL[lc]
+        (v[1] > 0 || v[2] > 0 || v[3] > 0) && say(@sprintf("EVOLVE   blocks of level %d (all rebuilds of the step): +%d -%d, wants deferred %d", lc, v[1], v[2], v[3]))
+    end
     BA.reset_evolve_regrid_stats!()
 end
 get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(CFGENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(CFGENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(CFGENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(CFGENV, "GAS_RGMAXINT", "16")), verify = get(CFGENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(CFGENV, "GAS_RGFULL", "1")), backoff = get(CFGENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))
