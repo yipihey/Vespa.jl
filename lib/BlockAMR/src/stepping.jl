@@ -799,7 +799,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     if egrav
         # (d) phi^{n+1} from the advanced density (every level, leaf included; ring at theta1; root: the root solver), (e) K2 with phi^{n+1}
         _t = _tic(lev.be)
-        _eg_phi_solve!(hier, l, ev0, _eg_sg(ev0, ev0.tl[l + 1] + dt_l), bcφ === nothing ? nothing : bcφ.b)
+        ev0.grav.frozen || _eg_phi_solve!(hier, l, ev0, _eg_sg(ev0, ev0.tl[l + 1] + dt_l), bcφ === nothing ? nothing : bcφ.b)
         _toc(lev.be, :grav_solve, l, _t)
         _t = _tic(lev.be); grav_kick_level_pool!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_kick, l, _t)
         _nanstage!(hier, l, :grav_K2)
