@@ -100,7 +100,7 @@ end
 
 function _diag_acc(pr, sc, jc::Bool, thr, fbb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, Nn, efT = 0.0)
     ljmin = Inf; ljlive = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
-    ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljnv = 0         # M21 S2 (f): where the minimum lamJ(T_J)/dx sits, and how many leaf cells are below the criterion NJ
+    ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljviol_in = 0; ljnv = 0         # M21 S2 (f): where the minimum lamJ(T_J)/dx sits, and how many leaf cells are below the criterion NJ
     @inbounds for n in eachindex(sc.slot)
         s = sc.slot[n]; b0 = 3 * (s - 1); i = sc.i[n]; j = sc.j[n]; k = sc.k[n]; ρ = pr.ρ[n]
         if ρ > thr && jc && !pr.intg[n]
@@ -110,14 +110,15 @@ function _diag_acc(pr, sc, jc::Bool, thr, fbb, jcoef_a, dx, vol, cmo, cmm, l, gi
             e = pr.e[n]; T = pr.T[n]; h2 = pr.h2[n]; hd = pr.hd[n]
             wsum += ρ; h2w += ρ * h2; hdw += ρ * hd; Tw += ρ * T
             ljv_ = efT > 0 ? sqrt(jcoef_a * efT / ρ) / dx : sqrt(jcoef_a * e / ρ) / dx      # the criterion's own value (lamJ(T_J)/dx under GAS_JEANS_TFIX)
-            ljnv += 1; ljv_ < NJ && (ljviol += 1)
+            ljnv += 1
+            if ljv_ < NJ; ljviol += 1; in_jreg(((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / Nn, ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / Nn, ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / Nn) && (ljviol_in += 1); end      # M21 S2b: ... and how many of them lie inside the Jeans sphere the flags used
             ljv_ < ljmin && (ljat = (ρ = ρ / fbb, T = T, x = ((Float64(gi0[b0+1]) + Float64(gfr[b0+1])) + (i + 0.5) * hl) / Nn, y = ((Float64(gi0[b0+2]) + Float64(gfr[b0+2])) + (j + 0.5) * hl) / Nn, z = ((Float64(gi0[b0+3]) + Float64(gfr[b0+3])) + (k + 0.5) * hl) / Nn))
             ljmin = min(ljmin, ljv_)
             ljlive = min(ljlive, sqrt(jcoef_a * e / ρ) / dx)
             ρ > ρmax && (ρmax = ρ; Tmax = T; h2max = h2; xemax = pr.xe[n]; hdmax = hd)
         end
     end
-    return ljmin, ljlive, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax, ljat, ljviol, ljnv
+    return ljmin, ljlive, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax, ljat, ljviol, ljviol_in, ljnv
 end
 function gas_diag(hier, gc, a)      # == gas_diag_ref
     cmax_out[1] = 0.0; cmax_out[2] = -1; cm_out .= 0.0
@@ -130,18 +131,18 @@ function gas_diag(hier, gc, a)      # == gas_diag_ref
         slots = dense_slots(lev, Dsc)
         (gi0, gfr) = BA.block_geometry_exact(lev); hl = 2.0^(-l)
         ljmin = Inf; ljlive = Inf; wsum = 0.0; h2w = 0.0; hdw = 0.0; Tw = 0.0; ρmax = 0.0; Tmax = 0.0; h2max = 0.0; xemax = 0.0; hdmax = 0.0
-        ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljnv = 0
+        ljat = (ρ = 0.0, T = 0.0, x = 0.0, y = 0.0, z = 0.0); ljviol = 0; ljviol_in = 0; ljnv = 0
         if !isempty(slots)
             Gsc = Array(lev.Gsc)
             sc = sel_cells(hier, l, slots, cmd, Dsc, JFL * fb, (BA.poolref(hier, lev, :D), BA.poolref(hier, lev, :Ge), BA.poolref(hier, lev, :sp1), BA.poolref(hier, lev, :sp2), NSP >= 3 ? BA.poolref(hier, lev, :sp3) : BA.poolref(hier, lev, :sp2)))
             pr = _cellprops(sc, Dsc, Gsc, gi0, gfr, hl, u, gc, fh, N, true)
             cmo = Float64[cmax_out[1], cmax_out[2], cmax_out[3], cmax_out[4], cmax_out[5]]; cmm = Float64[cm_out[1], cm_out[2]]
-            ljmin, ljlive, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax, ljat, ljviol, ljnv = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N, efT)
+            ljmin, ljlive, wsum, h2w, hdw, Tw, ρmax, Tmax, h2max, xemax, hdmax, ljat, ljviol, ljviol_in, ljnv = _diag_acc(pr, sc, JCONF > 0, JFL * fb, fb, jcoef_a, dx, vol, cmo, cmm, l, gi0, gfr, hl, N, efT)
             cmax_out[1] = cmo[1]; cmax_out[2] = Int(cmo[2]); cmax_out[3] = cmo[3]; cmax_out[4] = cmo[4]; cmax_out[5] = cmo[5]; cm_out[1] = cmm[1]; cm_out[2] = cmm[2]
         end
         Mtot += mass
         push!(rows, (l = l, dx = dx, nblk = length(lev.live), nleaf = nleaf, ρmax = ρmax / fb, T_ρmax = Tmax, h2_ρmax = h2max, hd_ρmax = hdmax, xe_ρmax = xemax,
-                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive, lj_at = ljat, lj_viol = ljviol, lj_n = ljnv))
+                     h2_w = wsum > 0 ? h2w / wsum : 0.0, hd_w = wsum > 0 ? hdw / wsum : 0.0, T_w = wsum > 0 ? Tw / wsum : 0.0, jeans_cells = wsum, lj_min = ljmin, lj_live = ljlive, lj_at = ljat, lj_viol = ljviol, lj_viol_in = ljviol_in, lj_n = ljnv))
     end
     return Mtot, rows
 end
