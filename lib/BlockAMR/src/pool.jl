@@ -29,6 +29,14 @@ const _SHARED_O = Dict{Any,SharedO}()
 const _SHARED_SCRATCH = Dict{Any,Any}()
 "Finalize unreachable device arrays and return the allocator's cached blocks (CUDA: GC + reclaim; CPU: no-op)."
 device_reclaim!(be) = nothing
+device_reclaim!(be, site::AbstractString) = device_reclaim!(be)
+# M21 S2b: explicit collections by call site: site => [calls, seconds]; full collections and young collections are separate sites ("<site>/full", "<site>/young")
+const GCSITES = Dict{String,Vector{Float64}}()
+function gc_site!(site::AbstractString, full::Bool)
+    t0 = time(); GC.gc(full); v = get!(() -> zeros(2), GCSITES, string(site, full ? "/full" : "/young")); v[1] += 1; v[2] += time() - t0
+    return nothing
+end
+reset_gc_sites!() = empty!(GCSITES)
 "A device scratch array of ≥ n elements shared by every level of backend `be` (contents are transient)."
 function shared_scratch(be, tag::Symbol, ::Type{T}, n::Integer) where {T}
     k = (be, tag, T)

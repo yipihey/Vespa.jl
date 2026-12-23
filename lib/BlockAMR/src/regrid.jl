@@ -322,6 +322,10 @@ function _nrefp_block_thr(hier::AMRHierarchy, l::Int, thr_in::Real, thr_out::Rea
     _NREFP_STATS[l] = (nin, nbf, nout)
     return to_device(lev.be, h, Float32)
 end
+# M21 S2b item 3: the mid-step rebuilds of GAS_EVOLVE (regrid!(; evolve = true), 26-50 per root step) ran TWO full collections + CUDA.reclaim each (0.5 s each at the 250 GiB host heap: 25 s of the
+# 40 s GC per root step, measured in out/S2B1).  The garbage of such a rebuild is small (device 0.1-1 GiB per changing call); the pinned host pools are freed explicitly; CUDA.jl collects and retries on a failed
+# allocation, and the next ROOT regrid (evolve = false) still does both.  BAM_EVOLVE_FULLGC=1 restores the per-rebuild collections.
+_evolve_fullgc() = get(ENV, "BAM_EVOLVE_FULLGC", "0") == "1"
 # M21 S2b: [regrids with streamed levels, streamed-child/streamed-parent links checked, links found stale, stale links whose host pools differ from the live stream's]; the child levels of the stale links since the last reset
 const PSS_RELINK = zeros(Int, 4); const PSS_STALE_LEVELS = Int[]
 reset_pss_relink!() = (fill!(PSS_RELINK, 0); empty!(PSS_STALE_LEVELS); nothing)
@@ -587,7 +591,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     if _slim_on(16)                            # regrid memory gentleness: the parent-first stash / φ ring are rewritten at every use, dead across a ROOT regrid
         evolve ? free_pf_cache!(hier, lmin) : free_pf_cache!()      # (a mid-step rebuild of M21 S2 runs inside the step of its parents: their stash and φ ring are live)
     end
-    SLIM_POOLS[] && device_reclaim!(hier.be)   # slim pools: start the cascade with every dead array finalized and the cache returned
+    SLIM_POOLS[] && (!evolve || _evolve_fullgc()) && device_reclaim!(hier.be, "regrid!entry")   # slim pools: start the cascade with every dead array finalized and the cache returned
     # ADR-0009 S7: streamed levels regrid in place (stream_regrid.jl): chunk-wise flags, pool-less topology change, re-stream
     stold = Dict{Int,Any}()
     for l in lmin:length(hier.levels)-1
@@ -946,7 +950,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
         (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, _fth(l - 1), :R)   # M10: news prolonged from a refreshed streamed parent
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
-        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l], keepreg = evolve && !changed[l + 1] && !(l >= 1 && changed[l]))
+        _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l], keepreg = evolve && !changed[l + 1] && !(l >= 1 && changed[l]), evolve)
         _tp = _rgp("restream L$l", _tp)
     end
     # M21 S2: `_st_restream!` replaces the parent's StreamLevel object (new host pools / ghost-frame pool / engine; the old ones are freed).  A streamed child that is NOT
@@ -965,7 +969,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         get(ENV, "BAM_PSS_NORELINK", "0") == "1" && continue                          # DEBUG ONLY: the behaviour before 44c2c8d3 (to measure what the stale link would read)
         sh_[:pss] = live_
     end
-    isempty(stold) || device_reclaim!(hier.be)
+    isempty(stold) || (evolve && !_evolve_fullgc()) || device_reclaim!(hier.be, "regrid!after-restream")
     _tp = _rgp("device_reclaim", _tp)          # ONCE per regrid (a full GC + allocator reclaim per re-streamed level cost 17 s of 425 s at C5)
     _exch = Set{Int}()
     for (lc, orgs) in resnews

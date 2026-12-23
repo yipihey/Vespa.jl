@@ -1161,6 +1161,7 @@ end
 # (S3), so the DM-driven levels (<= particle depth + 1) keep their root-regrid topology; the root level's own rebuild is the driver's root regrid (gaszoom_step!).  The streamed levels need BAM_STREAM_SEG=1.
 const EV_NSTEP0 = Ref(Int64[])
 const EV_POL = Ref{Any}(nothing)
+const EV_ALLOC = Dict{Int,Vector{Float64}}()
 if get(CFGENV, "GAS_EVOLVE", "0") == "1"
     get(CFGENV, "GAS_SUBREGRID", "0") == "1" && error("GAS_EVOLVE=1 and GAS_SUBREGRID=1 are mutually exclusive")
     BA.reset_evolve_regrid_stats!(); EV_NSTEP0[] = copy(hier.nstep)
@@ -1172,7 +1173,11 @@ if get(CFGENV, "GAS_EVOLVE", "0") == "1"
         # the memo key of evolve_rebuild! contains objectid(pol)
         tr_ = BA.regrid_trigger(gs); mg_ = tr_ === nothing ? 0.0 : Float64(tr_.build_margin); ep_ = EV_POL[]
         (ep_ !== nothing && ep_.base === hz.policy && ep_.m == mg_) || (EV_POL[] = ep_ = (; base = hz.policy, m = mg_, pol = mg_ == 0 ? hz.policy : BA._scaled_policy(hz.policy, mg_)))
-        BA.evolve_rebuild!(h_, l_, ep_.pol; jeans_coef = jc_, th = th_)
+        g0_ = Base.gc_num(); c0_ = copy(CUDA.alloc_stats); t0_ = time()
+        ch_ = BA.evolve_rebuild!(h_, l_, ep_.pol; jeans_coef = jc_, th = th_)
+        gd_ = Base.GC_Diff(Base.gc_num(), g0_); c1_ = copy(CUDA.alloc_stats); v_ = get!(() -> zeros(8), EV_ALLOC, l_)      # M21 S2b: [calls, host bytes, device bytes, device allocs, GC s, collections, full collections, wall s]
+        v_[1] += 1; v_[2] += gd_.allocd; v_[3] += c1_.alloc_bytes - c0_.alloc_bytes; v_[4] += c1_.alloc_count - c0_.alloc_count; v_[5] += gd_.total_time / 1e9; v_[6] += gd_.pause; v_[7] += gd_.full_sweep; v_[8] += time() - t0_
+        ch_
     end)
     println("EVOLVE: variable per-level steps + per-level-step rebuild ON (M21 S1/S2)")
 end
@@ -1187,6 +1192,11 @@ function evolve_report(step_, dt_)
     for lc in sort!(collect(keys(BA.EVOLVE_CHG_LEVEL))); v = BA.EVOLVE_CHG_LEVEL[lc]
         (v[1] > 0 || v[2] > 0 || v[3] > 0) && say(@sprintf("EVOLVE   blocks of level %d (all rebuilds of the step): +%d -%d, wants deferred %d", lc, v[1], v[2], v[3]))
     end
+    for l in sort!(collect(keys(EV_ALLOC))); v = EV_ALLOC[l]
+        say(@sprintf("EVOLVE   alloc in evolve_rebuild! of level-%d steps: %d calls, host %.2f GiB, device %.2f GiB (%d allocations), Julia GC %.2f s (%d collections, %d full), wall %.2f s", l, v[1], v[2] / 2^30, v[3] / 2^30, v[4], v[5], v[6], v[7], v[8]))
+    end
+    isempty(BA.GCSITES) || say("EVOLVE   explicit collections by call site (all regrids of the step): " * join(("$k: $(Int(v[1])) x, $(round(v[2]; digits = 2)) s" for (k, v) in sort!(collect(BA.GCSITES); by = first)), " | "))
+    empty!(EV_ALLOC); BA.reset_gc_sites!()
     BA.reset_evolve_regrid_stats!()
 end
 get(CFGENV, "GAS_RGMODE", "every") == "adaptive" && (BA.set_adaptive_regrid!(gs; margin = parse(Float64, get(CFGENV, "GAS_RGMARGIN", "0.05")), build_margin = parse(Float64, get(CFGENV, "GAS_RGBUILD", "0.25")), growth = parse(Float64, get(CFGENV, "GAS_RGGROWTH", "2.0")), maxint = parse(Int, get(CFGENV, "GAS_RGMAXINT", "16")), verify = get(CFGENV, "GAS_RGVERIFY", "0") == "1", fullevery = parse(Int, get(CFGENV, "GAS_RGFULL", "1")), backoff = get(CFGENV, "GAS_RGBACKOFF", "1") == "1"); say("adaptive regrid trigger ON: ", BA.regrid_trigger(gs)))

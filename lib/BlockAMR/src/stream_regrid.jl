@@ -291,7 +291,7 @@ function _st_release_empty!(hier::AMRHierarchy, l::Int, ss_old)
         delete!(lev.tabs, k)
     end
     lev.tabs[:deferred] = ss_old.gravity_only
-    GC.gc(false)
+    gc_site!("st_release_empty", false)
     _stlog() && (println("RESTREAM L$l: level emptied, streamed machinery released (empty pool-less level)"); flush(stdout))
     return nothing
 end
@@ -303,7 +303,7 @@ const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)
 Rebuild the streamed level `l` for its new topology: migrate the pinned host pools by block origin (`oldmap`: origin →
 old slot of the pre-regrid store), prolong the new blocks from the parent, and rebuild the chunk machinery.
 """
-function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true, pchanged::Bool = true, keepreg::Bool = false)
+function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,Int32}; own::Bool = true, pchanged::Bool = true, keepreg::Bool = false, evolve::Bool = false)
     lev = hier.levels[l + 1]; be = lev.be; plev = hier.levels[l]
     _tr = _tic(be); _t0r = time(); _tq = _t0r; _stlog() && (println("RESTREAM L$l start: ", length(lev.live), " blocks, RSS ", round(_rss_gib(); digits = 1), " GiB"); flush(stdout))
     born = ss_old isa StBorn                     # M7: a level born (or migrated from the device) pool-less: no old machinery to free
@@ -493,7 +493,7 @@ function _st_restream!(hier::AMRHierarchy, l::Int, ss_old, oldmap::Dict{Origin,I
     # collection when the level is big (~1.4 s: cheap against the page-locked memory it returns)
     # M14: the big pinned pools are released EXPLICITLY above (`_st_host_free!`: unpin + free), so the full collection of the 1.5 TB heap per re-streamed level (193 s at L12) is dead
     # weight: a young-generation collection finalizes the small garbage; `device_reclaim!` runs one full collection per regrid.  BAM_RS_FULLGC=1 restores the per-level full GC.
-    reuse || ((oldbytes > 4_000_000_000 && get(ENV, "BAM_RS_FULLGC", "0") == "1") ? GC.gc() : GC.gc(false))
+    reuse || (evolve && !_evolve_fullgc()) || ((oldbytes > 4_000_000_000 && get(ENV, "BAM_RS_FULLGC", "0") == "1") ? gc_site!("st_restream", true) : gc_site!("st_restream", false))
     # new blocks: the prolongation `_rebuild_level!` applies (gas R limited-linear with scales, species, φ) from the parent
     _toc(be, :rs_free, l, _tr); _tr = _tic(be); _tq = _rgp("  rs_free(+gc) L$l", _tq)
     # layout (a) fix: in-place pools keep stale contents in recycled holes; a new block starts from zero in every key the prolongation does not write
