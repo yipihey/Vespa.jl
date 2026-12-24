@@ -144,13 +144,13 @@ function _ez_phi_n!(gs::GasZoom, a::Real; log::Bool = true)
 end
 
 "(5) root part at a_next (log = false), level background and DM density of every level at t^{n+1}."
-function _ez_root_solve1!(gs::GasZoom, st::EZState)
+function _ez_root_solve1!(gs::GasZoom, st::EZState, lw::Int = typemax(Int))
     hz = gs.hz; hier = gs.hier
     ctx = _hz_root_part!(hz, st.a1; log = false)
     if hz.amr_levels > 0 && length(hier.levels) > 1
         _hz_level_background!(hz, ctx)
         copyto!(st.rho1, hz.rhoext)
-        for l in 1:_ez_nlev(hz)
+        for l in 1:min(_ez_nlev(hz), lw - 1)                          # (levels >= l_w of a working-set run deposit from their own set)
             lev = hier.levels[l + 1]
             isempty(lev.live) && continue
             _st_with_parent!(hier, l) do
@@ -163,13 +163,13 @@ function _ez_root_solve1!(gs::GasZoom, st::EZState)
 end
 
 "(7) final evaluation at a_next on the restricted, refluxed gas: root part, background, all level solves (the deposit of (5) reused), gather."
-function _ez_final!(gs::GasZoom, st::EZState)
+function _ez_final!(gs::GasZoom, st::EZState, lw::Int = typemax(Int); all::Bool = false)
     hz = gs.hz; hier = gs.hier
     ctx = _hz_root_part!(hz, st.a1)
     if hz.amr_levels > 0 && length(hier.levels) > 1
         _hz_level_background!(hz, ctx)
-        for l in 1:_ez_nlev(hz)
-            _hz_level_solve!(hz, l; dmfill = l_ -> copyto!(hier.levels[l_ + 1].dm, st.dm1[l_]))
+        for l in 1:(all ? _ez_nlev(hz) : min(_ez_nlev(hz), lw - 1))   # working set: the levels >= l_w keep the potential of their last step; the others see the true particles
+            _hz_level_solve!(hz, l; dmfill = lw == typemax(Int) ? (l_ -> copyto!(hier.levels[l_ + 1].dm, st.dm1[l_])) : nothing)
         end
     end
     _hz_gather_frame!(hz, ctx)
@@ -181,12 +181,26 @@ function _ez_level_solve!(gs::GasZoom, st::EZState, hier::AMRHierarchy, l::Int, 
     hz = gs.hz; lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
     θ = Float64(t) / st.T
-    haskey(st.dm0, l) && haskey(st.dm1, l) || error("EvolveLevel zoom: no DM deposit of level $l at the two ends of the root step")
-    _ez_lerp!(lev.dm, st.dm0[l], st.dm1[l], θ)
+    ev = EVOLVE[]; Sd = ev.grav.dm
+    if Sd !== nothing && Sd.wset !== nothing && l >= Sd.lmin
+        _ws_deposit!(hier, ev, hz, l, Float64(t))                      # S3b-2b: D2 deposit of the set P_l at the solve time
+    else
+        haskey(st.dm0, l) && haskey(st.dm1, l) || error("EvolveLevel zoom: no DM deposit of level $l at the two ends of the root step")
+        _ez_lerp!(lev.dm, st.dm0[l], st.dm1[l], θ)
+    end
     _ez_lerp!(st.rhoT, st.rho0, st.rho1, θ)
     _ensure_tables!(hier, l)
     solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = st.rhoT, init = :parent, bc_phi = bc, hz.mg...)
     return nothing
+end
+
+"The EvolveLevel gravity options of a root step (zoom closures, clock factors); `dm` = `(; state)` of a working set or nothing."
+function _ez_grav(gs::GasZoom, st::EZState, eta_acc, eta_ff, mgerror, lw::Int, dm)
+    gc = gs.gc
+    zoom = (; rootsolve = () -> _ez_root_solve1!(gs, st, lw), solve = (h, l, t, bc) -> _ez_level_solve!(gs, st, h, l, t, bc), ukick = (h, l, t0, t1) -> _ez_ukick!(h, l, _ez_dv(st, t0, t1)), dv = (t0, t1) -> _ez_dv(st, t0, t1))
+    g = (; coef = 1.0, root = (h, c) -> error("EvolveLevel zoom: no root solver"), eta_acc = Float64(eta_acc), eta_ff = Float64(eta_ff), zoom, mgerror,
+         kick = (t0, t1) -> _ez_kick(gc, st, t0, t1), drift = (t0, t1) -> t1 - t0, nu_h = 1e-3 * st.T)
+    return dm === nothing ? g : merge(g, (; dm))
 end
 
 """
@@ -194,8 +208,14 @@ end
 
 One root step a -> a_next of the two-fluid run with the EvolveLevel gas steps (evolve_zoom.jl header: stage S3b-2a, W empty).  `one_step = true` forces every level to one step per root step.
 The DM (group R) stays on the root step.  Without this call every other path is unchanged.
+
+`wset = true` (S3b-2b, evolve_wset.jl): l_w = coarsest level that needs more than one step -> the particles of the levels >= l_w are stepped by D1-D7 on the nested working set (`eta_x` = D4 factor);
+none: W empty, the path above.  Test switches: `lw_force` (l_w by hand), `wnest = false` (P_l = W at every level), `wmargin` (scale of the selection margin; 0 = negative control), `wcheck` (F2),
+`wk2final` (F4, one_step only: K2 of the active particles from the final solve of all levels, as without a working set).
 """
-function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false, cfl = nothing, eta_acc::Real = 0.3, eta_ff::Real = 0.03, dtfun = nothing, maxsub::Int = 100_000, mgerror::Bool = false)
+function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false, cfl = nothing, eta_acc::Real = 0.3, eta_ff::Real = 0.03, dtfun = nothing, maxsub::Int = 100_000, mgerror::Bool = false,
+                              wset::Bool = false, eta_x::Real = 0.4, lw_force = nothing, wnest::Bool = true, wmargin::Real = 1.0, wcheck::Bool = false, wk2final::Bool = false)
+    wk2final && !one_step && error("gaszoom_evolve_step!: wk2final needs one_step = true")
     gc = gs.gc; hier = gs.hier; hz = gs.hz; a = gs.a
     a_next > a || error("gaszoom_evolve_step!: a_next must exceed a")
     _ez_check(gs)
@@ -226,6 +246,20 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
         st.sgn = -1.0
         st.g0 = Tuple(Float64.(dyn.g)); st.g1 = Tuple(Float64.(_dyn_external_accel!(hz, dyn, _frame(hz.spec, a_next)[1])))
     end
+    # (3b) working set (S3b-2b): l_w from the actual dt_need; W copied at t^n before K1 + drift
+    nl = length(hier.levels)
+    fr = one_step ? [[1.0] for _ in 1:nl] : nothing
+    lw = typemax(Int); ws = nothing; Sws = nothing
+    if wset
+        ws = _ws_get!(hz)
+        lwc = lw_force !== nothing ? Int(lw_force) : _ws_find_lw(gs, st, ws, () -> set_evolve!(hier; cfl, maxsub, fracs = nothing, dtfun, grav = _ez_grav(gs, st, eta_acc, eta_ff, mgerror, typemax(Int), nothing)), eta_x)
+        if lwc !== nothing
+            lw = lwc
+            Sws = _ws_build!(gs, st, ws, lw, _ez_grav(gs, st, eta_acc, eta_ff, mgerror, lw, nothing); nest = wnest, scale = wmargin, check = wcheck, eta_x)
+        else
+            empty!(ws.stats); empty!(ws.sizes); ws.lw = 0
+        end
+    end
     # (4)
     Th = 0.5 * st.T
     grav_kick_level_pool!(hier, 0, _ez_kick(gc, st, 0.0, Th))
@@ -241,19 +275,19 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
     _gm_units!(gs, am)
     prev = (LEVELSTEP[], EVOLVE[])
     try
-        nl = length(hier.levels)
-        zoom = (; rootsolve = () -> _ez_root_solve1!(gs, st), solve = (h, l, t, bc) -> _ez_level_solve!(gs, st, h, l, t, bc), ukick = (h, l, t0, t1) -> _ez_ukick!(h, l, _ez_dv(st, t0, t1)), dv = (t0, t1) -> _ez_dv(st, t0, t1))
-        grav = (; coef = 1.0, root = (h, c) -> error("EvolveLevel zoom: no root solver"), eta_acc = Float64(eta_acc), eta_ff = Float64(eta_ff), zoom, mgerror,
-                kick = (t0, t1) -> _ez_kick(gc, st, t0, t1), drift = (t0, t1) -> t1 - t0, nu_h = 1e-3 * st.T)
-        set_evolve!(hier; cfl, maxsub, fracs = one_step ? [[1.0] for _ in 1:nl] : nothing, dtfun, grav)
+        grav = _ez_grav(gs, st, eta_acc, eta_ff, mgerror, lw, Sws === nothing ? nothing : (; state = Sws))
+        set_evolve!(hier; cfl, maxsub, fracs = fr, dtfun, grav, regrid = (Sws !== nothing && hz.policy !== nothing) ? _ws_regrid(gs, lw) : nothing)
         ev = EVOLVE[]; fill!(ev.tl, 0.0)
+        ns0 = copy(hier.nstep)
         advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))
+        Sws === nothing || (ws.stats[:lowsteps] = Float64(count(l -> hier.nstep[l + 1] - ns0[l + 1] > 1, 0:min(lw - 1, length(hier.nstep) - 1))))   # W1: levels < l_w that took more than one step (counted, not an error)
     finally
         LEVELSTEP[] = prev[1]; EVOLVE[] = prev[2]
     end
+    Sws === nothing || _ws_finish!(ws, hz, :x)                         # the true x of the active particles, before the final solve
     outside_chem_step!(o, gc, a, a_next, dτ; itcap = get(something(gs.chem, (;)), :itcap, 5000), dtfrac = get(something(gs.chem, (;)), :dtfrac, 0.1))
     # (7)
-    _ez_final!(gs, st)
+    _ez_final!(gs, st, lw; all = wk2final && Sws !== nothing)
     grav_kick_level_pool!(hier, 0, _ez_kick(gc, st, Th, st.T))
     _ez_ukick!(hier, 0, _ez_dv(st, Th, st.T))
     # The covered root cells already hold the restriction of the kicked level 1; the root kick above adds a second half kick there.  Restore the restriction: these cells
@@ -261,12 +295,13 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
     length(hier.levels) > 1 && !isempty(hier.levels[2].live) && restrict_level!(hier, 1)
     # (8)
     _gz_pkick!(hz, st.kf2)
+    (Sws === nothing || wk2final) || _ws_finish!(ws, hz, :v)                         # their true v (K2 of the others is done)
     dyn === nothing || (dyn.pd .+= st.kf2 .* dyn.g)
     hz.a = a_next
     # (9)
     _gz_finish!(gs, a, a_next, am, dτ, xe0)
     st.rho0, st.rho1 = st.rho1, st.rho0
     st.dm0, st.dm1 = st.dm1, st.dm0
-    st.valid = true; st.a_end = a_next; st.sig = _ez_sig(hier)
+    st.valid = Sws === nothing; st.a_end = a_next; st.sig = _ez_sig(hier)
     return dτ
 end

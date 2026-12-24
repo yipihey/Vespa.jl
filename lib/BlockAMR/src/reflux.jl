@@ -379,13 +379,19 @@ end
         nS3 = Float32(S3[idx])  + a4 / ssc
         nT  = Float32(Tau[idx]) + a5 / esc
         nG  = Float32(Ge[idx])  + geref * a6 / gsc   # geref: BAM_NO_GEREFLUX diag (0 skips Ge reflux)
-        # taurecon (BAM_TAU_RECON, default on): re-derive Tau = KE(S,D)+Ge from the
+        # taurecon (BAM_TAU_RECON, default off): re-derive Tau = KE(S,D)+Ge from the
         # refluxed momenta/density/internal energy instead of the independent a5
         # total-energy flux correction — same phantom-dispersion cure as the
         # restriction reconstruct, so the sync can't heat this C/F coarse cell.
         ρp = max(nD * dsc, 1.0f-30)
         keR = 0.5f0 * ((nS1*ssc)^2 + (nS2*ssc)^2 + (nS3*ssc)^2) / ρp
         nT  = ifelse(taurecon > 0.5f0, (keR + max(nG,1.0f-30) * gsc) / esc, nT)
+        # A cold cell ahead of a strong shock: the correction can leave Tau <= 0 while D and Ge are healthy (Tau is the small difference of large fluxes).
+        # Dropping the whole correction then loses mass, momentum and energy; use the hydro epilogue's dual-energy rule instead: Tau = KE + Ge.  Mass and
+        # momentum stay conserved; the energy changes by the rebuilt minus the corrected Tau of this cell.  All other cells are unchanged, bit for bit.
+        if nT <= 0.0f0 && nD > 0.0f0 && nG > 0.0f0
+            nT = (keR + nG * gsc) / esc
+        end
         # keep-old-state safety (the hydro-epilogue twin): a nonfinite,
         # positivity-violating, or CFL-inconsistent correction must never
         # overwrite a finite coarse cell (see the CTU epilogue cap).

@@ -28,7 +28,7 @@ function _eg_normalize(g, hier = nothing)
     if hasproperty(g, :dm) && g.dm !== nothing
         hier === nothing && error("set_evolve!: grav.dm needs the hierarchy")
         d = g.dm
-        dm = DMState(hier, d.parts; mass = d.mass, order = hasproperty(d, :order) ? d.order : 2, eta_x = hasproperty(d, :eta_x) ? d.eta_x : 0.4, frozen, fixed = hasproperty(d, :fixed) ? d.fixed : nothing)
+        dm = hasproperty(d, :state) ? d.state : DMState(hier, d.parts; mass = d.mass, order = hasproperty(d, :order) ? d.order : 2, eta_x = hasproperty(d, :eta_x) ? d.eta_x : 0.4, frozen, fixed = hasproperty(d, :fixed) ? d.fixed : nothing)
         solve = merge(solve, (; use_dm = true))
     end
     kick = hasproperty(g, :kick) ? g.kick : nothing
@@ -94,7 +94,7 @@ function _eg_dtneed_level(hier::AMRHierarchy, l::Int, ev)
     ga > 0 && (dt = min(dt, g.eta_acc * sqrt(level_dx(hier, l) / (ν == 1.0 ? ga : ν * ga))))
     ρm = max_rho(hier, l)
     (ρm > 0 && c > 0) && (dt = min(dt, g.eta_ff * sqrt(3π / (32 * (c / 4π) * ρm))))
-    if g.dm !== nothing                                     # D4: particle crossing of the particles owned by l
+    if g.dm !== nothing && l >= g.dm.lmin                   # D4: particle crossing of the particles owned by l (levels below a working set's l_w have no particles of their own)
         vm = _dm_vmax(hier, ev, l)
         vm > 0 && (dt = min(dt, g.dm.eta_x * level_dx(hier, l) / vm))
     end
@@ -162,7 +162,7 @@ function _eg_presolve!(hier::AMRHierarchy, l::Int, ev, ring)
         ev.pres[l] = true
         return nothing
     end
-    ev.grav.dm === nothing || _dm_reown!(hier, ev, l, ev.tl[l + 1])        # D1: the levels >= l are synchronous at the start of this step
+    (ev.grav.dm === nothing || l < ev.grav.dm.lmin) || _dm_reown!(hier, ev, l, ev.tl[l + 1])        # D1: the levels >= l are synchronous at the start of this step
     _st_with_parent!(() -> _eg_phi_solve!(hier, l, ev, _eg_sg(ev, ev.tl[l + 1]), ring === nothing ? nothing : ring.a), hier, l)     # (a resident level under a streamed parent solves through the parent's window)
     ev.pres[l] = true
     return nothing

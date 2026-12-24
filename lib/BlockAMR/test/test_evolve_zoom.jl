@@ -28,14 +28,14 @@ function _ez_spec(be; pot = 1.0, gf = (1e-4, -2e-4, 5e-5))
     return BA.ZoomSpec(; Ωm = 0.3, L = 1.0, frame_state = a -> (a, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), gf, (0.0, 0.0, 0.0)), alm_at = D -> alm .* (D / 0.02),
                        kick_factor = (a1, a2) -> 2 * (sqrt(a2) - sqrt(a1)), drift_factor = (a1, a2) -> 2 * (a1^-0.5 - a2^-0.5), ext, hole, shell = nothing)
 end
-function _ez_ic(; n = 12_000, mass = 0.05)
+function _ez_ic(; n = 12_000, mass = 0.05, vamp = 1e-3, sig = 0.03)
     rng = Xoshiro(1234); ng_ = round(Int, 0.7n)
-    x = clamp.(hcat(0.03 .* randn(rng, 3, ng_), 0.3 .* (rand(rng, 3, n - ng_) .- 0.5)), -0.16, 0.16)
-    return x, 1e-3 .* randn(rng, 3, n), fill(mass / n, n)
+    x = clamp.(hcat(sig .* randn(rng, 3, ng_), 0.3 .* (rand(rng, 3, n - ng_) .- 0.5)), -0.16, 0.16)
+    return x, vamp .* randn(rng, 3, n), fill(mass / n, n)
 end
 
 # two-fluid fixture: synthetic HybridZoom (as test_overlap.jl) + a gas hierarchy (nsp = 2, RK2) on the same levels; static levels (policy off after the build)
-function _ez_make(; rhogas = 0.16, amp = 0.1, e = 1.0e-4, v = (0.0, 0.0, 0.0), giso = -2.0f-3, pot = 1.0, mass = 0.05, dyn = true, attach = false, n = 12_000, nl = 2, freeze = false, mass_after = nothing, bare = false)
+function _ez_make(; rhogas = 0.16, amp = 0.1, e = 1.0e-4, v = (0.0, 0.0, 0.0), giso = -2.0f-3, pot = 1.0, mass = 0.05, dyn = true, attach = false, n = 12_000, nl = 2, freeze = false, mass_after = nothing, bare = false, nreg = 3, vamp = 1e-3, sig = 0.03, gf = (1e-4, -2e-4, 5e-5))
     be = BA.backend(:cpu); N = 32
     hier = AMRHierarchy(; nbase = (N, N, N), ng = 3, B = 8, backend = :cpu, T = Float32, nsp = 2, gamma = 5 / 3, cfl = 0.3, Lcap = nl, scheme = :rk2)
     BA.init_base_level!(hier); BA.build_level_tables!(hier, 0)
@@ -44,11 +44,11 @@ function _ez_make(; rhogas = 0.16, amp = 0.1, e = 1.0e-4, v = (0.0, 0.0, 0.0), g
     ii = 0:N^3-1
     D = rhogas .* (1 .+ amp .* sin.(2π .* (ii .% N) ./ N) .* cos.(2π .* ((ii .÷ N) .% N) ./ N) .* sin.(2π .* (ii .÷ N^2) ./ N .+ 0.3))
     BA.set_level0_gas!(hier; D, vx = fill(v[1], N^3), vy = fill(v[2], N^3), vz = fill(v[3], N^3), e = fill(e, N^3), sp1 = fill(sp[1], N^3), sp2 = fill(sp[2], N^3))
-    x, p, V = _ez_ic(; n, mass)
+    x, p, V = _ez_ic(; n, mass, vamp, sig)
     pol = BlockRefinementPolicy(; dthresh = 2.0, nbuf = 2, every = 2, lmax = nl, dm_criterion = true)
-    hz = HybridZoom(hier, _ez_spec(be; pot), _ez_iso(be, N; g = giso); x_rel = x, p_rel = p, V, a0 = 0.02, mode = :frame, gradient = :fd4amr, amr_levels = nl, policy = pol, regrid_every = 2,
+    hz = HybridZoom(hier, _ez_spec(be; pot, gf), _ez_iso(be, N; g = giso); x_rel = x, p_rel = p, V, a0 = 0.02, mode = :frame, gradient = :fd4amr, amr_levels = nl, policy = pol, regrid_every = 2,
                     mg = (ncycle = 12, mgeps = 1e-5), compensated = true)
-    for _ in 1:3; BA.tier_regrid!(hz); end
+    for _ in 1:nreg; BA.tier_regrid!(hz); end
     hz.policy = nothing                                              # static levels
     freeze && (hz.parts.vx .= 0.0f0; hz.parts.vy .= 0.0f0; hz.parts.vz .= 0.0f0)      # (diagnostic: DM at rest)
     bare && (hz.use_hole = false; hz.use_ext = false)                                  # (no hole, no external potential)
@@ -188,8 +188,10 @@ sel("E4") && @testset "E4 frame kicks of a partition; uniform gas on all levels 
     @info "E4a partition sum" worst
     @test worst <= 1e-12
     # (b) uniform gas, uniform table frame force, no other force: the velocity is the same on every level (levels at free steps: the root step is long enough for 2 steps of level 2)
-    for one in (true, false)
-        g = _ez_make(; amp = 0.0, e = 1.0e-4, giso = 0.0f0, pot = 0.0, mass_after = 1.0e-20, dyn = false, attach = true, bare = true)      # uniform gas + its background: no source
+    # Free steps use a frame force 100 and 1000 times the default: at the default one the velocity is 3e-7 and the Float32 rounding of the refluxed pressure flux
+    # (about eps c_s C = 1e-10, only where the child takes >= 2 steps) is 2e-4 of it, above the truncation error under test. The limit formula is the same.
+    for (one, fg) in ((true, 1.0), (true, 100.0), (false, 100.0), (false, 1000.0))
+        g = _ez_make(; gf = (1e-4, -2e-4, 5e-5) .* fg, amp = 0.0, e = 1.0e-4, giso = 0.0f0, pot = 0.0, mass_after = 1.0e-20, dyn = false, attach = true, bare = true)      # uniform gas + its background: no source
         a1 = 0.02 * 1.05
         BA.gaszoom_evolve_step!(g, a1; one_step = one)
         gc = g.gc; st = BA._EZSTATE[g]
@@ -197,9 +199,10 @@ sel("E4") && @testset "E4 frame kicks of a partition; uniform gas on all levels 
         h = g.hier; c = _ev_cells(h)                    # every leaf cell, the ones at the refinement boundaries included (their ghosts must carry the kick of the child's time)
         ev = [maximum(abs.(c.u[c.l .== l] .- expect)) / abs(expect) for l in 0:2]; er = [maximum(abs.(c.ρ[c.l .== l] ./ 0.16 .- 1)) for l in 0:2]
         lim = 1e-6 + (one ? 0.0 : sum(Float64(h.λ) * 2.0^p * abs(expect) for p in 0:1))      # SPEC Amendment 6: free steps add the truncation error of the refluxed momentum flux, λ_p g dt_p
-        @info "E4b" one ev er lim nstep = Int.(h.nstep[1:3])
+        @info "E4b" one fg ev er lim nstep = Int.(h.nstep[1:3])
         @test maximum(ev) <= lim
         @test maximum(er) <= lim
+        one || @test h.nstep[3] >= 2      # otherwise the reflux path is not tested
     end
 end
 end

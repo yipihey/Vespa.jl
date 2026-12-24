@@ -52,6 +52,7 @@ const BACKENDS = (:cpu,
     include("test_evolve.jl")         # M21 S1: variable hydro steps (set_evolve!)
     include("test_evolve_dm.jl")      # M21 S3b-1: DM particles on per-level steps (A7, A4(DM), A8; long versions: BAM_EVOLVE_DM=1)
     include("test_evolve_zoom.jl")    # M21 S3b-2a: EvolveLevel gas steps under a root step of the two-fluid zoom (E1-E4; E3 three step sizes: BAM_EZ_FULL=1)
+    include("test_evolve_wset.jl")    # M21 S3b-2b: nested DM working set under a root step (F1-F5; long variants: BAM_EW_FULL=1)
     include("test_winstage.jl")      # M14: staged window copies, CPU emulation of the staging hooks (keep after the stream tests)
     include("test_topdep64.jl")     # P18: Float64-accumulated top-grid deposit (TOPDEP64)
     include("test_gamma_eff.jl")    # per-cell effective gamma(x_H2, T): chemistry-consistent Γ₁, two-gamma Sod vs exact, conservation, CPU == CUDA

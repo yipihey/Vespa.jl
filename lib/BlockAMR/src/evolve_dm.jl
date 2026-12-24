@@ -32,6 +32,9 @@ mutable struct DMState{P,A,U}
     frozen::Bool
     inited::Bool
     stats::Dict{Symbol,Float64}
+    lmin::Int                       # M21 S3b-2b: levels below `lmin` have no DM hooks (the particle set is a working set of the levels >= lmin); 0 = all levels
+    always::Bool                    # always take the predicted-position path of the deposit (bitwise the same for a particle whatever the set that holds it)
+    wset::Any                       # the working-set store of evolve_wset.jl, or nothing
 end
 
 function DMState(hier::AMRHierarchy, parts; mass, order::Int = 2, eta_x::Real = 0.4, frozen::Bool = false, fixed = nothing)
@@ -39,7 +42,7 @@ function DMState(hier::AMRHierarchy, parts; mass, order::Int = 2, eta_x::Real = 
     z() = device_zeros(be, Float32, (np,))
     plev = device_zeros(be, UInt8, (np,))
     return DMState(parts, mass, plev, device_zeros(be, UInt8, (np,)), device_zeros(be, UInt8, (np,)), z(), z(), z(), z(), z(), z(), z(),
-                   zeros(Float64, 64), zeros(Int, 64), order, Float64(eta_x), fixed, frozen, false, Dict{Symbol,Float64}(:stale => 0.0, :reown => 0.0))
+                   zeros(Float64, 64), zeros(Int, 64), order, Float64(eta_x), fixed, frozen, false, Dict{Symbol,Float64}(:stale => 0.0, :reown => 0.0), 0, false, nothing)
 end
 
 # ── kernels ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -128,7 +131,7 @@ function _dm_parts_at!(hier::AMRHierarchy, ev, t::Float64)
         D, Sq = _dm_factors(ev, S.pt[m + 1], t)
         c1[m + 1] = Float32(D / hier.box); c2[m + 1] = Float32(Sq / hier.box); any_ = true
     end
-    any_ || return S.parts
+    any_ || S.always || return S.parts
     P = S.parts; be = hier.be; hasc = hasproperty(P, :cx)
     _dmo_predict_k!(be)(S.qx, S.qy, S.qz, P.px, P.py, P.pz, hasc ? P.cx : P.px, hasc ? P.cy : P.py, hasc ? P.cz : P.pz, hasc,
                         P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, to_device(be, c1, Float32), to_device(be, c2, Float32), S.fixed === nothing ? S.plev : S.fixed, S.fixed !== nothing; ndrange = length(P.px))
@@ -184,12 +187,16 @@ function _dm_gather!(hier::AMRHierarchy, ev, l::Int, ring)
     return nothing
 end
 
-"K1 / K2 of the owned particles: gather at the current positions, v += g f."
-function _dm_kick!(hier::AMRHierarchy, ev, l::Int, ring, f::Real)
+"K1 / K2 of the owned particles: gather at the current positions, v += g f.  Working set (S3b-2b): `t0, t1` = the kick interval; the uniform frame kick of the zoom over it is added to v and, divided by f, to the stored g (W6)."
+function _dm_kick!(hier::AMRHierarchy, ev, l::Int, ring, f::Real; t0 = nothing, t1 = nothing)
     S = ev.grav.dm; P = S.parts
     _dm_gather!(hier, ev, l, ring)
     lid = S.frozen ? UInt8(0) : UInt8(l)
     _dmo_kick_k!(hier.be)(P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, S.fixed === nothing ? S.plev : S.fixed, S.fixed !== nothing, lid, Float32(f); ndrange = length(P.px))
+    if S.wset !== nothing && t0 !== nothing && ev.grav.zoom !== nothing
+        dv = Float32.(ev.grav.zoom.dv(t0, t1))
+        (f != 0 && !all(==(0), dv)) && _dmo_frame_k!(hier.be)(P.vx, P.vy, P.vz, S.ax, S.ay, S.az, S.plev, lid, dv[1], dv[2], dv[3], Float32(1 / f); ndrange = length(P.px))
+    end
     return nothing
 end
 

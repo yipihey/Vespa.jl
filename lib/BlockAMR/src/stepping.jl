@@ -602,7 +602,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         (!_rb || (selfgrav === nothing && φ === nothing)) || error("EvolveLevel grav: pass selfgrav = nothing and φ = nothing (all gravity options come from set_evolve!(; grav = ...))")
         selfgrav = _eg_sg(ev0, ev0.tl[l + 1])
     end
-    egdm = egrav && ev0.grav.dm !== nothing                          # M21 S3b: DM particles on level steps (evolve_dm.jl)
+    egdm = egrav && ev0.grav.dm !== nothing && l >= ev0.grav.dm.lmin  # M21 S3b: DM particles on level steps (evolve_dm.jl)
     zr = egrav && l == 0 && ev0.grav.zoom !== nothing                # zoom root: phi, K1, the phi stash and K2 of level 0 belong to the root-step driver (evolve_zoom.jl)
     AW_HOOK[] === nothing || AW_HOOK[](hier, l, :enter)
     l == 0 && _ensure_all_tables!(hier)            # ADR-0009 S1: no asynchronous build may be pending in a W-cycle
@@ -738,7 +738,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be); grav_kick_level_pool!(hier, l, kf1); _toc(lev.be, :grav_kick, l, _t)       # (c) K1 with phi^n
         ev0.grav.zoom === nothing || ev0.grav.zoom.ukick(hier, l, tl0, tl0 + 0.5 * dt_l)               # + the uniform frame kick of the half step
         if egdm                                                                 # D3: K1 of the own particles (gather at x^n), drift over the whole step
-            _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.a, kf1)
+            _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.a, kf1; t0 = tl0, t1 = tl0 + 0.5 * dt_l)
             _dm_drift!(hier, ev0, l, tl0, tl0 + dt_l, dt_l)
         end
     elseif selfgrav !== nothing && (l >= 1 || φ === nothing)
@@ -829,7 +829,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be)
         ev0.grav.frozen || _eg_phi_solve!(hier, l, ev0, _eg_sg(ev0, ev0.tl[l + 1] + dt_l), bcφ === nothing ? nothing : bcφ.b)
         _toc(lev.be, :grav_solve, l, _t)
-        egdm && _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.b, _eg_kick(ev0, ev0.tl[l + 1] + 0.5 * dt_l, ev0.tl[l + 1] + dt_l, 0.5 * dt_l))       # K2 of the own particles at x^{n+1}
+        egdm && _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.b, _eg_kick(ev0, ev0.tl[l + 1] + 0.5 * dt_l, ev0.tl[l + 1] + dt_l, 0.5 * dt_l); t0 = ev0.tl[l + 1] + 0.5 * dt_l, t1 = ev0.tl[l + 1] + dt_l)       # K2 of the own particles at x^{n+1}
     end
     if zr                                                            # zoom root: phi^{n+1}, background and DM density at the end of the root step, from the root gas AFTER its own hydro step
         _t = _tic(lev.be); ev0.grav.zoom.rootsolve(); _toc(lev.be, :grav_solve, l, _t)
@@ -845,11 +845,13 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
             fill_ghosts!(hier, l; θ = th[1], buf = :R)
             fill_ghosts!(hier, l; θ = th[2], buf = :O)
         end
+        egdm && _ws_enter!(hier, ev0, l, ev0.tl[l + 1], ev0.tl[l + 1] + dt_l)      # S3b-2b: the nested working set of the children (no-op without a working set)
         try
             run_children!(true)
         finally
             _pf_restore!(lev, saved)
         end
+        egdm && _ws_leave!(hier, ev0, l)
     end
     if egrav && !zr                                                  # (e) K2 of the gas with phi^{n+1}, after the children and before restriction / reflux
         tl0 = ev0.tl[l + 1]
