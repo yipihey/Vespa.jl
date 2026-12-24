@@ -76,15 +76,17 @@ const _BSMG_HIST = Ref{Any}(nothing)
 
 # ── host tables ─────────────────────────────────────────────────────────────────────────────────────────────────────
 # Face order: 1 −x, 2 +x, 3 −y, 4 +y, 5 −z, 6 +z.
-function _face_table(keys::Vector{NTuple{3,Int64}})
+# `per[d]` > 0: the blocks occupy every coordinate 0:per[d]-1 of a periodic axis, so its two ends are face neighbours; 0: no wrap.
+function _face_table(keys::Vector{NTuple{3,Int64}}, per::NTuple{3,Int64} = (0, 0, 0))
     d = Dict{NTuple{3,Int64},Int32}()
     for (i, k) in enumerate(keys); d[k] = Int32(i); end
     n = length(keys)
     nbr = zeros(Int32, 6n)
+    w(k) = ntuple(a -> per[a] > 0 ? mod(k[a], per[a]) : k[a], 3)
     for (i, k) in enumerate(keys)
-        nbr[6(i-1)+1] = get(d, (k[1]-1, k[2], k[3]), Int32(0)); nbr[6(i-1)+2] = get(d, (k[1]+1, k[2], k[3]), Int32(0))
-        nbr[6(i-1)+3] = get(d, (k[1], k[2]-1, k[3]), Int32(0)); nbr[6(i-1)+4] = get(d, (k[1], k[2]+1, k[3]), Int32(0))
-        nbr[6(i-1)+5] = get(d, (k[1], k[2], k[3]-1), Int32(0)); nbr[6(i-1)+6] = get(d, (k[1], k[2], k[3]+1), Int32(0))
+        nbr[6(i-1)+1] = get(d, w((k[1]-1, k[2], k[3])), Int32(0)); nbr[6(i-1)+2] = get(d, w((k[1]+1, k[2], k[3])), Int32(0))
+        nbr[6(i-1)+3] = get(d, w((k[1], k[2]-1, k[3])), Int32(0)); nbr[6(i-1)+4] = get(d, w((k[1], k[2]+1, k[3])), Int32(0))
+        nbr[6(i-1)+5] = get(d, w((k[1], k[2], k[3]-1)), Int32(0)); nbr[6(i-1)+6] = get(d, w((k[1], k[2], k[3]+1)), Int32(0))
     end
     return nbr
 end
@@ -126,7 +128,9 @@ function _bsmg_host(lev)
     # either side of a negative/positive 2^k boundary would otherwise never share a parent)
     kmin = ntuple(d -> minimum(k[d] for k in keys), 3)
     keys = [ntuple(d -> k[d] - kmin[d], 3) for k in keys]
-    nbr0 = _face_table(keys)
+    # an axis without any gap (the union spans the whole period, e.g. a slab) has no place to unwrap at: its ends are neighbours
+    per = ntuple(d -> length(unique(k[d] for k in keys)) == nbk ? nbk : Int64(0), 3)
+    nbr0 = _face_table(keys, per)
     # level 1 = the pool blocks (bijective), levels ≥ 2 agglomerated until no block has a neighbour
     lv = Vector{Any}()
     push!(lv, (n = nb, nbr = nbr0, child = Int32[], up = Int32[]))       # level 1 (child/up of level 1 are implicit)
@@ -147,7 +151,8 @@ function _bsmg_host(lev)
         for i in eachindex(cur)
             child[8 * (up[2i-1] - 1) + up[2i] + 1] = Int32(i)
         end
-        nbr = _face_table(nk)
+        per = ntuple(d -> iseven(per[d]) ? per[d] ÷ 2 : Int64(0), 3)     # an odd period does not agglomerate: the coarser levels drop the coupling across the seam (preconditioner only)
+        nbr = _face_table(nk, per)
         push!(lv, (n = length(nk), nbr = nbr, child = child, up = up))
         cur = nk; curnbr = nbr
     end

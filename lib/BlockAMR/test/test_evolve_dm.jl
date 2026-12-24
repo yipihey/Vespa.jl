@@ -318,7 +318,7 @@ _ed_sel("a4dm") && @testset "evolve dm A4(DM): cold lattice sphere, decade times
 end
 
 # ── A8 ───────────────────────────────────────────────────────────────────────────────────────────────────────
-# Refinement is confined to a central cube / sphere (a refined slab spanning the periodic box in y and z is solved wrongly by the level MG, pre-existing: see the A8 report).
+# The refined region is a slab normal to x that spans the periodic box in y and z (as the pancake does): a refined cube would leave most particles near the pancake at root resolution.
 # Zel'dovich pancake in EdS (H0 = 1, Omega_m = 1; gas 0.2 + DM 0.8 of the mean density 1), planar along x, a_c = 1, a_i = 0.2 -> 0.9:
 #   x(q, a) = q - (a / a_c) sin(2 pi (q - 1/2)) / (2 pi),  p = a^2 dx/dt = -a^1.5 sin(2 pi (q - 1/2)) / (2 pi a_c),  rho = rho_mean / |1 - (a / a_c) cos(2 pi (q - 1/2))|.
 # Code: time = the drift variable D, coef(D) = 1.5 / a(D) (4 pi G rho_mean / a), kick(D0, D1) = cosmic time interval, drift = D1 - D0.  Exact for pressureless matter until the caustic.
@@ -363,7 +363,7 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
     gas = x -> (a = ai; q = _ed_za_q(x[1], a); ρ = fb * _ed_za_rho(x[1], a); u = _ed_za_p(q, a) / 1.0; (ρ, u, 0.0, 0.0, 1e-5 * ρ))
     h = AMRHierarchy(; nbase = (N, N, N), B = 8, ng = 2, backend = :cpu, T = Float32, nsp = 0, gamma = 5 / 3, cfl = 0.3, Lcap = max(Lc, 1), scheme = :rk2)
     init_base_level!(h)
-    pol = BlockRefinementPolicy(; dthresh = 1e30, lfac = 1.0, nbuf = 2, every = 1, lmax = Lc, dm_criterion = true, dm_thresh = dm_thr, zoom_center = (0.5, 0.5, 0.5), zoom_r = 0.3, zoom_lmin = 1)   # (refinement confined to a central sphere: see the nest comment of the static test)
+    pol = BlockRefinementPolicy(; dthresh = 1e30, lfac = 1.0, nbuf = 2, every = 1, lmax = Lc, dm_criterion = true, dm_thresh = dm_thr, mass_exponent = -1.5, zoom_center = (0.5, 0.5, 0.5), zoom_r = 10.0, zoom_lmin = 1)   # (no spatial restriction; level 1 above 1.25 x the mean density, level 2 above 3.5 x, Enzo's MinimumMassForRefinementLevelExponent)
     adaptive || (isempty(nest) || _ed_nest!(h, nest))
     adaptive || build_level_tables!(h, 0)
     adaptive && build_level_tables!(h, 0)
@@ -427,37 +427,35 @@ function _ed_run_a8(; N = 32, Nq = 64, nest, adaptive = false, global_step = fal
     return (; ex = sqrt(sum(dx .^ 2) / length(dx)) / ψmax, ep = sqrt(sum(dp .^ 2) / length(dp)) / pmax, exmax = maximum(abs, dx) / ψmax, epmax = maximum(abs, dp) / pmax, eug, erho, mom, scale, LI, li, hist, prof, nstep = nst, nlive, mglog = mgl, a, rhomax = maximum(c.ρ) / fb)
 end
 _ed_sel("a8") && @testset "evolve dm A8: gas + DM Zel'dovich pancake in EdS, static refinement, to 0.9 a_c: displacement and velocity 2 % [cpu]" begin
-    Nq = _ed_long ? 128 : 64
-    nest = _ed_long ? [((8, 8, 8), (24, 24, 24)), ((24, 24, 24), (40, 40, 40))] : [((8, 8, 8), (24, 24, 24))]      # central cubes: a refined union that wraps the periodic box in y and z (a slab) is solved wrongly by the level MG (measured: level-1 force 0.56-0.78 of exact)
+    Nq = 128
+    nest = [((8, 0, 0), (24, 32, 32)), ((24, 0, 0), (40, 64, 64))]          # slabs, 128 cells across the box at the pancake
     r = _ed_run_a8(; Nq, nest)
     @info "A8 static, per-level steps" Nq nstep = repr(r.nstep) nlive = repr(r.nlive) dm_disp_rms = r.ex dm_disp_max = r.exmax dm_vel_rms = r.ep dm_vel_max = r.epmax gas_vel_rms = r.eug gas_rho_L1 = r.erho rho_max_over_mean_gas = r.rhomax momentum_rel = norm(r.mom) / r.scale momentum_vec = repr(r.mom) LI_residual_per_interval = repr(round.(r.LI; sigdigits = 3)) error_history_a_ex_ep_exmax = repr([round.(collect(x); sigdigits = 3) for x in r.hist]) error_profile_x_dx_dp_dugas = repr([round.(collect(x); sigdigits = 3) for x in r.prof]) mg = r.mglog
     println("A8 static error profile (x, rms dx/psi_max, rms dp/p_max, rms gas du/p_max):"); for q in r.prof; println("  ", round.(collect(q); sigdigits = 3)); end
     @test r.ex < 0.02                                                      # DM displacement
-    # MEASURED MISS (SPEC limit 2 % kept): the refined cubes do not reach the accuracy of a uniform grid of their resolution, because the level solves take their Dirichlet ring from the
-    # parent by LINEAR interpolation (phi_offset.jl `_phi_ring!`, weights 3/4, 1/4): an O(dx_parent^2 phi'') boundary error that does not shrink with the fine resolution.  Uniform grids: see "a8conv".
-    @test_broken r.ep < 0.02
-    @test_broken r.eug < 0.02
+    @test r.ep < 0.02
+    @test r.eug < 0.02
     if _ed_long
         rg = _ed_run_a8(; Nq, nest, global_step = true)
         @info "A8 static, small global steps" nstep = repr(rg.nstep) dm_disp_rms = rg.ex dm_vel_rms = rg.ep gas_vel_rms = rg.eug momentum_rel = norm(rg.mom) / rg.scale momentum_vec = repr(rg.mom) LI_residual_per_interval = repr(round.(rg.LI; sigdigits = 3))
         @info "A8 static LI per-level - global" max_abs_perlevel = maximum(abs, r.LI) max_abs_global = maximum(abs, rg.LI) max_diff = maximum(abs, r.LI .- rg.LI)
-        @test rg.ex < 0.02; @test_broken rg.ep < 0.02 && rg.eug < 0.02
+        @test rg.ex < 0.02; @test rg.ep < 0.02 && rg.eug < 0.02
         rh = _ed_run_a8(; Nq, nest, eta = (0.15, 0.015), eta_x = 0.2)
         @info "A8 static, all eta halved" dm_disp_rms = rh.ex dm_vel_rms = rh.ep gas_vel_rms = rh.eug change = repr((rh.ex - r.ex, rh.ep - r.ep, rh.eug - r.eug)) nstep = repr(rh.nstep)
-        @test rh.ex < 0.02; @test_broken rh.ep < 0.02 && rh.eug < 0.02
+        @test rh.ex < 0.02; @test rh.ep < 0.02 && rh.eug < 0.02
     end
 end
 _ed_sel("a8a") && @testset "evolve dm A8: adaptive refinement (DM + gas total-matter criterion at every level step), to 0.9 a_c [cpu]" begin
-    Nq = _ed_long ? 128 : 64; Lc = _ed_long ? 2 : 1
+    Nq = 128; Lc = 2
     r = _ed_run_a8(; Nq, nest = [], adaptive = true, Lc)
     @info "A8 adaptive, per-level steps" Nq Lc nstep = repr(r.nstep) nlive = repr(r.nlive) dm_disp_rms = r.ex dm_vel_rms = r.ep gas_vel_rms = r.eug momentum_rel = norm(r.mom) / r.scale LI_residual_per_interval = repr(round.(r.LI; sigdigits = 3)) mg = repr(Dict(k => round.(v; sigdigits = 3) for (k, v) in r.mglog))
-    @test r.nlive[2] > 0                                                                               # the refinement really appeared
-    @test r.ex < 0.02; @test_broken r.ep < 0.02 && r.eug < 0.02        # (same measured miss as the static test)
+    @test r.nlive[2] > 0 && r.nlive[3] > 0                                                                               # the refinement really appeared
+    @test r.ex < 0.02; @test r.ep < 0.02 && r.eug < 0.02
     if _ed_long
         rg = _ed_run_a8(; Nq, nest = [], adaptive = true, Lc, global_step = true)
         @info "A8 adaptive, small global steps" nstep = repr(rg.nstep) nlive = repr(rg.nlive) dm_disp_rms = rg.ex dm_vel_rms = rg.ep gas_vel_rms = rg.eug momentum_rel = norm(rg.mom) / rg.scale momentum_vec = repr(rg.mom) LI_residual_per_interval = repr(round.(rg.LI; sigdigits = 3))
         @info "A8 adaptive LI per-level - global" max_abs_perlevel = maximum(abs, r.LI) max_abs_global = maximum(abs, rg.LI) max_diff = maximum(abs, r.LI .- rg.LI)
-        @test rg.ex < 0.02; @test_broken rg.ep < 0.02 && rg.eug < 0.02
+        @test rg.ex < 0.02; @test rg.ep < 0.02 && rg.eug < 0.02
     end
 end
 

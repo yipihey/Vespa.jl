@@ -75,6 +75,61 @@ function _solve_levels!(hier, solver; passes = 1, kw...)
 end
 relmax(a, b) = maximum(abs, a .- b) / maximum(abs, b)
 
+# a refined union that spans the whole period along some axes (slab, rod): its two ends are face neighbours.  Exact potential, first solve from the parent's phi:
+# max error of phi on level 1 / max phi, and iterations.  `n` = root cells per axis, `ref` = refined range of root cells per axis.
+function _wrap_solve(BE, n, ref; cut_seam = false)
+    hier = AMRHierarchy(; nbase = (n, n, n), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, scheme = :ctu)
+    lev0 = BA.init_base_level!(hier)
+    for s in copy(lev0.live)
+        o = Int.(lev0.meta[s].origin)
+        all(d -> o[d] in ref[d], 1:3) || continue
+        for oz in (0, 4), oy in (0, 4), ox in (0, 4); BA.add_block!(hier, 1, s, (ox, oy, oz)); end
+    end
+    for l in 0:1; BA.build_level_tables!(hier, l); end
+    phix(x) = cos(2π * x[1]) * cos(2π * x[2]) * cos(2π * x[3]) + 0.5 * sin(2π * (x[1] + x[2] + x[3]))
+    lev = hier.levels[2]; st = lev.stride; nd = lev.nd; ng = lev.ng; B = lev.B
+    x_(l, o, i, j, k) = ((Float64(o[1]) + i + 0.5) / (n << l), (Float64(o[2]) + j + 0.5) / (n << l), (Float64(o[3]) + k + 0.5) / (n << l))
+    h0 = zeros(Float32, lev0.cap * lev0.stride)
+    for s in lev0.live, k in -ng:B+ng-1, j in -ng:B+ng-1, i in -ng:B+ng-1
+        h0[(Int(s) - 1) * lev0.stride + ((k + ng) * nd + j + ng) * nd + i + ng + 1] = phix(x_(0, lev0.meta[s].origin, i, j, k))
+    end
+    copyto!(lev0.phi, h0)
+    N = lev.cap * st; hD = zeros(N); z = zeros(N); ex = zeros(Float32, N); d = 1 / 2n
+    # source = the discrete 7-point Laplacian of phix: the seam and the solver are tested, not the truncation error
+    for s in lev.live, k in 0:B-1, j in 0:B-1, i in 0:B-1
+        q = (Int(s) - 1) * st + ((k + ng) * nd + j + ng) * nd + i + ng + 1; x = x_(1, lev.meta[s].origin, i, j, k)
+        ex[q] = phix(x)
+        hD[q] = (phix(x .+ (d, 0, 0)) + phix(x .- (d, 0, 0)) + phix(x .+ (0, d, 0)) + phix(x .- (0, d, 0)) + phix(x .+ (0, 0, d)) + phix(x .- (0, 0, d)) - 6phix(x)) / d^2
+    end
+    BA.encode_from_host!(lev, hD, z, z, z, fill(1.0, N), fill(1.0, N))
+    if cut_seam                                                          # negative control: the table without the periodic faces (before the fix)
+        hc = BA._bsmg_host(lev); P = 2n ÷ B; o = [Int.(lev.meta[s].origin) .÷ B for s in lev.live]; nbr = copy(hc.nbr0)
+        for (i, k) in enumerate(o), a in 1:3
+            k[a] == 0 && (nbr[6(i - 1) + 2a - 1] = 0); k[a] == P - 1 && (nbr[6(i - 1) + 2a] = 0)
+        end
+        L = copy(hc.levels); L[1] = merge(L[1], (; nbr)); lev.tabs[:bsmg_host] = merge(hc, (; nbr0 = nbr, levels = L))
+    end
+    c0 = BA._BSMG_STATS[:iters]
+    BA.solve_gravity_level_mg!(hier, 1; source_coef = 1.0, init = :parent, mgeps = 1e-5)
+    e = abs.(_interior(lev, Array(lev.phi)) .- _interior(lev, ex))
+    # cells within 2 root cells of the coarse-fine boundary carry the ring's interpolation error; the seam itself is far from it
+    return (; err = maximum(e) / 1.5, rms = sqrt(sum(abs2, e) / length(e)) / 1.5, iters = BA._BSMG_STATS[:iters] - c0, nb = length(lev.live))
+end
+
+for BE in BACKENDS
+    @testset "block-sparse MG: refined unions that wrap the periodic box [$BE]" begin
+        for (nm, n, ref) in (("cube (no wrap)", 32, (8:23, 8:23, 8:23)), ("slab x", 32, (8:23, 0:31, 0:31)), ("slab y", 32, (0:31, 8:23, 0:31)), ("slab z", 32, (0:31, 0:31, 8:23)),
+                             ("rod z", 32, (8:23, 8:23, 0:31)), ("slab x, 6 blocks per period", 24, (8:15, 0:23, 0:23)))
+            r = _wrap_solve(BE, n, ref)
+            @info "wrapping union" nm r
+            @test r.err < 0.02 && r.iters <= 20
+        end
+        c = _wrap_solve(BE, 32, (8:23, 0:31, 0:31); cut_seam = true)
+        @info "wrapping union, seam faces removed (negative control)" c
+        @test c.err > 0.02
+    end
+end
+
 for BE in BACKENDS
     @testset "S5 block-sparse MG hierarchy tables [$BE]" begin
         hier = _sponge_fixture(BE)
