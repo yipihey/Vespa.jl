@@ -59,7 +59,14 @@ function _ez_check(gs::GasZoom)
     hz.mode === :frame || error("gaszoom_evolve_step!: needs mode = :frame")
     dyn = get(_DYNFRAME, hz, nothing)
     (dyn !== nothing && dyn.source !== :l1) && error("gaszoom_evolve_step!: the frame force source must be :l1 (it is known at any a); :gathered is not supported")
-    any(_isstreamed, hier.levels) && error("gaszoom_evolve_step!: streamed levels are stage S3b-2c")
+    for l in 1:length(hier.levels)-1                                   # S3b-2c-1: streamed gas levels (resident root, resident particles)
+        lev = hier.levels[l + 1]
+        _isstreamed(lev) || continue
+        ss = _stream(lev)
+        any(ch -> ch.resident, ss.chunks) && error("gaszoom_evolve_step!: streamed level $l keeps resident chunks (nresident > 0): the host stores of the DM density would be stale; stream it with nresident = 0")
+        (hier.phi_periodic || !_spans_faces(lev)) || error("gaszoom_evolve_step!: streamed level $l reaches opposite box faces under an isolated root")
+        (get(_PSORT, hz, nothing) === nothing && get(_PSORTPLAN, hier, nothing) === nothing) || error("gaszoom_evolve_step!: sorted particles with streamed levels are not supported")
+    end
     for l in hz.amr_levels+1:length(hier.levels)-1
         isempty(hier.levels[l + 1].live) || error("gaszoom_evolve_step!: level $l is above hz.amr_levels = $(hz.amr_levels) and has no potential solve")
     end
@@ -107,9 +114,19 @@ function _ez_ukick!(hier::AMRHierarchy, l::Int, g)
 end
 
 # ── potentials ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-function _ez_store!(d::Dict{Int,Any}, l::Int, src)
+"The DM density pool of a level as it is stored: the device array, or the pinned host array of a streamed level (all transfers finished)."
+function _ez_dmpool(lev)
+    _isstreamed(lev) || return lev.dm
+    ss = _stream(lev); _st_sync!(ss.eng)
+    return ss.host[:dm]
+end
+"After the host DM pool of a streamed level was written: the windows of its children must read it again."
+_ez_dmdone!(lev) = (_isstreamed(lev) && (ss = _stream(lev); ss.shared[:version] = ss.shared[:version]::Int + 1); nothing)
+
+function _ez_store!(d::Dict{Int,Any}, l::Int, lev::Level)
+    src = _ez_dmpool(lev)
     a = get(d, l, nothing)
-    (a === nothing || length(a) != length(src) || typeof(a) !== typeof(src)) && (a = similar(src); d[l] = a)
+    (a === nothing || length(a) != length(src) || typeof(a) !== typeof(src)) && (a = _isstreamed(lev) ? Vector{eltype(src)}(undef, length(src)) : similar(src); d[l] = a)
     copyto!(a, src)
     return nothing
 end
@@ -136,7 +153,7 @@ function _ez_phi_n!(gs::GasZoom, a::Real; log::Bool = true)
         for l in 1:_ez_nlev(hz)
             isempty(hier.levels[l + 1].live) && continue
             _hz_level_solve!(hz, l)
-            _ez_store!(st.dm0, l, hier.levels[l + 1].dm)
+            _ez_store!(st.dm0, l, hier.levels[l + 1])
         end
     end
     _hz_gather_frame!(hz, ctx)
@@ -156,7 +173,7 @@ function _ez_root_solve1!(gs::GasZoom, st::EZState, lw::Int = typemax(Int))
             _st_with_parent!(hier, l) do
                 l <= hz.ldm ? deposit_particles_level!(hier, l, hz.parts; mass_code = hz.mass) : dm_from_parent!(hier, l)
             end
-            _ez_store!(st.dm1, l, lev.dm)
+            _ez_store!(st.dm1, l, lev)
         end
     end
     return nothing
@@ -169,7 +186,7 @@ function _ez_final!(gs::GasZoom, st::EZState, lw::Int = typemax(Int); all::Bool 
     if hz.amr_levels > 0 && length(hier.levels) > 1
         _hz_level_background!(hz, ctx)
         for l in 1:(all ? _ez_nlev(hz) : min(_ez_nlev(hz), lw - 1))   # working set: the levels >= l_w keep the potential of their last step; the others see the true particles
-            _hz_level_solve!(hz, l; dmfill = lw == typemax(Int) ? (l_ -> copyto!(hier.levels[l_ + 1].dm, st.dm1[l_])) : nothing)
+            _hz_level_solve!(hz, l; dmfill = lw == typemax(Int) ? (l_ -> (lv = hier.levels[l_ + 1]; copyto!(_ez_dmpool(lv), st.dm1[l_]); _ez_dmdone!(lv))) : nothing)
         end
     end
     _hz_gather_frame!(hz, ctx)
@@ -186,10 +203,11 @@ function _ez_level_solve!(gs::GasZoom, st::EZState, hier::AMRHierarchy, l::Int, 
         _ws_deposit!(hier, ev, hz, l, Float64(t))                      # S3b-2b: D2 deposit of the set P_l at the solve time
     else
         haskey(st.dm0, l) && haskey(st.dm1, l) || error("EvolveLevel zoom: no DM deposit of level $l at the two ends of the root step")
-        _ez_lerp!(lev.dm, st.dm0[l], st.dm1[l], θ)
+        _ez_lerp!(_ez_dmpool(lev), st.dm0[l], st.dm1[l], θ); _ez_dmdone!(lev)
     end
     _ez_lerp!(st.rhoT, st.rho0, st.rho1, θ)
     _ensure_tables!(hier, l)
+    _isstreamed(lev) || (bc = _st_bc(bc))                              # a resident level under a streamed parent: the parent's ring is evaluated into its window first (a streamed level does it itself)
     solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = st.rhoT, init = :parent, bc_phi = bc, hz.mg...)
     return nothing
 end

@@ -142,7 +142,6 @@ end
 function _dm_deposit_at!(hier::AMRHierarchy, ev, l::Int, t::Float64)
     S = ev.grav.dm; lev = hier.levels[l + 1]
     isempty(lev.live) && return nothing
-    _isstreamed(lev) && error("EvolveLevel DM: streamed levels are not supported (S3b-2)")
     _isfine(hier, l) && error("EvolveLevel DM: level $l is beyond the 21-bit particle path")
     P = _dm_parts_at!(hier, ev, t)
     deposit_particles_level!(hier, l, P; mass_code = S.mass)
@@ -176,13 +175,24 @@ function _dm_gather!(hier::AMRHierarchy, ev, l::Int, ring)
         _dmo_done_k!(be)(S.done, S.plev, UInt8(l); ndrange = length(P.px))
     end
     lmx = S.frozen ? length(hier.levels) - 1 : l
-    swap = ring !== nothing && !S.frozen && l >= 1 && length(ring) == length(hier.levels[l].phi) && typeof(ring) === typeof(hier.levels[l].phi)
+    ring === nothing || ring isa AbstractArray || ring isa _StRing || error("EvolveLevel DM: the parent ring of the kick must be nothing, a potential array or the ring of a streamed parent (got $(typeof(ring)))")
+    real = nothing                                                   # streamed parent: the real level, when a window stands in for it (resident child)
+    if ring isa _StRing && !S.frozen
+        # a streamed parent: its host potential holds the blend of its two nodes at the kick time while the children run (never the live one)
+        l >= 1 && ring.l == l - 1 || error("EvolveLevel DM: the ring of a streamed parent belongs to level $(ring.l), not to the parent of level $l")
+        haskey(ring.ss.shared, :pfring_src) || error("EvolveLevel DM: the ring of the streamed parent of level $l is not active (the live potential would be gathered)")
+        _EZS_CTL[] === :liveparent ? _st_ring_apply!(_StRing(ring.hier, ring.l, 1.0f0, ring.ss)) : _st_ring_at!(ring)      # (:liveparent = negative control of the tests: the end-of-step potential)
+        rl = ring.ss.shared[:lev]
+        hier.levels[l] === rl || (real = hier.levels[l]; hier.levels[l] = rl)
+    end
+    swap = ring isa AbstractArray && !S.frozen && l >= 1 && length(ring) == length(hier.levels[l].phi) && typeof(ring) === typeof(hier.levels[l].phi)
     old = swap ? hier.levels[l].phi : nothing
     swap && (hier.levels[l].phi = ring)
     try
         gather_accel_particles!(hier, P, S.ax, S.ay, S.az; lmax_dm = lmx, order = S.order, done = S.done)
     finally
         swap && (hier.levels[l].phi = old)
+        real === nothing || (hier.levels[l] = real)
     end
     return nothing
 end

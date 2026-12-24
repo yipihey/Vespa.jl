@@ -621,8 +621,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         ev_.regrid(hier, l, th)
         _toc(lev.be, :evolve_rebuild, l, _t)
     end
-    if egdm
-        any(_isstreamed, hier.levels) && error("EvolveLevel DM: streamed levels are not supported (S3b-2)")
+    if egdm && _rb                                                    # (_rb = false: the second pass of a resident level under a streamed parent, which runs on the parent's window)
         _dm_reown!(hier, ev0, l, ev0.tl[l + 1])                       # D1: after the rebuild of the finer levels, all levels >= l are synchronous with l
     end
     _isstreamed(lev) && return _stream_advance_w!(hier, l, λ; φ, chem, selfgrav, nsub, th, bcφ, cw)   # ADR-0009 S3 (stream.jl)

@@ -1949,14 +1949,20 @@ function _stream_restrict!(hier::AMRHierarchy, l::Int)
     return nothing
 end
 
+# test switch of the negative controls of the streamed zoom step (test_evolve_zoom_stream.jl): :none | :kplain (kick factor 0.1 % too large) | :noframe (no frame kick) | :liveparent (DM gather from the end-of-step parent potential)
+const _EZS_CTL = Ref(:none)
+
 # standalone pool kick (the W-cycle fuses K1 into stage B and K2 into stage C)
-function _stream_kick!(hier::AMRHierarchy, l::Int, halfdt::Real)
+function _stream_kick!(hier::AMRHierarchy, l::Int, halfdt::Real; ukick = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev)
     ss.gravity_only && return nothing
     proxy = _st_proxy!(ss, hier)
+    g = ukick === nothing || (ukick[1] == 0 && ukick[2] == 0 && ukick[3] == 0) ? nothing : ukick      # M21 S3b-2c: the uniform frame kick of the zoom, after the pool kick (two roundings, as the resident path)
     _st_pass!(ss, Symbol[:phi, :D, :S1, :S2, :S3, :Tau], collect(_ST_KICK); tag = :st_kick) do ch, cl
         proxy.levels[l + 1] = cl
         grav_kick_level_pool!(proxy, l, halfdt)
+        g === nothing || _uniform_kick_k!(cl.be)(cl.S1, cl.S2, cl.S3, cl.Tau, cl.D, cl.live_d, cl.Dsc, cl.Ssc, cl.Esc,
+                                                 Float32(g[1]), Float32(g[2]), Float32(g[3]), Int32(cl.B), Int32(cl.ng), Int32(cl.nd), Int32(cl.stride); ndrange = ch.nl * cl.B^3)
         _st_export_gas!(ss, ch, cl, _ST_KICK, 1)          # no gas import in this pass: write the current buffer
     end
     proxy.levels[l + 1] = lev
@@ -2084,7 +2090,8 @@ function _st_ring_apply!(r::_StRing)
             @inbounds buf[i] = (1.0f0 - θ) * p0[i] + θ * p1[i]
         end
     end
-    pss.shared[:version] = pss.shared[:version]::Int + 1; pss.shared[:pfring_th] = θ
+    v0 = pss.shared[:version]::Int
+    pss.shared[:version] = v0 + 1; pss.shared[:pfring_th] = θ
     if l + 2 <= length(hier.levels)                       # a resident child's window: refresh its φ in place
         w = get(hier.levels[l + 2].tabs, :st_pwin, nothing)
         if w !== nothing && w.ptopo === pss
@@ -2092,7 +2099,7 @@ function _st_ring_apply!(r::_StRing)
             for (s0, w0, n) in w.win.runs
                 _st_h2d_ordered!(pss.eng, w.wb[:phi], (w0 - 1) * st + 1, buf, (s0 - 1) * st + 1, n * st)
             end
-            w.ver[] = pss.shared[:version]::Int
+            w.ver[] == v0 && (w.ver[] = pss.shared[:version]::Int)      # (a window that was already stale stays stale: its gas must be reloaded, not marked current by the φ refresh)
         end
     end
     return nothing
@@ -2101,6 +2108,7 @@ end
 _st_ring_at!(bc) = (bc isa _StRing && !isequal(bc.ss.shared[:pfring_th]::Float32, bc.θ) && _st_ring_apply!(bc); nothing)
 @inline _st_bc(bc) = bc isa _StRing ? (_st_ring_apply!(bc); nothing) : bc
 
+_ezs_kfac() = _EZS_CTL[] === :kplain ? 1.001 : 1.0        # (x * 1.0 is exact: the normal path is unchanged)
 function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing,
                             nsub::Int = 2, th::NTuple{2,Float32} = (0.0f0, 0.0f0), bcφ = nothing, cw = nothing)
     lev = hier.levels[l + 1]; ss = _stream(lev)
@@ -2113,6 +2121,8 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     pf = haskids && lsp !== nothing && lsp.pf                # ADR-0009 S10 parent-first order
     evo = EVOLVE[] !== nothing && pf                         # M21 S1: variable child steps
     ev0 = EVOLVE[]; egrav = ev0 !== nothing && ev0.grav !== nothing        # M21 S3a: phi^n before dt, phi^{n+1} before K2 (evolve_grav.jl)
+    egdm = egrav && ev0.grav.dm !== nothing && l >= ev0.grav.dm.lmin       # M21 S3b-2c: DM particles on the streamed level steps (evolve_dm.jl), as advance_level_w!
+    egrav && (selfgrav === nothing || φ !== nothing) && error("EvolveLevel grav (streamed level $l): the level options come from set_evolve!(; grav = ...)")
     nc = (haskids && !evo) ? _child_nsub(hier, l, λ) : 2
     λc = nc == 2 ? λ : (2.0f0 * λ) / Float32(nc)
     if haskids && !pf                                         # S7: fine first (the frozen parent is read through windows)
@@ -2137,8 +2147,14 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         get(selfgrav, :mg, false) || _st_unsupported("the red-black level solve (selfgrav.mg = false)")
         _t = _tic(lev.be)
         if egrav
-            _eg_take_pres!(ev0, l) || gsolve(bcφ === nothing ? nothing : bcφ.a, nothing)     # (a) phi^n
-            _stream_kick!(hier, l, 0.5 * dt_l)                                               # K1 with phi^n
+            _eg_take_pres!(ev0, l) || _eg_phi_solve!(hier, l, ev0, selfgrav, bcφ === nothing ? nothing : bcφ.a)     # (a) phi^n (zoom: the zoom level solve; DM: the D2 deposit first)
+            tl0 = ev0.tl[l + 1]
+            kf1 = _ezs_kfac() * _eg_kick(ev0, tl0, tl0 + 0.5 * dt_l, 0.5 * dt_l)
+            _stream_kick!(hier, l, kf1; ukick = (ev0.grav.zoom === nothing || _EZS_CTL[] === :noframe) ? nothing : ev0.grav.zoom.dv(tl0, tl0 + 0.5 * dt_l))     # K1 with phi^n (+ the frame kick of the half step, after the pool kick)
+            if egdm                                                                         # D3: K1 of the own particles (gather at x^n), drift over the whole step
+                _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.a, kf1; t0 = tl0, t1 = tl0 + 0.5 * dt_l)
+                _dm_drift!(hier, ev0, l, tl0, tl0 + dt_l, dt_l)
+            end
         else
             gsolve(bcφ === nothing ? nothing : bcφ.a, 0.5 * dt_l)
             k2 = 0.5 * dt_l
@@ -2174,8 +2190,9 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     if egrav
         # (d) phi^{n+1} from the advanced density, every streamed level (leaf included), ring at theta1; K2 follows the children
         _t = _tic(lev.be)
-        ev0.grav.frozen || gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)
+        ev0.grav.frozen || _eg_phi_solve!(hier, l, ev0, _eg_sg(ev0, ev0.tl[l + 1] + dt_l), bcφ === nothing ? nothing : bcφ.b)
         _toc(lev.be, :grav_solve, l, _t)
+        egdm && _dm_kick!(hier, ev0, l, bcφ === nothing ? nothing : bcφ.b, _ezs_kfac() * _eg_kick(ev0, ev0.tl[l + 1] + 0.5 * dt_l, ev0.tl[l + 1] + dt_l, 0.5 * dt_l); t0 = ev0.tl[l + 1] + 0.5 * dt_l, t1 = ev0.tl[l + 1] + dt_l)       # K2 of the own particles at x^{n+1}
     end
     if pf
         (ringed && !egrav) && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
@@ -2186,6 +2203,7 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
             _st_fresh_exchange!(ss, hier, l, th[2], :O)
         end
         ringed && _st_ring_begin!(ss, p0)
+        egdm && _ws_enter!(hier, ev0, l, ev0.tl[l + 1], ev0.tl[l + 1] + dt_l)      # S3b-2b: the nested working set of the children (no-op without a working set)
         try
             if evo
                 presolve = egrav ? (θ0 -> _eg_presolve!(hier, l + 1, ev0, ringed ? (a = _StRing(hier, l, θ0, ss),) : nothing)) : nothing
@@ -2204,14 +2222,20 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
             ringed && _st_ring_end!(ss)
             pgas && _st_pf_arrange!(ss; reverse = true)
         end
+        egdm && _ws_leave!(hier, ev0, l)
     end
     if egrav                                                  # (e) K2 with phi^{n+1}, after the children and before restriction / reflux
-        _t = _tic(lev.be); _stream_kick!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_solve, l, _t)
+        tl0 = ev0.tl[l + 1]
+        _t = _tic(lev.be)
+        _stream_kick!(hier, l, _ezs_kfac() * _eg_kick(ev0, tl0 + 0.5 * dt_l, tl0 + dt_l, 0.5 * dt_l); ukick = (ev0.grav.zoom === nothing || _EZS_CTL[] === :noframe) ? nothing : ev0.grav.zoom.dv(tl0 + 0.5 * dt_l, tl0 + dt_l))
+        _toc(lev.be, :grav_solve, l, _t)
         ev0.gk[l + 1] = nothing
     end
     if haskids                                                # S7: stage D' — restriction + reflux of the children
         _t = _tic(lev.be); _stream_restrict_reflux!(hier, l, λ); _toc(lev.be, :restrict_reflux, l, _t)
     end
+    egdm && _dm_reown!(hier, ev0, l, ev0.tl[l + 1] + dt_l)           # D1: end of the step: every level >= l has reached t_l + dt
+    egrav && (ev0.tl[l + 1] += dt_l)
     hier.nstep[l + 1] += 1
     return nothing
 end
