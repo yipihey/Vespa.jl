@@ -127,9 +127,11 @@ _ed_sel("unit") && @testset "evolve dm unit: exact factors (D5), deposit mass, p
     BA.clear_evolve!()
 end
 
-# the reference hash of the gas-only run (_ed_bit_hash) of the S3a base commit 198a46a4, obtained with $M/s3b/run_base.sh on the archived tree (log s3b_basehash.log)
-const _ED_BIT_REF = (0x0dc65f2db7a77022, Int64[2, 4])
-_ed_sel("bit") && @testset "evolve dm: options unset => gas-only evolve run bitwise equal to the S3a commit" begin
+# reference hash of the gas-only run (_ed_bit_hash).  Until 24 Dec 2026 it was 0x0dc65f2db7a77022, from the S3a base commit 198a46a4 (log s3b_basehash.log).  That value contains the ghost-kick
+# error of S3a (the gas ghosts of a child carried the parent's gravity kick instead of the kick to the child's own time), corrected in SPEC Amendment 6; the correction changes the result.
+# The value below is the corrected code (logs s3b2_g6_dm.log and s3b2_i1_dm.log, identical); the step counts did not change.
+const _ED_BIT_REF = (0x75100cc96eeb766d, Int64[2, 4])
+_ed_sel("bit") && @testset "evolve dm: options unset => gas-only evolve run bitwise equal to the reference (S3a + the ghost-kick correction)" begin
     hv, nst = _ed_bit_hash()
     @info "bit hash" hv nst
     @test _ED_BIT_REF !== nothing && (hv, nst) == _ED_BIT_REF
@@ -167,7 +169,7 @@ function _ed_a7_run(; norb, eta = (0.3, 0.03), eta_x = 0.4, log = nothing)
     init_base_level!(h); _ed_nest!(h, [((4, 4, 4), (28, 28, 28)), ((16, 16, 16), (48, 48, 48))]); @test check_nesting(h)
     for l in 0:2; set_ic!(h, l, prof); end
     P = _ed_parts(be, X, V)
-    BA.set_evolve!(h; grav = (; coef, root = _ed_isolated_root(h), eta_acc = eta[1], eta_ff = eta[2], solve = (; rho_mean = 0.0), mgerror = true,
+    BA.set_evolve!(h; grav = (; coef, root = _ed_isolated_root(h), periodic = false, eta_acc = eta[1], eta_ff = eta[2], solve = (; rho_mean = 0.0), mgerror = true,
                               dm = (; parts = P, mass = _ed_dev(be, mass), eta_x, fixed = BA.to_device(h.be, fixed, UInt8))))
     ev = BA.EVOLVE[]; S = ev.grav.dm; ip = Nc + 1
     rec = NTuple{8,Float64}[]; t0 = time()
@@ -207,7 +209,7 @@ end
 # self-force of ONE particle across the level faces: per-level path (tiny evolve) vs the global-step path (deposit, solve top-down, gather).  Units G m / dx_f^2, dx_f = 1/128.
 function _ed_global_accel(h, P, mass, coef)
     L = length(h.levels) - 1; N = h.nbase[1]
-    root = _ed_isolated_root(h)
+    root = _ed_isolated_root(h); BA.set_phi_periodic!(h, false)
     BA.deposit_particles_level!(h, 0, P; mass_code = mass)
     phi_from_global!(h, root(h, coef))
     for l in 1:L
@@ -229,7 +231,7 @@ function _ed_selfforce(x0; path)
         return _ed_global_accel(h, P, m, coef)
     end
     T = 2e-3
-    BA.set_evolve!(h; grav = (; coef, root = _ed_isolated_root(h), solve = (; rho_mean = 0.0), mgerror = true, dm = (; parts = P, mass = m)))
+    BA.set_evolve!(h; grav = (; coef, root = _ed_isolated_root(h), periodic = false, solve = (; rho_mean = 0.0), mgerror = true, dm = (; parts = P, mass = m)))
     BA.evolve_root!(h, T); nst = copy(h.nstep); BA.clear_evolve!()
     @assert nst[1] == 1 "self-force run took $(nst[1]) root steps"
     return (Float64(Array(P.vx)[1]) / T, Float64(Array(P.vy)[1]) / T, Float64(Array(P.vz)[1]) / T)
@@ -286,7 +288,7 @@ function _ed_run_a4(; ndec, eta = (0.3, 0.03), eta_x = 0.4, frozen = false, glob
         end
         return evolve_rebuild!(hh, l, pol; th, dm = (; parts = BA.dm_parts_at(hh, t), mass_code = m))
     end
-    BA.set_evolve!(h; regrid = hook, grav = (; coef, root = _ed_isolated_root(h), eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, global_step, solve = (; rho_mean = 0.0), mgerror = true,
+    BA.set_evolve!(h; regrid = hook, grav = (; coef, root = _ed_isolated_root(h), periodic = false, eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, global_step, solve = (; rho_mean = 0.0), mgerror = true,
                                               dm = (; parts = P, mass = m, eta_x)))
     try
         BA.evolve_root!(h, 1.3 * tff; maxsteps = 10^6)

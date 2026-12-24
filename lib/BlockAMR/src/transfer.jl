@@ -418,6 +418,35 @@ end
     end
 end
 
+# M21 S3b: gravity kick of the coarse-fine ghost cells (evolve_grav.jl `_eg_ghost_kick!`): kf·(−∇φ) with the PARENT's own kick operator at the parent cell
+# (central difference; only the face ghosts of the parent's φ are read) plus the uniform part dv.  Runs on the whole prolonged shell, before the sibling copy.
+@kernel function _ghost_kick_k!(S1, S2, S3, Tau, @Const(D), @Const(phi), @Const(Dsc), @Const(Ssc), @Const(Esc),
+                                kf::Float32, dvx::Float32, dvy::Float32, dvz::Float32, inv2h::Float32,
+                                @Const(jobs), @Const(cellstart), njobs::Int32, nd::Int32, stride::Int32)
+    t = @index(Global)
+    t0 = Int32(t) - Int32(1)
+    b, ri, rj, rk = _job_decode(jobs, cellstart, njobs, t0)
+    @inbounds begin
+        di = jobs[b+3] + ri; dj = jobs[b+4] + rj; dk = jobs[b+5] + rk
+        si = jobs[b+6] + ((ri + jobs[b+12]) >> 0x01)
+        sj = jobs[b+7] + ((rj + jobs[b+13]) >> 0x01)
+        sk = jobs[b+8] + ((rk + jobs[b+14]) >> 0x01)
+        slot = jobs[b+1]
+        idx = (slot - Int32(1)) * stride + (dk * nd + dj) * nd + di + Int32(1)
+        q = (jobs[b+2] - Int32(1)) * stride + (sk * nd + sj) * nd + si + Int32(1)
+        gx = -(Float32(phi[q + Int32(1)]) - Float32(phi[q - Int32(1)])) * inv2h * kf + dvx
+        gy = -(Float32(phi[q + nd])       - Float32(phi[q - nd]))       * inv2h * kf + dvy
+        gz = -(Float32(phi[q + nd*nd])    - Float32(phi[q - nd*nd]))    * inv2h * kf + dvz
+        ρ = Float32(D[idx]) * Dsc[slot]; ssc = Ssc[slot]; esc = Esc[slot]
+        s1 = Float32(S1[idx]) * ssc; s2 = Float32(S2[idx]) * ssc; s3 = Float32(S3[idx]) * ssc
+        τ = Float32(Tau[idx]) * esc + (s1 * gx + s2 * gy + s3 * gz) + 0.5f0 * ρ * (gx*gx + gy*gy + gz*gz)
+        S1[idx] = _narrow(eltype(S1), (s1 + ρ * gx) / ssc)
+        S2[idx] = _narrow(eltype(S2), (s2 + ρ * gy) / ssc)
+        S3[idx] = _narrow(eltype(S3), (s3 + ρ * gz) / ssc)
+        Tau[idx] = _narrow(eltype(Tau), τ / esc)
+    end
+end
+
 # ADR-0009 S8: a level whose data lives in pinned host memory (born pool-less and not yet streamed, streamed, or streamed
 # in the middle of a regrid): its level-wide device job tables are never used (the chunk Levels carry their own).
 _poolless(lev) = (haskey(lev.tabs, :deferred) && isempty(lev.phi)) || haskey(lev.tabs, :stream) || haskey(lev.tabs, :st_regrid)
@@ -479,6 +508,7 @@ function build_level_tables!(hier::AMRHierarchy, l::Int)
     delete!(lev.tabs, :mg2)                               # MG2 block-topology cache: topology-keyed
     delete!(lev.tabs, :bsmg)                              # block-sparse MG hierarchy (ADR-0009 S5): topology-keyed
     delete!(lev.tabs, :bsmg_host)
+    delete!(lev.tabs, :sibphi)                            # sibling table of an isolated potential (_sib_phi): lazy rebuild
     delete!(lev.tabs, :covmask)                           # leaf-chem coverage mask: topology-keyed
     l >= 1 && delete!(hier.levels[l].tabs, :covmask)      # parent's mask depends on THIS level
     if l >= 1 && !pl
@@ -543,6 +573,12 @@ function fill_ghosts!(hier::AMRHierarchy, l::Int; θ::Real = 0, buf::Symbol = :R
             _reconstruct_tau_k!(lev.be)(dst..., cf[1], cf[2], cf[5], cf[6],
                                         pro.jobs, pro.cellstart, Int32(pro.njobs),
                                         Int32(lev.nd), Int32(lev.stride); ndrange = pro.total)
+        end
+        gk = _ghost_kick(l)                                 # M21 S3b (EvolveLevel gravity): rest of the gravity kick between the parent's half step and the child's time
+        if gk !== nothing && pro.total > 0
+            _ghost_kick_k!(lev.be)(dst[2], dst[3], dst[4], dst[5], dst[1], gk.phi === nothing ? plev.phi : gk.phi, cf[1], cf[2], cf[5],
+                                   gk.kf, gk.dv[1], gk.dv[2], gk.dv[3], Float32(1.0 / (2.0 * level_dx(hier, l - 1))),
+                                   pro.jobs, pro.cellstart, Int32(pro.njobs), Int32(lev.nd), Int32(lev.stride); ndrange = pro.total)
         end
         spdst = buf === :R ? lev.sp : lev.spo
         sp_pc = get(ENV, "BAM_SP_PCGHOST", "0") == "1"   # diag: PC species ghosts

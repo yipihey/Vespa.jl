@@ -1078,6 +1078,30 @@ function _gz_vmax(hz)
     return maximum(Array(vm))
 end
 
+"Root-step regrid of the two-fluid run (adaptive trigger or the fixed cadence), before the drag snapshot; fresh phi on the new blocks.  Shared by `gaszoom_step!` and `gaszoom_evolve_step!`."
+function _gz_regrid!(gs::GasZoom, a)
+    gc = gs.gc; hier = gs.hier; hz = gs.hz; did = false
+    trig = get(_RGTRIG, gs, nothing)                     # adaptive regrid trigger (set_adaptive_regrid!); nothing = the fixed cadence hz.regrid_every
+    if hz !== nothing && hz.policy !== nothing && (trig === nothing ? hz.nstep % hz.regrid_every == 0 : _regrid_due!(gs, trig, a))          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
+        # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
+        update_jeans_region!(gs)
+        set_jeans_efix!(gs.gc, a, hier.gamma)
+        jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
+        trig !== nothing && trig.verify && get(ENV, "GAS_RGWHERE", "0") == "1" && (empty!(trig.born); for l in 0:length(hier.levels)-1; trig.born[l] = Set{Any}(hier.levels[l + 1].meta[s].origin for s in hier.levels[l + 1].live); end)
+        _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
+        (trig === nothing || get(ENV, "GAS_RGCASCADE", "1") == "0") || _regrid_cascade!(gs, trig, a, jc)       # GAS_RGCASCADE=0: pre-fix behaviour (diagnostic baseline)
+        hz.acc_valid = false; did = true
+        trig === nothing || _regrid_done!(gs, trig)                       # (M15: before the accel; it only records trig.last / dref)
+        RG_DONE_HOOK[] === nothing || RG_DONE_HOOK[]()                    # M15: driver hook (GAS_CKPT_AFTER_REGRID: write a restartable checkpoint of the regridded state; the accel of the new mesh needs +75 GB host RSS)
+        AW_HOOK[] === nothing || AW_HOOK[](hier, -4, :R1_afterregrid)
+        _host_gc_if_low!("before the accel of the new mesh")
+        hybrid_compute_accel!(hz, a)
+        AW_HOOK[] === nothing || AW_HOOK[](hier, -5, :R2_afterregrid_accel)
+    end
+    trig !== nothing && trig.verify && hz !== nothing && hz.policy !== nothing && _regrid_verify!(gs, trig, a)
+    return did
+end
+
 """
     gaszoom_step!(gs, a_next; a_ref = nothing) -> dτ
 
@@ -1094,24 +1118,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
     # outside state: evolve to a_next first (its mid-point value defines the drag), boundary installed with the START state
     install_bc!(gs, a, a_next)
     o = gs.outside
-    trig = get(_RGTRIG, gs, nothing)                     # adaptive regrid trigger (set_adaptive_regrid!); nothing = the fixed cadence hz.regrid_every
-    if hz !== nothing && hz.policy !== nothing && (trig === nothing ? hz.nstep % hz.regrid_every == 0 : _regrid_due!(gs, trig, a))          # AMR: regrid BEFORE the drag snapshot; fresh φ on the new blocks
-        # same path as hybrid_step! (tier-following static refinement, fine-particle subset) + the gas Jeans criterion when the policy asks for it
-        update_jeans_region!(gs)
-        set_jeans_efix!(gs.gc, a, hier.gamma)
-        jc = hz.policy.jeans_ncells > 0 ? 8π^2 * hier.gamma * (hier.gamma - 1) / (3 * hz.spec.Ωm * a) : 0.0
-        trig !== nothing && trig.verify && get(ENV, "GAS_RGWHERE", "0") == "1" && (empty!(trig.born); for l in 0:length(hier.levels)-1; trig.born[l] = Set{Any}(hier.levels[l + 1].meta[s].origin for s in hier.levels[l + 1].live); end)
-        _do_regrid!(hz, get(_TIERREF, hz, nothing); jeans_coef = jc, grow_only = trig !== nothing && trig.go, margin = trig === nothing ? 0.0 : trig.build_margin)
-        (trig === nothing || get(ENV, "GAS_RGCASCADE", "1") == "0") || _regrid_cascade!(gs, trig, a, jc)       # GAS_RGCASCADE=0: pre-fix behaviour (diagnostic baseline)
-        hz.acc_valid = false
-        trig === nothing || _regrid_done!(gs, trig)                       # (M15: before the accel; it only records trig.last / dref)
-        RG_DONE_HOOK[] === nothing || RG_DONE_HOOK[]()                    # M15: driver hook (GAS_CKPT_AFTER_REGRID: write a restartable checkpoint of the regridded state; the accel of the new mesh needs +75 GB host RSS)
-        AW_HOOK[] === nothing || AW_HOOK[](hier, -4, :R1_afterregrid)
-        _host_gc_if_low!("before the accel of the new mesh")
-        hybrid_compute_accel!(hz, a)
-        AW_HOOK[] === nothing || AW_HOOK[](hier, -5, :R2_afterregrid_accel)
-    end
-    trig !== nothing && trig.verify && hz !== nothing && hz.policy !== nothing && _regrid_verify!(gs, trig, a)
+    _gz_regrid!(gs, a)
     hz !== nothing && (hz.nstep += 1)
     AW_HOOK[] === nothing || AW_HOOK[](hier, -6, :P_prekick)
     xe0 = gas_xe(gc, o)
@@ -1160,6 +1167,13 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
         dyn === nothing || (dyn.pd .+= kf2 .* dyn.g)
         hz.a = a_next
     end
+    _gz_finish!(gs, a, a_next, am, dτ, xe0)
+    return dτ
+end
+
+"End of a root step: exact Compton drag over the step, clock, pinned and outer-buffer resets (the outside state has been advanced to `a_next`)."
+function _gz_finish!(gs::GasZoom, a, a_next, am, dτ, xe0)
+    gc = gs.gc; hier = gs.hier; o = gs.outside
     if gs.drag
         xem = 0.5 * (xe0 + gas_xe(gc, o))
         q = gas_drag_rate(gc, am, xem) * gas_units(gc, am).t * dτ
@@ -1188,7 +1202,7 @@ function gaszoom_step!(gs::GasZoom, a_next::Real)
             gas_reset_field!(hier, rr, lp.Dt, lp.S1, lp.S2, lp.S3)
         end
     end
-    return dτ
+    return nothing
 end
 
 """

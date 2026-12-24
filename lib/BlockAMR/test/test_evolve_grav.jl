@@ -140,7 +140,7 @@ function _eg_run_a4(; ndec, eta = (0.3, 0.03), frozen = false, eps = 1e-9, ρamb
     init_base_level!(h); build_level_tables!(h, 0); set_ic!(h, 0, prof); _eg_settle!(h, pol, prof)
     floor = frozen ? 3 * tff * 10.0^(-ndec / 2) : 0.0
     BA.set_evolve!(h; regrid = (hh, l, th) -> evolve_rebuild!(hh, l, pol; th),
-                   grav = (; coef, root = _eg_isolated_root(h), eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
+                   grav = (; coef, root = _eg_isolated_root(h), periodic = false, eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
     rec = Tuple{Float64,Float64}[(0.0, _eg_rhomax(h))]; t0 = time()
     BA.evolve_root!(h, 1.3 * tff; on_step = (hh, t) -> (push!(rec, (t, _eg_rhomax(hh))); log === nothing || log(length(rec), t / tff, rec[end][2], hh, time() - t0); rec[end][2] >= 10.0^ndec * 1.02))
     nst = copy(h.nstep); nlive = [length(l.live) for l in h.levels]; BA.clear_evolve!()
@@ -219,7 +219,7 @@ function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, �
         ρ >= target && throw(_EgStop())
         return evolve_rebuild!(hh, l, pol; th, jeans_coef = jc)
     end
-    BA.set_evolve!(h; regrid = hook, grav = (; coef, root = _eg_isolated_root(h), eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
+    BA.set_evolve!(h; regrid = hook, grav = (; coef, root = _eg_isolated_root(h), periodic = false, eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
     try
         BA.evolve_root!(h, τi * (1 - 1e-3))
     catch e
@@ -297,7 +297,7 @@ _eg_sel("a6") && @testset "evolve grav A6: n=1 polytrope, hydrostatic, refined c
     h = AMRHierarchy(; nbase = (32, 32, 32), B = 4, ng = 2, backend = BE, T = Float32, nsp = 0, gamma = 2.0, cfl = 0.3, Lcap = 2, scheme = :rk2)
     init_base_level!(h); _eg_nest!(h, [((4, 4, 4), (28, 28, 28)), ((16, 16, 16), (48, 48, 48))]); @test check_nesting(h)
     for l in 0:2; set_ic!(h, l, prof); end
-    BA.set_evolve!(h; grav = (; coef, root = _eg_isolated_root(h), solve = (; rho_mean = 0.0)))
+    BA.set_evolve!(h; grav = (; coef, root = _eg_isolated_root(h), periodic = false, solve = (; rho_mean = 0.0)))
     Tc = R / cs; M0 = total_conserved(h)[1]
     ρ_0 = _eg_rho_center(h, 0.035); drift = Float64[0.0]; ts = Float64[0.0]
     ncs = parse(Int, get(ENV, "BAM_A6_NCROSS", "5"))

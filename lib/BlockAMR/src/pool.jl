@@ -434,6 +434,30 @@ mutable struct AMRHierarchy{L<:Level}
     λ      :: Float32
     nstep  :: Vector{Int64}              # per-level substep counters (exact time)
     scheme :: Symbol                     # hydro integrator: :rk2 (oracle) | :ctu (perf)
+    phi_periodic :: Bool                 # the gravitational potential is periodic with the box (false: isolated root); set by `set_phi_periodic!`
+end
+AMRHierarchy{L}(levels, B, ng, nbase, box, Lcap, be, besym, gamma, cfl, λ, nstep, scheme) where {L<:Level} =
+    AMRHierarchy{L}(levels, B, ng, nbase, box, Lcap, be, besym, gamma, cfl, λ, nstep, scheme, true)
+
+"""
+    set_phi_periodic!(hier, flag) -> hier
+
+Whether the potential is periodic with the box (default) or that of an isolated root.  It decides whether a level that occupies a whole
+axis couples its two ends in the multigrid: with an isolated root they are separate boundaries (Dirichlet values from the parent), and a
+level covering the box would otherwise pose a periodic problem that has no solution for a source with a non-zero mean.  The level's own
+potential is then not copied through the box faces either: its ghosts beyond a face keep the ring prolonged from the parent.
+Limitation: that ring, like the root's own ghosts, still samples the root potential at the periodic image, so a level that reaches the box
+face of an isolated root has wall values off by the difference of the root potential between the two faces.
+"""
+function set_phi_periodic!(hier::AMRHierarchy, flag::Bool)
+    hier.phi_periodic == flag && return hier
+    any(lev -> haskey(lev.tabs, :stream), hier.levels) && error("set_phi_periodic!: set it before a level is streamed (its multigrid tables exist already)")
+    hier.phi_periodic = flag
+    for (i, lev) in enumerate(hier.levels)
+        _ensure_tables!(hier, i - 1)                     # an asynchronous build of the old tables must not be installed later
+        delete!(lev.tabs, :bsmg); delete!(lev.tabs, :bsmg_host); delete!(lev.tabs, :sibphi)
+    end
+    return hier
 end
 
 level_dx(hier::AMRHierarchy, l::Int) = hier.box / (hier.nbase[1] * exp2(l))

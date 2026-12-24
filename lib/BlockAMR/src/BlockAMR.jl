@@ -63,7 +63,7 @@ export ctu_level!
 export build_level_tables!, build_cf_register!, capture_cf!, reflux_apply!
 export BlockRefinementPolicy, regrid!, compact_level!
 export set_nrefp_region!, clear_nrefp_region!, nrefp_region, set_jeans_region!, clear_jeans_region!, jeans_region, in_jeans_region, tier0_envelope, restore_checkpoint!, set_gas_jeans_confine!, update_jeans_region!, gas_jeans_envelope, set_gas_jeans_override!, clear_gas_jeans_override!, gas_jeans_override, JEANS_REGION_AT_REGRID, PSS_RELINK, PSS_STALE_LEVELS, reset_pss_relink!, gas_restart_state, restore_gas_restart_state!
-export evolve_root!, add_dm_level0!, dm_momentum, dm_parts_at, MGREC, max_rho, LIMITER_NAME, evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
+export gaszoom_evolve_step!, evolve_root!, add_dm_level0!, dm_momentum, dm_parts_at, MGREC, max_rho, LIMITER_NAME, evolve_census, set_evolve!, clear_evolve!, evolve_rebuild!, reset_evolve_regrid_stats!, set_levelstep!, clear_levelstep!, advance_hierarchy_levelstep!, levelstep_census, levelstep_root_λ
 export advance_hierarchy!, advance_level_w!, compute_lambda!, capture_fine!, capture_coarse!
 export update_scales!, encode_from_host!
 export grav_kick_level!, sync_block_geometry!, block_geometry, block_geometry_exact
@@ -218,6 +218,7 @@ include("zoommovie.jl")      # OPT-IN: space-time zoom-movie projection layers (
 include("zoommovie_writer.jl") # OPT-IN: zoom-movie stream (format v0) for the browser player
 include("leaf_select.jl")      # device-side ordered leaf-cell selection (snapshot writers)
 include("zoom_gas.jl")         # OPT-IN (ADR-0008 P7c): two-fluid gas driver (radiation-aware cosmology, target drag, inflow BCs)
+include("evolve_zoom.jl")      # OPT-IN (M21 S3b-2a): EvolveLevel gas steps under a root step of the two-fluid zoom (gaszoom_evolve_step!)
 include("stream_layout.jl")    # layout (a) S1: segmented slot-stable host layout (BAM_STREAM_SEG=1)
 include("stream.jl")           # ADR-0009 S3/S4: pinned staging executor (memory mode :stream) + residency policy
 include("stream_incr.jl")       # layout (a) S2: incremental per-chunk tables of a segmented streamed level

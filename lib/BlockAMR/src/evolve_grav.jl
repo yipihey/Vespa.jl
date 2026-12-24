@@ -6,13 +6,17 @@
 #   (b) dt_need = min(CFL, eta_acc sqrt(dx/|g|max), eta_ff sqrt(3 pi/(32 G rho_max)), dtfun) sees the potential of the child's current state;
 #   (c) K1 (dt/2) with phi^n, stash the old state, hydro (+ chemistry);
 #   (d) phi_l^{n+1} from the advanced density, ring at theta1 (every level, leaf included; root: the root solver);
-#   (e) K2 (dt/2) with phi^{n+1}; then the children, whose ring is linear in time between phi^n and phi^{n+1};
+#   (e) the children, whose ring is linear in time between phi^n and phi^{n+1}; then K2 (dt/2) with phi^{n+1} (a leaf level: K2 at once).  K2 comes after the children so that both
+#       states their coarse-fine ghosts are interpolated from carry this level's half kick; `_eg_ghost_kick!` adds the rest of the kick up to the child's own time (SPEC Amendment 6);
 #   (f) restrict + reflux; the next step's (a) sees the corrected density.
 # With grav set, the chemistry runs BEFORE K2 (hydro, chem, solve, K2); without it the order is hydro, K2, chem as before.
 # `grav` = (coef, root, eta_acc = 0.3, eta_ff = 0.03, solve = (; mg = true, ncycle, mgeps, rho_mean, ...)):
 #   coef  : 4 pi G in code units (source of  lap(phi) = coef (rho - rho_mean)), a number or a function of the level time t_l (Float64 drift time);
 #   root  : (hier, coef) -> flat nbase^3 Float32 phi (device array) from the current level-0 density (periodic FFT or isolated Hockney); level 0's pool is filled by `phi_from_global!`.
+#   periodic : false when `root` is an isolated solve (`set_phi_periodic!`: no multigrid coupling across the box faces); unset: the hierarchy's flag stays (default periodic).
 # The Float64 level times live in EVOLVE[].tl (index level + 1): a parent sets its child's start time before the child's presolve.
+# `grav.zoom` (M21 S3b-2a, evolve_zoom.jl; nothing = unchanged): (solve(hier, l, t, bc), ukick(hier, l, t0, t1), dv(t0, t1), rootsolve()) = the level solve of a HybridZoom (background and DM density at the level time t) and the
+# uniform frame kick of a level step; level 0 is the root of a root step driven by `gaszoom_evolve_step!` (its phi, K1/K2 and phi stash are done there, K2 after the children).
 
 const _EG_DEFAULT_SOLVE = (; mg = true, ncycle = 4, nu1 = 3, nu2 = 3, nub = 80, mgeps = 1.0e-5)
 
@@ -30,11 +34,12 @@ function _eg_normalize(g, hier = nothing)
     kick = hasproperty(g, :kick) ? g.kick : nothing
     drift = hasproperty(g, :drift) ? g.drift : nothing
     (kick !== nothing && drift === nothing) && (drift = (t0, t1) -> t1 - t0)
+    (hasproperty(g, :periodic) && hier !== nothing) && set_phi_periodic!(hier, Bool(g.periodic))
     empty!(MGREC)
     return (; coef = g.coef, root = g.root, eta_acc = Float64(hasproperty(g, :eta_acc) ? g.eta_acc : 0.3),
             eta_ff = Float64(hasproperty(g, :eta_ff) ? g.eta_ff : 0.03), solve,
             frozen, root_floor = Float64(hasproperty(g, :root_floor) ? g.root_floor : 0.0),
-            dm, kick, drift, nu_h = Float64(hasproperty(g, :nu_h) ? g.nu_h : 1e-4),
+            dm, kick, drift, nu_h = Float64(hasproperty(g, :nu_h) ? g.nu_h : 1e-4), zoom = hasproperty(g, :zoom) ? g.zoom : nothing,
             global_step = hasproperty(g, :global_step) ? Bool(g.global_step) : false,
             mgerror = hasproperty(g, :mgerror) ? Bool(g.mgerror) : false, mglog = Any[])
 end
@@ -48,7 +53,7 @@ _eg_nu(ev, t::Real) = ev.grav.kick === nothing ? 1.0 : (h = ev.grav.nu_h; Float6
 function _eg_sg(ev, t::Real)
     g = ev.grav
     m = merge(g.solve, (; coef = g.coef isa Function ? Float64(g.coef(Float64(t))) : Float64(g.coef)))
-    return g.dm === nothing ? m : merge(m, (; t = Float64(t)))
+    return (g.dm === nothing && g.zoom === nothing) ? m : merge(m, (; t = Float64(t)))
 end
 
 "Max density over the active cells of level `l` (resident or streamed; evolve_census.jl's reduction)."
@@ -99,6 +104,13 @@ end
 # phi of level l from the current state: root = root solver + level-0 pool fill; l >= 1 = the level MG solve with the Dirichlet ring `bc`
 # (DM: the D2 deposit at the time sg.t first; D7: the MG record of the solve is checked)
 function _eg_phi_solve!(hier::AMRHierarchy, l::Int, ev, sg, bc)
+    if ev.grav.zoom !== nothing
+        l >= 1 || error("EvolveLevel zoom: the root potential is solved by the root part of the force evaluation")
+        c0 = get(MGREC, l, nothing); c0 = c0 === nothing ? 0.0 : c0[2]
+        ev.grav.zoom.solve(hier, l, sg.t, bc)
+        _eg_mgcheck!(ev, l, c0)
+        return nothing
+    end
     dm = ev.grav.dm
     if l == 0
         dm === nothing || _dm_deposit_at!(hier, ev, 0, sg.t)
@@ -128,10 +140,28 @@ function _eg_mgcheck!(ev, l::Int, c0::Float64)
     return nothing
 end
 
+_eg_kick_signed(ev, t0::Real, t1::Real) = t1 == t0 ? 0.0 : t1 > t0 ? _eg_kick(ev, t0, t1, t1 - t0) : -_eg_kick(ev, t1, t0, t0 - t1)
+"Set the kick that `fill_ghosts!` adds to the coarse-fine ghosts of level `l`: from the parent's half step ev.th[l] (the kick both parent states carry) to the time `t`.  `phi` = parent potential of the fill (nothing: the parent's pool)."
+function _eg_ghost_kick!(ev, l::Int, t::Real, phi)
+    ev.gk[l + 1] = nothing
+    l >= 1 || return false
+    th = ev.th[l]
+    kf = Float32(_eg_kick_signed(ev, th, t))
+    dv = (ev.grav.zoom === nothing || t == th) ? (0.0f0, 0.0f0, 0.0f0) : Float32.(ev.grav.zoom.dv(th, t))
+    (kf == 0 && all(==(0), dv)) && return false
+    phi isa _StRing && _st_ring_at!(phi)                          # streamed parent: its window serves the ring at the time of this fill
+    ev.gk[l + 1] = (; kf, dv, phi = phi isa AbstractArray ? phi : nothing)
+    return true
+end
+
 # the parent's child loop solved phi^n of level `l` before choosing its dt: mark it so that the step does not solve again
 function _eg_presolve!(hier::AMRHierarchy, l::Int, ev, ring)
     ev.grav.frozen && return nothing
     isempty(hier.levels[l + 1].live) && return nothing
+    if ev.grav.zoom !== nothing && ev.tl[l + 1] == 0.0                     # the potentials of the start of the root step were solved by the root-step driver
+        ev.pres[l] = true
+        return nothing
+    end
     ev.grav.dm === nothing || _dm_reown!(hier, ev, l, ev.tl[l + 1])        # D1: the levels >= l are synchronous at the start of this step
     _st_with_parent!(() -> _eg_phi_solve!(hier, l, ev, _eg_sg(ev, ev.tl[l + 1]), ring === nothing ? nothing : ring.a), hier, l)     # (a resident level under a streamed parent solves through the parent's window)
     ev.pres[l] = true

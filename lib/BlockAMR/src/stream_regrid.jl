@@ -287,7 +287,7 @@ function _st_release_empty!(hier::AMRHierarchy, l::Int, ss_old)
     for k in (:pfstash, :pfphi0, :pfring, :r0h, :xh)
         v = pop!(ss_old.shared, k, nothing); v === nothing || _st_host_free_tree!(be, v)
     end
-    for k in (:stream, :st_regrid, :bsmg, :seg, :st_compacted, :pkey, :pslot, :sib, :sibf, :pro, :proint, :res, :gi0, :gfr, :gfl, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :covmask)
+    for k in (:stream, :st_regrid, :bsmg, :seg, :st_compacted, :pkey, :pslot, :sib, :sibf, :pro, :proint, :res, :gi0, :gfr, :gfl, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :sibphi, :covmask)
         delete!(lev.tabs, k)
     end
     lev.tabs[:deferred] = ss_old.gravity_only

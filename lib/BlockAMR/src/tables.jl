@@ -121,10 +121,10 @@ dst/src stored-frame offsets; the identity image (src == dst, zero shift) is the
 block's own interior and is skipped.  Same-level blocks are disjoint, so every
 emitted destination cell is a ghost cell.
 """
-function build_sibling_jobs(lev::Level)
-    return _par_build((acc, slots) -> _sibling_jobs!(acc, lev, slots), lev.live, 26)
+function build_sibling_jobs(lev::Level; wrap::Bool = true)          # wrap = false: without the copies through the periodic box faces
+    return _par_build((acc, slots) -> _sibling_jobs!(acc, lev, slots, wrap), lev.live, 26)
 end
-function _sibling_jobs!(acc, lev::Level, slots)
+function _sibling_jobs!(acc, lev::Level, slots, wrap::Bool = true)
     B = lev.B; ng = lev.ng
     cands = Int32[]                                        # reused across blocks
     for s in slots
@@ -138,7 +138,8 @@ function _sibling_jobs!(acc, lev::Level, slots)
             r3 = axis_images3(lo[3], lev.nd, Int128(cm.origin[3]), B, Int128(lev.P[3]))
             for k1 in 1:r1[1], k2 in 1:r2[1], k3 in 1:r3[1]
                 i1 = img_get(r1, k1); i2 = img_get(r2, k2); i3 = img_get(r3, k3)
-                c == s && i1[3] == 0 && i2[3] == 0 && i3[3] == 0 && continue
+                inside = i1[3] == 0 && i2[3] == 0 && i3[3] == 0
+                ((c == s && inside) || !(wrap || inside)) && continue
                 glo  = (i1[1], i2[1], i3[1])
                 ext  = (i1[2], i2[2], i3[2])
                 doff = ntuple(d -> Int(glo[d] - lo[d]), 3)
@@ -193,6 +194,20 @@ function _sibling_face_jobs!(acc, lev::Level, slots)
         end
     end
     return nothing
+end
+
+# M21: with an isolated root (`hier.phi_periodic == false`) the potential is not copied through the box faces: the ghosts of a level that
+# reaches them keep the ring prolonged from the parent (whose jobs do wrap: see set_phi_periodic!).  A level that does not touch both faces of an axis has no such copy: same table.
+_spans_faces(lev::Level) = any(1:3) do d
+    any(s -> lev.meta[s].origin[d] == 0, lev.live) && any(s -> Int128(lev.meta[s].origin[d]) + lev.B == Int128(lev.P[d]), lev.live)
+end
+"Sibling ghost-copy table of the potential (`faces`: the faces-only table where the potential is periodic)."
+function _sib_phi(lev::Level, periodic::Bool; faces::Bool = false)
+    dflt = _tabt(lev, faces ? :sibf : :sib)
+    (periodic || lev.l == 0) && return dflt
+    haskey(lev.tabs, :sibphi) || (lev.tabs[:sibphi] = _spans_faces(lev) ? to_device_table(lev.be, build_sibling_jobs(lev; wrap = false)) : nothing)
+    t = lev.tabs[:sibphi]
+    return t === nothing ? dflt : t::typeof(dflt)
 end
 
 # ── coarse→fine prolongation rectangles ──────────────────────────────────────

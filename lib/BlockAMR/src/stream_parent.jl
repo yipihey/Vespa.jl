@@ -82,6 +82,11 @@ _st_winkeys_hydro(pss::StreamLevel) = get(ENV, "BAM_ST_WINHYDRO", "1") == "1" ? 
 # M19: the ghost fill reads the parent at S = (1-θ)·R + θ·O: at θ = 0 (buf :R) the O twins and at θ = 1 (buf :O) the R twins carry zero weight, so a window need not load them
 # (a quarter of the window bytes of a 2-substep cycle: the passes at θ0 = 0 and θ1 = 1).  The unloaded buffers keep stale FINITE data (0·x = ±0), the same value up to the sign of an exact zero.
 # BAM_ST_WINTH=0 loads both twins always.
+# M21 S3b Amendment 6: a ghost fill with a gravity kick also reads the parent's φ
+function _st_winkeys_th(pss::StreamLevel, θ::Real, buf::Symbol, l::Int)
+    ks = _st_winkeys_th(pss, θ, buf)
+    return (ks === nothing || _ghost_kick(l) === nothing) ? ks : vcat(ks, :phi)
+end
 function _st_winkeys_th(pss::StreamLevel, θ::Real, buf::Symbol)
     ks = _st_winkeys_hydro(pss)
     (ks === nothing || pss.poison || get(ENV, "BAM_ST_WINTH", "1") != "1") && return ks

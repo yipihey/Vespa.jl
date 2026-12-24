@@ -21,7 +21,7 @@
 # Thread safety: workers only READ the host topology (meta, live, tilemap, byorigin of the level and its parent); the
 # main task does not mutate topology until the next regrid, which first waits for every pending build.
 
-const _TABKEYS = (:sib, :sibf, :pro, :res, :gi0, :gfr, :gfl, :pkey, :pslot, :proint, :dminj, :mgd, :mgd_host, :mg2, :covmask, :mgbk, :bsmg, :bsmg_host)
+const _TABKEYS = (:sib, :sibf, :pro, :res, :gi0, :gfr, :gfl, :pkey, :pslot, :proint, :dminj, :mgd, :mgd_host, :mg2, :covmask, :mgbk, :bsmg, :bsmg_host, :sibphi)
 
 # one task per independent build (the large fine levels' sibling / prolongation / MG-cluster builds are each ~0.3 s at
 # 20k blocks; a single task per level left the level-4 build exposed in the N1 benchmark)
@@ -50,7 +50,7 @@ function _host_tables(hier, lev, plev, l::Int, cache::Bool, lmaxp::Int)
     pk = (l <= lmaxp && !isempty(lev.live) && !pl) ? sp(() -> _block_lookup_host(hier, l), :pk) : _nothing_task()
     sparse = mgsolver() === :sparse
     mgd = (l >= 1 && !isempty(lev.live) && !sparse) ? sp(() -> _mgd_clusters_host(lev), :mgd) : _nothing_task()
-    bsmg = (l >= 1 && !isempty(lev.live) && sparse && !pl) ? sp(() -> _bsmg_host(lev), :bsmg) : _nothing_task()
+    bsmg = (l >= 1 && !isempty(lev.live) && sparse && !pl) ? sp(() -> _bsmg_host(lev, hier.phi_periodic), :bsmg) : _nothing_task()
     return (; sib, sibf, geom, pro, res, proint, dminj, pk, mgd, bsmg)
 end
 

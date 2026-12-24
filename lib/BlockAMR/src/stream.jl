@@ -883,7 +883,8 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     shared[:cfreg] = device_zeros(be, Float32, (max(maximum(length, cfloc) * W, 1),))
     # block-sparse MG hierarchy of the whole level (resident) + its host face table
     _tpr("partition")
-    hc = _bsmg_host(lev)
+    (hier.phi_periodic || !_spans_faces(lev)) || error("stream_level!: level $l reaches opposite box faces under an isolated root (its chunk tables copy the potential periodically): not supported")
+    hc = _bsmg_host(lev, hier.phi_periodic)
     hc === nothing && error("stream_level!: level $l is not B-aligned (block-sparse MG required under :stream)")
     lev.tabs[:bsmg] = _bsmg_device(lev, hc; shared = _bsmg_shared_on())
     # the shared fine MG work vectors, sized for this (largest) level NOW: growing them later from a smaller level's size
@@ -906,7 +907,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     LT = typeof(lev)
     _tpr("bsmg")
     proxy = AMRHierarchy{LT}(vcat(hier.levels[1:l], [lev]), hier.B, hier.ng, hier.nbase, hier.box, hier.Lcap, hier.be,
-                             hier.besym, hier.gamma, hier.cfl, hier.λ, copy(hier.nstep[1:l+1]), hier.scheme)
+                             hier.besym, hier.gamma, hier.cfl, hier.λ, copy(hier.nstep[1:l+1]), hier.scheme, hier.phi_periodic)
     zT = similar(lev.D, 0); zF = similar(lev.phi, 0)
     chunks = StChunk[]
     hsc = (Array(lev.Dsc), Array(lev.Ssc), Array(lev.Esc), Array(lev.Gsc))
@@ -1562,7 +1563,7 @@ function _st_fresh_exchange!(ss::StreamLevel, hier::AMRHierarchy, l::Int, θ::Re
     _st_pass!(ss, keys_, Symbol[]; tag = :st_fx_exp) do ch, cl
         buf === :R ? _st_export_gas!(ss, ch, cl, keys_, 1) : _st_export_O!(ss, ch, cl)
     end
-    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true, winkeys = _st_winkeys_th(ss, θ, buf)) do ch, cl
+    _st_pass!(ss, keys_, keys_; tag = :st_fx, pwin = true, winkeys = _st_winkeys_th(ss, θ, buf, l)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = Float32(θ), buf)
         buf === :R ? _st_import_gas!(ss, ch, cl, lev) : _st_import_O!(ss, ch, cl, lev)
@@ -1826,7 +1827,7 @@ function _st_hydro!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32; k2
     reg = _tabf(lev, :cfreg)
     γ = Float32(hier.gamma)
     chemargs = chem === nothing ? nothing : Base.structdiff(chem, NamedTuple{(:chemk,)})
-    _st_pass!(ss, loads, stores; tag = :st_hydro, pwin = true, winkeys = _st_winkeys_hydro(ss)) do ch, cl
+    _st_pass!(ss, loads, stores; tag = :st_hydro, pwin = true, winkeys = _ghost_kick(l) === nothing ? _st_winkeys_hydro(ss) : nothing) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = 0.5f0 * (th[1] + th[2]), buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
@@ -1883,7 +1884,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     # stage 1
     # a parent also stores R after stage 1: its filled ghost frames persist (the children's C/F prolongation reads them in
     # the next substep, as in the resident path where the stage-1 ghost fill is in place)
-    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true, winkeys = _st_winkeys_th(ss, th[1], :R)) do ch, cl
+    _st_pass!(ss, vcat(gk, rk), vcat(ok, rk, hk ? gk : Symbol[]); tag = :st_rk1, pwin = true, winkeys = _st_winkeys_th(ss, th[1], :R, l)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = th[1], buf = :R)
         _st_import_gas!(ss, ch, cl, lev)
@@ -1894,7 +1895,7 @@ function _st_hydro_rk2!(ss::StreamLevel, hier::AMRHierarchy, l::Int, λ::Float32
     end
     # stage 2
     loads = vcat(gk, ok, rk); k2 === nothing || push!(loads, :phi)
-    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true, winkeys = _st_winkeys_th(ss, th[2], :O)) do ch, cl
+    _st_pass!(ss, loads, vcat(gk, rk, hk ? ok : Symbol[]); tag = :st_rk2, pwin = true, winkeys = _st_winkeys_th(ss, th[2], :O, l)) do ch, cl
         proxy.levels[l + 1] = cl
         fill_ghosts!(proxy, l; θ = th[2], buf = :O)
         _st_import_O!(ss, ch, cl, lev)
@@ -2063,7 +2064,7 @@ function _st_ring_begin!(ss::StreamLevel, p0)
     buf = get(ss.shared, :pfring, nothing)
     (buf === nothing || length(buf) != length(p1)) && (buf === nothing || _st_host_free!(ss.chunks[1].cl.be, buf); buf = _st_host_alloc(ss.chunks[1].cl.be, eltype(p1), length(p1)); ss.shared[:pfring] = buf)
     ss.shared[:pfring_src] = (p0, p1)
-    ss.host[:phi] = buf
+    ss.host[:phi] = buf; ss.shared[:pfring_th] = NaN32
     ss.shared[:version] = ss.shared[:version]::Int + 1
     return nothing
 end
@@ -2083,7 +2084,7 @@ function _st_ring_apply!(r::_StRing)
             @inbounds buf[i] = (1.0f0 - θ) * p0[i] + θ * p1[i]
         end
     end
-    pss.shared[:version] = pss.shared[:version]::Int + 1
+    pss.shared[:version] = pss.shared[:version]::Int + 1; pss.shared[:pfring_th] = θ
     if l + 2 <= length(hier.levels)                       # a resident child's window: refresh its φ in place
         w = get(hier.levels[l + 2].tabs, :st_pwin, nothing)
         if w !== nothing && w.ptopo === pss
@@ -2096,6 +2097,8 @@ function _st_ring_apply!(r::_StRing)
     end
     return nothing
 end
+"Make the ring buffer hold θ of `bc` (a streamed parent whose solve was skipped may still hold another θ); identity for a resident parent."
+_st_ring_at!(bc) = (bc isa _StRing && !isequal(bc.ss.shared[:pfring_th]::Float32, bc.θ) && _st_ring_apply!(bc); nothing)
 @inline _st_bc(bc) = bc isa _StRing ? (_st_ring_apply!(bc); nothing) : bc
 
 function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothing, chem = nothing, selfgrav = nothing,
@@ -2152,6 +2155,10 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
         (p0 === nothing || length(p0) != length(ss.host[:phi])) && (p0 === nothing || _st_host_free!(lev.be, p0); p0 = _st_host_alloc(lev.be, eltype(ss.host[:phi]), length(ss.host[:phi])); ss.shared[:pfphi0] = p0)
         copyto!(p0, ss.host[:phi])
     end
+    if egrav                                                  # Amendment 6 (as in advance_level_w!)
+        ev0.th[l + 1] = ev0.tl[l + 1] + 0.5 * dt_l
+        _eg_ghost_kick!(ev0, l, ev0.th[l + 1], bcφ === nothing ? nothing : bcφ.a)
+    end
     cdt = 0.0; chemk = nothing
     if chem !== nothing
         ck = get(chem, :chemk, 1)
@@ -2165,15 +2172,15 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
     _st_hydro!(ss, hier, l, λ; k2, chem = chemk, cdt, nsub, th, cw)
     _toc(lev.be, :hydro, l, _t)
     if egrav
-        # (d) phi^{n+1} from the advanced density, every streamed level (leaf included), ring at theta1; (e) K2 with phi^{n+1}
+        # (d) phi^{n+1} from the advanced density, every streamed level (leaf included), ring at theta1; K2 follows the children
         _t = _tic(lev.be)
         ev0.grav.frozen || gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)
-        _stream_kick!(hier, l, 0.5 * dt_l)
         _toc(lev.be, :grav_solve, l, _t)
     end
     if pf
         (ringed && !egrav) && gsolve(bcφ === nothing ? nothing : bcφ.b, nothing)      # φ at the END of the step: the ring's second node
         pgas && _st_pf_arrange!(ss)
+        egrav && _eg_ghost_kick!(ev0, l, ev0.th[l + 1], bcφ === nothing ? nothing : bcφ.b)
         if fresh_pghost() && pgas                              # M10: old state in R at θ0, new state in O at θ1, both with exchanged ghosts
             _st_fresh_exchange!(ss, hier, l, th[1], :R)
             _st_fresh_exchange!(ss, hier, l, th[2], :O)
@@ -2197,6 +2204,10 @@ function _stream_advance_w!(hier::AMRHierarchy, l::Int, λ::Float32; φ = nothin
             ringed && _st_ring_end!(ss)
             pgas && _st_pf_arrange!(ss; reverse = true)
         end
+    end
+    if egrav                                                  # (e) K2 with phi^{n+1}, after the children and before restriction / reflux
+        _t = _tic(lev.be); _stream_kick!(hier, l, 0.5 * dt_l); _toc(lev.be, :grav_solve, l, _t)
+        ev0.gk[l + 1] = nothing
     end
     if haskids                                                # S7: stage D' — restriction + reflux of the children
         _t = _tic(lev.be); _stream_restrict_reflux!(hier, l, λ); _toc(lev.be, :restrict_reflux, l, _t)

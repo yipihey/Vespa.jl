@@ -340,7 +340,7 @@ function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
                          Float32(h^2 * source_coef), Float32(rho_mean), Float32(exp2(-l)),
                          n1, n2, n3, Int32(lev.B), Int32(lev.ng), Int32(lev.nd),
                          Int32(lev.stride); ndrange = n)
-    sib = _tabt(lev, :sib)
+    sib = _sib_phi(lev, hier.phi_periodic)
     pro = l >= 1 ? _tabt(lev, :pro) : RectJobTable()
     Δφ = l >= 1 ? (phi_off_ensure!(hier, l); _phi_delta(lev, plev)) : 0.0f0      # per-level φ offset (phi_offset.jl)
     if pro.total > 0                                       # Dirichlet BCs (once)
@@ -359,7 +359,7 @@ function solve_gravity_level!(hier::AMRHierarchy, l::Int; source_coef::Real,
     # edge/corner ghosts; the full 26-rect shell per sweep was ~20% of all GPU
     # time at 128³) — one full-shell exchange after the loop restores the
     # corners for trilinear consumers (particle gather).
-    sibf = _tabt(lev, :sibf)
+    sibf = _sib_phi(lev, hier.phi_periodic; faces = true)
     # residual-based early exit (subcycled deep levels warm-start nearly
     # converged — a warm φ that already meets restol skips the whole sweep
     # budget).  resbuf doubles as the final-diagnostic scratch.
@@ -745,7 +745,7 @@ function refresh_phi_ghosts!(hier::AMRHierarchy, l::Int)
         phi_off_ensure!(hier, l)
         _phi_ring!(lev.be, lev.phi, plev.phi, pro, lev.nd, lev.stride, _phi_delta(lev, plev))
     end
-    sib = _tabt(lev, :sib)
+    sib = _sib_phi(lev, hier.phi_periodic)
     _run_copy!(lev.be, sib, lev.phi, lev.phi, lev.nd, lev.stride)
     return nothing
 end
@@ -1283,7 +1283,7 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
     # Dirichlet problems — solving them separately IS the one-way scheme.
     if mgsolver() === :sparse                             # ADR-0009 S5: block-sparse MG (gravity_bsmg.jl)
         _MGDUMP[] === nothing || _MGDUMP[](:pre, hier, l, lev, (; mgeps, ncycle, nu1, nu2, nub, ω))
-        d_ = _bsmg_solve!(lev, l; mgeps, ncycle, nu1, nu2)
+        d_ = _bsmg_solve!(lev, l; mgeps, ncycle, nu1, nu2, periodic = hier.phi_periodic)
         if d_ !== nothing
             _MGDUMP[] === nothing || _MGDUMP[](:post, hier, l, lev, (; defect = d_))
             return d_
@@ -1429,7 +1429,7 @@ function solve_gravity_level_mg!(hier::AMRHierarchy, l::Int; source_coef::Real,
                  flush(stdout))
         end
     end
-    _run_copy!(lev.be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
+    _run_copy!(lev.be, _sib_phi(lev, hier.phi_periodic), lev.phi, lev.phi, lev.nd, lev.stride)
     _MGDUMP[] === nothing || _MGDUMP[](:post, hier, l, lev, (; defect))
     return defect
 end
@@ -1625,7 +1625,7 @@ function solve_gravity_level_mg2!(hier::AMRHierarchy, l::Int; source_coef::Real,
         lev.tabs[:mg2] = cache
     end
     clusters, resb = cache
-    sib = _tabt(lev, :sib); sibf = _tabt(lev, :sibf)
+    sib = _sib_phi(lev, hier.phi_periodic); sibf = _sib_phi(lev, hier.phi_periodic; faces = true)
     B = Int32(lev.B); ng = Int32(lev.ng); ndv = Int32(lev.nd); st = Int32(lev.stride)
     smooth! = () -> begin
         _rb_relax_k!(lev.be)(lev.phi, lev.rhs, lev.live_d, Int32(0), B, ng, ndv, st;

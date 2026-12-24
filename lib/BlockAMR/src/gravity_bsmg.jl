@@ -92,14 +92,15 @@ function _face_table(keys::Vector{NTuple{3,Int64}}, per::NTuple{3,Int64} = (0, 0
 end
 
 """
-    _bsmg_host(lev) -> NamedTuple or nothing
+    _bsmg_host(lev, periodic = true) -> NamedTuple or nothing
 
 HOST part of the block-sparse MG hierarchy (pure function of the level topology; built by an asynchronous-regrid
 worker or on first use): face-neighbour table of the pool blocks, and per coarse level the block count, face
 neighbours, children (8 per block, octant dx+2dy+4dz, 0 = absent) and parent + octant of every finer block.
-`nothing` when the block origins are not B-aligned (dense fallback).
+`nothing` when the block origins are not B-aligned (dense fallback).  `periodic = false` (isolated root, `hier.phi_periodic`): the two ends
+of an axis are never neighbours.
 """
-function _bsmg_host(lev)
+function _bsmg_host(lev, periodic::Bool = true)
     B = lev.B; nb = length(lev.live)
     (nb == 0 || B % 4 != 0) && return nothing
     P = Int128(lev.P[1]); anc = lev.meta[lev.live[1]].origin
@@ -129,7 +130,7 @@ function _bsmg_host(lev)
     kmin = ntuple(d -> minimum(k[d] for k in keys), 3)
     keys = [ntuple(d -> k[d] - kmin[d], 3) for k in keys]
     # an axis without any gap (the union spans the whole period, e.g. a slab) has no place to unwrap at: its ends are neighbours
-    per = ntuple(d -> length(unique(k[d] for k in keys)) == nbk ? nbk : Int64(0), 3)
+    per = ntuple(d -> periodic && length(unique(k[d] for k in keys)) == nbk ? nbk : Int64(0), 3)
     nbr0 = _face_table(keys, per)
     # level 1 = the pool blocks (bijective), levels ≥ 2 agglomerated until no block has a neighbour
     lv = Vector{Any}()
@@ -743,13 +744,13 @@ Block-sparse masked-MG solve of level `l` after the pre-pass of `solve_gravity_l
 optional interior seed in the pool).  Returns the ∞-norm defect of the corrected φ (h²-scaled), or `nothing` when the
 level's topology is not supported (caller falls back to the dense solver).
 """
-function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
+function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int, periodic::Bool = true)
     be = lev.be
     H = get(lev.tabs, :bsmg, nothing)
     if H === nothing
         _t = _tic(be)
         hc = pop!(lev.tabs, :bsmg_host, nothing)
-        hc === nothing && (hc = _bsmg_host(lev))
+        hc === nothing && (hc = _bsmg_host(lev, periodic))
         H = hc === nothing ? false : _bsmg_device(lev, hc)
         lev.tabs[:bsmg] = H
         _toc(be, :mg_cache, lev.l, _t)
@@ -820,7 +821,7 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
         _BSMG_STATS[:entry] += 1
         _mgrec!(l, rhs∞ > 0 ? Float64(r0∞ / rhs∞) : 0.0, 0, false)
         hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
-        _run_copy!(be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
+        _run_copy!(be, _sib_phi(lev, periodic), lev.phi, lev.phi, lev.nd, lev.stride)
         return r0∞
     end
     conv(ri, r2i) = (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0∞)
@@ -855,7 +856,7 @@ function _bsmg_solve!(lev, l::Int; mgeps::Real, ncycle::Int, nu1::Int, nu2::Int)
     fill!(view(Sv, 8:8), tol)
     _bs_guard_k!(be, 1)(Sv, H.E.dev, Int32(1), Int32(5), Int32(6), Int32(8), Int32(9); ndrange = 1)
     _bs_apply_k!(be)(lev.phi, x, lev.live_d, Sv, Int32(9), B, Int32(lev.ng), Int32(lev.nd), Int32(lev.stride); ndrange = n)
-    _run_copy!(be, _tabt(lev, :sib), lev.phi, lev.phi, lev.nd, lev.stride)
+    _run_copy!(be, _sib_phi(lev, periodic), lev.phi, lev.phi, lev.nd, lev.stride)
     if get(ENV, "BAM_BSMG_DIAG", "0") == "1" || hist !== nothing
         issue!(H.S); s, _ = fetch!(H.S; site = :mg_bs_diag)
         s[9] == 0.0f0 && (_BSMG_STATS[:revert] += 1)

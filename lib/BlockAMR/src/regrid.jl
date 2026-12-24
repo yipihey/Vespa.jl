@@ -923,7 +923,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         if changed[l + 1] || (l >= 1 && changed[l])
             if haskey(stold, l)                    # S7: the re-stream builds its own (chunked) tables
                 _bump_topo_epoch!(hier.levels[l + 1])
-                for k in (:pkey, :pslot, :proint, :dminj, :bsmg, :bsmg_host, :covmask)
+                for k in (:pkey, :pslot, :proint, :dminj, :bsmg, :bsmg_host, :sibphi, :covmask)
                     delete!(hier.levels[l + 1].tabs, k)
                 end
             elseif defer

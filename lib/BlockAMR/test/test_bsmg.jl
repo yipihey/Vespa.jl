@@ -77,7 +77,9 @@ relmax(a, b) = maximum(abs, a .- b) / maximum(abs, b)
 
 # a refined union that spans the whole period along some axes (slab, rod): its two ends are face neighbours.  Exact potential, first solve from the parent's phi:
 # max error of phi on level 1 / max phi, and iterations.  `n` = root cells per axis, `ref` = refined range of root cells per axis.
-function _wrap_solve(BE, n, ref; cut_seam = false)
+# `iso`: the potential of an isolated root: a quadratic bowl centred in the box is added, whose source has a non-zero mean.
+# The ring prolonged through a box face samples the root potential at the periodic image: for the bowl it is off by 1/n at most, so (maximum principle) is the solution.
+function _wrap_solve(BE, n, ref; cut_seam = false, iso = false, periodic = !iso, passes = 1)
     hier = AMRHierarchy(; nbase = (n, n, n), B = 8, ng = 2, backend = BE, T = Float32, nsp = 0, scheme = :ctu)
     lev0 = BA.init_base_level!(hier)
     for s in copy(lev0.live)
@@ -86,7 +88,8 @@ function _wrap_solve(BE, n, ref; cut_seam = false)
         for oz in (0, 4), oy in (0, 4), ox in (0, 4); BA.add_block!(hier, 1, s, (ox, oy, oz)); end
     end
     for l in 0:1; BA.build_level_tables!(hier, l); end
-    phix(x) = cos(2π * x[1]) * cos(2π * x[2]) * cos(2π * x[3]) + 0.5 * sin(2π * (x[1] + x[2] + x[3]))
+    BA.set_phi_periodic!(hier, periodic)
+    phix(x) = cos(2π * x[1]) * cos(2π * x[2]) * cos(2π * x[3]) + 0.5 * sin(2π * (x[1] + x[2] + x[3])) + (iso ? sum(abs2, x .- 0.5) : 0.0)
     lev = hier.levels[2]; st = lev.stride; nd = lev.nd; ng = lev.ng; B = lev.B
     x_(l, o, i, j, k) = ((Float64(o[1]) + i + 0.5) / (n << l), (Float64(o[2]) + j + 0.5) / (n << l), (Float64(o[3]) + k + 0.5) / (n << l))
     h0 = zeros(Float32, lev0.cap * lev0.stride)
@@ -110,10 +113,13 @@ function _wrap_solve(BE, n, ref; cut_seam = false)
         L = copy(hc.levels); L[1] = merge(L[1], (; nbr)); lev.tabs[:bsmg_host] = merge(hc, (; nbr0 = nbr, levels = L))
     end
     c0 = BA._BSMG_STATS[:iters]
-    BA.solve_gravity_level_mg!(hier, 1; source_coef = 1.0, init = :parent, mgeps = 1e-5)
-    e = abs.(_interior(lev, Array(lev.phi)) .- _interior(lev, ex))
+    d = 0.0f0
+    for _ in 1:passes; d = BA.solve_gravity_level_mg!(hier, 1; source_coef = 1.0, init = :parent, mgeps = 1e-5); end
+    e = _interior(lev, Array(lev.phi)) .- _interior(lev, ex)
+    all(==(0:n-1), ref) && !iso && (e = e .- sum(e) / length(e))          # the whole periodic box: the potential is defined up to a constant
+    e = abs.(e)
     # cells within 2 root cells of the coarse-fine boundary carry the ring's interpolation error; the seam itself is far from it
-    return (; err = maximum(e) / 1.5, rms = sqrt(sum(abs2, e) / length(e)) / 1.5, iters = BA._BSMG_STATS[:iters] - c0, nb = length(lev.live))
+    return (; err = maximum(e) / 1.5, rms = sqrt(sum(abs2, e) / length(e)) / 1.5, iters = BA._BSMG_STATS[:iters] - c0, nb = length(lev.live), defect = d)
 end
 
 for BE in BACKENDS
@@ -124,6 +130,15 @@ for BE in BACKENDS
             @info "wrapping union" nm r
             @test r.err < 0.02 && r.iters <= 20
         end
+        r = _wrap_solve(BE, 32, (0:31, 0:31, 0:31)); @info "whole periodic box" r
+        @test r.err < 0.02 && r.iters <= 20
+        # isolated root (set_phi_periodic!(hier, false)): opposite box faces are separate boundaries, also after repeated solves
+        for (nm, ref) in (("whole box", (0:31, 0:31, 0:31)), ("slab x", (8:23, 0:31, 0:31))), passes in (1, 4)
+            r = _wrap_solve(BE, 32, ref; iso = true, passes); @info "isolated root" nm passes r
+            @test r.err < 0.005 + 1 / 32 / 1.5 && r.iters <= 20passes && r.defect < 1e-5
+        end
+        r = _wrap_solve(BE, 32, (0:31, 0:31, 0:31); iso = true, periodic = true); @info "isolated root taken as periodic (negative control)" r
+        @test !(r.defect < 1)
         c = _wrap_solve(BE, 32, (8:23, 0:31, 0:31); cut_seam = true)
         @info "wrapping union, seam faces removed (negative control)" c
         @test c.err > 0.02

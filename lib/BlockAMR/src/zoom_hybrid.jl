@@ -128,6 +128,7 @@ function HybridZoom(hier::AMRHierarchy, spec::ZoomSpec, iso::IsolatedTopgrid; x 
     mode in (:frame, :cells) || error("mode must be :frame or :cells")
     gradient in (:native, :fd4, :fd4amr) || error("gradient must be :native, :fd4 (topgrid only) or :fd4amr (FD4 on every AMR level, needs hier.ng >= 3)")
     N = hier.nbase[1]; L = spec.L; be = hier.be
+    set_phi_periodic!(hier, false)        # isolated root
     (x === nothing) != (x_rel === nothing) && (p === nothing) != (p_rel === nothing) || error("HybridZoom: give x (world) or x_rel, and p (world) or p_rel")
     (x === nothing) == (p === nothing) || error("HybridZoom: x and p must be given in the same form (world or relative)")
     n = size(x_rel === nothing ? x : x_rel, 2)
@@ -207,6 +208,20 @@ One force evaluation at scale factor `a`: frame update, topgrid source, isolated
 function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     ps = get(_PSTREAM, hz, nothing)
     ps === nothing || return _hz_accel_streamed!(hz, a, ps)            # ADR-0009 S7: streamed particles (particle_stream.jl)
+    ctx = _hz_root_part!(hz, a)
+    if hz.amr_levels > 0 && length(hz.hier.levels) > 1
+        _hz_level_background!(hz, ctx)
+        for l in 1:min(hz.amr_levels, length(hz.hier.levels) - 1)
+            _hz_level_solve!(hz, l)
+        end
+    end
+    _hz_gather_frame!(hz, ctx)
+    return nothing
+end
+
+# The four parts of one force evaluation, shared with the EvolveLevel zoom path (evolve_zoom.jl): the root part (frame, topgrid source, isolated solve, Phi_hole + Phi_ext, level-0 pool phi),
+# the background of the refined levels (`hz.rhoext`), one refined-level solve, and the gather + frame part.  `log = false`: no entry in Wlog / xclog / Wqlog (a repeated evaluation at the same a).
+function _hz_root_part!(hz::HybridZoom, a::Real; log::Bool = true)
     sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier; be = hier.be
     _t = _tic(be)
     D, xcq, pf, gf, dq = _frame(sp, a)
@@ -224,8 +239,10 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     hz.Wq .= Wn; hz.xcq .= xwin; hz.pf .= pwin; hz.D = D
     dyn === nothing || (dyn.xtab .= collect(Float64.(xcq)))
     hz.W .= hz.q_c .+ Wn; hz.xc .= hz.q_c .+ collect(Float64.(xwin))                     # absolute: bookkeeping only
-    push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
-    push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
+    if log
+        push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
+        push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
+    end
     cb = ((xcq[1] - Wn[1]) / L, (xcq[2] - Wn[2]) / L, (xcq[3] - Wn[3]) / L)
     _toc(be, :hz_frame, 0, _t); _t = _tic(be)
     # largest particle radius about the expansion centre (+4 cells): the Φ_ext evaluation ball
@@ -300,30 +317,47 @@ function hybrid_compute_accel!(hz::HybridZoom, a::Real)
     end
     phi_from_global!(hier, hz.φ)
     _toc(be, :hz_topsolve, 0, _t)
-    amr = hz.amr_levels > 0 && length(hier.levels) > 1
-    if amr
-        hz.rhoext .= hz.rhos
-        hz.use_hole && add_hole_density!(hz.rhoext, N, sp.hole, cb)
-        lat === nothing || (hz.rhoext .+= lat.buf)
-        gh === nothing || _gas_level_background!(hz, gh)
-        for l in 1:min(hz.amr_levels, length(hier.levels) - 1)
-            isempty(hier.levels[l+1].live) && continue
-            _ensure_tables!(hier, l)         # ADR-0009 S1: this level's async-regrid tables (no-op unless pending)
-            _st_with_parent!(hier, l) do      # ADR-0009 S7: a streamed parent is read through its window (no-op otherwise)
-                _t = _tic(be)
-                refresh_phi_ghosts!(hier, l)
-                if l <= hz.ldm
-                    deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
-                else
-                    dm_from_parent!(hier, l)
-                end
-                _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
-                solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
-                                        init = :parent, hz.mg...)
-                _toc(be, :hz_lsolve, l, _t)
-            end
+    return (; dyn, tiers, lat, gh, cb, D, xcq, gf, dq)
+end
+
+"Background density of the refined levels (shell + hole + lattice hole + gas background) into `hz.rhoext`; a function of the frame at the time of the root part only, not of the gas state."
+function _hz_level_background!(hz::HybridZoom, ctx)
+    sp = hz.spec
+    hz.rhoext .= hz.rhos
+    hz.use_hole && add_hole_density!(hz.rhoext, hz.N, sp.hole, ctx.cb)
+    ctx.lat === nothing || (hz.rhoext .+= ctx.lat.buf)
+    ctx.gh === nothing || _gas_level_background!(hz, ctx.gh)
+    return nothing
+end
+
+"Solve of refined level `l` from its current gas, the DM deposit (`dmfill(l)` replaces the deposit / parent injection) and `hz.rhoext`; the ring and the interior seed come from the parent's pool phi."
+function _hz_level_solve!(hz::HybridZoom, l::Int; dmfill = nothing)
+    hier = hz.hier; be = hier.be; parts = hz.parts
+    isempty(hier.levels[l+1].live) && return nothing
+    _ensure_tables!(hier, l)         # ADR-0009 S1: this level's async-regrid tables (no-op unless pending)
+    _st_with_parent!(hier, l) do      # ADR-0009 S7: a streamed parent is read through its window (no-op otherwise)
+        _t = _tic(be)
+        refresh_phi_ghosts!(hier, l)
+        if dmfill !== nothing
+            dmfill(l)
+        elseif l <= hz.ldm
+            deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
+        else
+            dm_from_parent!(hier, l)
         end
+        _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
+        solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
+                                init = :parent, hz.mg...)
+        _toc(be, :hz_lsolve, l, _t)
     end
+    return nothing
+end
+
+"Gather of the particle accelerations from the level potentials + tiers + frame force / dynamic-frame correction (the part of a force evaluation after the solves)."
+function _hz_gather_frame!(hz::HybridZoom, ctx)
+    (; dyn, tiers, D, xcq, gf) = ctx
+    sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier; be = hier.be
+    amr = hz.amr_levels > 0 && length(hier.levels) > 1
     _ensure_all_tables!(hier)
     _t = _tic(be)
     if hz.gradient === :fd4
