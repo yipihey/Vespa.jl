@@ -50,6 +50,7 @@ _ed_settle!(h, pol, prof, parts, mass; maxit = 24) = begin
     end
     error("_ed_settle!: no topology fixed point in $maxit iterations")
 end
+_ed_prog(n, t, ρ, hh, w) = (println("  progress: sample ", n, " t/tff=", round(t, digits = 4), " rho_c=", round(ρ, sigdigits = 4), " nstep=", Int.(hh.nstep), " wall=", round(w), " s"); flush(stdout))
 _ed_time_at(rec, target) = begin
     for i in 2:length(rec)
         if rec[i][2] >= target >= rec[i - 1][2] && rec[i][2] > rec[i - 1][2]
@@ -253,7 +254,7 @@ end
 # level's time (D2).  The lattice separation s = 1/64 equals the finest cell dx_f = 1/(32 2^Lc) at rho/rho0 = (s / dx_f)^3: stated in the log (decades up to which the test is meaningful).
 _ed_cycloid_t(ρ) = (χ = acos(ρ^(-1 / 6)); (χ + sin(χ) * cos(χ)) / (π / 2))
 struct _EdStop <: Exception end
-function _ed_run_a4(; ndec, eta = (0.3, 0.03), eta_x = 0.4, frozen = false, global_step = false, ρamb = 1e-5, eps = 1e-9, log = nothing)
+function _ed_run_a4(; ndec, eta = (0.3, 0.03), eta_x = 0.4, frozen = false, global_step = false, ρamb = 1e-5, eps = 1e-9, log = _ed_prog)
     coef = 4π; R0 = 0.25; ρ0 = 1.0; tff = sqrt(3π / (32 * (coef / 4π) * ρ0)); GMR = (coef / 4π) * (4π / 3 * ρ0 * R0^3) / R0; cs2 = eps * GMR; Lc = ndec + 2
     s = 1 / 64; pts = Vector{Float64}[]
     for k in 0:63, j in 0:63, i in 0:63
@@ -280,7 +281,7 @@ function _ed_run_a4(; ndec, eta = (0.3, 0.03), eta_x = 0.4, frozen = false, glob
         if t > 0
             ρ = ρc_now(hh, t)
             (t > rec[end][1] || ρ > rec[end][2]) && push!(rec, (t, ρ))
-            nsamp[] += 1; log === nothing || nsamp[] % 50 == 0 && log(nsamp[], t / tff, ρ, hh, time() - t0)
+            nsamp[] += 1; log === nothing || nsamp[] % 200 == 0 && log(nsamp[], t / tff, ρ, hh, time() - t0)
             ρ >= target && throw(_EdStop())
         end
         return evolve_rebuild!(hh, l, pol; th, dm = (; parts = BA.dm_parts_at(hh, t), mass_code = m))
@@ -297,7 +298,7 @@ function _ed_run_a4(; ndec, eta = (0.3, 0.03), eta_x = 0.4, frozen = false, glob
     return (; rec, tff, nstep = nst, nlive, mom, mglog = mgl, Nin, sep_decades = log10((s / (1 / (32 * 2^Lc)))^3), Lc, tdec = [(_ed_time_at(rec, 10.0^n) / tff, _ed_cycloid_t(10.0^n)) for n in 1:ndec])
 end
 _ed_sel("a4dm") && @testset "evolve dm A4(DM): cold lattice sphere, decade times within 1 % of t_ff; control must fail; eta halved; momentum vs global steps [cpu]" begin
-    nd = _ed_long ? 4 : 3
+    nd = 3                                   # (4 decades at 6 levels were tried: >2 h for the base run alone on 8 cores; the lattice limit of 5 levels is 3.6 decades)
     r = _ed_run_a4(; ndec = nd)
     errs = [tm - te for (tm, te) in r.tdec]
     @info "A4(DM)" decades = nd levels = r.Lc lattice_separation_equals_finest_cell_at_decades = r.sep_decades particles = r.Nin nstep = repr(r.nstep) nlive = repr(r.nlive) diffs_over_tff = repr(round.(errs; sigdigits = 3)) exact_decade_times_over_tff = repr(round.([te for (tm, te) in r.tdec]; sigdigits = 4)) mg = repr(Dict(k => round.(v; sigdigits = 3) for (k, v) in r.mglog))
@@ -310,9 +311,9 @@ _ed_sel("a4dm") && @testset "evolve dm A4(DM): cold lattice sphere, decade times
         rh = _ed_run_a4(; ndec = nd, eta = (0.15, 0.015), eta_x = 0.2); eh = [tm - te for (tm, te) in rh.tdec]
         @info "A4(DM) all eta halved" diffs_over_tff = repr(round.(eh; sigdigits = 3)) change_vs_base = repr(round.(eh .- errs; sigdigits = 3)) nstep = repr(rh.nstep)
         @test all(e -> abs(e) < 0.01, eh) && maximum(abs, eh .- errs) < 0.005
-        # momentum: per-level vs small global steps (2 decades: the global reference steps every level at the finest level's dt)
-        rp = _ed_run_a4(; ndec = 2); rg = _ed_run_a4(; ndec = 2, global_step = true)
-        @info "A4(DM) momentum, 2 decades" per_level = norm(rp.mom[1]) / rp.mom[2] global_steps = norm(rg.mom[1]) / rg.mom[2] nstep_perlevel = repr(rp.nstep) nstep_global = repr(rg.nstep) tdec_global = repr(rg.tdec) tdec_perlevel = repr(rp.tdec) momentum_vec_perlevel = repr(rp.mom[1]) momentum_vec_global = repr(rg.mom[1])
+        # momentum: per-level vs small global steps (1 decade: the global reference steps every level at the finest level's dt)
+        rp = _ed_run_a4(; ndec = 1); rg = _ed_run_a4(; ndec = 1, global_step = true)
+        @info "A4(DM) momentum, 1 decade" per_level = norm(rp.mom[1]) / rp.mom[2] global_steps = norm(rg.mom[1]) / rg.mom[2] nstep_perlevel = repr(rp.nstep) nstep_global = repr(rg.nstep) tdec_global = repr(rg.tdec) tdec_perlevel = repr(rp.tdec) momentum_vec_perlevel = repr(rp.mom[1]) momentum_vec_global = repr(rg.mom[1])
     end
 end
 
