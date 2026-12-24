@@ -4,9 +4,9 @@
 # Run setup.sh first. The stages can be called one by one, in this order, with the same directory:
 #   noise   MUSIC2: grid metadata and transfer-function tables; the white noise itself is generated on the GPU (minutes, CPU)
 #   layout  particle layout from the stored mask of the halo (minutes, CPU)
-#   table   far-field force table, table.h5 (GPU; L28 30 min and 0.8 TB of host memory, L29 13 min)
-#   gpu     MUSIC2 port: displacements and velocities of dark matter and baryons (GPU, 40 GB; L28 17 min, L29 60 min)
-#   post    final files (CPU; L28 3 min, L29 20 min)
+#   table   far-field force table, table.h5 (GPU; L28 30 min and 0.8 TB of host memory, L29 13 to 21 min)
+#   gpu     MUSIC2 port: displacements and velocities of dark matter and baryons (GPU, 40 GB; L28 17 min, L29 60 to 70 min)
+#   post    final files (CPU; L28 3 min, L29 23 min)
 #   check   comparison with stored samples of our own initial conditions, and a test read
 # Results: ics/{run.toml, ics.h5, ics_tiers.h5}, species/species.jls, table.h5.
 #   JULIA=<path>  julia command      NUMA="numactl ..."  prefix of the GPU stages      NUMA_CPU="numactl ..."  prefix of the CPU stages

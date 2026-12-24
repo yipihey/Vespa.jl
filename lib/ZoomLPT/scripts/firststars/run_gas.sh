@@ -6,7 +6,7 @@
 # The baryons start with their own density and velocity fields, so the dark matter - baryon streaming velocity is included (9.1 km/s at z = 200 in this region).
 #   GAS_VBC=0     control run: without the mean streaming velocity and the mean displacement it has caused. Give it to "start"; "collapse" takes it over.
 #   MAXSTEPS=<n>  stop at step n, counted from z = 200 (0: no limit)     GAS_NHSTOP=<nH>, GAS_ZSTOP=<z>  other end points     GAS_JEANS=<n>  cells per Jeans length (64)
-# Any GAS_*, BAM_* or JULIA_* setting can be given as NAME=value; it replaces the setting below. JULIA, NUMA and GPU_LOCK as in make_ics.sh.
+# Any GAS_*, BAM_* or JULIA_* setting (except BAM_LIMITER, see README) can be given as NAME=value; it replaces the setting below. JULIA, NUMA and GPU_LOCK as in make_ics.sh.
 # Results in <run directory>/<phase>/: steps.csv (one line per output step), levels.csv, snap_*.jls, ckpt*.jls; log in <run directory>/<phase>.out
 set -e -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); S=$(dirname "$HERE"); PH=$3

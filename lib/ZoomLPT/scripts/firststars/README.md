@@ -31,7 +31,7 @@ The stages can be called one by one: `make_ics.sh 28 <dir> noise`, then `layout`
 | level | particles | GPU stage | force table | final files | GPU memory |
 |---|---|---|---|---|---|
 | 28 | 194 672 424 | 17 min | 30 min, about 0.8 TB of host memory | 3 min | 40 GB |
-| 29 | 1 358 845 114 | 60 min | 13 min | 20 min | 48 GB |
+| 29 | 1 358 845 114 | 60 to 70 min | 13 to 21 min | 23 min | 48 GB |
 
 Times are for one RTX A6000 and an EPYC 7763. On a machine with several NUMA nodes set `NUMA`, for example `NUMA="numactl --cpunodebind=6 --preferred=6"`.
 
@@ -57,9 +57,11 @@ It depends on the `log` and `sincos` of the C library; ours was made with glibc 
 | phase | range | time | host memory |
 |---|---|---|---|
 | `start` | z = 200 to nH = 1e3 cm^-3 (z = 21) | about 3 h | 110 GB |
-| `collapse` | from the last checkpoint of `start` to nH = 1e7 cm^-3 (z = 20.2) | about 27 h | 190 GB, plus 0.1 TB of disk per checkpoint |
+| `collapse` | from the last checkpoint of `start` to nH = 1e7 cm^-3 (z = 20.2) | about 30 h | 190 GB, plus 0.1 TB of disk per checkpoint |
 
-Both need a 48 GB GPU. Times are for one RTX A6000.
+Both need a 48 GB GPU. Times are for one RTX A6000; the one of `collapse` is an estimate from our run of 21 December 2026 (27 h).
+That run resolved the Jeans length only in a smaller region around the halo; now it is a sphere of 20 h^-1 kpc (comoving), which gives about 1 % more blocks at the
+start of `collapse` and 20 % more time per step.
 
 **Streaming velocity.** Baryons and dark matter start with their own density and velocity fields (`species/species.jls`), so the relative velocity is part of the
 initial conditions: 9.08 km/s at z = 200 in this region, about 1.5 times the cosmic rms. It falls as 1/a (column `vbc_kms` of `steps.csv`; 1.04 km/s at z = 22).
@@ -73,7 +75,7 @@ has caused by z = 200. The fluctuations of the relative velocity stay. `collapse
 We are changing the time stepping (each level takes its own step and refines its children at every step). Results near the end of `collapse` can change with it.
 
 **Settings.** Any setting of the driver can follow as `NAME=value`, for example `GAS_NHSTOP=1e5`, `MAXSTEPS=20` or `GAS_JEANS=32`; the first lines of
-`lib/GasZoomRun/src/driver.jl` explain them. The mean ionization and baryon temperature at the start come from CLASS (`lib/GasZoomRun/data/class_thermodynamics.dat`;
+`lib/GasZoomRun/src/driver.jl` explain them. Exception: the slope limiter (MC) is fixed when the package is compiled; `BAM_LIMITER=minmod` stops with an explanation. The mean ionization and baryon temperature at the start come from CLASS (`lib/GasZoomRun/data/class_thermodynamics.dat`;
 another file: `GAS_THERMO`).
 
 ## Settings

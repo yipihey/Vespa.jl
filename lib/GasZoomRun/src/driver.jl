@@ -31,6 +31,10 @@ ZSTOP = parse(Float64, get(CFGENV, "GAS_ZSTOP", "0")); MAXWALL = parse(Float64, 
 JCONF = parse(Float64, get(CFGENV, "GAS_JCONF", "1.0")); RESTART = get(CFGENV, "GAS_RESTART", "")
 ENV["BAM_TCMB_FLOOR"] = get(CFGENV, "GAS_TCMBFLOOR", "1")
 tmark("driver start")
+# the limiter is a compile-time constant of BlockAMR: a request the compiled package does not honour is an error, not silently ignored
+let want = get(CFGENV, "BAM_LIMITER", string(BA.LIMITER_NAME))
+    want == string(BA.LIMITER_NAME) || error("BAM_LIMITER=$want, but BlockAMR was compiled with $(BA.LIMITER_NAME): change the default of LIMITER_NAME in lib/BlockAMR/src/kernels.jl (Julia then recompiles)")
+end
 cfg = TOML.parsefile(joinpath(wd, "run.toml")); GBE = Symbol(get(CFGENV, "GAS_BACKEND", "cuda")); be = BA.backend(GBE)
 gsync() = GBE === :cuda ? CUDA.synchronize() : nothing    # GAS_BACKEND=cpu: KernelAbstractions CPU backend (benchmark vs GPU)
 gmem() = GBE === :cuda ? (CUDA.total_memory() - CUDA.available_memory()) / 2^30 : 0.0
