@@ -12,7 +12,7 @@
 #     children the owner, x, v, g of the particles with owner > l are written back to P_l.  `nest = false` (test switch): P_l = W at every level.
 # W5  (evolve_zoom.jl) with a refinement policy the levels > l_w are rebuilt at every step of their parent from the DM of P_l (evolve_rebuild!(...; dm)).
 # W6  The kick of a particle gets the frame kick dv(t0, t1) of the gas; the stored g contains it (`_dm_kick!`, `_dmo_frame_k!`), so that the prediction does too.
-# W7  Errors: a soft-tier particle in W, a particle array of another length / permuted between copy and write-back, a level >= l_w beyond hz.ldm, an empty set.
+# W7  Errors: a soft-tier particle in W, a particle array of another length / permuted between copy and write-back, an empty set.  Levels beyond the particle depth ldm = min(hz.ldm, particle_lmax) get the DM of their parent by injection (Amendment 12): l_w > ldm: W stays empty; l_w <= ldm: the deposit of P_l on level ldm is injected down at every solve.
 # Test support: `wcheck` (F2) deposits, at every solve time of a level >= l_w, ALL particles (the t^n snapshot, W entries replaced by their current predicted state) and counts the cells that differ
 # bitwise from the deposit of W (the deposit of W is kept); needs nest = false.  `wmargin` scales m (0 = the negative control).
 
@@ -117,9 +117,10 @@ mutable struct WSet
     snap::Any
     qa::Any
     zero8::Any
+    ldm::Int                # finest level with particle deposits and owners (levels beyond it get the DM of their parent by injection; Amendment 12)
 end
 const _WSET = IdDict{Any,Any}()
-_ws_get!(hz) = get!(() -> WSet((), (), false, nothing, WBuf[], nothing, 0, 0, true, 1.0, false, 0, nothing, Dict{Symbol,Float64}(), Dict{Int,Vector{Int}}(), nothing, nothing, nothing), _WSET, hz)
+_ws_get!(hz) = get!(() -> WSet((), (), false, nothing, WBuf[], nothing, 0, 0, true, 1.0, false, 0, nothing, Dict{Symbol,Float64}(), Dict{Int,Vector{Int}}(), nothing, nothing, nothing, typemax(Int)), _WSET, hz)
 
 "The working-set counters of the last root step with a working set (empty when none was used)."
 wset_stats(gs) = (w = get(_WSET, gs.hz, nothing); w === nothing ? (; stats = Dict{Symbol,Float64}(), sizes = Dict{Int,Vector{Int}}(), lw = 0) : (; stats = w.stats, sizes = w.sizes, lw = w.lw))
@@ -206,12 +207,13 @@ function _ws_bound!(w::WSet, hier, src, n::Int, c10, c20, d1, d2)
     _ws_bound_k!(be)(tmp, src.vx, src.vy, src.vz, src.ax, src.ay, src.az, src.plev, dev(d1), dev(d2); ndrange = n)
     return Float64(maximum(tmp))
 end
-"The selection margin of the largest displacement bound `mb` at level `lc`: (m, N_lc)."
+"The selection margin of the largest displacement bound `mb` at level `lc`: (m, N_lc).  Two cells of the level that is deposited for `lc` (level `ldm` when `lc` is beyond it) are added for the CIC support."
 function _ws_margin(w::WSet, hier, mb::Float64, lc::Int)
     isfinite(mb) || error("EvolveLevel working set: non-finite displacement bound of the particles (level $lc selection)")
     Nl = Int(hier.nbase[1]) << lc
     Nl < 2^30 || error("EvolveLevel working set: level $lc is beyond the 21-bit particle path")
-    return w.scale * (mb + 2.0 / Nl + 8 * Float64(eps(Float32))), Nl
+    Nd = Int(hier.nbase[1]) << (_EWP_CTL[] === :lcmargin ? lc : min(lc, w.ldm))       # (:lcmargin = negative control of the tests)
+    return w.scale * (mb + 2.0 / Nd + 8 * Float64(eps(Float32))), Nl
 end
 "The supercell list of the blocks of level `lc` for the margin `m`; `nothing` when 2m >= 1 (everything is taken)."
 function _ws_keys(hier, lc::Int, m::Float64, Nl::Int)
@@ -302,6 +304,8 @@ end
 `:lastmargin` margin from the last tile only; `_EWP_RESORT[]` = re-sort the store (when it is grid-sorted) before each write-back."
 const _EWP_CTL = Ref(:none)
 const _EWP_RESORT = Ref(false)
+"Test hook: called as `f(gs, st, l)` after every rebuild inside the step (nothing: not called)."
+const _EWP_RGHOOK = Ref{Any}(nothing)
 "Counters for the tests: the grid-sort count of the store at the last W copy (`sorts_copy`); the number of position / velocity write-backs after which the store had been re-sorted since the copy (`resort_x`, `resort_v`) or was permuted (`perm_x`, `perm_v`)."
 const _EWP_STAT = Dict{Symbol,Int}()
 
@@ -509,6 +513,15 @@ function _ws_find_lw(gs::GasZoom, st::EZState, w::WSet, mkev, eta_x::Real)
     end
 end
 
+"Finest level that particles are deposited on and can belong to."
+_ws_ldm(hz) = min(hz.ldm, particle_lmax(hz.hier))
+"Q4 of Amendment 12: levels beyond the particle depth need hz.ldm == particle_lmax (else a level would be owned or gathered without its own deposit)."
+function _ws_check_depth(hz)
+    _ez_nlev(hz) <= _ws_ldm(hz) || hz.ldm == particle_lmax(hz.hier) ||
+        error("EvolveLevel working set: levels beyond the particle depth need hz.ldm ($(hz.ldm)) == particle_lmax ($(particle_lmax(hz.hier)))")
+    return nothing
+end
+
 "W2/W3: copy W at t^n (`grav` = the zoom EvolveLevel options: kick / drift factors) and make its DMState."
 function _ws_build!(gs::GasZoom, st::EZState, w::WSet, lw::Int, grav; nest::Bool, scale::Real, check::Bool, eta_x::Real)
     hz = gs.hz; hier = gs.hier; be = hier.be; parts = hz.parts
@@ -519,7 +532,12 @@ function _ws_build!(gs::GasZoom, st::EZState, w::WSet, lw::Int, grav; nest::Bool
     lw >= 1 || error("EvolveLevel working set: l_w must be >= 1")
     (allequal(hier.nbase) && ispow2(hier.nbase[1] ÷ hier.B)) || error("EvolveLevel working set: the supercell list needs a cubic root of 2^k blocks per axis (nbase = $(hier.nbase), B = $(hier.B))")
     isempty(hier.levels[lw + 1].live) && error("EvolveLevel working set: level $lw has no blocks")
-    _isfine(hier, _ez_nlev(hz)) && error("EvolveLevel working set: a level is beyond the 21-bit particle path")
+    w.ldm = _ws_ldm(hz)
+    _isfine(hier, min(_ez_nlev(hz), w.ldm)) && error("EvolveLevel working set: a level with particle deposits is beyond the 21-bit particle path")
+    lw <= w.ldm || error("EvolveLevel working set: l_w = $lw is beyond the particle depth $(w.ldm): no particle belongs to such a level (W stays empty)")
+    for l in w.ldm+1:_ez_nlev(hz)
+        (isempty(hier.levels[l + 1].live) || _isstreamed(hier.levels[l + 1]) || !_isstreamed(hier.levels[l])) || error("EvolveLevel working set: the resident level $l beyond the particle depth has a streamed parent: not supported with l_w <= $(w.ldm)")
+    end
     np = _ws_nparts(hz); np > 0 || error("EvolveLevel working set: no particles")
     ps === nothing || np <= typemax(Int32) || error("EvolveLevel working set: N_R = $np exceeds the Int32 original ids of the streamed working set (P5)")
     ps === nothing || check === false || error("EvolveLevel working set: the F2 check (wcheck) is a resident test (P5)")
@@ -593,9 +611,15 @@ end
 
 "D2 deposit of level `l` at the solve time `t` from the current set P_l (levels >= l_w of a working-set run)."
 function _ws_deposit!(hier::AMRHierarchy, ev, hz, l::Int, t::Float64)
-    l <= hz.ldm || error("EvolveLevel working set: level $l is beyond hz.ldm = $(hz.ldm): the injected DM of such a level is not stepped here (W7)")
-    _dm_deposit_at!(hier, ev, l, t)
-    ev.grav.dm.wset.check && _ws_check!(hier, ev, hz, l, t)
+    ld = min(l, ev.grav.dm.wset.ldm)                                   # Amendment 12 Q2: beyond the particle depth: the deposit of P_l on level ldm at this time, injected down to l
+    _dm_deposit_at!(hier, ev, ld, t)
+    ev.grav.dm.wset.check && _ws_check!(hier, ev, hz, ld, t)
+    for k in ld+1:l
+        _ez_dmdone!(hier.levels[k])
+        _ensure_tables!(hier, k)
+        dm_from_parent!(hier, k)
+        _ez_dmdone!(hier.levels[k + 1])
+    end
     return nothing
 end
 
@@ -625,14 +649,21 @@ function _ws_build_policy(gs::GasZoom)
     c = (; base = pol, m, pol = _scaled_policy(pol, m)); _WS_POL[gs.hz] = c
     return c.pol
 end
-function _ws_regrid(gs::GasZoom, lw::Int)
+# `st` (W empty because l_w is beyond the particle depth, Amendment 12 Q1): no DM criterion; the stored DM densities of the rebuilt levels are injected again.
+function _ws_regrid(gs::GasZoom, lw::Int, st = nothing)
     hz = gs.hz; pol = _ws_build_policy(gs)
     return (h, l, th) -> begin
         l >= lw || return false
-        ev = EVOLVE[]; S = ev.grav.dm
-        P = _dm_parts_at!(h, ev, ev.tl[l + 1])
+        dm = nothing
+        if st === nothing && l <= _plmax_default(h)                    # (deeper levels have no DM criterion)
+            ev = EVOLVE[]; S = ev.grav.dm
+            dm = (; parts = _dm_parts_at!(h, ev, ev.tl[l + 1]), mass_code = S.mass)
+        end
         set_jeans_efix!(gs.gc, gs.a, h.gamma)
         jc = pol.jeans_ncells > 0 ? 8π^2 * h.gamma * (h.gamma - 1) / (3 * hz.spec.Ωm * gs.a) : 0.0
-        evolve_rebuild!(h, l, pol; jeans_coef = jc, jeans_efix = 0.0, th, dm = (; parts = P, mass_code = S.mass))
+        ch = evolve_rebuild!(h, l, pol; jeans_coef = jc, jeans_efix = 0.0, th, dm)
+        ch && st !== nothing && _EWP_CTL[] !== :noreinj && _ez_reinject!(gs, st, l)      # (:noreinj = negative control of the tests)
+        _EWP_RGHOOK[] === nothing || _EWP_RGHOOK[](gs, st, l)
+        return ch
     end
 end

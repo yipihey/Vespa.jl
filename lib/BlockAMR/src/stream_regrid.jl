@@ -290,10 +290,34 @@ function _st_release_empty!(hier::AMRHierarchy, l::Int, ss_old)
     for k in (:stream, :st_regrid, :bsmg, :seg, :st_compacted, :pkey, :pslot, :sib, :sibf, :pro, :proint, :res, :gi0, :gfr, :gfl, :mgd, :mgd_host, :mgbk, :dminj, :bsmg_host, :sibphi, :covmask)
         delete!(lev.tabs, k)
     end
-    lev.tabs[:deferred] = ss_old.gravity_only
+    lev.tabs[:deferred] = ss_old.gravity_only; lev.tabs[:st_released] = true      # M21: a later birth that is NOT streamed must get pools (`_st_revive_resident!`)
     gc_site!("st_release_empty", false)
     _stlog() && (println("RESTREAM L$l: level emptied, streamed machinery released (empty pool-less level)"); flush(stdout))
     return nothing
+end
+
+"""
+M21: a level emptied by `_st_release_empty!` is pool-less.  When it gets blocks again and that birth is not streamed (`_born_wants_stream` false), no `stream_level!` follows
+that would create its data: before this fix the rebuild then prolonged into zero-length pools (out-of-bounds writes under `@inbounds`).  Reset it in place to a new level
+(the state in which `ensure_level!` creates one), so that the birth is identical to a first birth.  Gravity-only levels keep the old behaviour outside
+`evolve` (HybridZoom calls `stream_level!` itself).
+"""
+const ST_REVIVED = Ref(0)
+function _st_revive_resident!(hier::AMRHierarchy, l::Int, evolve::Bool)
+    lev = hier.levels[l + 1]
+    (haskey(lev.tabs, :st_released) && haskey(lev.tabs, :deferred) && isempty(lev.live) && isempty(lev.phi)) || return false
+    (_isstreamed(lev) || haskey(lev.tabs, :st_regrid) || _DEFER_POOLS[]) && return false
+    go = lev.tabs[:deferred]::Bool
+    (go && !evolve) && return false
+    new = Level(; l, B = lev.B, ng = lev.ng, nbase = hier.nbase, be = lev.be, T = eltype(lev.D), nsp = lev.nsp, cap0 = 8, gravity_only = go)
+    for k in (:stash, :phi0, 1, 2); st = pop!(PFCACHE, (objectid(lev), k), nothing); st === nothing || _pf_free!(st); end
+    for f in fieldnames(typeof(lev)); setfield!(lev, f, getfield(new, f)); end
+    if _slim_is(lev)                                       # the shared O twins must follow `lev`, not the temporary object
+        so = _SHARED_O[lev.be]
+        filter!(w -> w.value !== new && w.value !== lev, so.levs); push!(so.levs, WeakRef(lev))
+    end
+    ST_REVIVED[] += 1
+    return true
 end
 
 const _ST_RESTREAM = Dict{Symbol,Int}(:reuse => 0, :migrate => 0)

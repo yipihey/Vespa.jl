@@ -1141,6 +1141,7 @@ function _rebuild_level!(hier::AMRHierarchy, lc::Int,
                          want::Dict{Origin,Tuple{Int32,NTuple{3,Int16}}}; resnews = nothing, keep::Bool = false, fnews = nothing, morton::Bool = false)
     plev = hier.levels[lc]
     lev  = ensure_level!(hier, lc)
+    isempty(want) || _st_revive_resident!(hier, lc, morton)      # M21: a level emptied while streamed and now born resident (`morton` = evolve)
     # ADR-0009 S7: a streamed level — metadata + scales only; S8: also a level born pool-less under `defer_pools` (memory
     # mode :stream) that is not streamed yet — its data is created by `stream_level!` (zero; HybridZoom's `init = :parent`
     # solves and the deposits rewrite everything they read)

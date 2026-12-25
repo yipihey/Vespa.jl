@@ -147,6 +147,30 @@ function _ez_lerp!(dst, a, b, θ::Float64, lev = nothing)
 end
 _ez_nlev(hz) = min(hz.amr_levels, length(hz.hier.levels) - 1)
 
+"""
+After a rebuild of the levels > l (l beyond the particle depth) inside a root step: their stored DM densities at both ends of the step are injected again from those of level l (Amendment 12 Q1).
+Injection is linear: the later interpolation in time equals the injection of the interpolated density up to rounding.  The DM pool of level l itself is refilled at each of its solves.
+"""
+function _ez_reinject!(gs::GasZoom, st::EZState, l::Int)
+    hz = gs.hz; hier = gs.hier; levl = hier.levels[l + 1]; nl = length(hier.levels) - 1
+    for k in l+1:max(nl, maximum(keys(st.dm0); init = 0), maximum(keys(st.dm1); init = 0))
+        (k > nl || isempty(hier.levels[k + 1].live)) && (delete!(st.dm0, k); delete!(st.dm1, k))
+    end
+    for X in (st.dm0, st.dm1)
+        pool = _ez_dmpool(levl)
+        (haskey(X, l) && length(X[l]) == length(pool)) || error("EvolveLevel zoom: no stored DM density of level $l for the injection into the rebuilt levels")
+        copyto!(pool, X[l]); _ez_dmdone!(levl)
+        for k in l+1:_ez_nlev(hz)
+            isempty(hier.levels[k + 1].live) && continue
+            _ensure_tables!(hier, k)
+            _st_with_parent!(() -> dm_from_parent!(hier, k), hier, k)
+            _ez_dmdone!(hier.levels[k + 1])
+            _ez_store!(X, k, hier.levels[k + 1])
+        end
+    end
+    return nothing
+end
+
 "(2) one force evaluation at `a` that also keeps the level background and the DM density of every level at t^n (the same parts as hybrid_compute_accel!)."
 function _ez_phi_n!(gs::GasZoom, a::Real; log::Bool = true)
     hz = gs.hz; hier = gs.hier; st = _ez_state!(gs)
@@ -272,11 +296,14 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
     # (3b) working set (S3b-2b): l_w from the actual dt_need; W copied at t^n before K1 + drift
     nl = length(hier.levels)
     fr = one_step ? [[1.0] for _ in 1:nl] : nothing
-    lw = typemax(Int); ws = nothing; Sws = nothing
+    lw = typemax(Int); ws = nothing; Sws = nothing; lwd = 0              # lwd = l_w when it is beyond the particle depth (W empty, Amendment 12 Q1)
     if wset
-        ws = _ws_get!(hz)
+        ws = _ws_get!(hz); _ws_check_depth(hz)
         lwc = lw_force !== nothing ? Int(lw_force) : _ws_find_lw(gs, st, ws, () -> set_evolve!(hier; cfl, maxsub, fracs = nothing, dtfun, grav = _ez_grav(gs, st, eta_acc, eta_ff, mgerror, typemax(Int), nothing)), eta_x)
-        if lwc !== nothing
+        if lwc !== nothing && lwc > _ws_ldm(hz)
+            lwd = lwc
+            empty!(ws.stats); empty!(ws.sizes); ws.lw = lwd
+        elseif lwc !== nothing
             lw = lwc
             Sws = _ws_build!(gs, st, ws, lw, _ez_grav(gs, st, eta_acc, eta_ff, mgerror, lw, nothing); nest = wnest, scale = wmargin, check = wcheck, eta_x)
         else
@@ -299,7 +326,7 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
     prev = (LEVELSTEP[], EVOLVE[])
     try
         grav = _ez_grav(gs, st, eta_acc, eta_ff, mgerror, lw, Sws === nothing ? nothing : (; state = Sws))
-        set_evolve!(hier; cfl, maxsub, fracs = fr, dtfun, grav, regrid = (Sws !== nothing && hz.policy !== nothing) ? _ws_regrid(gs, lw) : nothing)
+        set_evolve!(hier; cfl, maxsub, fracs = fr, dtfun, grav, regrid = hz.policy === nothing ? nothing : Sws !== nothing ? _ws_regrid(gs, lw) : lwd > 0 ? _ws_regrid(gs, lwd, st) : nothing)
         ev = EVOLVE[]; fill!(ev.tl, 0.0)
         ns0 = copy(hier.nstep)
         advance_level_w!(hier, 0, hier.λ; chem = gs.chem === nothing ? nothing : _chem_args(gs, am))

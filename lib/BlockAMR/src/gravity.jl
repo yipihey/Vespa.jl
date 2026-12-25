@@ -739,6 +739,7 @@ function refresh_phi_ghosts!(hier::AMRHierarchy, l::Int)
     lev = hier.levels[l + 1]
     _isstreamed(lev) && return nothing      # ADR-0009 S3: every ghost it writes is rewritten by the solve's ring + copies
     isempty(lev.live) && return nothing
+    isempty(lev.phi) && error("refresh_phi_ghosts!: level $l has $(length(lev.live)) live blocks but no pools (pool-less level neither streamed nor filled)")      # M21: was a silent out-of-bounds write
     if l >= 1
         plev = hier.levels[l]
         pro = _tabt(lev, :pro)
