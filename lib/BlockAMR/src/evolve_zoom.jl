@@ -130,14 +130,14 @@ function _ez_store!(d::Dict{Int,Any}, l::Int, lev::Level)
     copyto!(a, src)
     return nothing
 end
-function _ez_lerp!(dst, a, b, θ::Float64)
+function _ez_lerp!(dst, a, b, θ::Float64, lev = nothing)
     if θ == 0.0
         copyto!(dst, a)
     elseif θ == 1.0
         copyto!(dst, b)
     else
         t = Float32(θ); s = 1.0f0 - t
-        @. dst = s * a + t * b
+        lev !== nothing && _isstreamed(lev) ? _st_host_lerp!(dst, a, b, s, t, _st_dev_fma(lev.be)) : (@. dst = s * a + t * b)      # host pools: the device's rounding (stream.jl)
     end
     return dst
 end
@@ -203,7 +203,7 @@ function _ez_level_solve!(gs::GasZoom, st::EZState, hier::AMRHierarchy, l::Int, 
         _ws_deposit!(hier, ev, hz, l, Float64(t))                      # S3b-2b: D2 deposit of the set P_l at the solve time
     else
         haskey(st.dm0, l) && haskey(st.dm1, l) || error("EvolveLevel zoom: no DM deposit of level $l at the two ends of the root step")
-        _ez_lerp!(_ez_dmpool(lev), st.dm0[l], st.dm1[l], θ); _ez_dmdone!(lev)
+        _ez_lerp!(_ez_dmpool(lev), st.dm0[l], st.dm1[l], θ, lev); _ez_dmdone!(lev)
     end
     _ez_lerp!(st.rhoT, st.rho0, st.rho1, θ)
     _ensure_tables!(hier, l)

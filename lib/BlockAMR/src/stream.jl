@@ -2080,16 +2080,28 @@ function _st_ring_end!(ss::StreamLevel)
     ss.shared[:version] = ss.shared[:version]::Int + 1
     return nothing
 end
+# Host counterpart of the device broadcast `s * a + t * b` (time interpolation of a pool that is resident in one layout and host-side in the other).  The GPU compiler contracts that expression to
+# `fma(s, a, t * b)`, the CPU compiler does not: 15-19 % of the values differ in the last bit, so a streamed run was not bitwise equal to the resident one.  `fused` = use the device's rounding.
+# (Older streamed paths without EvolveLevel keep the plain form: their results do not change.  test_evolve_zoom_stream.jl "G0" compares the two on the backend.)
+_st_dev_fma(be) = !(be isa KernelAbstractions.CPU)
+function _st_host_lerp!(dst, a, b, s::Float32, t::Float32, fused::Bool)
+    nt = Threads.nthreads()
+    Threads.@threads :static for c in 1:nt
+        r = _st_thr_range(length(dst), c, nt)
+        if fused
+            @inbounds @simd for i in r; dst[i] = fma(s, a[i], t * b[i]); end
+        else
+            @inbounds @simd for i in r; dst[i] = s * a[i] + t * b[i]; end
+        end
+    end
+    return dst
+end
 "Evaluate the ring at θ into the host φ stand-in of the streamed parent (and into the window of a resident child, if one is bound)."
 function _st_ring_apply!(r::_StRing)
     hier = r.hier; l = r.l; pss = r.ss
     _st_sync!(pss.eng)
     p0, p1 = pss.shared[:pfring_src]; buf = pss.host[:phi]; θ = r.θ
-    Threads.@threads :static for c in 1:Threads.nthreads()
-        for i in _st_thr_range(length(buf), c, Threads.nthreads())
-            @inbounds buf[i] = (1.0f0 - θ) * p0[i] + θ * p1[i]
-        end
-    end
+    _st_host_lerp!(buf, p0, p1, 1.0f0 - θ, θ, EVOLVE[] !== nothing && _st_dev_fma(pss.chunks[1].cl.be))
     v0 = pss.shared[:version]::Int
     pss.shared[:version] = v0 + 1; pss.shared[:pfring_th] = θ
     if l + 2 <= length(hier.levels)                       # a resident child's window: refresh its φ in place

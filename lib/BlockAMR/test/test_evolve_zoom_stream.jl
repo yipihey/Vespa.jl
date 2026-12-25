@@ -3,7 +3,7 @@
 #       (a) one step per level, W empty; (b) free steps, W empty; (c) free steps with the nested working set; (d) = (c) with the rebuild inside the step; (e) mixed residency
 #       (coarse resident / fine streamed, coarse streamed / fine resident); (f) = (c) with chemistry.
 #   G2  negative controls, each must make G1(c) differ: kick factor 0.1 % too large; no frame kick; the end-of-step potential of a streamed parent in the DM gather.
-# BAM_EZS_SEL selects tests (default all: G1a G1b G1c G1d G1e G1f G2); BAM_EZS_NR = number of root steps (default 3).  1 thread (bitwise).
+# BAM_EZS_SEL selects tests (default all: G0 G1a G1b G1c G1d G1e G1f G2); BAM_EZS_NR = number of root steps (default 3).  1 thread (bitwise).
 const BA = BlockAMR
 if !@isdefined(_ez_make)
     let t = readlines(joinpath(@__DIR__, "test_evolve_zoom.jl")); i = findfirst(startswith("for BE in BACKENDS"), t)
@@ -106,6 +106,18 @@ det = Threads.nthreads() == 1
 nr = parse(Int, get(ENV, "BAM_EZS_NR", "3"))
 all3 = [1, 2, 3]
 manychunks(i) = count(>=(3), i.chunks) >= 2                       # >= 2 levels with >= 3 chunks
+
+sel("G0") && @testset "G0 host interpolation rounds as the device broadcast [$BE]" begin
+    be = _ezs_make().hier.levels[2].be
+    n = 200_000; a = Float32[sin(0.37f0 * i) for i in 1:n]; b = Float32[a[i] + 0.01f0 * cos(1.7f0 * i) for i in 1:n]
+    dev(x) = (y = BA.KernelAbstractions.allocate(be, Float32, n); copyto!(y, x); y)
+    A = dev(a); B = dev(b); D = dev(zeros(Float32, n)); h = zeros(Float32, n); fused = BA._st_dev_fma(be)
+    for t in (0.0f0, 0.3f0, 0.5f0, 0.7123f0, 1.0f0)
+        s = 1.0f0 - t; @. D = (1.0f0 - t) * A + t * B
+        @test Array(D) == BA._st_host_lerp!(h, a, b, s, t, fused)
+        t in (0.3f0, 0.7123f0) && @test Array(D) != BA._st_host_lerp!(h, a, b, s, t, !fused)       # the other form is distinguishable
+    end
+end
 
 sel("G1a") && @testset "G1a one step per level, W empty: streamed == resident [$BE]" begin
     det || @info "G1: bitwise needs one thread"
