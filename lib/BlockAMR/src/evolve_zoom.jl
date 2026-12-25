@@ -355,3 +355,83 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
     st.valid = Sws === nothing; st.a_end = a_next; st.sig = _ez_sig(hier)
     return dτ
 end
+
+# ── S4 R3: the root step of GAS_EVOLVE=2 (SPEC.md Amendment 14, CORRECTION of 25 Dec 2026) ─────────────────────────────────────────────────────────────────────────────────────────────
+# dt_root = min(level-0 hydro CFL, particle crossing 0.3 dx0 / vmax, level-0 dt_need (acceleration, free fall), DMAX, cadence).  No DMIN, no floor, no clamp.  The cadence is an output / stop-check interval
+# (one root step could otherwise run through the whole collapse), not a stability limit.
+
+"Free-fall coefficient of `H t_ff = c / sqrt(rho / rho_b)` for a density relative to the BARYON mean: c = (pi/2) sqrt(Om / Ob) (3.958 at Planck-like values; the old 0.44 is 9 times too small)."
+rootstep_ff_coef(Ωm::Real, Ωb::Real) = (π / 2) * sqrt(Float64(Ωm) / Float64(Ωb))
+
+"Largest `a_next` with `gc.drift(a, a_next) = dτ` (the fixed point on the RK2 map and the exact drift of `gas_timestep`)."
+function _a_after_drift(gc, a::Real, dτ::Real)
+    k1 = gas_dadtau(gc, a); amid = a + 0.5 * k1 * dτ
+    an = a + gas_dadtau(gc, amid) * dτ
+    for _ in 1:3
+        d = gc.drift(a, an)
+        an += (dτ - d) * gas_dadtau(gc, 0.5 * (a + an))
+    end
+    return an
+end
+
+"""
+    rootstep_dtneed_level0(ga, rho0, ν, dx0; eta_acc = 0.3, eta_ff = 0.03) -> (acc, ff)
+
+The gravity limits of `_eg_dtneed_level` for the root level (same formulas, drift units; clock = drift to the Float32 rounding of lambda): `acc = eta_acc sqrt(dx0 / (nu ga))`
+with `ga` = max |grad phi| of level 0 and `nu` = kick / drift (code acceleration per unit drift); `ff = eta_ff sqrt(3 pi / (32 (nu / 4 pi) rho0))`, `rho0` = max density of level 0 (code units).
+A limit is Inf when its input is not positive.
+"""
+function rootstep_dtneed_level0(ga::Real, rho0::Real, ν::Real, dx0::Real; eta_acc::Real = 0.3, eta_ff::Real = 0.03)
+    acc = ga > 0 ? Float64(eta_acc) * sqrt(Float64(dx0) / (Float64(ν) * Float64(ga))) : Inf
+    ff = (rho0 > 0 && ν > 0) ? Float64(eta_ff) * sqrt(3π / (32 * (Float64(ν) / 4π) * Float64(rho0))) : Inf
+    return (; acc, ff)
+end
+
+"Cadence limit in dln a: `frac` (GAS_CADENCE) x the TRUE free-fall time of the densest gas cell, `coef / sqrt(rhomax_b)` with rhomax_b relative to the baryon mean (Inf if rhomax_b <= 0)."
+rootstep_cadence_dlna(frac::Real, coef::Real, rhomax_b::Real) = rhomax_b > 0 ? Float64(frac) * Float64(coef) / sqrt(Float64(rhomax_b)) : Inf
+
+"""
+    rootstep_select(gc, a; cfl, part, acc, ff, dlna_max, dlna_cad) -> (; a_next, dtau, active, limits)
+
+The root step from the individual limits.  `cfl`, `part`, `acc`, `ff` are drift times (Inf = absent); `dlna_max` (DMAX) and `dlna_cad` are limits in ln a.  `limits` holds every limit in drift units
+(the two dln a limits converted by `gc.drift(a, a exp(dl))`) and `active` the name of the smallest (first in the order cfl, part, acc, ff, dmax, cadence on a tie).  When a dln a limit is active
+`a_next = a exp(dl)` exactly; otherwise `a_next` inverts `gc.drift(a, a_next) = dtau`.  Nothing is floored.
+"""
+function rootstep_select(gc, a::Real; cfl::Real, part::Real = Inf, acc::Real = Inf, ff::Real = Inf, dlna_max::Real, dlna_cad::Real = Inf)
+    dmax = gc.drift(a, a * exp(Float64(dlna_max)))
+    cad = isfinite(dlna_cad) ? gc.drift(a, a * exp(Float64(dlna_cad))) : Inf
+    limits = (; cfl = Float64(cfl), part = Float64(part), acc = Float64(acc), ff = Float64(ff), dmax = Float64(dmax), cadence = Float64(cad))
+    names = keys(limits); vals = values(limits)
+    i = argmin(collect(vals)); active = names[i]
+    if active === :dmax
+        an = a * exp(Float64(dlna_max)); dτ = dmax
+    elseif active === :cadence
+        an = a * exp(Float64(dlna_cad)); dτ = cad
+    else
+        dτ = vals[i]; an = _a_after_drift(gc, a, dτ); dτ = gc.drift(a, an)
+    end
+    return (; a_next = an, dtau = dτ, active, limits)
+end
+
+"""
+    root_step_limits(gs; dlna_max, cadence, ff_coef, rhomax_b, eta_acc = 0.3, eta_ff = 0.03, cfl_part = 0.3) -> (; a_next, dtau, active, limits, nu, ga, rho0)
+
+R3: the root step of `gaszoom_evolve_step!` before it is taken.  Hydro CFL and particle limit: `_gas_dtau_limits` (the pieces of `gas_timestep`).  Level-0 dt_need: `rootstep_dtneed_level0` from the max |grad phi| and
+max density of level 0 as they stand now.  REQUIRES the root potential at the current `a`: `hz.acc_valid` (the final solve of the previous root step, which is also the phi^n the step uses; the first step needs
+`hybrid_compute_accel!(hz, a)` first) -- an error otherwise, never a stale value.  `nu` = kick/drift is evaluated on the sub-interval 1e-3 x min(CFL limits, DMAX) as `_eg_nu` does on 1e-3 T
+(the step T is not known yet; the difference is O(1e-3 dln a)).  `rhomax_b` = current maximum gas density relative to the baryon mean (the caller refreshes it every step); `ff_coef` from `rootstep_ff_coef`.
+"""
+function root_step_limits(gs::GasZoom; dlna_max::Real, cadence::Real, ff_coef::Real, rhomax_b::Real, eta_acc::Real = 0.3, eta_ff::Real = 0.03, cfl_part::Real = 0.3)
+    gc = gs.gc; hier = gs.hier; hz = gs.hz; a = gs.a
+    (hz !== nothing && hz.acc_valid) || error("root_step_limits: the root potential at a = $a is not valid (hz.acc_valid = false); call hybrid_compute_accel!(hz, a) first")
+    cfl, part = _gas_dtau_limits(gs; cfl_part)
+    h = 1.0e-3 * min(cfl, part, Float64(gc.drift(a, a * exp(Float64(dlna_max)))))
+    ah = _a_after_drift(gc, a, h)
+    k = 1.5 * hz.spec.Ωm
+    ν = k * Float64(gc.kick(a, ah)) / Float64(gc.drift(a, ah))
+    dx0 = level_dx(hier, 0)
+    ga = Float64(_census_levelmax(hier, 0, :phi)); ρ0 = Float64(max_rho(hier, 0))
+    nd = rootstep_dtneed_level0(ga, ρ0, ν, dx0; eta_acc, eta_ff)
+    r = rootstep_select(gc, a; cfl, part, acc = nd.acc, ff = nd.ff, dlna_max, dlna_cad = rootstep_cadence_dlna(cadence, ff_coef, rhomax_b))
+    return (; r..., nu = ν, ga, rho0 = ρ0)
+end

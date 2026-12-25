@@ -1008,17 +1008,25 @@ function _gm_units!(gs::GasZoom, a::Real)
     set_gamma_eff_units!(; du = u.d, vu2 = (u.l / u.t)^2, fh = gas_fh(gs.gc))
 end
 
-function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
-    gc = gs.gc; hier = gs.hier; a = gs.a
+"The two CFL limits of the root step in drift units: `(gas, particles)` = (level-0 hydro CFL `lambda dx0`, `cfl_part dx0 / max|v|` of the particles; Inf without particles).  `gas_timestep` takes their minimum."
+function _gas_dtau_limits(gs::GasZoom; cfl_part::Real = 0.3)
+    hier = gs.hier; a = gs.a
     _gm_units!(gs, a)
     dx0 = level_dx(hier, 0)
     # ADR-0009 S10: with per-level steps the root is limited by level 0's OWN CFL (the finer levels take more substeps), not by the global max signal
     λ = LEVELSTEP[] === nothing ? compute_lambda!(hier) : levelstep_root_λ(hier)
-    dτ_cfl = Float64(λ) * dx0
+    dτ_gas = Float64(λ) * dx0
+    dτ_part = Inf
     if gs.hz !== nothing && (haskey(_PSTREAM, gs.hz) || !isempty(gs.hz.parts.vx))
         vp = _gz_vmax(gs.hz)
-        dτ_cfl = min(dτ_cfl, cfl_part * dx0 / max(Float64(vp), 1e-30))
+        dτ_part = cfl_part * dx0 / max(Float64(vp), 1e-30)
     end
+    return dτ_gas, dτ_part
+end
+
+function gas_timestep(gs::GasZoom; cfl_part::Real = 0.3)
+    gc = gs.gc; a = gs.a
+    dτ_cfl = min(_gas_dtau_limits(gs; cfl_part)...)
     a_exp = a * exp(gs.dlnamax)
     # largest a_next with drift(a, a_next) <= dτ_cfl: fixed-point on the RK2 map, then exact drift
     dτ_exp = gc.drift(a, a_exp)

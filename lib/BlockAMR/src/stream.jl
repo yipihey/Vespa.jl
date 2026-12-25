@@ -656,6 +656,7 @@ function stream_level!(hier::AMRHierarchy, l::Int; chunk_blocks::Int, K::Int = 3
     seg = nothing                                              # layout (a) S1 (BAM_STREAM_SEG=1): segmented, hole-carrying, slot-stable host layout
     seg_new = false
     chg = compact_level!(hier, l)                              # (a no-op on a level that already has its segment layout)
+    (chg && host_in !== nothing) && error("stream_level!: level $l was renumbered after its host pools were built (compact it before the re-stream)")
     if _seg_on() || haskey(lev.tabs, :seg)
         seg, seg_new = seg_apply!(hier, l; cap = haskey(ENV, "BAM_SEG_CAP") ? _seg_cap_default() : max(chunk_blocks, 1)); chg |= seg_new      # (segment capacity = the planned chunk size: the device slot sets stay as sized)
     end

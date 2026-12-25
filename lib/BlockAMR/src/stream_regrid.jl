@@ -170,6 +170,8 @@ mutable struct StreamBornCfg
     K::Int
     forced::Set{Int}           # levels that are always streamed when (re)built (the planner's levels)
     stats::Dict{Symbol,Int}
+    lr::Int                    # S4 R1/R2: > 0 = residency BY SUFFIX: levels 1..lr-1 streamed, lr..finest resident; only level lr may move to the host.  0 = off (rules of M7)
+    pending::Bool              # suffix mode: a finer resident level outgrew the budget; level lr moves at its own next rebuild or at the next root-step start
 end
 const STREAM_BORN = Ref{Union{Nothing,StreamBornCfg}}(nothing)
 """
@@ -179,8 +181,8 @@ Enable stream-born levels for `regrid!` (memory mode `:stream`): a level that ge
 resident pools past `budget` bytes, is built pool-less and streamed instead of allocating a dense device pool.  `forced` levels are
 always streamed.  `clear_stream_born!()` disables it.
 """
-set_stream_born!(; budget::Real, chunk_blocks::Int, K::Int = 3, forced = Int[]) =
-    (STREAM_BORN[] = StreamBornCfg(Float64(budget), chunk_blocks, K, Set{Int}(forced), Dict{Symbol,Int}(:born => 0, :migrated => 0)); nothing)
+set_stream_born!(; budget::Real, chunk_blocks::Int, K::Int = 3, forced = Int[], lr::Integer = 0) =
+    (STREAM_BORN[] = StreamBornCfg(Float64(budget), chunk_blocks, K, Set{Int}(forced), Dict{Symbol,Int}(:born => 0, :migrated => 0), Int(lr), false); nothing)
 clear_stream_born!() = (STREAM_BORN[] = nothing; nothing)
 """
     set_subcycle_lmin!(l)
@@ -202,7 +204,14 @@ function _born_wants_stream(hier::AMRHierarchy, lc::Int, nwant::Int, nnew::Int)
     (cfg === nothing || memory_mode() !== :stream || lc < 1 || nnew == 0) && return false
     lc >= SUBCYCLE_LMIN[] && return false                  # M20: subcycling levels stay resident
     hier.scheme in (:ctu, :rk2) || return false
-    lc + 1 <= length(hier.levels) || return (lc in cfg.forced) || nwant * _born_slot_bytes(hier.levels[1]) > cfg.budget
+    if lc + 1 > length(hier.levels)                        # a level that does not exist yet
+        (lc in cfg.forced) && return true
+        cfg.lr > 0 || return nwant * _born_slot_bytes(hier.levels[1]) > cfg.budget
+        # suffix mode: count the resident pools too; a new finest level is never moved alone (see below)
+        res = sum((level_bytes(lv).total for lv in hier.levels if !(_isstreamed(lv) || haskey(lv.tabs, :deferred))); init = 0.0)
+        res + nwant * _born_slot_bytes(hier.levels[1]) > cfg.budget && (cfg.pending = true)
+        return false
+    end
     lev = hier.levels[lc + 1]
     (_isstreamed(lev) || haskey(lev.tabs, :st_regrid)) && return false
     # an existing level with streamed children cannot be migrated (parents are configured before children)
@@ -213,7 +222,35 @@ function _born_wants_stream(hier::AMRHierarchy, lc::Int, nwant::Int, nnew::Int)
         (il == lc + 1 || _isstreamed(lv) || haskey(lv.tabs, :deferred)) && continue
         other += level_bytes(lv).total
     end
-    return other + nwant * _born_slot_bytes(lev) > cfg.budget
+    over = other + nwant * _born_slot_bytes(lev) > cfg.budget
+    (cfg.lr > 0 && over) || return over
+    # suffix mode: the streamed set stays 1..lr-1, so only the coarsest resident level moves; any other level is built resident now and the move is left to level lr
+    lc == cfg.lr || (cfg.pending = true; return false)
+    push!(cfg.forced, lc); cfg.lr += 1
+    cfg.pending = cfg.lr > _plmax_default(hier)            # past the particle depth nothing may stay resident: the rest follows at the next root-step start
+    return true
+end
+
+"""
+    stream_suffix_demote!(hier, lr_new) -> Vector{Int}
+
+S4 R2: move the resident levels `lr..lr_new-1` to the host, coarsest first (a streamed level needs a streamed or level-0 parent), at a root-step start (all levels synchronous).  Suffix mode only.
+The state of the cells is unchanged.  Returns the levels moved.
+"""
+function stream_suffix_demote!(hier::AMRHierarchy, lr_new::Int)
+    cfg = STREAM_BORN[]
+    (cfg !== nothing && cfg.lr > 0) || error("stream_suffix_demote!: residency by suffix is not on (set_stream_born!(; lr))")
+    lr_new >= cfg.lr || error("stream_suffix_demote!: level \$(lr_new) < the current first resident level \$(cfg.lr); host -> device happens only at a restart")
+    moved = Int[]
+    _ensure_all_tables!(hier)
+    for l in cfg.lr:lr_new-1
+        push!(cfg.forced, l)
+        (l + 1 <= length(hier.levels) && !isempty(hier.levels[l + 1].live) && !is_streamed(hier, l)) || continue
+        stream_level!(hier, l; chunk_blocks = cfg.chunk_blocks, K = cfg.K)
+        cfg.stats[:migrated] += 1; push!(moved, l)
+    end
+    cfg.lr = lr_new; cfg.pending = false
+    return moved
 end
 
 """

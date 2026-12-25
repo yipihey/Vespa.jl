@@ -906,6 +906,14 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         _slim_on(2) && for lc in 1:Ltarget            # slim pools: return the churn slack of the compacted levels
             changed[lc + 1] && shrink_pools!(hier.levels[lc + 1])
         end
+    else
+        # The slot-stable rebuild (compact = false) leaves the blocks of a changed level in insertion order.  A level that is streamed for the first time in this regrid (born on the
+        # host or migrated from the device), or one without the segment layout, is renumbered to Morton order by `stream_level!`; that moves the topology of a pool-less level only,
+        # so the host pools have to be built for the final slots: renumber here, before the tables and `_st_restream!` (which places every block by its origin).
+        for lc in 1:min(Ltarget, length(hier.levels) - 1)
+            (haskey(stold, lc) && changed[lc + 1]) || continue
+            compact_level!(hier, lc) && delete!(hier.levels[lc + 1].tabs, :st_compacted)      # (R and O move together: no O := R)
+        end
     end
     # gravity_only (DMO): the base level's O-twins are zero-size and there is no
     # hydro flux, so the coarse–fine REFLUX register (build_cf_register! / build_cf_faces)
@@ -943,13 +951,24 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
     # S7: re-stream coarse → fine the streamed levels whose topology or parent changed (their pinned pools migrate by
     # block origin, new blocks are prolonged from the parent); then the resident levels under a streamed parent get
     # their new blocks' data through the parent's window
+    # M21 S4 (evolve): the resident recipe (`_fresh_news!`, chain) refreshes the R ghosts of EVERY level from `lmin` to the parent of the finest level with new blocks, each from
+    # its already refreshed parent.  A streamed level that is not re-streamed itself still has to pass its refreshed parent on: `lnews_` = the finest level with new blocks.
+    lnews_ = (evolve && fnews !== nothing) ? maximum((lc for (lc, (a, _)) in REGRID_CHG if a > 0); init = 0) : 0
     for l in sort!(collect(keys(stold)))
         delete!(hier.levels[l + 1].tabs, :st_regrid)
         flip = (fnews !== nothing || evolve) && !(stold[l][1] isa StBorn) && (stold[l][1].shared[:haskids]::Bool) != (l + 2 <= length(hier.levels) && !isempty(hier.levels[l + 2].live))
         kidchg = _st_packparent_on() && l + 2 <= length(changed) && changed[l + 2]      # M11: the packed parent's F set follows its child's topology
-        (changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg) || continue
-        (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l])) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, _fth(l - 1), :R)   # M10: news prolonged from a refreshed streamed parent
+        redo_ = changed[l + 1] || (l >= 1 && changed[l]) || flip || kidchg
+        chain_ = l <= lnews_ && l - 1 >= _FRESH_ST[].from
+        (redo_ || chain_) || continue
+        if evolve && l >= 3 && _isstreamed(hier.levels[l]) && _isstreamed(hier.levels[l - 1])      # the exchange of level l-1 reads its parent's stream: the live one (see the re-link below)
+            sh_ = _stream(hier.levels[l]).shared; sh_[:pss] === _stream(hier.levels[l - 1]) || (sh_[:pss] = _stream(hier.levels[l - 1]))
+        end
+        # M10: news prolonged from a refreshed streamed parent.  (evolve: never the parent of `lmin`, re-streamed for its children's change: its R ghosts belong to its own running step,
+        # filled at that step's θ, and the θ = 0 of this refresh would be another time)
+        (fnews !== nothing && l >= 2 && _isstreamed(hier.levels[l]) && (!evolve || l - 1 >= _FRESH_ST[].from)) && _st_fresh_exchange!(_stream(hier.levels[l]), hier, l - 1, _fth(l - 1), :R)
         _tp = _rgp("restream.pre(fresh exchange) L$l", _tp)
+        redo_ || continue
         _st_restream!(hier, l, stold[l][1], stold[l][2]; own = changed[l + 1] || flip, pchanged = l >= 1 && changed[l], keepreg = evolve && !changed[l + 1] && !(l >= 1 && changed[l]), evolve)
         _tp = _rgp("restream L$l", _tp)
     end
@@ -976,7 +995,7 @@ function regrid!(hier::AMRHierarchy, pol::BlockRefinementPolicy; compact::Bool =
         (fnews !== nothing && lc >= 2 && _isstreamed(hier.levels[lc])) && (_st_fresh_exchange!(_stream(hier.levels[lc]), hier, lc - 1, _fth(lc - 1), :R); push!(_exch, lc - 1))
         _st_resident_news!(hier, lc, orgs)
     end
-    (fnews !== nothing && !isempty(stold)) && _fresh_news_tail!(hier, fnews, minimum(keys(stold)) + 1, _exch)     # M20
+    (fnews !== nothing && !isempty(stold)) && _fresh_news_tail!(hier, fnews, minimum(keys(stold)) + 1, _exch; lnews = lnews_)     # M20
     _tp = _rgp("resnews", _tp)
     for l in max(1, lmin + 1):length(hier.levels)-1; phi_off_rebase!(hier, l); end      # per-level φ offsets (phi_offset.jl): re-centre, coarse → fine
     tPH = @elapsed for l in 0:length(hier.levels)-1
@@ -1267,8 +1286,9 @@ end
 # M20: news of resident levels lc >= s whose parent is resident too (the parent itself may be a resident level under a streamed one: its ghosts then come
 # through the streamed grandparent's window).  Ascending, after the re-streams and the news of the resident levels directly under a streamed parent
 # (`resnews`): each parent's ghost shell is refreshed from its (now final) data, then the news are prolonged from it — the same recipe as `_fresh_news!`.
-function _fresh_news_tail!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}, s::Int, exchanged::Set{Int})
-    for lc in sort!(Int[k for k in keys(fnews) if k >= s])
+function _fresh_news_tail!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}, s::Int, exchanged::Set{Int}; lnews::Int = 0)
+    # `lnews` > 0 (M21 S4, evolve): the whole chain of resident parents down to the parent of level `lnews`, news or not, as `_fresh_news!` does
+    for lc in sort!(collect(union(Set(k for k in keys(fnews) if k >= s), Set(k for k in max(s, _FRESH_ST[].from + 1):lnews if !_isstreamed(hier.levels[k])))))
         j = lc - 1
         _isstreamed(hier.levels[j + 1]) && error("BAM_FRESH_PGHOST: level $lc gets regrid news below the streamed level $j (unsupported)")
         if j >= 1 && _isstreamed(hier.levels[j]) && !((j - 1) in exchanged)      # `exchanged`: streamed levels whose ghosts were refreshed already
@@ -1276,6 +1296,7 @@ function _fresh_news_tail!(hier::AMRHierarchy, fnews::Dict{Int,Vector{Origin}}, 
         end
         j >= 1 && _st_with_parent!(() -> fill_ghosts!(hier, j; θ = _fth(j), buf = :R), hier, j)
         j == 0 && fill_ghosts!(hier, 0; θ = _fth(0), buf = :R)
+        haskey(fnews, lc) || continue
         lev = hier.levels[lc + 1]
         _prolong_news!(hier, lc, Int32[lev.byorigin[o] for o in fnews[lc]])
     end

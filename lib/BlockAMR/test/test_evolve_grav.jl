@@ -195,7 +195,7 @@ function _lp_interp(tab, x)
 end
 
 struct _EgStop <: Exception end
-function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, γ = 1.001, τi = 0.0125, log = nothing)
+function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, γ = 1.001, τi = 0.0125, log = nothing, cad = nothing)
     coef = 4π; G = 1.0; α0 = tab[1]
     prof = x -> begin
         d = x .- 0.5; r = sqrt(sum(d .^ 2)); (al, v) = _lp_interp(tab, r / τi)
@@ -211,7 +211,7 @@ function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, �
     # sampling: at the entry of EVERY level step (the rebuild hook) the levels >= l are synchronised with level l's clock, so (t_l, max rho over levels >= l) is a consistent sample of the
     # central density; a root step can span several decades (the root level's own t_ff), so root-step samples alone would skip them.  The run stops at the first sample >= 1.02 x 10^ndec rho_0.
     rho0 = _eg_rhomax(h); target = 1.02 * 10.0^ndec * rho0
-    rec = Tuple{Float64,Float64}[(0.0, rho0)]; t0 = time(); nsamp = Ref(0)
+    rec = Tuple{Float64,Float64}[(0.0, rho0)]; t0 = time(); nsamp = Ref(0); nroot = Ref(0)
     function hook(hh, l, th)
         ρ = maximum(BA.max_rho(hh, ll) for ll in l:length(hh.levels)-1); t = BA.EVOLVE[].tl[l + 1]
         (t > rec[end][1] || ρ > rec[end][2]) && push!(rec, (t, ρ))
@@ -221,13 +221,21 @@ function _eg_run_a5(; ndec, tab, NJ = 64.0, eta = (0.3, 0.03), frozen = false, �
     end
     BA.set_evolve!(h; regrid = hook, grav = (; coef, root = _eg_isolated_root(h), periodic = false, eta_acc = eta[1], eta_ff = eta[2], frozen, root_floor = floor, solve = (; rho_mean = 0.0)))
     try
-        BA.evolve_root!(h, τi * (1 - 1e-3))
+        if cad === nothing
+            BA.evolve_root!(h, τi * (1 - 1e-3))
+        else                                                      # K5 (S4): root steps of `cad` x the free-fall time of the densest cell (GAS_CADENCE)
+            t = 0.0
+            while t < τi * (1 - 1e-3)
+                ρ = maximum(BA.max_rho(h, ll) for ll in 0:length(h.levels)-1)
+                t = min(t + cad * sqrt(3π / (32 * (coef / 4π) * ρ)), τi * (1 - 1e-3)); BA.evolve_root!(h, t); nroot[] += 1
+            end
+        end
     catch e
         e isa _EgStop || rethrow()
     end
     nst = copy(h.nstep); nlive = [length(l.live) for l in h.levels]; BA.clear_evolve!()
     q = [(t, coef * ρ * (τi - t)^2, ρ / rho0) for (t, ρ) in rec]
-    return (; rec, q, nstep = nst, nlive, levels = length(h.levels))
+    return (; rec, q, nstep = nst, nlive, levels = length(h.levels), nroot = nroot[])
 end
 
 # ── streamed == resident, bitwise, with varying steps (gravity + the forced variation of dtfun) and rebuilds at every level step ────────────────────────────

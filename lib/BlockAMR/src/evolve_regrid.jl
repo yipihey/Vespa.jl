@@ -78,7 +78,7 @@ function evolve_rebuild!(hier::AMRHierarchy, l::Int, pol::BlockRefinementPolicy;
     st = get!(() -> zeros(7), EVOLVE_RGSTAT, l)
     st[1] += 1; st[5] += time() - t0
     if get(ENV, "BAM_EVOLVE_VERBOSE", "0") == "1"
-        println("EVOLVE rebuild at the entry of a level-$l step (lmin $lmin, nstep $(Int.(hier.nstep[1:min(end, 3)])) ...): ", round(time() - t0; digits = 2), " s, changed=", ch, " +", sum((a for (_, (a, r)) in REGRID_CHG); init = 0), " -", sum((r for (_, (a, r)) in REGRID_CHG); init = 0), " deferred ", sum(values(REGRID_DEFER); init = 0)); flush(stdout)
+        println("EVOLVE rebuild at the entry of a level-$l step (lmin $lmin, nstep $(Int.(hier.nstep[1:min(end, 3)])) ...): ", round(time() - t0; digits = 2), " s, changed=", ch, " +", sum((a for (_, (a, r)) in REGRID_CHG); init = 0), " -", sum((r for (_, (a, r)) in REGRID_CHG); init = 0), " deferred ", sum(values(REGRID_DEFER); init = 0), " by level ", join(("L$k:+$a-$r" for (k, (a, r)) in sort!(collect(REGRID_CHG)) if a + r > 0), " ")); flush(stdout)
     end
     if ch
         st[2] += 1

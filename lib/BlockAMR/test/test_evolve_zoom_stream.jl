@@ -191,6 +191,36 @@ sel("G1d") && @testset "G1d free steps + working set + rebuild inside the step: 
     end
 end
 
+# G1(g): the rebuild inside the step with a RESIDENT suffix (levels lr..finest resident, the coarser ones streamed), 3 and 4 levels, production options
+sel("G1g") && @testset "G1g rebuild inside the step, resident suffix: streamed == resident [$BE]" begin
+    # BAM_EZS_GPP=0: unpacked streamed parents.  With packed ones the parent of a changed level is re-streamed too, which refreshes one more link of the ghost chain and hides a missing refresh on 4 levels
+    env = (last(_EZS_LAYOUTS)[3]..., "BAM_STREAM_PACKPARENT" => get(ENV, "BAM_EZS_GPP", "1")); fr = Tuple(p for p in env if first(p) in ("BAM_FRESH_PGHOST", "BAM_FRESH_NEWS"))
+    ms = parse.(Int, split(get(ENV, "BAM_EZS_GM", "5,4,3,2,1"), ","))
+    # fixtures: "3" = 3 levels; "4a" = 4 levels, rebuilds at level-2 steps that add blocks on level 4 ONLY (the ghosts of level 3 must be refreshed through the refreshed ghosts of level 2);
+    # "4b" = 4 levels, rebuilds that add blocks on levels 3 and 4 together
+    FX = Dict("3" => (3, (;), 1.5, nr), "4a" => (4, (; nreg = 8, sig = 0.01), 1.5, 1), "4b" => (4, (; nreg = 8, sig = 0.015, mass = 0.1), 3.0, 1),
+              # (the ghosts of the level that rebuilds are fresh anyway: a stale link needs two levels between it and the parent of the new blocks)
+              "4c" => (4, (; nreg = 8, sig = 0.015, mass = 0.1), 2.0, 3),       # level-1 rebuilds that add blocks on level 4 only
+              "5" => (5, (; nreg = 10, sig = 0.005), 1.5, 3))                   # level-1 and level-2 rebuilds that add blocks on level 5 only
+    for fx in split(get(ENV, "BAM_EZS_GFX", "3,4a,4b,4c,5"), ",")
+        nl, mkw, dth, nrg = FX[fx]
+        mk = () -> _ezs_make(; nl, mkw...); pre = g -> (g.hz.policy = BA.BlockRefinementPolicy(; dthresh = dth, nbuf = 2, every = 2, lmax = nl, dm_criterion = true); nothing)
+        dlna = get(Dict("4b" => 0.1, "4c" => 0.08, "5" => 0.04), fx, 0.16)
+        ref, ir, _ = withenv(() -> _ezs_run(Int[], nrg; step_kw = (; wset = true), pre, mk, dlna), fr..., "BAM_STREAM_PACKPARENT" => "0")
+        @test ir.nchg > 0 && ir.nblk > 0
+        @test length(ir.nlive) == nl + 1 && all(>(0), ir.nlive)              # the finest level exists at the start (it is configured as streamed)
+        for m in filter(<=(nl), ms), share in (false, true)
+            share0 = BA._ST_SHARE[]; BA._ST_SHARE[] = share
+            str, is, _ = try; withenv(() -> _ezs_run(collect(1:m), nrg; step_kw = (; wset = true), pre, mk, dlna), env...); finally BA._ST_SHARE[] = share0; end
+            @info "G1 g" fx streamed = 1:m share changed = (ir.nchg, is.nchg) blocks = (ir.nblk, is.nblk) steps = is.steps nlive_end = (ir.nlive_end, is.nlive_end) lw = is.lws
+            @testset "$fx streamed 1:$m share $share" begin
+                @test _ezs_cmp(ref, str; tag = "g $fx streamed 1:$m share $share")[1]
+                @test ir.nblk == is.nblk
+            end
+        end
+    end
+end
+
 # G1(f): chemistry on (analytic H + H2), as G1(c)
 _ezs_chem(g) = (g.chem = (; mode = :analytic_u16); nothing)
 sel("G1f") && @testset "G1f free steps + working set + chemistry: streamed == resident [$BE]" begin

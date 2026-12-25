@@ -120,6 +120,22 @@ end
 _mr_rss_bytes() = try; parse(Int, split(read("/proc/self/statm", String))[2]) * 4096; catch; 0; end
 _mr_gb(b) = b / 2.0^30
 
+# module-level device buffers that belong to no level and no particle store: (label, constant).  Walked LAST with the shared `seen`, so an array already
+# counted elsewhere is not counted twice.  Only buffer caches are listed (walking hz / store objects here would count virtual vectors).
+_mr_caches() = (("parent-first work (PFCACHE)", PFCACHE), ("parent windows", _WINPOOLS), ("ghost buffers", _ST_GBUF), ("signal buffers", _MXBUF), ("hybrid step buffers", _HZBUF),
+                ("top-grid f64 deposit", _TOP64BUF), ("top-grid i64 deposit", _I64GRID), ("deposit scratch", _DMI_POOL), ("deposit scratch, active", _DMI_ACTIVE),
+                ("HF sweep tiles", _HF_POOL), ("lattice-hole deposit", _PS_QBUF), ("lattice shift", _LATSHIFT), ("lattice hole", _LATHOLE), ("conformal mark", _CONFMARK),
+                ("static DM deposits", _STATIC_DM), ("static trigger deposits", _TRIG_STATIC), ("outer LPT gas", _GASLPT), ("outer LPT i64", _GASLPT_I64), ("leaf interior", _LS_INTERIOR))
+"Rows (label, host bytes, device bytes) of the caches with at least 1 MiB on the device, largest first, and the totals of all of them."
+function _mr_cache_rows(seen::IdDict{Any,Bool})
+    rows = Tuple{String,Int,Int}[]; h = 0; d = 0
+    for (nm, c) in _mr_caches()
+        b = _mr_bytes(collect(Any, values(c)), seen); h += b[1]; d += b[2]
+        b[2] >= 2^20 && push!(rows, (nm, b[1], b[2]))
+    end
+    return (; rows = sort!(rows; by = r -> -r[3]), h, d)
+end
+
 """
     live_memory_report(hier, hz = nothing; io, full, step, z, csv, pool) -> NamedTuple
 
@@ -143,7 +159,8 @@ function live_memory_report(hier::AMRHierarchy, hz = nothing; io::IO = stdout, f
     tot[:mg] = _mr_add(tot[:mg], (0, gi.mg_scratch)); tot[:stage] = _mr_add(tot[:stage], (0, gi.shared_scratch + gi.shared_O + gi.slot_pool))
     pt = _mr_particles(hz, seen)
     gas_h = sum(v[1] for v in values(tot)); gas_d = sum(v[2] for v in values(tot))
-    host_acc = gas_h + pt.h; dev_acc = gas_d + pt.d + pt.top
+    cr = _mr_cache_rows(seen)                       # device caches outside the levels; the host part stays in "unexplained" (it is small)
+    host_acc = gas_h + pt.h; dev_acc = gas_d + pt.d + pt.top + cr.d
     rss = _mr_rss_bytes()
     pool_used = pool === nothing ? 0 : Int(pool[1]); pool_cached = pool === nothing ? 0 : Int(pool[2])
     unx_h = rss - host_acc; unx_d = pool === nothing ? 0 : pool_used - dev_acc
@@ -167,6 +184,7 @@ function live_memory_report(hier::AMRHierarchy, hz = nothing; io::IO = stdout, f
                     join((@sprintf("%s %.1fG", replace(k, "main." => ""), _mr_gb(b)) for (k, b) in top), " "))
         end
         @printf(io, "  GRAVITY dev: MG tables+vectors %.2f GiB, top grid %.2f GiB; host: phi pools %.1f GiB, stash(phi0/ring/r0h) %.1f GiB\n", _mr_gb(tot[:mg][2]), _mr_gb(pt.top), _mr_gb(tot[:phi][1]), _mr_gb(tot[:stash][1]))
+        isempty(cr.rows) || @printf(io, "  CACHES dev %.2f GiB: %s\n", _mr_gb(cr.d), join((@sprintf("%s %.2f", nm, _mr_gb(b)) for (nm, _, b) in cr.rows), ", "))
     end
     @printf(io, "MEMSUM step %d z=%.4f blocks=%d cells=%.4g | host acc %.1f GiB (gas %.1f + dm %.1f) RSS %.1f GiB unexplained %.1f GiB (%.1f %%) | dev acc %.2f GiB pool used %.2f cached %.2f unexplained %.2f GiB\n",
             step, z, nblk_tot, Float64(act_tot), _mr_gb(host_acc), _mr_gb(gas_h), _mr_gb(pt.h), _mr_gb(rss), _mr_gb(unx_h), 100 * unx_h / max(rss, 1), _mr_gb(dev_acc), _mr_gb(pool_used), _mr_gb(pool_cached), _mr_gb(unx_d))
@@ -178,7 +196,7 @@ function live_memory_report(hier::AMRHierarchy, hz = nothing; io::IO = stdout, f
                     rss, ",", pool_used, ",", pool_cached, ",", host_acc, ",", dev_acc, ",", unx_h, ",", unx_d)
         end
     end
-    return (; blocks = nblk_tot, active = act_tot, stored = sto_tot, groups = tot, gas_host = gas_h, gas_dev = gas_d, dm = pt, rss, pool_used, pool_cached, host_acc, dev_acc, unexplained_host = unx_h, unexplained_dev = unx_d)
+    return (; blocks = nblk_tot, active = act_tot, stored = sto_tot, groups = tot, gas_host = gas_h, gas_dev = gas_d, dm = pt, caches = cr, rss, pool_used, pool_cached, host_acc, dev_acc, unexplained_host = unx_h, unexplained_dev = unx_d)
 end
 
 const _MR_STATE = Dict{Symbol,Any}(:nblk => -1, :nstep => 0)

@@ -36,6 +36,14 @@ ENV["BAM_TCMB_FLOOR"] = get(CFGENV, "GAS_TCMBFLOOR", "1")
 tmark("driver start")
 cfg = TOML.parsefile(joinpath(wd, "run.toml")); GBE = Symbol(get(CFGENV, "GAS_BACKEND", "cuda")); be = BA.backend(GBE)
 gsync() = GBE === :cuda ? CUDA.synchronize() : nothing    # GAS_BACKEND=cpu: KernelAbstractions CPU backend (benchmark vs GPU)
+"Peak of the CUDA pool since the last call (GiB used, GiB reserved), then reset; (0, 0) without CUDA."
+function gpeak()
+    GBE === :cuda || return (0.0, 0.0)
+    p = CUDA.memory_pool(CUDA.device()); H = CUDA.MEMPOOL_ATTR_USED_MEM_HIGH; R = CUDA.MEMPOOL_ATTR_RESERVED_MEM_HIGH
+    v = (Int(CUDA.attribute(UInt64, p, H)) / 2^30, Int(CUDA.attribute(UInt64, p, R)) / 2^30)
+    CUDA.attribute!(p, H, UInt64(0)); CUDA.attribute!(p, R, UInt64(0))
+    return v
+end
 gmem() = GBE === :cuda ? (CUDA.total_memory() - CUDA.available_memory()) / 2^30 : 0.0
 get(CFGENV, "GAS_MEM", "device") == "managed" && BA.set_memory_mode!(:managed)      # unified-memory pools (host RAM backs what does not fit on the card)
 tab = ZL.read_table(cfg["table"]); ic = ZL.read_deep_zoom_ics(cfg["ics"])
@@ -740,7 +748,12 @@ RS = nothing
 # (parent-first GAS_LSPF=1 and BAM_SLIM=1 are supported), the block-sparse MG.  GAS_STREAM_CHUNK = blocks per chunk (default 4096), GAS_STREAM_K = slot sets (3),
 # GAS_STREAM_NRES = chunks kept resident per level (0).  Levels are streamed ascending (parents first); a level born later by a regrid is streamed right after the step that creates it.
 # GAS_STREAM=auto:<budget GiB>: the multi-level residency plan (`BA.stream_plan_levels`, evaluated on the restart checkpoint's level census; lowest touches per byte go to the host first)
-GSTR = get(CFGENV, "GAS_STREAM", ""); AUTOSTREAM = startswith(GSTR, "auto")
+GSTR = get(CFGENV, "GAS_STREAM", ""); SUFFIX = startswith(GSTR, "suffix"); AUTOSTREAM = startswith(GSTR, "auto") || SUFFIX      # S4 R1: GAS_STREAM=suffix:<budget GiB>: levels 1..lr-1 streamed, lr..finest resident (BA.stream_plan_residency)
+SUFHEAD = parse(Float64, get(CFGENV, "GAS_STREAM_HEADROOM", "2")) * 2.0^30
+SUFFIX && get(CFGENV, "GAS_STREAM_BORN", "1") != "1" && error("GAS_STREAM=suffix needs GAS_STREAM_BORN=1")
+SUFFIX && RESTART == "" && error("GAS_STREAM=suffix is chosen at a restart: set GAS_RESTART")
+SUFFIX && get(CFGENV, "GAS_EVOLVE", "0") != "2" && error("GAS_STREAM=suffix needs GAS_EVOLVE=2")
+SUFFIX_FIXED = 0.0
 # M20: GAS_SUBREGRID=1: Enzo-style per-substep refinement (BA.GROWREGRID: grow-only `grow_level!` at every substep of every SUBCYCLING level, the root regrid's gas Jeans criterion at T_J / GAS_JEANS_TFIX
 # with the build margin GAS_RGBUILD; derefinement and the DM criterion stay at the root regrid -- the DM criterion does not exist above the particle depth (BA._plmax_default, 17 at 112/B8) where the
 # subcycling levels live).  GAS_SUBCYC_LMIN = first subcycling level (REQUIRED with GAS_SUBREGRID=1; the SUBSTEPS print shows it: first level with more substeps than L0): the planner never streams a
@@ -761,8 +774,40 @@ end
 tmark("diagnostic setup (core_dev..jeans)")
 get(CFGENV, "GAS_STREAM_DEBUG", "0") == "1" && (BA.stream_debug!(true); say("stream_debug! ON"))
 (!AUTOSTREAM && !isempty(SLEV) && get(CFGENV, "GAS_STREAM_BORN", "1") == "1") && (BA.set_stream_born!(; budget = Inf, chunk_blocks = parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096")), K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), forced = SLEV); say("STREAM BORN: on, forced levels ", string(SLEV)))
+SUFCHUNK = let c = get(CFGENV, "GAS_STREAM_CHUNK", "4096"); c == "auto" ? 4096 : parse(Int, c); end; SUFK = parse(Int, get(CFGENV, "GAS_STREAM_K", "3"))
+"Residency by suffix for the block census `bl` (index l + 1): the plan of BA.stream_plan_residency, printed."
+function suffix_plan(bl::Vector{Int})
+    pl = BA.stream_plan_residency(bl; B = BBLK, ng = NGG, nsp = NSP, budget = parse(Float64, split(GSTR, ":")[2]) * 2.0^30, fixed = SUFFIX_FIXED, chunk_blocks = SUFCHUNK, ldm = BA._plmax_default(hier), K = SUFK, headroom = SUFHEAD, slim = BA.SLIM_POOLS[])
+    g(x) = round(x / 2.0^30; digits = 2)
+    say("RESIDENCY: first resident level ", pl.ok ? pl.lr : "none", " (", pl.why, ", smallest that fits ", pl.lr_fit, ", particle depth ", BA._plmax_default(hier), "), total ", g(pl.total), " of ", g(pl.budget), " GiB: ", join((string(k, " ", g(v)) for (k, v) in pairs(pl.parts)), ", "))
+    return pl
+end
+"Resident-pool budget of the rebuilds inside a step (level 0 and the suffix): the total budget minus everything that is not a resident pool."
+function suffix_arm!(pl, lr)
+    p = pl.parts; bres = pl.budget - p.fixed - p.stepwork - p.oset - p.overhead - p.pool - p.headroom
+    BA.set_stream_born!(; budget = bres, chunk_blocks = SUFCHUNK, K = SUFK, forced = SLEV, lr)
+end
+"S4 R2, at the start of a root step: the plan of the current census; levels are only ever moved to the host (host -> device only at a restart)."
+function suffix_step!()
+    SUFFIX || return nothing
+    cfg = BA.STREAM_BORN[]; pl = suffix_plan([length(l.live) for l in hier.levels]); lr = pl.ok ? pl.lr : typemax(Int) ÷ 2
+    lr <= cfg.lr && !cfg.pending && return nothing
+    lr = max(lr, cfg.lr + (cfg.pending ? 1 : 0)); lr > BA._plmax_default(hier) && (lr = typemax(Int) ÷ 2)
+    lr == cfg.lr && return nothing
+    mv_ = lr > length(hier.levels) ? BA.stream_suffix_demote!(hier, max(cfg.lr, length(hier.levels))) : BA.stream_suffix_demote!(hier, lr)
+    global SLEV = collect(1:min(lr - 1, lmax)); suffix_arm!(pl, lr)
+    say("RESIDENCY: levels moved to the host: ", isempty(mv_) ? "none" : join(mv_, ","), "; first resident level now ", lr > lmax ? "none" : lr)
+    return nothing
+end
 if RESTART != ""
-    ex = BA.restore_checkpoint!(hier, RESTART; stream = AUTOSTREAM ? ((bl_, ns_) -> begin
+    ex = BA.restore_checkpoint!(hier, RESTART; stream = SUFFIX ? ((bl_, ns_) -> begin
+            global SUFFIX_FIXED = gmem() * 2.0^30 + 2.0^31
+            pl_ = suffix_plan(collect(Int, bl_)); fin_ = something(findlast(>(0), bl_), 1) - 1
+            lr_ = pl_.ok ? pl_.lr : typemax(Int) ÷ 2
+            global SLEV = collect(1:min(lr_ - 1, max(fin_, lmax)))
+            suffix_arm!(pl_, lr_)
+            Dict(l => (chunk_blocks = SUFCHUNK, K = SUFK, nresident = 0) for l in SLEV if l <= fin_)
+        end) : AUTOSTREAM ? ((bl_, ns_) -> begin
             bud_ = parse(Float64, split(GSTR, ":")[2]) * 2.0^30; fx_ = gmem() * 2.0^30 + 2.0^31
             pl_ = BA.stream_plan_levels(bl_, ns_; B = BBLK, ng = NGG, nsp = NSP, budget = bud_, fixed = fx_, K = parse(Int, get(CFGENV, "GAS_STREAM_K", "3")), chunk_blocks = (get(CFGENV, "GAS_STREAM_CHUNK", "auto") == "auto" ? :auto : parse(Int, get(CFGENV, "GAS_STREAM_CHUNK", "4096"))), slim = BA.SLIM_POOLS[], resident_from = SUBCYC_LMIN > 0 ? SUBCYC_LMIN : typemax(Int))
             say(@sprintf("STREAM PLAN (budget %.1f GiB, fixed %.1f GiB): stream levels %s, resident after %.1f GiB (fits %s), host ~%.1f GiB", bud_ / 2^30, fx_ / 2^30, string(pl_.levels), pl_.resident_bytes / 2^30, string(pl_.fits), pl_.host_bytes / 2^30))
@@ -909,6 +954,7 @@ GBE === :cuda && get(CFGENV, "GAS_MEMREP", "0") == "1" && try
     say(@sprintf("MEMTRACE after restore, AFTER reclaim:  driver %.2f GiB in use; pool used %.2f cached %.2f GiB", gmem(), CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30))
 catch e_; say("MEMTRACE reclaim probe failed: ", e_); end
 get(CFGENV, "GAS_INV", "0") == "1" && try; io_ = IOBuffer(); BA.stream_inventory(hier; io = io_); for l_ in split(String(take!(io_)), "\n"); isempty(l_) || say("INV ", l_); end; catch e_; say("INV failed: ", sprint(showerror, e_)); end
+GBE === :cuda && try; pk_ = gpeak(); say(@sprintf("MEMPEAK setup/restore: pool used at most %.2f GiB, reserved at most %.2f GiB", pk_[1], pk_[2])); catch e_; say("MEMPEAK failed: ", sprint(showerror, e_)); end
 GBE === :cuda && say(@sprintf("MEMTRACE after setup/restore: %.2f GiB in use (CUDA.jl pool %s)", gmem(), isempty(SLEV) ? "device-resident" : "streamed levels " * join(SLEV, ",")))
 get(CFGENV, "GAS_MEMREP", "0") == "1" && try
     ex_ = Tuple{String,Any}[("hz (HybridZoom fields: particles, grids, masses)", hz), ("tier refinement closure", get(BA._TIERREF, hz, nothing)), ("hz particle stream", get(BA._PSTREAM, hz, nothing)),
@@ -971,6 +1017,35 @@ let nmax_ = parse(Int, get(CFGENV, "GAS_AWHASH", "0")); cnt_ = Ref(0)
         end
     end
 end
+# GAS_EVHASH = "<nmax>:<lmin>[:<nmin>]" (M21 S3b-2b diagnostic, default off): at every level step of the EvolveLevel recursion with l >= lmin, before and after the rebuild at its entry, write one
+# line (step data as bits + per level >= l: block count and one hash per field) to evhash.txt, and the per-block hashes, sorted by block origin, to evh/<event>.jls; exit after nmax events; the first nmin events are counted, not written.
+let s_ = split(get(CFGENV, "GAS_EVHASH", ""), ":"; keepempty = false)
+    if !isempty(s_)
+        nmax_ = parse(Int, s_[1]); lm_ = length(s_) > 1 ? parse(Int, s_[2]) : 0; nmin_ = length(s_) > 2 ? parse(Int, s_[3]) : 0; cnt_ = Ref(0); mkpath(joinpath(out, "evh"))
+        BA.EV_HOOK[] = (h_, l_, tag_, inf_) -> begin
+            l_ >= lm_ || return nothing
+            cnt_[] += 1; c_ = cnt_[]; c_ > nmin_ || return nothing; gsync(); rec_ = Dict{Tuple{Int,Symbol},Any}()
+            open(joinpath(out, "evhash.txt"), "a") do io
+                println(io, "E", c_, " L", l_, " ", tag_, " STEP lam ", string(_bm_u(inf_.λ), base = 16), " nsub ", inf_.nsub, " th ", join((string(_bm_u(x), base = 16) for x in inf_.th), ","), " t ", string(_bm_u(Float64(inf_.t)), base = 16))
+                for lv_ in h_.levels[l_+1:end]
+                    isempty(lv_.live) && continue
+                    live_ = Array(lv_.live); og_ = [Tuple(Int64.(lv_.meta[q].origin)) for q in live_]; pm_ = sortperm(og_); rec_[(Int(lv_.l), :origin)] = og_[pm_]
+                    print(io, "E", c_, " L", l_, " ", tag_, " lev", lv_.l, " n ", length(live_), " org ", string(hash(og_[pm_]), base = 16), " cl ", string(_bm_u(Float64(BA.phi_offset(lv_))), base = 16))
+                    for k in vcat([:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :dm], [Symbol("sp$q") for q in 1:lv_.nsp], [Symbol("spr$q") for q in 1:lv_.nsp])
+                        a = try; BA.hostpool(h_, lv_, k); catch; nothing; end
+                        (a === nothing || isempty(a)) && continue
+                        ha = _bm_hash_active(a, live_, lv_)[pm_]; rec_[(Int(lv_.l), k)] = ha
+                        print(io, " ", k, " ", string(sum(ha), base = 16))
+                    end
+                    println(io)
+                end
+            end
+            Serialization.serialize(joinpath(out, "evh", "$(c_).jls"), rec_)
+            if c_ >= nmax_; say("GAS_EVHASH: $c_ events written, exit"); flush(stdout); exit(0); end
+            nothing
+        end
+    end
+end
 function stream_new_levels!()
     isempty(SLEV) && return nothing
     BA._ensure_all_tables!(hier)
@@ -982,6 +1057,7 @@ function stream_new_levels!()
     return nothing
 end
 stream_new_levels!()
+CADENCE = parse(Float64, get(CFGENV, "GAS_CADENCE", "0.3"))      # S4 R3 (GAS_EVOLVE=2): output / stop-check interval = CADENCE x the TRUE t_ff of the densest gas cell (not a stability limit)
 TFF = parse(Float64, get(CFGENV, "GAS_TFF", "0")); rhomax_now = RS === nothing ? 0.0 : RS.rhomax_now
 # GAS_TFFMODE = peak (default, the c9c/c9d rule: t_ff of the densest cell) | jeans (t_ff of the highest-density Jeans-UNSTABLE contour, jeans_limiter.jl; GAS_JMFAC scales M(>rho) in the test)
 include(joinpath(SCRIPTDIR, "jeans_limiter.jl"))
@@ -1024,7 +1100,18 @@ DIAGX = parse(Int, get(CFGENV, "GAS_DIAGX", "4")); ndiagp = Ref(0)
 LIMNH = parse(Float64, get(CFGENV, "GAS_LIMNH", "0")); LIMEV = parse(Int, get(CFGENV, "GAS_LIMEV", "1")); DIAGN = parse(Int, get(CFGENV, "GAS_DIAGN", "10")); PROBEN = parse(Int, get(CFGENV, "GAS_PROBEN", "5"))
 NHSTOP = parse(Float64, get(CFGENV, "GAS_NHSTOP", "1e6")); LJSTOP = parse(Float64, get(CFGENV, "GAS_LJSTOP", "0")); stopnow = false; nH_now = 0.0
 JCAPSTOP = get(CFGENV, "GAS_JCAPSTOP", "1") == "1"; JCAPHIT = false      # GAS_JCAPSTOP (default 1): stop + checkpoint (ckpt_jcap.jls; GAS_JCAPCKPT=0 skips the file) when the cap level violates the Jeans criterion
-function fail_save(err); (@isdefined(snap_flush)) && snap_flush(); say("FAILED at step $step a=$a: ", sprint(showerror, err)); get(CFGENV, "GAS_MEMAUDIT", "0") != "0" && try; let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM(fail) ", l); end; end; let io = IOBuffer(); BA.memaudit_all("hz" => hz, "gs" => gs; io, top = 70, mods = (BA, CK)); for l in split(String(take!(io)), '\n'); isempty(l) || say("   AUDIT(fail) ", l); end; end; catch e2; say("audit failed: ", e2); end; end
+"Device memory at a failure: pool before / after a full GC (live data), peak, blocks per level, and the memory report by level."
+function fail_memory()
+    GBE === :cuda || return nothing
+    try
+        u0 = CUDA.used_memory(); pk = gpeak(); GC.gc(true); GC.gc(true); CUDA.synchronize()
+        say(@sprintf("MEMFAIL: pool used %.2f GiB, after GC %.2f GiB; at most used %.2f, reserved %.2f GiB; blocks per level %s", u0 / 2^30, CUDA.used_memory() / 2^30, pk[1], pk[2], join((length(l.live) for l in hier.levels), "/")))
+        BA.live_memory_report(hier, hz; step, z = 1 / a - 1, pool = (CUDA.used_memory(), CUDA.cached_memory())); flush(stdout)
+        let g = BA.PFCACHE, n = 0; seen = IdDict{Any,Bool}(); for v in values(g); n += BA._mr_bytes(v, seen)[2]; end; say(@sprintf("MEMFAIL: parent-first cache PFCACHE %.2f GiB (phi0 + rings of the resident levels; may overlap the level pools)", n / 2^30)); end
+    catch e_; say("MEMFAIL failed: ", sprint(showerror, e_)); end
+    return nothing
+end
+function fail_save(err); (@isdefined(snap_flush)) && snap_flush(); say("FAILED at step $step a=$a: ", sprint(showerror, err)); fail_memory(); get(CFGENV, "GAS_MEMAUDIT", "0") != "0" && try; let io = IOBuffer(); BA.memory_report(hier; io); for l in split(String(take!(io)), '\n'); isempty(l) || say("   MEM(fail) ", l); end; end; let io = IOBuffer(); BA.memaudit_all("hz" => hz, "gs" => gs; io, top = 70, mods = (BA, CK)); for l in split(String(take!(io)), '\n'); isempty(l) || say("   AUDIT(fail) ", l); end; end; catch e2; say("audit failed: ", e2); end; end
 # ---- snapshots / checkpoints (GAS_SNAPNH = comma list of n_H,max thresholds [cm^-3]; GAS_CKPT_MIN = wall minutes between checkpoints, 0 = off; GAS_SNAPR = half-width [box] of the leaf-cell dump) ----
 SNAPNH = [parse(Float64, s) for s in split(get(CFGENV, "GAS_SNAPNH", ""), ","; keepempty = false)]; snapdone = falses(length(SNAPNH)); RS !== nothing && length(RS.snapdone) == length(SNAPNH) && (snapdone .= RS.snapdone)
 CKPT_MIN = parse(Float64, get(CFGENV, "GAS_CKPT_MIN", "0")); SNAPR = parse(Float64, get(CFGENV, "GAS_SNAPR", "0.01")); tlastck = Ref(time()); CKPT_STEP = parse(Int, get(CFGENV, "GAS_CKPT_STEP", "-1"))
@@ -1263,17 +1350,24 @@ try
     while a < amax * (1 - 1e-12) && (maxsteps == 0 || step < maxsteps) && time() - T00 < MAXWALL && !stopnow && !(isfile(STOPFILE) && (say("STOPFILE ", STOPFILE, " found: stopping with a checkpoint"); global WALLSTOP = true; true))
         tpre0 = time(); tlim0 = tdiag[1]; refresh_region!(); (rr_ = refresh_nrefp!(a)) !== nothing && (step <= 2 || step % 20 == 0) && say(@sprintf("   NREFP region: centre (%.6f %.6f %.6f) R = %.1f pc proper (%.4e box), ramp %.0f %%", rr_.c..., rr_.Rpc, rr_.Rbox, 100 * NREFP_BUF));  HOSTPROF && say(@sprintf("   HOSTPROF refresh_region! %.2f s", time() - tpre0))
         dl = dlna_dm(a, st)
-        if TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3 && (nH_now > LIMNH || step % LIMEV == 0)      # GAS_LIMNH/GAS_LIMEV: below n_H = LIMNH the (host-side, ~20 s) limiter diagnostics run only every LIMEV steps
+        RS2 = nothing
+        if EVOLVE_STEP      # S4 R3 (GAS_EVOLVE=2): dt_root = min(level-0 CFL, 0.3 dx0/vmax, level-0 dt_need, DMAX, cadence); no DMIN, no 1e-6 floor, the old 0.44 limiters are not used
+            hz.acc_valid || BA.hybrid_compute_accel!(hz, a)                                    # root phi at a: the final solve of the previous step when valid, else one force evaluation
+            global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2])             # refreshed EVERY step; relative to the BARYON mean
+            RS2 = BA.root_step_limits(gs; dlna_max = DMAX, cadence = CADENCE, ff_coef = BA.rootstep_ff_coef(Ωm, Ωb), rhomax_b = rhomax_now)
+            dl = DMAX
+        elseif TFF > 0 && TFFMODE == "jeans" && rhomax_now > 1e3 && (nH_now > LIMNH || step % LIMEV == 0)      # GAS_LIMNH/GAS_LIMEV: below n_H = LIMNH the (host-side, ~20 s) limiter diagnostics run only every LIMEV steps
             (tm0 = time(); jeans_update!(hier, gc, a); limstep[] = step + 1; tdiag[1] += time() - tm0)     # every step: the collapse outruns a 2-step cadence
-            rho_ff_now[] > 0 && (dl = min(dl, max(TFF * 0.44 / sqrt(rho_ff_now[]), 1e-6)))
+            rho_ff_now[] > 0 && (dl = min(dl, max(TFF * 0.44 / sqrt(rho_ff_now[]), 1e-6)))      # NOTE (25 Dec 2026): 0.44 is 9 times too small for a density relative to the BARYON mean (the coefficient is (pi/2) sqrt(Om/Ob) = 3.958); kept for GAS_EVOLVE 0/1 (bitwise)
             # resolution safeguard (c9e v1: with no limit at all the refinement, one level per regrid, could not follow: lamJ/dx fell to 2.5): densest cell, relaxed fraction GAS_TFFSTABLE (0 = off)
-            TFFS > 0 && (dl = min(dl, max(TFFS * 0.44 / sqrt(rhomax_now), 1e-6)))
-        elseif TFF > 0 && rhomax_now > 1e3          # free-fall limiter (GAS_TFF = fraction of t_ff; H t_ff = 0.44 / sqrt(rho_max/mean) at Omega_m(a) ~ 1): the refinement adds one level per regrid, so the collapse must be resolved in time
+            TFFS > 0 && (dl = min(dl, max(TFFS * 0.44 / sqrt(rhomax_now), 1e-6)))      # (0.44: 9 times too small for rho / baryon mean, see above)
+        elseif TFF > 0 && rhomax_now > 1e3          # free-fall limiter (GAS_TFF = fraction of t_ff; H t_ff = 0.44 / sqrt(rho_max/mean) at Omega_m(a) ~ 1 -- 0.44 is 9 times too small for a density relative to the BARYON mean: (pi/2) sqrt(Om/Ob) = 3.958): the refinement adds one level per regrid, so the collapse must be resolved in time
             step % 2 == 0 && (global rhomax_now = maximum(r.ρmax for r in gas_diag(hier, gc, a)[2]))
             dl = min(dl, max(TFF * 0.44 / sqrt(rhomax_now), 1e-6))
         end
         gs.dlnamax = dl
-        tgt0 = time(); an, _ = BA.gas_timestep(gs); tdiag[7] += time() - tgt0; an = min(an, amax); nzd <= length(zdiag) && (an = min(an, 1 / (1 + zdiag[nzd])))
+        tgt0 = time(); an, _ = EVOLVE_STEP ? (RS2.a_next, RS2.dtau) : BA.gas_timestep(gs); tdiag[7] += time() - tgt0; an = min(an, amax); nzd <= length(zdiag) && (an = min(an, 1 / (1 + zdiag[nzd])))
+        EVOLVE_STEP && say(@sprintf("ROOTSTEP %d a=%.8f z=%.4f: dlna %.4e dtau %.4e active %s | limits (drift): cfl %.4e part %.4e acc %.4e ff %.4e dmax %.4e cadence %.4e | rhomax/rho_b %.4e nu %.4e max|gradphi|0 %.4e rho0max %.4e", step + 1, a, 1 / a - 1, log(RS2.a_next / a), RS2.dtau, RS2.active, RS2.limits.cfl, RS2.limits.part, RS2.limits.acc, RS2.limits.ff, RS2.limits.dmax, RS2.limits.cadence, rhomax_now, RS2.nu, RS2.ga, RS2.rho0))
         if get(CFGENV, "GAS_TSMEAS", "0") == "1"
             let cz = BA.levelstep_census(gs; dt_dm = gs.gc.drift(a, a * exp(dlna_dm(a, st))), dt_cur = gs.gc.drift(a, an), dt_root_cap = gs.gc.drift(a, a * exp(DMAX)))
                 say(@sprintf("TSMEAS step %d z=%.3f dt2 %.4e dt_root(Enzo) %.4e | cells/dt: 2:1 %.4e Enzo %.4e (lit %.4e) -> x%.2f ; GAS-ONLY var-ratio @root dt2: %.4e -> x%.2f n_g=%s ; particles/dt 2:1(global) %.4e Enzo %.4e -> x%.2f", step, 1 / a - 1, cz.dt2, cz.root, cz.work2, cz.worke, cz.worke_lit, cz.work2 / cz.worke, cz.work_gv, cz.work2 / cz.work_gv, join(cz.n_g, "/"), cz.pw2g, cz.pwe, cz.pw2g / cz.pwe))
@@ -1301,8 +1395,10 @@ try
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
         get(CFGENV, "GAS_STEPHASH", "0") != "0" && open(io_ -> println(io_, step + 1, " an ", string(reinterpret(UInt64, Float64(an)), base = 16), " a ", string(reinterpret(UInt64, Float64(a)), base = 16)), joinpath(out, "adump.txt"), "a")      # M16: exact time-step record for bitwise bisection
         SUBREGRID && subregrid_pre!(a)
+        step > (RS === nothing ? 0 : RS.step) && suffix_step!()      # S4 R2: levels are moved to the host at the start of a root step (the first step after a restart uses the plan of the restore)
         ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile step_root!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : step_root!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); SUBREGRID && subregrid_post!(step + 1, 1 / gs.a - 1, dt, maximum((l.l for l in hier.levels if !isempty(l.live)); init = 0), sum(length(l.live) for l in hier.levels)); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
         EVOLVE_MODE != "0" && evolve_report(step + 1, dt)
+        GBE === :cuda && try; pk_ = gpeak(); say(@sprintf("MEMPEAK step %d: pool used at most %.2f GiB, reserved at most %.2f GiB", step + 1, pk_[1], pk_[2])); catch e_; say("MEMPEAK failed: ", sprint(showerror, e_)); end
         say(@sprintf("PSSLINK step %d: regrids with streamed levels %d, streamed child/parent links checked %d, links to a stream that was NOT the parent's live one %d (of which with host pools differing from the live stream's: %d; child levels %s)%s", step + 1, BA.PSS_RELINK[1], BA.PSS_RELINK[2], BA.PSS_RELINK[3], BA.PSS_RELINK[4], isempty(BA.PSS_STALE_LEVELS) ? "-" : join(BA.PSS_STALE_LEVELS, ","), get(CFGENV, "BAM_PSS_NORELINK", "0") == "1" ? " [BAM_PSS_NORELINK=1: stale links kept]" : "")); BA.reset_pss_relink!()
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1

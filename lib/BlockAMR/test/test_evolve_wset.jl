@@ -104,6 +104,23 @@ sel("F3") && @testset "F3/F5 free steps with the working set vs small global ste
     @test all(isfinite, vcat(collect(mr.gas), collect(mr.dm), collect(mc.gas), collect(mc.dm)))
 end
 
+sel("K6") && @testset "K6 (S4) root step halved: free steps with the working set [$BE]" begin
+    dtot = full ? 0.16 : 0.08; n0 = full ? 2 : 1; a0 = 0.02
+    function run(n)
+        g = _ew_make(); f0 = _ew_fields(g)
+        for k in 1:n; BA.gaszoom_evolve_step!(g, a0 * exp(dtot * k / n); wset = true); end
+        return f0, _ew_fields(g), g
+    end
+    f0, f1, g1 = run(n0); _, f2, g2 = run(2n0)
+    cc = _ev_cells(g2.hier); edge(x) = (i = floor(Int, x / BA.level_dx(g2.hier, 0)); min(i, 31 - i))
+    inn = [min(edge(cc.x[i]), edge(cc.y[i]), edge(cc.z[i])) >= 3 for i in eachindex(cc.x)]       # the same cells as F3
+    rm(x) = _ez_rms(x)
+    d = (; vx = rm(f1.vx[inn] .- f2.vx[inn]) / rm(f2.vx[inn]), D = rm(f1.D[inn] .- f2.D[inn]) / rm(f2.D[inn] .- f0.D[inn]),
+           dx = rm(_ew_dmdisp(f1) .- _ew_dmdisp(f2)) / rm(_ew_dmdisp(f2) .- _ew_dmdisp(f0)), dv = rm(_ew_dmv(f1) .- _ew_dmv(f2)) / rm(_ew_dmv(f2) .- _ew_dmv(f0)))
+    @info "K6 change when the root step is halved, relative to the rms change over the run" dtot steps = (n0, 2n0) nstep = (Int.(g1.hier.nstep[1:4]), Int.(g2.hier.nstep[1:4])) d
+    @test all(x -> x <= 0.02, values(d))
+end
+
 sel("F4") && @testset "F4 one step per level: l_w = 1 forced vs W empty [$BE]" begin
     dlna = parse(Float64, get(ENV, "BAM_EW_F4DLNA", "0.04")); ns = full ? (2, 4, 8) : (1, 2)
     run(path, n; pert = false) = begin

@@ -224,6 +224,13 @@ function calibrate_stream_hz!(hz, timers::AbstractDict; wall::Real)
 end
 
 # ── multi-level residency plan (gaszoom-stream): WHICH levels go to the host ───────────────────────────────────────────────────────────────
+"Padded block stride and device bytes per block of the `stream_plan_levels` byte model."
+function _stream_perblk(B::Int, ng::Int, nsp::Int, slim::Bool)
+    nd = B + 2ng; stride = ((nd^3 + 63) ÷ 64) * 64
+    perblk = stride * 4.0 * (6 + (slim ? 0 : 6) + nsp * 2 + 3) + 16.0 * stride / 4          # gas R (+O), species (u16 R + f32 residual ~ 2 words), phi, rhs, dm, scales/tables
+    return stride, perblk
+end
+
 """
     stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K = 3, chunk_blocks = 2048, slim = true, overhead = 0.15)
 
@@ -248,8 +255,7 @@ function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVec
         best === nothing && (best = (; stream_plan_levels(blocks, nsub; B, ng, nsp, budget, fixed, K = max(K, 3), chunk_blocks = 4096, slim, overhead, fresh, resident_from)..., chunk_blocks = 4096))
         return best
     end
-    nd = B + 2ng; stride = ((nd^3 + 63) ÷ 64) * 64
-    perblk = stride * 4.0 * (6 + (slim ? 0 : 6) + nsp * 2 + 3) + 16.0 * stride / 4          # gas R (+O), species (u16 R + f32 residual ~ 2 words), phi, rhs, dm, scales/tables
+    stride, perblk = _stream_perblk(B, ng, nsp, slim)
     bytes = [b * perblk for b in blocks]
     total = fixed + sum(bytes) + (slim ? 6 * stride * 4.0 * maximum(blocks; init = 0) : 0.0)       # the shared slim O set is sized by the largest level
     total <= budget && return (; levels = Int[], chunk_blocks, resident_bytes = total, host_bytes = 0.0, fits = true)
@@ -274,4 +280,42 @@ function stream_plan_levels(blocks::AbstractVector{<:Integer}, nsub::AbstractVec
         sort!(chosen)
     end
     return (; levels = chosen, chunk_blocks, resident_bytes = res, host_bytes = sum(bytes[l+1] for l in chosen; init = 0.0) * 0.4, fits = res <= budget)
+end
+
+"""
+    stream_plan_residency(blocks; B, ng, nsp, budget, fixed, chunk_blocks, ldm, K = 3, headroom = 0.0, slim = true, overhead = 0.15) -> NamedTuple
+
+S4 R1 (SPEC.md Amendment 14): residency BY SUFFIX.  Levels `1..lr-1` are streamed, levels `lr..finest` resident (level 0 is always resident).  `blocks[l+1]` = live blocks of level l;
+`finest` = the last level with blocks.  Same byte model as `stream_plan_levels`: a level costs `blocks x perblk`; a streamed level leaves `overhead x` that on the device; the shared slot pool
+`K x chunk_blocks x perblk x (1.3 + 0.35)` exists only when some level is streamed (lr > 1); the slim shared O set is `6 stride 4 B x` the largest RESIDENT level (level 0 included).
+Resident levels with children (level 0 and lr..finest-1) also hold `stepwork` = (9 + nsp/2) stride words per block during their step (start-of-step copy, phi at the start, two phi rings).
+Total(lr) = fixed + level 0 + resident levels lr..finest + stepwork + O set + overhead of the streamed levels + pool + headroom.  `lr` = the SMALLEST lr in 1..finest with Total(lr) <= budget; if that lr > `ldm`
+(or none fits) nothing is resident: `lr = nothing`, `ok = false`.  Pure: no environment reads.
+Returns `(; lr, ok, lr_fit, why, parts, total, budget)`; `lr_fit` = the smallest fitting lr whatever ldm says (nothing if none), `parts` = NamedTuple of bytes of the lr_fit (lr if resident)
+configuration: `(fixed, level0, resident, stepwork, oset, overhead, pool, headroom)`; `why` is :ok, :above_ldm or :budget.
+"""
+function stream_plan_residency(blocks::AbstractVector{<:Integer}; B::Int, ng::Int, nsp::Int, budget::Real, fixed::Real, chunk_blocks::Integer, ldm::Integer,
+                               K::Int = 3, headroom::Real = 0.0, slim::Bool = true, overhead::Real = 0.15)
+    stride, perblk = _stream_perblk(B, ng, nsp, slim)
+    bytes = [b * perblk for b in blocks]
+    fin = findlast(>(0), blocks); fin = fin === nothing ? 0 : fin - 1            # finest level with blocks
+    pool = K * chunk_blocks * perblk * (1.3 + 0.35)
+    function parts(lr)
+        res = sum((bytes[l+1] for l in lr:fin); init = 0.0)
+        mx = maximum((blocks[l+1] for l in vcat(0, lr:fin)); init = 0)
+        oset = slim ? 6 * stride * 4.0 * mx : 0.0
+        ov = overhead * sum((bytes[l+1] for l in 1:min(lr - 1, fin)); init = 0.0)
+        # work arrays a resident level with children holds DURING its step (PFCACHE): start-of-step copy of gas (6 words) + species (u16), phi at the start, two phi rings
+        work = fin >= 1 ? stride * 4.0 * (6 + nsp / 2 + 3) * (blocks[1] + sum((blocks[l+1] for l in lr:(fin - 1)); init = 0)) : 0.0
+        (; fixed = Float64(fixed), level0 = bytes[1], resident = res, stepwork = work, oset, overhead = ov, pool = lr > 1 ? pool : 0.0, headroom = Float64(headroom))
+    end
+    tot(p) = p.fixed + p.level0 + p.resident + p.stepwork + p.oset + p.overhead + p.pool + p.headroom
+    for lr in 1:fin
+        p = parts(lr)
+        if tot(p) <= budget
+            ok = lr <= ldm
+            return (; lr = ok ? lr : nothing, ok, lr_fit = lr, why = ok ? :ok : :above_ldm, parts = p, total = tot(p), budget = Float64(budget))
+        end
+    end
+    return (; lr = nothing, ok = false, lr_fit = nothing, why = :budget, parts = fin >= 1 ? parts(fin) : parts(1), total = fin >= 1 ? tot(parts(fin)) : tot(parts(1)), budget = Float64(budget))
 end

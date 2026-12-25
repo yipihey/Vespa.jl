@@ -591,6 +591,7 @@ function _level_grav_solve!(hier::AMRHierarchy, l::Int, selfgrav, dosolve::Bool,
     end
 end
 
+const EV_HOOK = Ref{Any}(nothing)      # M21 S3b-2b diagnostic: hook(hier, l, tag, info) of the EvolveLevel recursion, tag = :enter (before the rebuild at the entry of the level step) | :rebuilt (after it)
 const AW_HOOK = Ref{Any}(nothing)      # M5 bisect hook: called as hook(hier, l, tag) at W-cycle level entries and gaszoom_step! phase points (diagnostics only)
 function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
                           φ = nothing, chem = nothing, selfgrav = nothing, nsub::Int = 2,
@@ -609,6 +610,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
     l == 0 && SLIM_POOLS[] && _slim_check(hier)
     l == 0 && gamma_eff_active() && hier.scheme !== :rk2 && error("per-cell gamma_eff (set_gamma_eff!) supports the RK2 scheme only")
     isempty(lev.live) && return nothing
+    _rb && ev0 !== nothing && EV_HOOK[] !== nothing && EV_HOOK[](hier, l, :enter, (; λ, nsub, th, t = ev0.tl[l + 1]))
     if egrav && _rb                                                  # Amendment 6: a rebuild at the entry reads this level's ghosts at its start time
         fill!(view(ev0.gk, l + 2:length(ev0.gk)), nothing)
         _eg_ghost_kick!(ev0, l, ev0.tl[l + 1], bcφ === nothing ? nothing : bcφ.a)
@@ -620,6 +622,7 @@ function advance_level_w!(hier::AMRHierarchy, l::Int, λ::Float32;
         _t = _tic(lev.be)
         ev_.regrid(hier, l, th)
         _toc(lev.be, :evolve_rebuild, l, _t)
+        EV_HOOK[] === nothing || EV_HOOK[](hier, l, :rebuilt, (; λ, nsub, th, t = ev0.tl[l + 1]))
     end
     if egdm && _rb                                                    # (_rb = false: the second pass of a resident level under a streamed parent, which runs on the parent's window)
         _dm_reown!(hier, ev0, l, ev0.tl[l + 1])                       # D1: after the rebuild of the finer levels, all levels >= l are synchronous with l
