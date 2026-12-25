@@ -182,39 +182,64 @@ end
 """
 Flag, scan: the entries of `src` (full views of n entries: the fields, `plev`) to take into the set of level `lc`.  `c10, c20` = the prediction factors to the start time of the step per owner (x + v c1 + g c2),
 `d1, d2` = the factors of the displacement over the step.  Returns (number taken, margin m); the flags and positions are left in the scratch.
+(S3b-2c-2: the four pieces `_ws_bound!`, `_ws_margin`, `_ws_keys`, `_ws_flag!` are also what the tile passes of a streamed W build run.)
 """
 function _ws_select!(w::WSet, hier, src, n::Int, lc::Int, c10, c20, d1, d2)
+    sc = w.scr
+    mb = _ws_bound!(w, hier, src, n, c10, c20, d1, d2)
+    m, Nl = _ws_margin(w, hier, mb, lc)
+    kk = _ws_keys(hier, lc, m, Nl)
+    _ws_flag!(w, hier, src, n, lc, m, Nl, kk)
+    pos = view(sc.pos, 1:n); flag = view(sc.flag, 1:n)
+    cumsum!(pos, flag)
+    ns = Int(Array(view(pos, n:n))[1])
+    return ns, m
+end
+
+"Predicted start point (scratch qx, qy, qz) and the displacement bound of every entry (scratch tmp); returns the largest bound."
+function _ws_bound!(w::WSet, hier, src, n::Int, c10, c20, d1, d2)
     be = hier.be; sc = w.scr; hasc = haskey(src, :cx)
     qx = view(sc.qx, 1:n); qy = view(sc.qy, 1:n); qz = view(sc.qz, 1:n); tmp = view(sc.tmp, 1:n)
     dev(c) = to_device(be, Float32.(c), Float32)
     _dmo_predict_k!(be)(qx, qy, qz, src.px, src.py, src.pz, hasc ? src.cx : src.px, hasc ? src.cy : src.py, hasc ? src.cz : src.pz, hasc,
                         src.vx, src.vy, src.vz, src.ax, src.ay, src.az, src.plev, dev(c10), dev(c20), src.plev, false; ndrange = n)
     _ws_bound_k!(be)(tmp, src.vx, src.vy, src.vz, src.ax, src.ay, src.az, src.plev, dev(d1), dev(d2); ndrange = n)
-    mb = Float64(maximum(tmp))
+    return Float64(maximum(tmp))
+end
+"The selection margin of the largest displacement bound `mb` at level `lc`: (m, N_lc)."
+function _ws_margin(w::WSet, hier, mb::Float64, lc::Int)
     isfinite(mb) || error("EvolveLevel working set: non-finite displacement bound of the particles (level $lc selection)")
     Nl = Int(hier.nbase[1]) << lc
     Nl < 2^30 || error("EvolveLevel working set: level $lc is beyond the 21-bit particle path")
-    m = w.scale * (mb + 2.0 / Nl + 8 * Float64(eps(Float32)))
-    flag = view(sc.flag, 1:n); pos = view(sc.pos, 1:n)
-    if 2 * m >= 1.0
+    return w.scale * (mb + 2.0 / Nl + 8 * Float64(eps(Float32))), Nl
+end
+"The supercell list of the blocks of level `lc` for the margin `m`; `nothing` when 2m >= 1 (everything is taken)."
+function _ws_keys(hier, lc::Int, m::Float64, Nl::Int)
+    2 * m >= 1.0 && return nothing
+    be = hier.be; lev = hier.levels[lc + 1]
+    B = Int(hier.B); k = 0
+    while B * 2^k < 2 * m * Nl; k += 1; end
+    Bs = Int128(B) << k
+    keys = Int64[]
+    for s in lev.live
+        o = lev.meta[s].origin
+        push!(keys, Int64(o[1] ÷ Bs) | (Int64(o[2] ÷ Bs) << 21) | (Int64(o[3] ÷ Bs) << 42))
+    end
+    sort!(keys); unique!(keys)
+    skey = to_device(be, keys, Int64); sslot = to_device(be, ones(Int32, length(keys)), Int32)
+    return (; skey, sslot, nkey = Int32(length(keys)), Bs)
+end
+"Flags (scratch flag) of the entries of `src` for the set of level `lc` (needs the predicted points of `_ws_bound!`)."
+function _ws_flag!(w::WSet, hier, src, n::Int, lc::Int, m::Float64, Nl::Int, kk)
+    be = hier.be; sc = w.scr
+    qx = view(sc.qx, 1:n); qy = view(sc.qy, 1:n); qz = view(sc.qz, 1:n)
+    flag = view(sc.flag, 1:n)
+    if kk === nothing
         fill!(flag, Int32(1))
     else
-        lev = hier.levels[lc + 1]
-        B = Int(hier.B); k = 0
-        while B * 2^k < 2 * m * Nl; k += 1; end
-        Bs = Int128(B) << k
-        keys = Int64[]
-        for s in lev.live
-            o = lev.meta[s].origin
-            push!(keys, Int64(o[1] ÷ Bs) | (Int64(o[2] ÷ Bs) << 21) | (Int64(o[3] ÷ Bs) << 42))
-        end
-        sort!(keys); unique!(keys)
-        skey = to_device(be, keys, Int64); sslot = to_device(be, ones(Int32, length(keys)), Int32)
-        _ws_flag_k!(be)(flag, qx, qy, qz, src.plev, skey, sslot, Int32(length(keys)), Int32(Nl), Int32(Bs), Float32(m), UInt8(lc); ndrange = n)
+        _ws_flag_k!(be)(flag, qx, qy, qz, src.plev, kk.skey, kk.sslot, kk.nkey, Int32(Nl), Int32(kk.Bs), Float32(m), UInt8(lc); ndrange = n)
     end
-    cumsum!(pos, flag)
-    ns = Int(Array(view(pos, n:n))[1])
-    return ns, m
+    return nothing
 end
 
 function _ws_compact!(w::WSet, hier, src, n::Int, dst::WBuf)
@@ -272,21 +297,209 @@ function _ws_leave!(hier::AMRHierarchy, ev, l::Int)
     return nothing
 end
 
+# ── streamed particles (S3b-2c-2): W is built from tile passes over the host store; the write-backs scatter into the host store ───────────────────────────────────
+"Test hooks of the streamed working set (SPEC.md Amendment 11, H2/H3): `:slot` write-back by slot instead of original id, `:noflush` W copied without the flush of the pending ops, `:nov` no v write-back,
+`:lastmargin` margin from the last tile only; `_EWP_RESORT[]` = re-sort the store (when it is grid-sorted) before each write-back."
+const _EWP_CTL = Ref(:none)
+const _EWP_RESORT = Ref(false)
+"Counters for the tests: the grid-sort count of the store at the last W copy (`sorts_copy`); the number of position / velocity write-backs after which the store had been re-sorted since the copy (`resort_x`, `resort_v`) or was permuted (`perm_x`, `perm_v`)."
+const _EWP_STAT = Dict{Symbol,Int}()
+
+_ws_streamed(hz) = get(_PSTREAM, hz, nothing)
+_ws_nparts(hz) = (ps = _ws_streamed(hz); ps === nothing ? length(hz.parts.px) : ps.main.n)
+
+"Fields of the tile views of a streamed pass: (positions [+ low parts], velocities, accelerations [, mass])."
+_ws_tile_loads(ps; mass::Bool = false) = unique(vcat(collect(_PS_X), ps.comp ? collect(_PS_C) : Symbol[], collect(_PS_V), collect(_PS_A), mass ? [:mass] : Symbol[]))
+
+"Grow the set buffer `b` to capacity >= `need`, keeping its first `keep` entries (the streamed build appends to it)."
+function _ws_grow!(w::WSet, be, b::WBuf, need::Int, keep::Int)
+    b.cap >= need && return b
+    cap = max(need, b.cap + b.cap ÷ 2) + 16
+    a = NamedTuple{w.names}(map(_ -> _ws_zeros(be, Float32, cap), w.names))
+    a = merge(a, (; plev = _ws_zeros(be, UInt8, cap)))
+    idx = _ws_zeros(be, Int32, cap)
+    if keep > 0 && b.a !== nothing
+        for nm in (w.names..., :plev); copyto!(getproperty(a, nm), 1, getproperty(b.a, nm), 1, keep); end
+        copyto!(idx, 1, b.idx, 1, keep)
+    end
+    b.a = a; b.idx = idx; b.cap = cap
+    return b
+end
+
+"The tile `t` (n entries) as a `_ws_select!` source: the fields, the owner (level >= lw -> its level, else 0) in `plev`."
+function _ws_tile_src(w::WSet, hier, ps, t, n::Int, lw::Int; mass::Bool)
+    be = hier.be; sc = w.scr
+    tp = ps.comp ? (px = t[:px], py = t[:py], pz = t[:pz], cx = t[:cx], cy = t[:cy], cz = t[:cz]) : (px = t[:px], py = t[:py], pz = t[:pz])
+    pl = view(sc.pl, 1:n); own = view(sc.own, 1:n)
+    particle_levels!(hier, tp, pl)
+    _ws_owner_k!(be)(own, pl, UInt8(lw); ndrange = n)
+    nms = mass ? w.names : filter(!=(:mass), w.names)
+    return NamedTuple{(nms..., :plev)}((map(nm -> t[nm], nms)..., own))
+end
+
+@kernel function _ws_idx_id_k!(idx, @Const(flag), @Const(pos), @Const(ids))
+    p = @index(Global)
+    @inbounds if flag[p] != Int32(0)
+        idx[pos[p]] = ids[p]
+    end
+end
+
+"Original particle ids (Int32) of the store slots `r`."
+function _ws_tile_ids(ps, r)
+    g = _psg(ps)
+    h = (g === nothing || g.ids === nothing) ? Int32.(collect(r)) : Int32.(view(g.ids, r))
+    return to_device(ps.be, h, Int32)
+end
+
+"""
+W2/W3 of a streamed store: flush the pending ops, pass 1 over the tiles (owner level, displacement bound -> the global maximum -> the margin), pass 2 (flag, scan, append the taken entries to b0 in store
+order, growing b0).  `idx` = the ORIGINAL particle id.  Returns (ns, m).
+"""
+function _ws_copy_streamed!(w::WSet, hz, ps, st::EZState, lw::Int, grav)
+    hier = hz.hier; be = hier.be; ctl = _EWP_CTL[]
+    ctl === :noflush || _ps_flush!(ps)
+    _ps_sync!(ps)
+    g = _psg(ps); _EWP_STAT[:sorts_copy] = g === nothing ? 0 : Int(g.stats[:sorts])
+    sc = _ws_scratch!(w, be, ps.tile)
+    D, Sq = _dm_factors((; grav), 0.0, st.T)
+    z = zeros(64); d1 = fill(abs(D) / hier.box, 64); d2 = fill(abs(Sq) / hier.box, 64)
+    # pass 1: the global maximum of the displacement bound
+    mb = -Inf
+    _ps_pass!(ps, ps.main, _ws_tile_loads(ps), Symbol[]; tag = :ws_pass1) do t, r, k
+        n = length(r)
+        src = _ws_tile_src(w, hier, ps, t, n, lw; mass = false)
+        mt = _ws_bound!(w, hier, src, n, z, z, d1, d2)
+        mb = ctl === :lastmargin ? mt : max(mb, mt)
+    end
+    m, Nl = _ws_margin(w, hier, mb, lw)
+    kk = _ws_keys(hier, lw, m, Nl)
+    # pass 2: flag, scan, append
+    b0 = _ws_buf!(w, be, 0, 0); off = 0
+    _ps_pass!(ps, ps.main, _ws_tile_loads(ps; mass = true), Symbol[]; tag = :ws_pass2) do t, r, k
+        n = length(r)
+        src = _ws_tile_src(w, hier, ps, t, n, lw; mass = true)
+        _ws_bound!(w, hier, src, n, z, z, d1, d2)                         # the predicted points (scratch q)
+        _ws_flag!(w, hier, src, n, lw, m, Nl, kk)
+        flag = view(sc.flag, 1:n); pos = view(sc.pos, 1:n)
+        cumsum!(pos, flag)
+        nt = Int(Array(view(pos, n:n))[1])
+        nt > 0 || return
+        _ws_grow!(w, be, b0, off + nt, off)
+        for nm in (w.names..., :plev)
+            _ws_take_k!(be)(view(getproperty(b0.a, nm), off + 1:b0.cap), getproperty(src, nm), flag, pos; ndrange = n)
+        end
+        _ws_idx_id_k!(be)(view(b0.idx, off + 1:b0.cap), flag, pos, _ws_tile_ids(ps, r); ndrange = n)
+        off += nt
+    end
+    off > 0 || error("EvolveLevel working set: an empty particle set (W7); level $lw has no particle in reach")
+    b0.n = off
+    _ws_scratch!(w, be, max(off, ps.tile))                                # the DMState scratch is sized to the set
+    return off, m
+end
+
+"W7 of a streamed store: the original ids of the soft-tier members against the ids of W."
+function _ws_soft_check_streamed(ps, b0::WBuf, lw::Int)
+    gh = get(_PSGHOST, ps, nothing)
+    (gh === nothing || isempty(gh.ghost)) && return nothing
+    ids = Array(view(b0.idx, 1:b0.n)); inw = falses(ps.main.n); inw[ids] .= true
+    nbad = 0
+    for (idx, _, _) in gh.ghost, i in idx; nbad += inw[i]; end
+    nbad > 0 && error("EvolveLevel working set: $nbad soft-tier particle(s) are in the working set of level $lw (W7); they must stay in group R")
+    return nothing
+end
+
+"The max |v| (Float64) of the particles with owner level >= l for l = 1..nl, in one pass over the tiles of a streamed store."
+function _ws_vmax_streamed(w::WSet, hz, ps, nl::Int)
+    hier = hz.hier; be = hier.be
+    _ps_flush!(ps); _ps_sync!(ps)
+    sc = _ws_scratch!(w, be, ps.tile)
+    vms = zeros(Float64, nl)
+    loads = unique(vcat(collect(_PS_X), ps.comp ? collect(_PS_C) : Symbol[], collect(_PS_V)))
+    _ps_pass!(ps, ps.main, loads, Symbol[]; tag = :ws_vmax) do t, r, k
+        n = length(r)
+        tp = ps.comp ? (px = t[:px], py = t[:py], pz = t[:pz], cx = t[:cx], cy = t[:cy], cz = t[:cz]) : (px = t[:px], py = t[:py], pz = t[:pz])
+        pl = view(sc.pl, 1:n); tmp = view(sc.tmp, 1:n)
+        particle_levels!(hier, tp, pl)
+        for l in 1:nl
+            isempty(hier.levels[l + 1].live) && continue
+            _ws_vmax_k!(be)(tmp, t[:vx], t[:vy], t[:vz], pl, UInt8(l); ndrange = n)
+            vms[l] = max(vms[l], Float64(maximum(tmp)))
+        end
+    end
+    return vms
+end
+
+"Write-back into the host store: the entries of W with owner >= lw, the fields `names`, to the slots of their original ids taken now."
+function _ws_scatter_streamed!(w::WSet, ps, names)
+    b = w.bufs[1]; n = b.n; be = ps.be
+    KA.synchronize(be)
+    own = Array(_wsv(b, :plev)); idx = Array(view(b.idx, 1:n))
+    sel = findall(>=(UInt8(w.lw)), own)
+    ids = idx[sel]
+    sl = _ws_streamed_slots(ps, ids)
+    for nm in names
+        src = Array(_wsv(b, nm)); h = ps.main.host[nm]
+        Threads.@threads :static for j in eachindex(sel)
+            @inbounds h[sl[j]] = src[sel[j]]
+        end
+    end
+    return nothing
+end
+function _ws_streamed_slots(ps, ids)
+    _EWP_CTL[] === :slot && return Int.(ids)                              # negative control: the ids are taken as slots
+    return _psg_slots_t(ps, ids)
+end
+
+function _ws_finish_streamed!(w::WSet, hz, ps, which::Symbol)
+    ps.main.n == w.np || error("EvolveLevel working set: the particle store changed length between the copy and the write-back (W7)")
+    g = _psg(ps)
+    if _EWP_RESORT[] && g !== nothing
+        _ps_flush!(ps); _ps_sync!(ps)
+        _psg_sort!(ps, ps.main, g)                                         # test hook: the store order changes before the write-back
+    end
+    if g !== nothing
+        kr = which === :x ? :resort_x : :resort_v; kp = which === :x ? :perm_x : :perm_v      # write-backs with a re-sorted / permuted store (accumulated over the steps)
+        _EWP_STAT[kr] = get(_EWP_STAT, kr, 0) + Int(g.stats[:sorts] > get(_EWP_STAT, :sorts_copy, 0))
+        _EWP_STAT[kp] = get(_EWP_STAT, kp, 0) + Int(g.ids !== nothing)
+    end
+    if which === :x
+        isempty(ps.pend) || error("EvolveLevel working set: the position write-back needs the pending ops of the store applied (pass A of the root solve) -- $(length(ps.pend)) pending")
+        _ps_sync!(ps)
+        _ws_scatter_streamed!(w, ps, ps.comp ? (:px, :py, :pz, :cx, :cy, :cz) : (:px, :py, :pz))
+        _ps_note_moves!(ps); g === nothing || (g.ovf_ok = false)
+    else
+        _ps_flush!(ps); _ps_sync!(ps)                                      # K2 of all
+        _EWP_CTL[] === :nov || _ws_scatter_streamed!(w, ps, (:vx, :vy, :vz))
+    end
+    delete!(_PS_VMAX, ps)                                                  # the fused max|v| of a pass B and the frozen records are stale
+    return nothing
+end
+
 # ── the root step ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 "W1: the coarsest level >= 1 whose dt_need (D4 over the particles it contains, from the t^n state) is below the root step, or `nothing`.  `mkev()` installs a plain EvolveLevel state (no DM) for the gas / gravity limits."
 function _ws_find_lw(gs::GasZoom, st::EZState, w::WSet, mkev, eta_x::Real)
     hz = gs.hz; hier = gs.hier; be = hier.be
-    np = length(hz.parts.px); sc = _ws_scratch!(w, be, np)
-    pl = view(sc.pl, 1:np); tmp = view(sc.tmp, 1:np)
-    particle_levels!(hier, hz.parts, pl)
+    ps = _ws_streamed(hz)
+    if ps === nothing
+        np = length(hz.parts.px); sc = _ws_scratch!(w, be, np)
+        pl = view(sc.pl, 1:np); tmp = view(sc.tmp, 1:np)
+        particle_levels!(hier, hz.parts, pl)
+        vms = nothing
+    else
+        vms = _ws_vmax_streamed(w, hz, ps, _ez_nlev(hz))                  # S3b-2c-2: one pass over the tiles (max |v| per level)
+    end
     prev = (LEVELSTEP[], EVOLVE[])
     try
         mkev(); ev = EVOLVE[]; fill!(ev.tl, 0.0)
         for l in 1:_ez_nlev(hz)
             isempty(hier.levels[l + 1].live) && continue
             need = _evolve_dtneed(hier, l, ev)
-            _ws_vmax_k!(be)(tmp, hz.parts.vx, hz.parts.vy, hz.parts.vz, pl, UInt8(l); ndrange = np)
-            vm = Float64(maximum(tmp))
+            if vms === nothing
+                _ws_vmax_k!(be)(tmp, hz.parts.vx, hz.parts.vy, hz.parts.vz, pl, UInt8(l); ndrange = np)
+                vm = Float64(maximum(tmp))
+            else
+                vm = vms[l]
+            end
             vm > 0 && (need = min(need, Float64(eta_x) * level_dx(hier, l) / vm))
             need < st.T * (1 - 1e-10) && return l
         end
@@ -299,6 +512,7 @@ end
 "W2/W3: copy W at t^n (`grav` = the zoom EvolveLevel options: kick / drift factors) and make its DMState."
 function _ws_build!(gs::GasZoom, st::EZState, w::WSet, lw::Int, grav; nest::Bool, scale::Real, check::Bool, eta_x::Real)
     hz = gs.hz; hier = gs.hier; be = hier.be; parts = hz.parts
+    ps = _ws_streamed(hz)
     hz.gradient in (:native, :fd4amr) || error("EvolveLevel working set: the particle gather must be :native or :fd4amr (the topgrid FD4 gather has no per-level form)")
     get(_PSORT, hz, nothing) === nothing || error("EvolveLevel working set: particle sorting permutes hz.parts between the copy and the write-back (W7)")
     check && nest && error("EvolveLevel working set: the F2 check (wcheck) needs nest = false")
@@ -306,32 +520,41 @@ function _ws_build!(gs::GasZoom, st::EZState, w::WSet, lw::Int, grav; nest::Bool
     (allequal(hier.nbase) && ispow2(hier.nbase[1] ÷ hier.B)) || error("EvolveLevel working set: the supercell list needs a cubic root of 2^k blocks per axis (nbase = $(hier.nbase), B = $(hier.B))")
     isempty(hier.levels[lw + 1].live) && error("EvolveLevel working set: level $lw has no blocks")
     _isfine(hier, _ez_nlev(hz)) && error("EvolveLevel working set: a level is beyond the 21-bit particle path")
-    np = length(parts.px); np > 0 || error("EvolveLevel working set: no particles")
-    hasc = hasproperty(parts, :cx)
+    np = _ws_nparts(hz); np > 0 || error("EvolveLevel working set: no particles")
+    ps === nothing || np <= typemax(Int32) || error("EvolveLevel working set: N_R = $np exceeds the Int32 original ids of the streamed working set (P5)")
+    ps === nothing || check === false || error("EvolveLevel working set: the F2 check (wcheck) is a resident test (P5)")
+    hasc = ps === nothing ? hasproperty(parts, :cx) : ps.comp
     w.pnames = hasc ? (:px, :py, :pz, :cx, :cy, :cz, :vx, :vy, :vz) : (:px, :py, :pz, :vx, :vy, :vz)
-    w.massvec = hz.mass isa AbstractVector
+    w.massvec = ps === nothing ? hz.mass isa AbstractVector : true
     w.mass0 = w.massvec ? nothing : hz.mass
     w.names = (w.pnames..., :ax, :ay, :az, (w.massvec ? (:mass,) : ())...)
     w.lw = lw; w.nest = nest; w.scale = Float64(scale); w.check = check; w.np = np
     empty!(w.stats); empty!(w.sizes)
     w.stats[:chk_cells] = 0.0; w.stats[:chk_solves] = 0.0; w.stats[:margin_max] = 0.0
-    sc = _ws_scratch!(w, be, np)
-    pl = view(sc.pl, 1:np); own = view(sc.own, 1:np)
-    particle_levels!(hier, parts, pl)
-    _ws_owner_k!(be)(own, pl, UInt8(lw); ndrange = np)
-    vals = map(w.names) do nm
-        nm === :ax ? hz.ax : nm === :ay ? hz.ay : nm === :az ? hz.az : nm === :mass ? hz.mass : getproperty(parts, nm)
+    if ps === nothing
+        sc = _ws_scratch!(w, be, np)
+        pl = view(sc.pl, 1:np); own = view(sc.own, 1:np)
+        particle_levels!(hier, parts, pl)
+        _ws_owner_k!(be)(own, pl, UInt8(lw); ndrange = np)
+        vals = map(w.names) do nm
+            nm === :ax ? hz.ax : nm === :ay ? hz.ay : nm === :az ? hz.az : nm === :mass ? hz.mass : getproperty(parts, nm)
+        end
+        src = NamedTuple{(w.names..., :plev)}((vals..., own))
+        evs = (; grav)
+        D, Sq = _dm_factors(evs, 0.0, st.T)
+        z = zeros(64)
+        ns, m = _ws_select!(w, hier, src, np, lw, z, z, fill(abs(D) / hier.box, 64), fill(abs(Sq) / hier.box, 64))
+        b0 = _ws_buf!(w, be, 0, ns)
+        ns > 0 && _ws_compact!(w, hier, src, np, b0)
+    else
+        ns, m = _ws_copy_streamed!(w, hz, ps, st, lw, grav)
+        b0 = w.bufs[1]
+        _ws_soft_check_streamed(ps, b0, lw)
+        sc = w.scr
     end
-    src = NamedTuple{(w.names..., :plev)}((vals..., own))
-    evs = (; grav)
-    D, Sq = _dm_factors(evs, 0.0, st.T)
-    z = zeros(64)
-    ns, m = _ws_select!(w, hier, src, np, lw, z, z, fill(abs(D) / hier.box, 64), fill(abs(Sq) / hier.box, 64))
-    b0 = _ws_buf!(w, be, 0, ns)
-    ns > 0 && _ws_compact!(w, hier, src, np, b0)
     w.sizes[lw] = [ns]; w.stats[:margin_max] = m; w.stats[:n_all] = Float64(np)
     tiers = get(_TIERS, hz, nothing)
-    if tiers !== nothing && tiers.nsoft > 0                                 # W7: soft-tier particles belong to the group R
+    if ps === nothing && tiers !== nothing && tiers.nsoft > 0                                 # W7: soft-tier particles belong to the group R
         soft = device_zeros(be, UInt8, (np,))
         for g in tiers.groups; soft[g.idx] .= UInt8(1); end
         nbad = Int(sum(Int32.(soft) .* view(sc.flag, 1:np)))
@@ -378,6 +601,8 @@ end
 
 "Write the true positions (`:x`) or velocities (`:v`) of the active particles (owner >= l_w) of W back to hz.parts."
 function _ws_finish!(w::WSet, hz, which::Symbol)
+    ps = _ws_streamed(hz)
+    ps === nothing || return _ws_finish_streamed!(w, hz, ps, which)
     length(hz.parts.px) == w.np || error("EvolveLevel working set: the particle arrays changed length between the copy and the write-back (W7)")
     be = hz.hier.be; b = w.bufs[1]; n = b.n
     names = which === :x ? (hasproperty(hz.parts, :cx) ? (:px, :py, :pz, :cx, :cy, :cz) : (:px, :py, :pz)) : (:vx, :vy, :vz)
@@ -389,8 +614,19 @@ function _ws_finish!(w::WSet, hz, which::Symbol)
 end
 
 "W5: rebuild of the levels > l at every step of level l >= l_w with the DM of P_l predicted to the time of the step (needs a refinement policy)."
+# Policy of the rebuilds inside the step: the BUILD-margin policy of the root regrid (`_gz_regrid!`: adaptive trigger, `_scaled_policy(policy, build_margin)`); with the bare policy the first rebuild after a
+# root regrid removes the blocks that regrid added for the margin.  Kept until the policy or the margin changes: the memo key of evolve_rebuild! holds objectid(pol).
+const _WS_POL = IdDict{Any,Any}()
+function _ws_build_policy(gs::GasZoom)
+    pol = gs.hz.policy; tr = regrid_trigger(gs); m = tr === nothing ? 0.0 : Float64(tr.build_margin)
+    (m == 0 || _EWP_CTL[] === :barepol) && return pol                    # (:barepol = negative control of the test)
+    c = get(_WS_POL, gs.hz, nothing)
+    (c !== nothing && c.base === pol && c.m == m) && return c.pol
+    c = (; base = pol, m, pol = _scaled_policy(pol, m)); _WS_POL[gs.hz] = c
+    return c.pol
+end
 function _ws_regrid(gs::GasZoom, lw::Int)
-    hz = gs.hz; pol = hz.policy
+    hz = gs.hz; pol = _ws_build_policy(gs)
     return (h, l, th) -> begin
         l >= lw || return false
         ev = EVOLVE[]; S = ev.grav.dm

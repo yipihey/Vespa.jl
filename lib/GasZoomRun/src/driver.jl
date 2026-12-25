@@ -27,6 +27,9 @@ NDYN = parse(Int, get(CFGENV, "GAS_NDYN", "3")); NJ = parse(Float64, get(CFGENV,
 ETA = parse(Float64, get(CFGENV, "GAS_ETA", "0.05")); DMAX = parse(Float64, get(CFGENV, "GAS_DMAX", "0.01")); DMIN = parse(Float64, get(CFGENV, "GAS_DMIN", "2e-4")); NREF = parse(Float64, get(CFGENV, "GAS_NREF", "8"))
 TT = get(CFGENV, "GAS_T", "Float32") == "Float16" ? Float16 : Float32; TT === Float16 && get(CFGENV, "GAS_F16_OK", "0") != "1" && error("GAS_T=Float16: the two-fluid gas is f32 by rule (f16 diverged at the first collapsing cell, report 'f16'); set GAS_F16_OK=1 to override")
  USEHD = get(CFGENV, "GAS_HD", "1") == "1"; NSP = USEHD ? 3 : 2
+EVOLVE_MODE = get(CFGENV, "GAS_EVOLVE", "0"); EVOLVE_MODE in ("0", "1", "2") || error("GAS_EVOLVE must be 0, 1 or 2")
+EVOLVE_STEP = EVOLVE_MODE == "2"      # 0 = gaszoom_step!; 1 = gaszoom_step! with per-level hydro steps and rebuilds, gravity and DM on the root step (S1/S2); 2 = gaszoom_evolve_step! (S3b): gravity and DM particles per level as well
+step_root!(gs, an) = EVOLVE_STEP ? BA.gaszoom_evolve_step!(gs, an; wset = true) : BA.gaszoom_step!(gs, an)
 ZSTOP = parse(Float64, get(CFGENV, "GAS_ZSTOP", "0")); MAXWALL = parse(Float64, get(CFGENV, "GAS_MAXWALL", "1e9")); BBLK = parse(Int, get(CFGENV, "GAS_B", "16")); NGG = parse(Int, get(CFGENV, "GAS_NG", "3")); NBUF = 2
 JCONF = parse(Float64, get(CFGENV, "GAS_JCONF", "1.0")); RESTART = get(CFGENV, "GAS_RESTART", "")
 ENV["BAM_TCMB_FLOOR"] = get(CFGENV, "GAS_TCMBFLOOR", "1")
@@ -724,7 +727,7 @@ TIMERS = get(CFGENV, "GAS_TIMERS", "0") == "1"; TIMERS && BA.enable_timers!(); T
 SPROF = get(CFGENV, "GAS_STREAMPROF", "0") == "1"; PROFDEV = parse(Int, get(CFGENV, "GAS_PROFDEV", "0"))
 function profdev_step!(an)
     BA.stream_reset_stats!(hier); BA.reset_timers!(); was = BA._TON[]; BA.enable_timers!(false)      # (the sync-accurate timers would serialize the timeline)
-    r = BA.profile_device(() -> BA.gaszoom_step!(gs, an)); BA.enable_timers!(was)
+    r = BA.profile_device(() -> step_root!(gs, an)); BA.enable_timers!(was)
     say(@sprintf("PROFDEV step %d: wall %.2f s | kernel busy %.2f s (%.1f %%, %d kernels) | memcpy union %.2f s | H2D %.1f GB in %d copies (%.2f s active, %.1f GB/s) | D2H %.1f GB in %d copies (%.2f s active, %.1f GB/s) | transfers hidden behind kernels %.1f %% | bidirectional overlap %.2f s | host syncs %d (%.2f s) | launches %d",
                  step + 1, r.wall, r.kernel_s, 100 * r.busy, r.nkernels, r.memcpy_s, r.h2d / 1e9, r.nh2d, r.h2d_s, r.h2d / 1e9 / max(r.h2d_s, 1e-9), r.d2h / 1e9, r.nd2h, r.d2h_s, r.d2h / 1e9 / max(r.d2h_s, 1e-9), 100 * r.overlap, r.bidir_s, r.nsync, r.sync_s, r.nlaunch))
     for k in r.by_kernel[1:min(12, end)]; say(@sprintf("PROFDEV   kernel %-70s %7d x %9.3f s", first(k.name, 70), k.n, k.s)); end
@@ -1162,8 +1165,9 @@ end
 const EV_NSTEP0 = Ref(Int64[])
 const EV_POL = Ref{Any}(nothing)
 const EV_ALLOC = Dict{Int,Vector{Float64}}()
-if get(CFGENV, "GAS_EVOLVE", "0") == "1"
-    get(CFGENV, "GAS_SUBREGRID", "0") == "1" && error("GAS_EVOLVE=1 and GAS_SUBREGRID=1 are mutually exclusive")
+EVOLVE_MODE != "0" && get(CFGENV, "GAS_SUBREGRID", "0") == "1" && error("GAS_EVOLVE=$EVOLVE_MODE and GAS_SUBREGRID=1 are mutually exclusive")
+EVOLVE_STEP && (BA.reset_evolve_regrid_stats!(); EV_NSTEP0[] = copy(hier.nstep); println("EVOLVE: EvolveLevel root step ON (S3b: per-level steps, rebuilds, gravity and DM working set)"))      # (the step installs its own EVOLVE state and rebuild)
+if EVOLVE_MODE == "1"
     BA.reset_evolve_regrid_stats!(); EV_NSTEP0[] = copy(hier.nstep)
     BA.set_evolve!(hier; regrid = (h_, l_, th_) -> begin
         l_ == 0 && return false
@@ -1292,8 +1296,8 @@ try
         (step + 1) % 4 == 0 && PSOPT !== nothing && BA.arm_core_state!(hz)      # in-pass core_state record for the core_state call after this step
         get(CFGENV, "GAS_STEPHASH", "0") != "0" && open(io_ -> println(io_, step + 1, " an ", string(reinterpret(UInt64, Float64(an)), base = 16), " a ", string(reinterpret(UInt64, Float64(a)), base = 16)), joinpath(out, "adump.txt"), "a")      # M16: exact time-step record for bitwise bisection
         SUBREGRID && subregrid_pre!(a)
-        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile BA.gaszoom_step!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : BA.gaszoom_step!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); SUBREGRID && subregrid_post!(step + 1, 1 / gs.a - 1, dt, maximum((l.l for l in hier.levels if !isempty(l.live)); init = 0), sum(length(l.live) for l in hier.levels)); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
-        get(CFGENV, "GAS_EVOLVE", "0") == "1" && evolve_report(step + 1, dt)
+        ts = time(); gcn0 = Base.gc_num(); (get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 0 ? (Profile.init(n = 10^7, delay = 0.1); Profile.@profile step_root!(gs, an)) : step + 1 == PROFDEV ? profdev_step!(an) : step_root!(gs, an)); stream_new_levels!(); gsync(); dt = time() - ts; push!(tl, dt); SUBREGRID && subregrid_post!(step + 1, 1 / gs.a - 1, dt, maximum((l.l for l in hier.levels if !isempty(l.live)); init = 0), sum(length(l.live) for l in hier.levels)); TIMERS && let gcd = Base.GC_Diff(Base.gc_num(), gcn0); say(@sprintf("STEPTIME step %d %.3f s (gaszoom_step!) | Julia GC in step: %.2f s, %d collections (%d full), device pool used %.2f GiB cached %.2f GiB", step + 1, dt, gcd.total_time / 1e9, gcd.pause, gcd.full_sweep, CUDA.used_memory() / 2^30, CUDA.cached_memory() / 2^30)); end
+        EVOLVE_MODE != "0" && evolve_report(step + 1, dt)
         say(@sprintf("PSSLINK step %d: regrids with streamed levels %d, streamed child/parent links checked %d, links to a stream that was NOT the parent's live one %d (of which with host pools differing from the live stream's: %d; child levels %s)%s", step + 1, BA.PSS_RELINK[1], BA.PSS_RELINK[2], BA.PSS_RELINK[3], BA.PSS_RELINK[4], isempty(BA.PSS_STALE_LEVELS) ? "-" : join(BA.PSS_STALE_LEVELS, ","), get(CFGENV, "BAM_PSS_NORELINK", "0") == "1" ? " [BAM_PSS_NORELINK=1: stale links kept]" : "")); BA.reset_pss_relink!()
         get(CFGENV, "GAS_PROFSTEP1", "0") == "1" && length(tl) == 1 && (io_ = IOBuffer(); Profile.print(io_; format = :tree, C = false, mincount = 40, maxdepth = 60, noisefloor = 2.0, recur = :flat); open(joinpath(out, "profstep1_tree.txt"), "w") do f_; write(f_, take!(io_)); end; io_ = IOBuffer(); Profile.print(io_; format = :flat, C = false, sortedby = :count, mincount = 40); open(joinpath(out, "profstep1_flat.txt"), "w") do f_; write(f_, take!(io_)); end; say("PROFSTEP1 written (profstep1_tree.txt, profstep1_flat.txt)"))
         global a = gs.a; global step += 1
@@ -1361,6 +1365,8 @@ try
             tsec[5] += time() - ts0
             let ns = copy(hier.nstep); d = global_nsprev[] === nothing ? ns : ns .- global_nsprev[]; global_nsprev[] = ns
                 say("   SUBSTEPS per level since last print (L0..): ", join(d[1:min(length(d), Lf + 1)], ","))
+                EVOLVE_STEP && let w = BA.wset_stats(gs); say("   EVOLVE: l_w = ", w.lw, ", |P_l| (steps of the last root step per level) = ", join(("L$l:" * join(v, "/") for (l, v) in sort(collect(w.sizes); by = first)), " "))
+                end
             end
             CONTAM && contam_monitor(hz, z)
             GBE === :cuda && say(@sprintf("   GPU: %.2f GiB in use (pool %.2f GiB cached)", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, (CUDA.total_memory() - CUDA.available_memory()) / 2^30))

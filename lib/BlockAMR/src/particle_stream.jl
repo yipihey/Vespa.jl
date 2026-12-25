@@ -756,7 +756,12 @@ function _ps_group_points(t, g)
     return (px = pos(P(:px), g.offx), py = pos(P(:py), g.offy), pz = pos(P(:pz), g.offz)), vec(repeat(reshape(g.ms, 1, :), ns3, 1))
 end
 
-function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
+"""
+Root part of a force evaluation with streamed particles (the streamed form of `_hz_root_part!`): frame, pass A (the pending ops + Rmax + topgrid / tier deposits + the deposits of the levels
+1:min(ldm, lmax_dep)), the streamed-level deposits, shell, hole, lattice hole, the isolated solve.  `lmax_dep` = the highest level that gets a deposit (S3b-2c-2 P1); `log = false`: no entry in Wlog /
+xclog / Wqlog.  Returns the context of `_hz_gather_frame!`.
+"""
+function _hz_root_part_streamed!(hz::HybridZoom, a::Real, ps::PStream; log::Bool = true, lmax_dep::Int = typemax(Int))
     sp = hz.spec; N = hz.N; L = hz.L; hier = hz.hier; be = hier.be
     _t = _tic(be)
     D, xcq, pf, gf, dq = _frame(sp, a)
@@ -772,8 +777,10 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     hz.Wq .= Wn; hz.xcq .= xwin; hz.pf .= pwin; hz.D = D
     dyn === nothing || (dyn.xtab .= collect(Float64.(xcq)))
     hz.W .= hz.q_c .+ Wn; hz.xc .= hz.q_c .+ collect(Float64.(xwin))
-    push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
-    push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
+    if log
+        push!(hz.Wlog, (Float64(a), hz.W[1], hz.W[2], hz.W[3])); push!(hz.xclog, (Float64(a), hz.xc[1], hz.xc[2], hz.xc[3]))
+        push!(hz.Wqlog, (Float64(a), Wn[1], Wn[2], Wn[3]))
+    end
     cb = ((xcq[1] - Wn[1]) / L, (xcq[2] - Wn[2]) / L, (xcq[3] - Wn[3]) / L)
     _toc(be, :hz_frame, 0, _t); _t = _tic(be)
     nw = overlap(:nowait)
@@ -791,7 +798,7 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     soft = tiers !== nothing && tiers.nsoft > 0
     amr = hz.amr_levels > 0 && length(hier.levels) > 1
     lmx = amr ? min(hz.amr_levels, length(hier.levels) - 1) : 0
-    dlev_all = [l for l in 1:min(lmx, hz.ldm) if !isempty(hier.levels[l + 1].live)]
+    dlev_all = [l for l in 1:min(lmx, hz.ldm, lmax_dep) if !isempty(hier.levels[l + 1].live)]
     for l in dlev_all; _ensure_tables!(hier, l); end
     # ADR-0009 S8: streamed grid levels — the store sorted by chunk (particle_stream_grid.jl); their deposits are grid passes
     sgl = amr ? [l for l in _psg_streamed_levels(hier) if l <= lmx] : Int[]
@@ -875,7 +882,8 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     if gmode
         _psg_misplace_done!(ps, gst, hier)
-        if _psg_batch_ok(hier, dlev_s)             # M6: one particle sweep per group of chunks of several levels
+        if isempty(dlev_s)
+        elseif _psg_batch_ok(hier, dlev_s)             # M6: one particle sweep per group of chunks of several levels
             _ts = _tic(be); _stream_deposit_ps_levels!(hier, collect(Int, dlev_s), PSel(ps, ps.main, _PS_X, :mass)); _toc(be, :hz_sdeposit, dlev_s[1], _ts)
         else
             for l in dlev_s
@@ -938,25 +946,21 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     phi_from_global!(hier, hz.φ)
     _toc(be, :hz_topsolve, 0, _t)
-    if amr
-        hz.rhoext .= hz.rhos
-        hz.use_hole && add_hole_density!(hz.rhoext, N, sp.hole, cb)
-        lat === nothing || (hz.rhoext .+= lat.buf)
-        gh === nothing || _gas_level_background!(hz, gh)
-        for l in 1:lmx
-            isempty(hier.levels[l+1].live) && continue
-            _ensure_tables!(hier, l)
-            _st_with_parent!(hier, l) do
-                _t = _tic(be)
-                refresh_phi_ghosts!(hier, l)
-                l <= hz.ldm || dm_from_parent!(hier, l)
-                _toc(be, :hz_ldeposit, l, _t); _t = _tic(be)
-                solve_gravity_level_mg!(hier, l; source_coef = 1.0, rho_mean = 0.0, use_dm = true, rho_ext = hz.rhoext,
-                                        init = :parent, hz.mg...)
-                _toc(be, :hz_lsolve, l, _t)
-            end
-        end
-    end
+    return (; dyn, tiers, lat, gh, cb, D, xcq, gf, dq, a = Float64(a), gst, gmode)
+end
+
+
+"""
+Gather + frame part with streamed particles (the streamed form of `_hz_gather_frame!`): the streamed-level gather, pass B (gather, tier gather, frame forces, sums, the fused K2 of `gaszoom_step!`), the
+pending frame subtraction.
+"""
+function _hz_gather_frame_streamed!(hz::HybridZoom, ctx, ps::PStream)
+    (; dyn, D, xcq, gf, gst, gmode) = ctx
+    a = ctx.a
+    sp = hz.spec; N = hz.N; L = hz.L; hier = hz.hier; be = hier.be
+    amr = hz.amr_levels > 0 && length(hier.levels) > 1
+    ntile = cld(ps.main.n, ps.tile)
+    nb_ = _hz_bufs(hz)
     _ensure_all_tables!(hier)
     _t = _tic(be)
     # ── pass B: gather, tier gather, frame forces, Σ m·a ──
@@ -1119,6 +1123,18 @@ function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
     end
     _toc(be, :hz_frameforce, 0, _t)
     hz.acc_valid = true
+    return nothing
+end
+
+function _hz_accel_streamed!(hz::HybridZoom, a::Real, ps::PStream)
+    ctx = _hz_root_part_streamed!(hz, a, ps)
+    if hz.amr_levels > 0 && length(hz.hier.levels) > 1
+        _hz_level_background!(hz, ctx)
+        for l in 1:min(hz.amr_levels, length(hz.hier.levels) - 1)
+            _hz_level_solve!(hz, l)
+        end
+    end
+    _hz_gather_frame_streamed!(hz, ctx, ps)
     return nothing
 end
 

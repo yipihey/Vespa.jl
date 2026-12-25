@@ -53,8 +53,12 @@ _ez_sig(hier::AMRHierarchy) = [(length(l.live), length(l.dm)) for l in hier.leve
 function _ez_check(gs::GasZoom)
     hz = gs.hz; hier = gs.hier
     hz === nothing && error("gaszoom_evolve_step!: needs a HybridZoom")
-    haskey(_PSTREAM, hz) && error("gaszoom_evolve_step!: streamed particles are stage S3b-2c")
     (pb = get(_PBINS, hz, nothing)) === nothing || error("gaszoom_evolve_step!: particle bins are not supported")
+    if (ps = get(_PSTREAM, hz, nothing)) !== nothing                    # S3b-2c-2 (P5): streamed particles
+        ps.pb === nothing || error("gaszoom_evolve_step!: particle bins are not supported with streamed particles")
+        ps.main.n <= typemax(Int32) || error("gaszoom_evolve_step!: N_R = $(ps.main.n) exceeds the Int32 original ids of streamed particles")
+        (!isempty(_psg_streamed_levels(hier)) && any(k -> startswith(String(k), "selm_"), keys(get(_PSVIRT, ps, Dict{Symbol,Any}())))) && error("gaszoom_evolve_step!: streamed particles with streamed grid levels need the legacy particle store (BAM_PLEAN=0)")
+    end
     get(_MEANACC, hz, false) && error("gaszoom_evolve_step!: the mean-acceleration removal is not supported")
     hz.mode === :frame || error("gaszoom_evolve_step!: needs mode = :frame")
     dyn = get(_DYNFRAME, hz, nothing)
@@ -163,7 +167,8 @@ end
 "(5) root part at a_next (log = false), level background and DM density of every level at t^{n+1}."
 function _ez_root_solve1!(gs::GasZoom, st::EZState, lw::Int = typemax(Int))
     hz = gs.hz; hier = gs.hier
-    ctx = _hz_root_part!(hz, st.a1; log = false)
+    streamed = haskey(_PSTREAM, hz)
+    ctx = _hz_root_part!(hz, st.a1; log = false, lmax_dep = min(_ez_nlev(hz), lw - 1))      # (streamed particles: pass A deposits the levels <= lmax_dep)
     if hz.amr_levels > 0 && length(hier.levels) > 1
         _hz_level_background!(hz, ctx)
         copyto!(st.rho1, hz.rhoext)
@@ -171,7 +176,7 @@ function _ez_root_solve1!(gs::GasZoom, st::EZState, lw::Int = typemax(Int))
             lev = hier.levels[l + 1]
             isempty(lev.live) && continue
             _st_with_parent!(hier, l) do
-                l <= hz.ldm ? deposit_particles_level!(hier, l, hz.parts; mass_code = hz.mass) : dm_from_parent!(hier, l)
+                l <= hz.ldm ? (streamed || deposit_particles_level!(hier, l, hz.parts; mass_code = hz.mass)) : dm_from_parent!(hier, l)
             end
             _ez_store!(st.dm1, l, lev)
         end
@@ -182,7 +187,7 @@ end
 "(7) final evaluation at a_next on the restricted, refluxed gas: root part, background, all level solves (the deposit of (5) reused), gather."
 function _ez_final!(gs::GasZoom, st::EZState, lw::Int = typemax(Int); all::Bool = false)
     hz = gs.hz; hier = gs.hier
-    ctx = _hz_root_part!(hz, st.a1)
+    ctx = _hz_root_part!(hz, st.a1; lmax_dep = lw == typemax(Int) ? 0 : (all ? _ez_nlev(hz) : min(_ez_nlev(hz), lw - 1)))      # (streamed particles: the levels with a deposit of pass A; W empty reuses dm1)
     if hz.amr_levels > 0 && length(hier.levels) > 1
         _hz_level_background!(hz, ctx)
         for l in 1:(all ? _ez_nlev(hz) : min(_ez_nlev(hz), lw - 1))   # working set: the levels >= l_w keep the potential of their last step; the others see the true particles

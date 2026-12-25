@@ -221,7 +221,9 @@ end
 
 # The four parts of one force evaluation, shared with the EvolveLevel zoom path (evolve_zoom.jl): the root part (frame, topgrid source, isolated solve, Phi_hole + Phi_ext, level-0 pool phi),
 # the background of the refined levels (`hz.rhoext`), one refined-level solve, and the gather + frame part.  `log = false`: no entry in Wlog / xclog / Wqlog (a repeated evaluation at the same a).
-function _hz_root_part!(hz::HybridZoom, a::Real; log::Bool = true)
+function _hz_root_part!(hz::HybridZoom, a::Real; log::Bool = true, lmax_dep::Int = typemax(Int))
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing || return _hz_root_part_streamed!(hz, a, ps; log, lmax_dep)        # S3b-2c-2: streamed particles (particle_stream.jl); `lmax_dep` = highest level that gets a DM deposit (the resident part deposits in the level solves)
     sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier; be = hier.be
     _t = _tic(be)
     D, xcq, pf, gf, dq = _frame(sp, a)
@@ -340,6 +342,8 @@ function _hz_level_solve!(hz::HybridZoom, l::Int; dmfill = nothing)
         refresh_phi_ghosts!(hier, l)
         if dmfill !== nothing
             dmfill(l)
+        elseif haskey(_PSTREAM, hz)         # streamed particles: the DM of the levels <= ldm was deposited in pass A of the root part (S3b-2c-2 P1)
+            l <= hz.ldm || dm_from_parent!(hier, l)
         elseif l <= hz.ldm
             deposit_particles_level!(hier, l, parts; mass_code = hz.mass)
         else
@@ -355,6 +359,8 @@ end
 
 "Gather of the particle accelerations from the level potentials + tiers + frame force / dynamic-frame correction (the part of a force evaluation after the solves)."
 function _hz_gather_frame!(hz::HybridZoom, ctx)
+    ps = get(_PSTREAM, hz, nothing)
+    ps === nothing || return _hz_gather_frame_streamed!(hz, ctx, ps)
     (; dyn, tiers, D, xcq, gf) = ctx
     sp = hz.spec; N = hz.N; L = hz.L; parts = hz.parts; hier = hz.hier; be = hier.be
     amr = hz.amr_levels > 0 && length(hier.levels) > 1
