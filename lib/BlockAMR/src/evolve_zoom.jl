@@ -353,6 +353,7 @@ function gaszoom_evolve_step!(gs::GasZoom, a_next::Real; one_step::Bool = false,
     st.rho0, st.rho1 = st.rho1, st.rho0
     st.dm0, st.dm1 = st.dm1, st.dm0
     st.valid = Sws === nothing; st.a_end = a_next; st.sig = _ez_sig(hier)
+    _pools_check(hier, "end of gaszoom_evolve_step!")
     return dτ
 end
 

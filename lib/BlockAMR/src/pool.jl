@@ -26,6 +26,8 @@ const SLIM_PARTS = Ref(31)
 _slim_on(bit::Int) = SLIM_POOLS[] && (SLIM_PARTS[] & bit) != 0
 mutable struct SharedO; gas::Vector{Any}; sp::Vector{Any}; levs::Vector{WeakRef}; end
 const _SHARED_O = Dict{Any,SharedO}()
+"number of times the shared O set was replaced while at least one level was in the middle of its own step"
+const SLIM_REGROWN = Ref(0)
 const _SHARED_SCRATCH = Dict{Any,Any}()
 "Finalize unreachable device arrays and return the allocator's cached blocks (CUDA: GC + reclaim; CPU: no-op)."
 device_reclaim!(be) = nothing
@@ -218,7 +220,43 @@ function _slim_ensure!(so::SharedO, lev::Level, n::Int)
         so.sp[i] = device_zeros(be, UInt16, (nn,))
     end
     filter!(w -> w.value !== nothing, so.levs)
-    for w in so.levs; _slim_point!(w.value, so); end
+    # a level in the middle of its own step (`_pf_arrange!`) holds its NEW state in the O fields until its children are done: never re-point it (its new state would be lost and the
+    # restore would make the shared scratch its R pool); `_pf_restore!` points it at the current shared set
+    any(w -> haskey(w.value.tabs, :pf_arranged), so.levs) && (SLIM_REGROWN[] += 1)
+    for w in so.levs; haskey(w.value.tabs, :pf_arranged) || _slim_point!(w.value, so); end
+    return nothing
+end
+"""
+    _pools_check(hier, site)
+
+Invariants of the resident levels' pools (array lengths and identities only, no device work): every R-side pool holds exactly `cap` slots, no array serves two purposes, and no R pool is one
+of the shared slim O twins.  An error names the level and the field.
+"""
+function _pools_check(hier, site::AbstractString)
+    so = get(_SHARED_O, hier.be, nothing)
+    seen = IdDict{Any,String}()
+    so === nothing || for (i, a) in enumerate(Iterators.flatten((so.gas, so.sp))); seen[a] = "shared O twin $i"; end
+    for lev in hier.levels
+        if !isempty(lev.live) && _isstreamed(lev)            # tables and masks sized by `cap` must cover every host slot
+            ns = _stream(lev).shared[:nslot]::Int
+            ns <= lev.cap || error("$site: streamed level $(lev.l) (live $(length(lev.live)), cap $(lev.cap), segments $(haskey(lev.tabs, :seg))) has $ns host slots")
+        end
+        (isempty(lev.live) || isempty(lev.D) || _isstreamed(lev) || haskey(lev.tabs, :deferred)) && continue
+        n = lev.cap * lev.stride
+        chk(nm, a) = begin
+            isempty(a) && return
+            st = "$site: level $(lev.l) (live $(length(lev.live)), cap $(lev.cap), slim $(_slim_is(lev))) pool $nm"
+            length(a) == n || error("$st has $(length(a) / lev.stride) slots")
+            haskey(seen, a) && error("$st is also $(seen[a])")
+            seen[a] = "level $(lev.l) $nm"
+        end
+        for k in (:D, :S1, :S2, :S3, :Tau, :Ge, :phi, :rhs, :dm); chk(k, getfield(lev, k)); end
+        for (i, a) in enumerate(lev.sp); chk("sp$i", a); end
+        for (i, a) in enumerate(lev.spr); chk("spr$i", a); end
+        for k in (:Dsc, :Ssc, :Esc, :Gsc)
+            length(getfield(lev, k)) == lev.cap || error("$site: level $(lev.l) scale $k has $(length(getfield(lev, k))) entries, cap $(lev.cap)")
+        end
+    end
     return nothing
 end
 "Current element count of the shared O set of backend `be` (0 if none)."

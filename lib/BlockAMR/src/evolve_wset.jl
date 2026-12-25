@@ -539,9 +539,6 @@ function _ws_build!(gs::GasZoom, st::EZState, w::WSet, lw::Int, grav; nest::Bool
     w.ldm = _ws_ldm(hz)
     _isfine(hier, min(_ez_nlev(hz), w.ldm)) && error("EvolveLevel working set: a level with particle deposits is beyond the 21-bit particle path")
     lw <= w.ldm || error("EvolveLevel working set: l_w = $lw is beyond the particle depth $(w.ldm): no particle belongs to such a level (W stays empty)")
-    for l in w.ldm+1:_ez_nlev(hz)
-        (isempty(hier.levels[l + 1].live) || _isstreamed(hier.levels[l + 1]) || !_isstreamed(hier.levels[l])) || error("EvolveLevel working set: the resident level $l beyond the particle depth has a streamed parent: not supported with l_w <= $(w.ldm)")
-    end
     np = _ws_nparts(hz); np > 0 || error("EvolveLevel working set: no particles")
     ps === nothing || np <= typemax(Int32) || error("EvolveLevel working set: N_R = $np exceeds the Int32 original ids of the streamed working set (P5)")
     ps === nothing || check === false || error("EvolveLevel working set: the F2 check (wcheck) is a resident test (P5)")
@@ -616,14 +613,27 @@ end
 "D2 deposit of level `l` at the solve time `t` from the current set P_l (levels >= l_w of a working-set run)."
 function _ws_deposit!(hier::AMRHierarchy, ev, hz, l::Int, t::Float64)
     ld = min(l, ev.grav.dm.wset.ldm)                                   # Amendment 12 Q2: beyond the particle depth: the deposit of P_l on level ldm at this time, injected down to l
-    _dm_deposit_at!(hier, ev, ld, t)
-    ev.grav.dm.wset.check && _ws_check!(hier, ev, hz, ld, t)
-    for k in ld+1:l
+    if ld == l
+        _dm_deposit_at!(hier, ev, ld, t)
+        ev.grav.dm.wset.check && _ws_check!(hier, ev, hz, ld, t)
+        return nothing
+    end
+    down!(ks) = for k in ks
         _ez_dmdone!(hier.levels[k])
         _ensure_tables!(hier, k)
-        dm_from_parent!(hier, k)
+        _st_with_parent!(() -> dm_from_parent!(hier, k), hier, k)      # (no-op wrapper when the parent is resident or already replaced by its window)
         _ez_dmdone!(hier.levels[k + 1])
     end
+    # l0 = the first resident level when its streamed parent is replaced by a window right now (this solve may belong to a deeper level, inside l0's step):
+    # the deposit and the chain down to l0-1 run on the real levels, then the window takes the new density and serves l0
+    l0 = _st_swapped_level(hier, ld + 1, l)
+    _st_unswapped_dm!(hier, l0) do
+        _dm_deposit_at!(hier, ev, ld, t)
+        ev.grav.dm.wset.check && _ws_check!(hier, ev, hz, ld, t)
+        down!(ld+1:(l0 == 0 ? l : l0 - 1))
+        l0 == 0 || _ez_dmdone!(hier.levels[l0])
+    end
+    l0 == 0 || down!(l0:l)
     return nothing
 end
 

@@ -14,10 +14,11 @@ const _EZ4K_FRESH = ("BAM_FRESH_PGHOST" => "1", "BAM_FRESH_NEWS" => "1")
 const _EZ4K_ENV = ("BAM_STREAM_SEG" => "1", "BAM_STREAM_PACKPARENT" => "1", _EZ4K_FRESH..., "BAM_STREAM_INCR" => "1")
 
 # lr = first resident level (0 = all resident, no streaming); before(g, k) runs at the start of root step k
-function _ez4k_run(fx, lr; budget = Inf, before = (g, k) -> nothing)
+# ldm = particle depth (levels beyond it get their DM density by injection)
+function _ez4k_run(fx, lr; budget = Inf, ldm = _EZ4K_FX[fx].nl, before = (g, k) -> nothing)
     F = _EZ4K_FX[fx]; streamed = collect(1:min(lr - 1, F.nl)); on = lr > 0
-    pre = g -> (g.hz.policy = BA.BlockRefinementPolicy(; dthresh = F.dth, nbuf = 2, every = 2, lmax = F.nl, dm_criterion = true); g.hz.amr_levels = F.nl; g.hz.ldm = F.nl; nothing)
-    withenv((on ? _EZ4K_ENV : (_EZ4K_FRESH..., "BAM_STREAM_PACKPARENT" => "0"))...) do
+    pre = g -> (g.hz.policy = BA.BlockRefinementPolicy(; dthresh = F.dth, nbuf = 2, every = 2, lmax = F.nl, dm_criterion = true); g.hz.amr_levels = F.nl; g.hz.ldm = ldm; nothing)
+    withenv((ldm < F.nl ? ("BAM_PLMAX" => string(ldm),) : ())..., (on ? _EZ4K_ENV : (_EZ4K_FRESH..., "BAM_STREAM_PACKPARENT" => "0"))...) do
         try
             g = _ezs_build(filter(<=(get(F.mk, :nl, F.nl)), streamed); mk = () -> _ezs_make(; nl = F.nl, F.mk...), pre)
             h = g.hier
@@ -64,6 +65,28 @@ for fx in split(get(ENV, "BAM_EZ4K_FX", "3,4c"), ",")
         chk("K2b lr=$lr", s, i)
         @test all(r -> r == collect(1:length(r)), i.streamed)               # the streamed set is always 1..m
         @test i.migrated > 0 || i.pending                                    # the budget was seen
+    end
+    # K3: levels beyond the particle depth `ldm`, first resident level lr: for lr > ldm + 1 a resident level gets its DM density through the window of its streamed parent, whose own density is injected from streamed levels
+    # K6s: slim pools (BAM_SLIM=1, as in production: one shared O set).  A finest level that outgrows the shared set inside its parent's step must not re-point the parent's O fields (its new state)
+    sel("K6s") && @testset "K6s fx $fx slim pools, first resident level $lr" for lr in 0:nl+1
+        BA.slim_pools!(true); empty!(BA._SHARED_O); BA.SLIM_REGROWN[] = 0
+        try
+            s, i = _ez4k_run(fx, lr)
+            chk("K6s lr=$lr", s, i)
+            @info "K6s shared set replaced while a level was mid-step" fx lr BA.SLIM_REGROWN[]
+        finally
+            BA.slim_pools!(false); empty!(BA._SHARED_O)
+        end
+    end
+    sel("K3") && @testset "K3 fx $fx particle depth $ldm" for ldm in (haskey(ENV, "BAM_EZ4K_LDM") ? [parse(Int, ENV["BAM_EZ4K_LDM"])] : 1:nl-1)
+        r3, i3 = _ez4k_run(fx, 0; ldm)
+        @test i3.nblk > 0 && all(l -> 1 <= l <= ldm, i3.lws)
+        for lr in 1:nl+1
+            s, i = _ez4k_run(fx, lr; ldm)
+            @info "S4 K3 ldm=$ldm lr=$lr" fx i
+            @test _ezs_cmp(r3, s; tag = "K3 ldm=$ldm lr=$lr fx $fx")[1]
+            @test i.nblk == i3.nblk
+        end
     end
     (sel("K2d") && fx == "4n") && @testset "K2d fx $fx: level $nl born on the host inside a step" begin
         s, i = _ez4k_run(fx, nl + 1)

@@ -6,7 +6,7 @@
 #   J3  J1 and J2 with all gas levels and the particles streamed == resident bitwise (J2: production layout with the shared pool).
 #   J4  case B (ldm = 2, l_w = 1 and 2): nested == not nested bitwise; deposit of W == deposit of all particles (0 cells differ); control margin 0; streamed == resident bitwise.
 #   J5  case B against small global steps: the limits of F3 (2 %).
-#   J6  errors: hz.ldm != particle_lmax with levels beyond; a resident level beyond ldm under a streamed parent in case B.
+#   J6  errors: hz.ldm != particle_lmax with levels beyond. (A resident level beyond ldm under a streamed parent: test_evolve_s4k.jl K3.)
 #   J7  selection of W at levels to 27 (N_l to 2^34, beyond Int32): flags == exact integer supercells for every level; every particle within the margin of a block is taken; some are not.
 # BAM_EZJ_SEL selects tests (default all); BAM_EZJ_NR = number of root steps (default 3).  1 thread (bitwise).
 const BA = BlockAMR
@@ -181,6 +181,5 @@ end
 
 sel("J6") && @testset "J6 refusals [$BE]" begin
     @test_throws "particle_lmax" _ezj_env(() -> _ezs_run(Int[], 1; pre = _ezj_ldm(2), step_kw = (; wset = true, lw_force = 1)), 1)
-    @test_throws "streamed parent" _ezj_env(() -> _ezs_run([1, 2], 1; pre = _ezj_ldm(2), step_kw = (; wset = true, lw_force = 1)), 2)
 end
 end

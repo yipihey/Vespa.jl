@@ -501,14 +501,21 @@ function _pf_arrange!(lev::Level, st)
     lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo = new
     lev.D, lev.S1, lev.S2, lev.S3, lev.Tau, lev.Ge = st.f
     lev.spo = nsp; lev.sp = st.sp
-    return (junk, jsp, st.sp)
+    lev.tabs[:pf_arranged] = true                    # slim pools: a growing child must not re-point the O fields (they hold the new state)
+    return (junk, jsp, new)
 end
 function _pf_restore!(lev::Level, saved)
-    junk, jsp, stsp = saved
+    junk, jsp, new = saved
+    delete!(lev.tabs, :pf_arranged)
+    lev.Do === new[1] || error("_pf_restore!: level $(lev.l) lost its new state during its children's steps (O was re-pointed)")
     lev.D, lev.S1, lev.S2, lev.S3, lev.Tau, lev.Ge = gasfields_o(lev)
     lev.sp = lev.spo
-    lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo = junk
-    lev.spo = jsp
+    if _slim_is(lev)                                 # the shared set may have been replaced by a child's growth: `junk` would be freed arrays
+        _slim_point!(lev, _SHARED_O[lev.be])
+    else
+        lev.Do, lev.S1o, lev.S2o, lev.S3o, lev.Tauo, lev.Geo = junk
+        lev.spo = jsp
+    end
     return nothing
 end
 # Dirichlet ring for a child step spanning [θ0, θ1] of this level's step: φ(θ) = (1-θ)·φ_old + θ·φ_new, as a pair (start, end) (nothing when no pair was saved)

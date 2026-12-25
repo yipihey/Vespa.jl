@@ -489,6 +489,7 @@ function leaf_sums(lev, cmd, Dsc, vol)
     end
     live = Array(lev.live); isempty(live) && return 0, 0.0
     Dm = reshape(pool(hier, lev, :D), lev.stride, :); cmr = reshape(cmd, lev.stride, :)
+    size(cmr, 2) >= size(Dm, 2) || error("leaf_sums: level $(lev.l) (live $(length(live)), cap $(lev.cap), streamed $(BA._isstreamed(lev)), segments $(haskey(lev.tabs, :seg))): coverage mask of $(size(cmr, 2)) slots, density pool of $(size(Dm, 2)) slots")
     leaf = pat .& (cmr .== 0x00)
     ns = Array(vec(sum(leaf; dims = 1, init = 0)))
     # chunked over blocks: the full-pool Float64 temporary (8 B x stride x cap = 0.5-2 GiB on the finest levels) OOMed the J64 / cap-19 runs at the diagnostic steps

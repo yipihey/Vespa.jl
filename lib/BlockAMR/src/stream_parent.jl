@@ -304,6 +304,40 @@ function _st_resident_window!(hier::AMRHierarchy, l::Int)
     return w
 end
 
+# the windows that stand in for a streamed parent right now (innermost last)
+const _ST_SWAPPED = Any[]
+
+"The level in `lo:hi` whose streamed parent is replaced by its window right now (0: none)."
+function _st_swapped_level(hier::AMRHierarchy, lo::Int, hi::Int)
+    ls = Int[s.l for s in _ST_SWAPPED if s.hier === hier && lo <= s.l <= hi]
+    isempty(ls) && return 0
+    length(ls) == 1 || error("levels $ls all see a streamed parent through a window: only one streamed-to-resident boundary is supported")
+    return ls[1]
+end
+
+"""
+    _st_unswapped_dm!(f, hier, l)
+
+Run `f()`, which rewrites the DM density of the levels < `l`, on the real levels when level `l`'s parent is currently replaced by its window
+(`_st_with_parent!`), then load the parent's new DM density into that window; plain `f()` otherwise.
+"""
+function _st_unswapped_dm!(f, hier::AMRHierarchy, l::Int)
+    i = findlast(s -> s.hier === hier && s.l == l, _ST_SWAPPED)
+    i === nothing && return f()
+    s = _ST_SWAPPED[i]; pss = _stream(s.plev); w = s.w
+    v0 = pss.shared[:version]::Int
+    hier.levels[l] = s.plev
+    try
+        f()
+    finally
+        hier.levels[l] = w.win.wl
+    end
+    _st_sync!(pss.eng)
+    _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d_ordered!(pss.eng, d, doff, h, hoff, n), pss, w.win, w.wb, s.plev.stride, s.plev.B; keys = (:dm,))
+    w.ver[] == v0 && (w.ver[] = pss.shared[:version]::Int)      # (only the DM density changed; a window that was already stale stays stale)
+    return nothing
+end
+
 """
     _st_with_parent!(f, hier, l)
 
@@ -320,9 +354,11 @@ function _st_with_parent!(f, hier::AMRHierarchy, l::Int)
     saved = Dict{Symbol,Any}(k => get(lev.tabs, k, nothing) for k in keys(w.tabs))
     for (k, v) in w.tabs; lev.tabs[k] = v; end
     hier.levels[l] = w.win.wl
+    push!(_ST_SWAPPED, (; hier, l, plev, w))
     try
         return f()
     finally
+        pop!(_ST_SWAPPED)
         hier.levels[l] = plev
         for (k, v) in saved
             v === nothing ? delete!(lev.tabs, k) : (lev.tabs[k] = v)
