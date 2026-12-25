@@ -7,8 +7,10 @@
 #   J4  case B (ldm = 2, l_w = 1 and 2): nested == not nested bitwise; deposit of W == deposit of all particles (0 cells differ); control margin 0; streamed == resident bitwise.
 #   J5  case B against small global steps: the limits of F3 (2 %).
 #   J6  errors: hz.ldm != particle_lmax with levels beyond; a resident level beyond ldm under a streamed parent in case B.
+#   J7  selection of W at levels to 27 (N_l to 2^34, beyond Int32): flags == exact integer supercells for every level; every particle within the margin of a block is taken; some are not.
 # BAM_EZJ_SEL selects tests (default all); BAM_EZJ_NR = number of root steps (default 3).  1 thread (bitwise).
 const BA = BlockAMR
+using Random: MersenneTwister
 withenv("BAM_EZS_SEL" => "none", "BAM_EZP_SEL" => "none", "BAM_EW_SEL" => "none") do
     @isdefined(_ezp_run) || include(joinpath(@__DIR__, "test_evolve_pstream.jl"))
     @isdefined(_ew_fields) || include(joinpath(@__DIR__, "test_evolve_wset.jl"))
@@ -143,6 +145,38 @@ sel("J5") && @testset "J5 case B against small global steps [$BE]" begin
         @test 1 <= ws.lw <= 2 && gc.hier.nstep[4] > 1
         @test all(<=(0.02), values(d))
     end
+end
+
+sel("J7") && @testset "J7 selection at level $lc [$BE]" for lc in (12, 21, 22, 23, 24, 27)
+    be = BA.KernelAbstractions.CPU(); rng = MersenneTwister(100 + lc); B = 8; Nl = 128 << lc; ldm = 17
+    # blocks: a cluster around a point, one block at each end of the periodic box
+    c = Int128.(floor.(BigFloat.((0.4893, 0.50459, 0.49679)) .* (Nl ÷ B)))
+    orgs = [UInt128.(o) for o in unique(vcat([ntuple(d -> (c[d] + rand(rng, -3:3)) * Int128(B), 3) for _ in 1:40], [ntuple(_ -> Int128(0), 3), ntuple(_ -> Int128(Nl - B), 3)]))]
+    hier = (; be, B, nbase = (128, 128, 128), levels = Dict(lc + 1 => (; live = collect(1:length(orgs)), meta = [(; origin = o) for o in orgs])))
+    m, N1 = BA._ws_margin((; scale = 1.0, ldm), hier, 1e-9, lc)
+    @test N1 == Nl
+    kk = BA._ws_keys(hier, lc, m, Nl)
+    n = 40000; w0 = Float32(Float64(kk.Bs) / Nl)
+    x = [begin o = orgs[rand(rng, 1:length(orgs))][d]; mod(Float32(Float64(o) / Nl) + 3 * w0 * (2 * rand(rng, Float32) - 1), 1.0f0) end for d in 1:3, _ in 1:n]
+    # x from one block only (row-wise): replace half of the points
+    for p in 1:n÷2; o = orgs[rand(rng, 1:length(orgs))]; for d in 1:3; x[d, p] = mod(Float32(Float64(o[d]) / Nl) + 3 * w0 * (2 * rand(rng, Float32) - 1), 1.0f0); end; end
+    scr = (; qx = x[1, :], qy = x[2, :], qz = x[3, :], flag = zeros(Int32, n))
+    src = (; plev = zeros(UInt8, n))
+    BA._ws_flag!((; scr), hier, src, n, lc, m, Nl, kk)
+    # exact reference: supercell of (x -+ m) from the Float32 value, in integers
+    cells = Set(Tuple(Int(o[d] ÷ kk.Bs) for d in 1:3) for o in orgs)
+    sc(v) = Int(mod(floor(BigInt, BigFloat(v) * Nl), BigInt(Nl)) ÷ BigInt(kk.Bs))
+    mf = Float32(m); m0 = m - 8 * Float64(eps(Float32)); bad = 0      # (m0: without the rounding allowance)
+    bad = 0; missed = 0
+    for p in 1:n
+        e = Tuple((sc(x[d, p] - mf), sc(x[d, p] + mf)) for d in 1:3)
+        ref = any(t -> (e[1][t[1]], e[2][t[2]], e[3][t[3]]) in cells, Iterators.product(1:2, 1:2, 1:2))
+        bad += (scr.flag[p] != 0) != ref
+        near = any(o -> all(d -> begin a = Float64(x[d, p]) - Float64(o[d]) / Nl; a -= round(a - 0.5B / Nl); -m0 <= a <= B / Nl + m0 end, 1:3), orgs)
+        missed += near && scr.flag[p] == 0
+    end
+    @info "J7" lc Bs = Int(kk.Bs) Nk = kk.Nk Bk = kk.Bk nkey = kk.nkey taken = count(!=(0), scr.flag) n
+    @test bad == 0 && missed == 0 && 0 < count(!=(0), scr.flag) < n
 end
 
 sel("J6") && @testset "J6 refusals [$BE]" begin

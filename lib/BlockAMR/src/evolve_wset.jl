@@ -208,10 +208,9 @@ function _ws_bound!(w::WSet, hier, src, n::Int, c10, c20, d1, d2)
     return Float64(maximum(tmp))
 end
 "The selection margin of the largest displacement bound `mb` at level `lc`: (m, N_lc).  Two cells of the level that is deposited for `lc` (level `ldm` when `lc` is beyond it) are added for the CIC support."
-function _ws_margin(w::WSet, hier, mb::Float64, lc::Int)
+function _ws_margin(w, hier, mb::Float64, lc::Int)
     isfinite(mb) || error("EvolveLevel working set: non-finite displacement bound of the particles (level $lc selection)")
     Nl = Int(hier.nbase[1]) << lc
-    Nl < 2^30 || error("EvolveLevel working set: level $lc is beyond the 21-bit particle path")
     Nd = Int(hier.nbase[1]) << (_EWP_CTL[] === :lcmargin ? lc : min(lc, w.ldm))       # (:lcmargin = negative control of the tests)
     return w.scale * (mb + 2.0 / Nd + 8 * Float64(eps(Float32))), Nl
 end
@@ -229,17 +228,22 @@ function _ws_keys(hier, lc::Int, m::Float64, Nl::Int)
     end
     sort!(keys); unique!(keys)
     skey = to_device(be, keys, Int64); sslot = to_device(be, ones(Int32, length(keys)), Int32)
-    return (; skey, sslot, nkey = Int32(length(keys)), Bs)
+    # The kernel works in Int32 cells.  Level with N >= 2^30 (level 23 of a 128^3 root): the same supercells counted in cells of a coarser lattice (N, Bs both / 2^sh; all powers of two, so the
+    # supercell of a point is identical).  No particle is deposited on such a level (`_ws_build!`), only the supercells matter.
+    sh = 0
+    while (Nl >> sh) >= 2^30; sh += 1; end
+    (Bs % (Int128(1) << sh) == 0 && Int128(Nl) <= Bs << 21) || error("EvolveLevel working set: the supercells (Bs = $Bs) of level $lc do not fit the 21-bit keys")
+    return (; skey, sslot, nkey = Int32(length(keys)), Bs, Nk = Int32(Nl >> sh), Bk = Int32(Bs >> sh))
 end
 "Flags (scratch flag) of the entries of `src` for the set of level `lc` (needs the predicted points of `_ws_bound!`)."
-function _ws_flag!(w::WSet, hier, src, n::Int, lc::Int, m::Float64, Nl::Int, kk)
+function _ws_flag!(w, hier, src, n::Int, lc::Int, m::Float64, Nl::Int, kk)
     be = hier.be; sc = w.scr
     qx = view(sc.qx, 1:n); qy = view(sc.qy, 1:n); qz = view(sc.qz, 1:n)
     flag = view(sc.flag, 1:n)
     if kk === nothing
         fill!(flag, Int32(1))
     else
-        _ws_flag_k!(be)(flag, qx, qy, qz, src.plev, kk.skey, kk.sslot, kk.nkey, Int32(Nl), Int32(kk.Bs), Float32(m), UInt8(lc); ndrange = n)
+        _ws_flag_k!(be)(flag, qx, qy, qz, src.plev, kk.skey, kk.sslot, kk.nkey, kk.Nk, kk.Bk, Float32(m), UInt8(lc); ndrange = n)
     end
     return nothing
 end
