@@ -1200,6 +1200,11 @@ function evolve_report(step_, dt_)
         say(@sprintf("EVOLVE   alloc in evolve_rebuild! of level-%d steps: %d calls, host %.2f GiB, device %.2f GiB (%d allocations), Julia GC %.2f s (%d collections, %d full), wall %.2f s", l, v[1], v[2] / 2^30, v[3] / 2^30, v[4], v[5], v[6], v[7], v[8]))
     end
     isempty(BA.GCSITES) || say("EVOLVE   explicit collections by call site (all regrids of the step): " * join(("$k: $(Int(v[1])) x, $(round(v[2]; digits = 2)) s" for (k, v) in sort!(collect(BA.GCSITES); by = first)), " | "))
+    if EVOLVE_STEP      # D7: the MG solves of this root step (the step clears the record at its start)
+        R = BA.MGREC; ks = sort!(collect(keys(R)))
+        say(@sprintf("EVOLVE   MG: %d solves, %d stopped at the cycle cap above the tolerance; per level solves/capped/worst relative residual: ", Int(sum((R[l][1] for l in ks); init = 0.0)), Int(sum((R[l][2] for l in ks); init = 0.0))),
+            join((@sprintf("L%d:%d/%d/%.1e", l, Int(R[l][1]), Int(R[l][2]), R[l][5]) for l in ks), " "))
+    end
     empty!(EV_ALLOC); BA.reset_gc_sites!()
     BA.reset_evolve_regrid_stats!()
 end

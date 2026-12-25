@@ -1723,13 +1723,14 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
     Sv = H.S.dev
     if tolmode && ((mgeps > 0 && r0∞ <= tol) || (eps2 > 0.0f0 && r0_2 <= tol2))
         _BSMG_STATS[:entry] += 1
+        _mgrec!(l, rhs∞ > 0 ? Float64(r0∞ / rhs∞) : 0.0, 0, false)
         hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
         _st_mg_exit!(ss, hier, l, restore_x!(), Sv, false; init, bc_phi, kick)
         return r0∞
     end
     conv(ri, r2i) = (mgeps > 0 && ri <= tol) || (eps2 > 0.0f0 && r2i <= tol2) || (εrel > 0.0f0 && ri <= εrel * r0∞)
     hist === nothing || push!(hist, (l, 0, r0∞, rhs∞))
-    it = 1; rlast = r0∞
+    it = 1; rlast = r0∞; capped_ = false
     if tolmode
         while true
             local Rnext
@@ -1741,7 +1742,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
             rlast = v[1]
             hist === nothing || push!(hist, (l, it, rlast, rhs∞))
             done = conv(rlast, eps2 > 0.0f0 ? v[2] : Inf32) || !isfinite(rlast)
-            it < maxit || (done || (_BSMG_STATS[:capped] += 1); break)
+            it < maxit || (done || (_BSMG_STATS[:capped] += 1; capped_ = true); break)
             it += 1; Rn = Rnext
             done && break
         end
@@ -1750,6 +1751,7 @@ function _stream_solve_mg!(hier::AMRHierarchy, l::Int; source_coef::Real, rho_me
         it = maxit
     end
     _BSMG_STATS[:iters] += it
+    tolmode && _mgrec!(l, rhs∞ > 0 ? Float64(rlast / rhs∞) : 0.0, it, capped_)      # as the resident solve (D7)
     x = restore_x!()
     _st_h2d_ordered!(ss.eng, q, 1, r0h, 1, n)
     _bs_defect_xc_k!(be)(q, x, H.nbr0, B; ndrange = n)

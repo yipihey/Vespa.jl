@@ -135,6 +135,19 @@ sel("G1b") && @testset "G1b free steps, W empty: streamed == resident [$BE]" beg
     @test manychunks(is)
 end
 
+sel("G3") && @testset "G3 MG record (D7): streamed == resident, cap hits are seen [$BE]" begin
+    rec(streamed; kw...) = (BA.reset_bsmg_stats!(); _ezs_run(streamed, 1; kw...); (Dict(k => copy(v) for (k, v) in BA.MGREC), BA.bsmg_stats()))
+    r, _ = rec(Int[]); s, _ = rec(all3)
+    @test sort(collect(keys(s))) == all3 && all(l -> s[l][1] >= 1, all3)      # every streamed level is recorded
+    @test r == s                                                              # solves, cap hits, residuals, cycles
+    @test all(l -> s[l][2] == 0, all3)
+    withenv("BAM_MGMAXCYC" => "1") do                                         # one cycle cannot reach the tolerance: the cap must be seen on both paths
+        r1, _ = rec(Int[]); s1, st = rec(all3)
+        @test r1 == s1 && sum(v[2] for v in values(s1)) > 0 && st[:capped] > 0
+        @test_throws ErrorException rec(all3; step_kw = (; mgerror = true))
+    end
+end
+
 sel("G1c") && @testset "G1c free steps with the nested working set: streamed == resident [$BE]" begin
     ok, ir, is = _ezs_g1("c", all3, nr; step_kw = (; wset = true))
     @test ok
