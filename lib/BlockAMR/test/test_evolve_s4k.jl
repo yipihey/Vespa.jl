@@ -78,6 +78,31 @@ for fx in split(get(ENV, "BAM_EZ4K_FX", "3,4c"), ",")
             BA.slim_pools!(false); empty!(BA._SHARED_O)
         end
     end
+    # K6g: the shared O set is replaced (one more slot) at every entry of the finest level, i.e. while its parents hold their new state in the O fields; `old` re-points them as the code before the fix did
+    (sel("K6g") && fx != "4n") && @testset "K6g fx $fx slim pools, shared set replaced inside a step, first resident level $lr" for lr in 0:nl+1
+        grow(old) = (g, k) -> (BA.EV_HOOK[] = (hh, l, tag, _) -> begin
+            so = get(BA._SHARED_O, hh.be, nothing)
+            (l == nl && tag === :enter && so !== nothing && !isempty(so.gas)) || return nothing
+            lev = hh.levels[l + 1]
+            BA._slim_ensure!(so, lev, length(so.gas[1]) + lev.stride)
+            old && for w in so.levs; w.value === nothing || BA._slim_point!(w.value, so); end
+            return nothing
+        end; nothing)
+        try
+            BA.slim_pools!(true); empty!(BA._SHARED_O); BA.SLIM_REGROWN[] = 0
+            s, i = _ez4k_run(fx, lr; before = grow(false))
+            n = BA.SLIM_REGROWN[]
+            @info "K6g shared set replaced while a level was mid-step" fx lr n
+            chk("K6g lr=$lr", s, i)
+            if lr < nl                                                       # (level nl-1 is resident and slim: it is mid-step at every entry of level nl)
+                @test n > 0
+                empty!(BA._SHARED_O)
+                @test_throws "lost its new state" _ez4k_run(fx, lr; before = grow(true))
+            end
+        finally
+            BA.slim_pools!(false); empty!(BA._SHARED_O)
+        end
+    end
     sel("K3") && @testset "K3 fx $fx particle depth $ldm" for ldm in (haskey(ENV, "BAM_EZ4K_LDM") ? [parse(Int, ENV["BAM_EZ4K_LDM"])] : 1:nl-1)
         r3, i3 = _ez4k_run(fx, 0; ldm)
         @test i3.nblk > 0 && all(l -> 1 <= l <= ldm, i3.lws)

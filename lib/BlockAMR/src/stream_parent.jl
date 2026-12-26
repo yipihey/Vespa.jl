@@ -334,6 +334,7 @@ function _st_unswapped_dm!(f, hier::AMRHierarchy, l::Int)
     end
     _st_sync!(pss.eng)
     _st_win_copy!((d, doff, h, hoff, n) -> _st_h2d_ordered!(pss.eng, d, doff, h, hoff, n), pss, w.win, w.wb, s.plev.stride, s.plev.B; keys = (:dm,))
+    _st_win_unpack!(pss, w.win, w.wb; keys = (:dm,))             # (packed parent: the copy above only fills the staging buffer of the active cells)
     w.ver[] == v0 && (w.ver[] = pss.shared[:version]::Int)      # (only the DM density changed; a window that was already stale stays stale)
     return nothing
 end
